@@ -98,6 +98,12 @@ const (
 	JobStatus_JOB_STATUS_FAILED      JobStatus = 5
 	JobStatus_JOB_STATUS_TIMEOUT     JobStatus = 6
 	JobStatus_JOB_STATUS_LOST        JobStatus = 7
+	// JOB_STATUS_SERVE_READY is the terminal-for-DAG-purposes state for a
+	// service job once its health prober confirms the underlying process is
+	// healthy. The service keeps running independently of this status — it
+	// exists only so a workflow containing a service job can reach
+	// WorkflowStatusCompleted instead of waiting on a job that never exits.
+	JobStatus_JOB_STATUS_SERVE_READY JobStatus = 8
 )
 
 // Enum value maps for JobStatus.
@@ -111,6 +117,7 @@ var (
 		5: "JOB_STATUS_FAILED",
 		6: "JOB_STATUS_TIMEOUT",
 		7: "JOB_STATUS_LOST",
+		8: "JOB_STATUS_SERVE_READY",
 	}
 	JobStatus_value = map[string]int32{
 		"JOB_STATUS_UNKNOWN":     0,
@@ -121,6 +128,7 @@ var (
 		"JOB_STATUS_FAILED":      5,
 		"JOB_STATUS_TIMEOUT":     6,
 		"JOB_STATUS_LOST":        7,
+		"JOB_STATUS_SERVE_READY": 8,
 	}
 )
 
@@ -1328,7 +1336,7 @@ const file_coordinator_proto_rawDesc = "" +
 	"\vNodeCommand\x12\x15\n" +
 	"\x11NODE_COMMAND_NONE\x10\x00\x12\x19\n" +
 	"\x15NODE_COMMAND_SHUTDOWN\x10\x01\x12\x17\n" +
-	"\x13NODE_COMMAND_REJOIN\x10\x02*\xcd\x01\n" +
+	"\x13NODE_COMMAND_REJOIN\x10\x02*\xe9\x01\n" +
 	"\tJobStatus\x12\x16\n" +
 	"\x12JOB_STATUS_UNKNOWN\x10\x00\x12\x16\n" +
 	"\x12JOB_STATUS_PENDING\x10\x01\x12\x1a\n" +
@@ -1337,7 +1345,8 @@ const file_coordinator_proto_rawDesc = "" +
 	"\x14JOB_STATUS_COMPLETED\x10\x04\x12\x15\n" +
 	"\x11JOB_STATUS_FAILED\x10\x05\x12\x16\n" +
 	"\x12JOB_STATUS_TIMEOUT\x10\x06\x12\x13\n" +
-	"\x0fJOB_STATUS_LOST\x10\a2\xac\x02\n" +
+	"\x0fJOB_STATUS_LOST\x10\a\x12\x1a\n" +
+	"\x16JOB_STATUS_SERVE_READY\x10\b2\xac\x02\n" +
 	"\x12CoordinatorService\x12=\n" +
 	"\bRegister\x12\x17.helion.RegisterRequest\x1a\x18.helion.RegisterResponse\x12?\n" +
 	"\tHeartbeat\x12\x18.helion.HeartbeatMessage\x1a\x14.helion.HeartbeatAck(\x010\x01\x12.\n" +

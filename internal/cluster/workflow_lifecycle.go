@@ -86,13 +86,16 @@ func (s *WorkflowStore) EligibleJobs(workflowID string, jobs *JobStore) []string
 func isDependencySatisfied(depJob *cpb.Job, condition cpb.DependencyCondition) bool {
 	switch condition {
 	case cpb.DependencyOnSuccess:
-		return depJob.Status == cpb.JobStatusCompleted
+		// ServeReady is the service-job analogue of Completed: the job
+		// will never reach Completed on its own, so a downstream job
+		// gated on success must treat a healthy service as satisfied.
+		return depJob.Status == cpb.JobStatusCompleted || depJob.Status == cpb.JobStatusServeReady
 	case cpb.DependencyOnFailure:
 		return depJob.Status == cpb.JobStatusFailed || depJob.Status == cpb.JobStatusTimeout
 	case cpb.DependencyOnComplete:
 		return depJob.Status.IsTerminal()
 	default:
-		return depJob.Status == cpb.JobStatusCompleted
+		return depJob.Status == cpb.JobStatusCompleted || depJob.Status == cpb.JobStatusServeReady
 	}
 }
 
@@ -172,7 +175,7 @@ func (s *WorkflowStore) OnJobCompleted(ctx context.Context, jobID string, jobSta
 			break
 		}
 		switch j.Status {
-		case cpb.JobStatusCompleted:
+		case cpb.JobStatusCompleted, cpb.JobStatusServeReady:
 			successCount++
 		case cpb.JobStatusFailed, cpb.JobStatusTimeout, cpb.JobStatusLost, cpb.JobStatusSkipped:
 			anyFailed = true

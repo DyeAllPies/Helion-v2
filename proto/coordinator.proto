@@ -198,6 +198,13 @@ enum JobStatus {
   JOB_STATUS_FAILED       = 5;
   JOB_STATUS_TIMEOUT      = 6;
   JOB_STATUS_LOST         = 7;
+
+  // JOB_STATUS_SERVE_READY is the terminal-for-DAG-purposes state for a
+  // service job once its health prober confirms the underlying process is
+  // healthy. The service keeps running independently of this status — it
+  // exists only so a workflow containing a service job can reach
+  // WorkflowStatusCompleted instead of waiting on a job that never exits.
+  JOB_STATUS_SERVE_READY  = 8;
 }
 
 // ============================================================================

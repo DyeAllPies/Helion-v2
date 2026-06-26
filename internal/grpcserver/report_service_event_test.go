@@ -99,6 +99,49 @@ func TestReportServiceEvent_UpsertsRegistry(t *testing.T) {
 	}
 }
 
+// Issue #37: the first Ready=true event moves the job Running → ServeReady
+// so a workflow containing this service job can reach completion, while
+// the registry entry above keeps tracking actual liveness independently.
+func TestReportServiceEvent_ReadyTransitionsJobToServeReady(t *testing.T) {
+	js := newMockJobStore()
+	js.jobs["svc-1"] = &cpb.Job{ID: "svc-1", NodeID: "node-a", Status: cpb.JobStatusRunning}
+
+	addr, nb, sr, _, stop := newServiceEventHarness(t, js, "node-a")
+	t.Cleanup(stop)
+
+	client, err := grpcclient.New(addr, "helion-coordinator", nb)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := client.ReportServiceEvent(ctx, &pb.ServiceEvent{
+		JobId:  "svc-1",
+		NodeId: "node-a",
+		Port:   8080,
+		Ready:  true,
+	}); err != nil {
+		t.Fatalf("ReportServiceEvent: %v", err)
+	}
+
+	got, err := js.Get("svc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != cpb.JobStatusServeReady {
+		t.Errorf("job status = %s, want serve_ready", got.Status)
+	}
+	// Registry still reports the service as live regardless of the
+	// job-level DAG status used above.
+	ep, ok := sr.Get("svc-1")
+	if !ok || !ep.Ready {
+		t.Fatalf("expected registry to report ready, got %+v ok=%v", ep, ok)
+	}
+}
+
 func TestReportServiceEvent_CrossNodeMismatch_Rejected(t *testing.T) {
 	js := newMockJobStore()
 	// Job pinned to node-a, but we'll report from node-b.
