@@ -55,6 +55,15 @@ type WorkflowJobRequest struct {
 	// cpb.WorkflowJob and onto cpb.Job at workflow Start. See
 	// SubmitRequest.SecretKeys for the full contract.
 	SecretKeys []string `json:"secret_keys,omitempty"`
+
+	// Issue 21 — accepted so the field round-trips through JSON
+	// instead of silently vanishing, but rejected at validate time
+	// (see handleSubmitWorkflow). A workflow job materialises into a
+	// cpb.Job that the workflow lifecycle expects to reach a terminal
+	// state; a service job never does, so the workflow would never
+	// complete. Until that design question is resolved, services
+	// must be submitted standalone via POST /jobs.
+	Service *ServiceSpecRequest `json:"service,omitempty"`
 }
 
 // SubmitWorkflowRequest is the JSON body for POST /workflows.
@@ -194,6 +203,14 @@ func (s *Server) handleSubmitWorkflow(w http.ResponseWriter, r *http.Request) {
 		}
 		if msg := validateNodeSelector(j.NodeSelector); msg != "" {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("job %q: %s", j.Name, msg))
+			return
+		}
+		// Issue 21 — reject rather than silently drop. A service job
+		// never reaches a terminal state, so a workflow containing one
+		// would never complete; submit it standalone via POST /jobs
+		// once the workflow's other jobs are done.
+		if j.Service != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("job %q: service jobs are not supported in workflow specs; submit via POST /jobs", j.Name))
 			return
 		}
 		// Feature 25 — env-map validation on each child job. Covers the
