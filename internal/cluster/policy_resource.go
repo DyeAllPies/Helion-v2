@@ -71,6 +71,14 @@ func (p *ResourceAwarePolicy) Pick(nodes []*cpb.Node) *cpb.Node {
 
 // remainingScore computes a composite score representing remaining resources.
 // Lower = less remaining = tighter fit (better for bin-packing).
+//
+// n.CpuMillicores and n.TotalMemBytes are taken at face value here. When
+// Pick is reached via the Scheduler, those fields already had in-use job
+// claims subtracted by applyUsage (see usage.go, issue #15) — RunningJobs
+// is no longer used as a CPU/memory proxy. Direct callers of Pick (e.g.
+// unit tests) that pass raw heartbeat totals get the same behaviour as
+// before for slot-bound scenarios, since slots are the only dimension that
+// still derives from RunningJobs.
 func remainingScore(n *cpb.Node) uint64 {
 	var score uint64
 
@@ -82,14 +90,13 @@ func remainingScore(n *cpb.Node) uint64 {
 		}
 	}
 
-	// Remaining CPU (in millicores) — weighted into score.
-	// We don't track per-job CPU usage at the coordinator yet, so use
-	// running_jobs as a proxy: each job uses DefaultResourceRequest().CpuMillicores.
-	defaultCPU := uint64(cpb.DefaultResourceRequest().CpuMillicores)
-	usedCPU := uint64(n.RunningJobs) * defaultCPU
-	if uint64(n.CpuMillicores) > usedCPU {
-		score += (uint64(n.CpuMillicores) - usedCPU) / 100 // scale down
-	}
+	// Remaining CPU (in millicores), scaled down into comparable units.
+	score += uint64(n.CpuMillicores) / 100
+
+	// Remaining memory (in bytes), scaled down so it doesn't dominate the
+	// CPU/slot terms — 100 MiB per scoring unit, same order of magnitude
+	// as the CPU scaling above.
+	score += n.TotalMemBytes / (100 << 20)
 
 	return score
 }

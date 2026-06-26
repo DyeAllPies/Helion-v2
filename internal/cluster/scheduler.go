@@ -31,6 +31,8 @@
 package cluster
 
 import (
+	"sync/atomic"
+
 	cpb "github.com/DyeAllPies/Helion-v2/internal/proto/coordinatorpb"
 )
 
@@ -74,6 +76,12 @@ type Policy interface {
 type Scheduler struct {
 	source NodeSource
 	policy Policy
+
+	// usage holds the most recently computed map[string]NodeUsage, set by
+	// SetNodeUsage. Stored in an atomic.Value so concurrent Pick calls
+	// (see the Policy interface contract) never race with the dispatch
+	// loop's per-tick update. nil until the first SetNodeUsage call.
+	usage atomic.Value
 }
 
 // NewScheduler creates a Scheduler.
@@ -83,6 +91,25 @@ type Scheduler struct {
 // implementation for tests.
 func NewScheduler(source NodeSource, policy Policy) *Scheduler {
 	return &Scheduler{source: source, policy: policy}
+}
+
+// SetNodeUsage updates the per-node resource usage the Scheduler subtracts
+// from reported node totals before delegating to the Policy. Intended to
+// be called once per dispatch tick with the output of ComputeNodeUsage —
+// recomputing on every Pick call would cost O(jobs) per job dispatched in
+// the same tick.
+func (s *Scheduler) SetNodeUsage(usage map[string]NodeUsage) {
+	s.usage.Store(usage)
+}
+
+// nodeUsage returns the last usage map set via SetNodeUsage, or nil if
+// none has been set yet (e.g. in tests that exercise Pick directly).
+func (s *Scheduler) nodeUsage() map[string]NodeUsage {
+	v := s.usage.Load()
+	if v == nil {
+		return nil
+	}
+	return v.(map[string]NodeUsage)
 }
 
 // Pick returns the next node to dispatch a job to.
@@ -98,7 +125,7 @@ func (s *Scheduler) Pick() (*cpb.Node, error) {
 	if len(nodes) == 0 {
 		return nil, ErrNoHealthyNodes
 	}
-	chosen := s.policy.Pick(nodes)
+	chosen := s.policy.Pick(applyUsage(nodes, s.nodeUsage()))
 	if chosen == nil {
 		// Defensive: a correctly implemented Policy never returns nil for a
 		// non-empty slice, but guard against buggy implementations.
@@ -138,7 +165,7 @@ func (s *Scheduler) PickForJob(selector map[string]string, gpusRequested uint32)
 	if len(nodes) == 0 {
 		return nil, ErrNoHealthyNodes
 	}
-	candidates := nodes
+	candidates := applyUsage(nodes, s.nodeUsage())
 	if len(selector) > 0 {
 		candidates = filterBySelector(candidates, selector)
 	}
@@ -161,12 +188,11 @@ func (s *Scheduler) PickForJob(selector map[string]string, gpusRequested uint32)
 // filterByGPU returns the subset of nodes whose TotalGpus is at least
 // gpusRequested. Used by PickForJob so a job needing whole-GPUs is
 // never considered against a CPU-only or under-provisioned node.
-// No remaining-GPU tracking here — the coordinator doesn't know how
-// many GPUs are actively in use on each node (the node-local
-// allocator does). Treating TotalGpus as the ceiling is slightly
-// optimistic but safe: if the node's allocator has no free devices,
-// the job will fail fast when the runtime tries to claim one, which
-// is a visible error the operator can act on.
+// candidates have already passed through applyUsage by the time this
+// runs, so TotalGpus here reflects devices free right now (heartbeat
+// total minus GPUs claimed by non-terminal dispatched jobs), not just
+// the node's raw advertised capacity — see issue #15.
+
 func filterByGPU(nodes []*cpb.Node, gpusRequested uint32) []*cpb.Node {
 	out := make([]*cpb.Node, 0, len(nodes))
 	for _, n := range nodes {
