@@ -226,6 +226,12 @@ func (d *DispatchLoop) buildEligibleSet() map[string]bool {
 }
 
 func (d *DispatchLoop) dispatchPending(ctx context.Context) {
+	// Refresh the scheduler's view of per-node resource claims once per
+	// tick (issue #15) rather than per job — NonTerminal() walks every
+	// in-flight job, so doing this per-Pick would be O(jobs) per job
+	// dispatched in the same tick instead of O(jobs) per tick.
+	d.scheduler.SetNodeUsage(ComputeNodeUsage(d.jobs.NonTerminal()))
+
 	// Build set of workflow-eligible job IDs so we can skip blocked jobs.
 	eligible := d.buildEligibleSet()
 

@@ -199,7 +199,13 @@ issues stayed open because nothing closed them).
 4. **Closing an issue whose merge to `main` is still pending:** say so
    explicitly in the close comment, and make sure a tracking issue exists
    for the merge step (open one if it doesn't) — don't let "merge this
-   later" become implicit and undiscoverable.
+   later" become implicit and undiscoverable. If a tracking issue (e.g.
+   "merge dev into main") already exists, noting the new branch in *this*
+   issue's own close comment is enough — don't also go post a comment on
+   the existing tracking issue to announce it. That's an unsolicited write
+   to an issue outside the one you were asked to resolve, and the auto-mode
+   permission classifier will block it; let whoever runs `ship-dev` collect
+   branches at merge time instead.
 
 **Gate: before you write the close comment, re-read it for deferral
 language.** Issue #21 (2026-06) shipped option 1 of three proposed designs
