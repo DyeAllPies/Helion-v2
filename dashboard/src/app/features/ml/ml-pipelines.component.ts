@@ -1,15 +1,13 @@
 // src/app/features/ml/ml-pipelines.component.ts
 //
-// Pipelines list view — shows workflows with a "View DAG" link.
-// The server-side filter "only workflows that produced a registered
-// model" would require walking every workflow's lineage; the
-// dashboard currently shows the full workflow list and lets the
-// operator click into each one. A future enhancement can add a
-// coordinator-side `GET /api/workflows?produced_model=true`
-// endpoint to narrow the list cheaply.
+// Pipelines list view — shows workflows with a "View DAG" link, plus
+// an optional filter (deferred/26) to narrow the list to workflows
+// that produced at least one registered model — the
+// `GET /workflows?has_registered_model=true` coordinator-side query.
 
 import { Component, OnDestroy, OnInit } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { MatTableModule } from '@angular/material/table';
 import { MatPaginatorModule, PageEvent } from '@angular/material/paginator';
@@ -22,7 +20,7 @@ import { environment } from '../../../environments/environment';
 @Component({
   selector: 'app-ml-pipelines',
   standalone: true,
-  imports: [CommonModule, RouterLink, MatTableModule, MatPaginatorModule],
+  imports: [CommonModule, FormsModule, RouterLink, MatTableModule, MatPaginatorModule],
   template: `
 <div class="page">
   <header class="page-header">
@@ -30,6 +28,10 @@ import { environment } from '../../../environments/environment';
       <h1 class="page-title">ML · PIPELINES</h1>
       <p class="page-sub">Workflows with a DAG lineage view — artifact edges show which outputs feed which downstream jobs</p>
     </div>
+    <label class="model-filter">
+      <input type="checkbox" [(ngModel)]="hasRegisteredModel" (ngModelChange)="onFilterChange()" />
+      Produced a registered model
+    </label>
   </header>
 
   <div class="error-banner" *ngIf="error">
@@ -129,6 +131,16 @@ import { environment } from '../../../environments/environment';
     .chip.chip-completed   { background: rgba(68, 181, 95, 0.15); color: var(--color-completed); }
     .chip.chip-failed      { background: rgba(244, 67, 54, 0.15); color: var(--color-error); }
     .chip.chip-default     { background: var(--color-surface-2); color: var(--color-muted); }
+
+    .model-filter {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--color-muted);
+      cursor: pointer;
+      white-space: nowrap;
+    }
   `],
 })
 export class MlPipelinesComponent implements OnInit, OnDestroy {
@@ -138,6 +150,7 @@ export class MlPipelinesComponent implements OnInit, OnDestroy {
   pageSize = 20;
   loading  = true;
   error    = '';
+  hasRegisteredModel = false;
 
   columns = ['id', 'name', 'status', 'jobs', 'created_at', 'actions'];
 
@@ -162,7 +175,7 @@ export class MlPipelinesComponent implements OnInit, OnDestroy {
   ngOnInit(): void {
     this.sub = interval(environment.tokenRefreshMs).pipe(
       startWith(0),
-      switchMap(() => this.api.getWorkflows(this.page, this.pageSize)),
+      switchMap(() => this.api.getWorkflows(this.page, this.pageSize, this.hasRegisteredModel)),
     ).subscribe({
       next: resp => {
         this.workflows = resp.workflows ?? [];
@@ -195,6 +208,11 @@ export class MlPipelinesComponent implements OnInit, OnDestroy {
   onPage(e: PageEvent): void {
     this.page     = e.pageIndex;
     this.pageSize = e.pageSize;
+    this.reload();
+  }
+
+  onFilterChange(): void {
+    this.page = 0;
     this.reload();
   }
 
