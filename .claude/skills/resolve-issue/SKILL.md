@@ -5,14 +5,13 @@ description: Pick up and resolve one (or a few related) open GitHub issues from 
 
 # Resolve a Helion GitHub issue
 
-You're working in the Helion v2 repo (a Go-based distributed job scheduler with
-an Angular dashboard). Your job is to resolve issues from the GitHub project
-board — pick one up, implement it, test it, commit it, and keep the issue
-accurate.
+Your job is to resolve issues from the GitHub project board — pick one up,
+implement it, test it, commit it, and close it out accurately.
 
-This skill exists so a fresh session can do this without re-deriving the
-project conventions below from scratch. Read this file fully before starting;
-don't re-explore things it already answers.
+This skill covers the issue-tracking workflow specifically. For general repo
+conventions (code structure, branch/commit hygiene, when not to run CI), see
+the `helion-conventions` skill — read both before starting; don't re-explore
+things they already answer.
 
 ## Where the work is tracked
 
@@ -40,84 +39,65 @@ https://github.com/users/DyeAllPies/projects/4
    necessarily the latest pushed commit.** Don't assume `origin/main`
    reflects recent work; verify.
 3. `git branch -a` — check for stale branches left over from previous
-   sessions. Delete or archive ones that are abandoned/merged before adding
-   more. Don't just pile on new branches.
+   sessions. A branch that already has commits resolving an issue may mean
+   that issue is effectively done but never closed out — check before
+   re-doing the work (see "Keeping the issue accurate" below).
 4. `gh issue view <N>` to read the actual issue body before starting —
    issue descriptions in this repo are detailed (context, why-deferred,
    revisit trigger) and usually point at the originating feature doc.
 
 ## Doing the work
 
-- Create a new branch per issue (or per logical group of tightly related
-  issues) before making changes. Don't work directly on `main`. Branch naming
-  convention used so far: `issue-<N>-<short-slug>` (e.g.
-  `issue-10-event-driven-dag`).
-- Explore the relevant package(s) before writing code — this repo favors
-  small, well-documented packages under `internal/`, each with a `Store`
-  interface, an in-memory `MemStore` for tests, and a `BadgerStore` for
-  production (see `internal/groups` as the reference pattern: `groups.go`
-  for the interface/validation, `memstore.go`, `badger.go`). HTTP handlers
-  live in `internal/api/handlers_<feature>.go` and are wired into
-  `internal/api/server.go` via a `Set<Feature>Store` method that both stores
-  the dependency and registers routes. Coordinator wiring (constructing
-  stores, calling `Set...`) happens in `cmd/helion-coordinator/main.go`.
-- Match existing conventions: structured `slog` logging, `context.Context`
-  first param, typed sentinel errors (`errors.New("pkg: ...")`) checked with
-  `errors.Is`, audit events for admin-surface mutations (see
-  `internal/audit/logger.go` for the event-name registry), and doc comments
-  that explain *why*, not just what.
-- Commit every fix before moving to the next one. Don't batch unrelated
-  fixes into one commit, and don't leave uncommitted work lying around
-  between issues.
-- Once several issues are done, you can create a dev branch that unifies the
-  per-issue branches before merging to main — don't merge straight to main
-  per-issue unless asked.
+- Branch per issue (or per logical group of tightly related issues):
+  `issue-<N>-<short-slug>` (e.g. `issue-10-event-driven-dag`).
+- Follow `helion-conventions` for code structure and testing discipline.
+- Commit every fix before moving to the next one.
 
-## What NOT to do
+## Keeping the issue accurate — this is how we roll
 
-- Do NOT run CI workflows on your branch, and do NOT run Docker locally,
-  until ALL the issues you're working on in this session are fully resolved.
-  CI/Docker runs are expensive — save them for the end, not per-fix
-  iteration.
-- There are a LOT of tests in this repo. Don't run the full suite reflexively
-  after every small change — run targeted tests only when they're actually
-  relevant to what you just touched (`go test ./internal/<pkg>/... -run
-  <Test>`), and save full-suite runs for when you're about to wrap up.
-- Stay inside the repo folder. Don't read, write, or execute anything outside
-  this repo's working directory.
-- Don't worry about `gofmt -l` flagging nearly every file — this repo has a
-  pervasive CRLF/LF line-ending quirk unrelated to your changes. Verify with
-  `go vet ./...` and `go build ./...` instead of treating `gofmt -l` output
-  as a regression signal.
+**The default end-state for a resolved issue is closed, with a comment.**
+Don't leave a finished issue sitting open "for later" — that's the gap that
+caused confusion in a past session (work was done, tested, and pushed, but
+issues stayed open because nothing closed them).
 
-## When you find something else wrong
+1. **Fully resolved, within scope:** leave a comment summarizing what
+   branch/commit it's on and what was implemented (`gh issue comment <N>
+   --body "..."`), then close it (`gh issue close <N> --comment "..."` or
+   fold the summary into the close comment directly). Closing tracks "the
+   fix exists and is pushed," not "it's merged to main" — merge is a
+   separate, often-batched step (see below).
+2. **Partially resolved, or scope turned out different than described:**
+   comment explaining what you actually did and why, then close if the
+   delivered scope is a reasonable resolution; leave open only if real work
+   remains.
+3. **Found something out of scope while working the issue:** don't fix it
+   inline and don't ignore it — open a *new* issue for it (labels:
+   `deferred` + priority), referencing the original issue, then continue.
+   Example: discovering there's no `dev` branch yet to merge finished work
+   into is its own issue ("merge dev into main"), not a silent addition to
+   the issue you were resolving.
+4. **Closing an issue whose merge to `main` is still pending:** say so
+   explicitly in the close comment, and make sure a tracking issue exists
+   for the merge step (open one if it doesn't) — don't let "merge this
+   later" become implicit and undiscoverable.
 
-If you discover a bug, inconsistency, or follow-up item that isn't the issue
-you're currently working, don't silently fix it inline and don't silently
-ignore it — open a new GitHub issue for it (with appropriate labels:
-typically `deferred` + a priority) so it's tracked, then get back to your
-current task.
-
-## Keeping the issue accurate
-
-As you work an issue, update it to reflect reality — if you could only
-partially address it, if the scope turned out to be different than
-described, or if you had to make a judgment call, leave a comment (or edit
-the issue body) explaining what you actually did and why, before closing or
-moving on. `gh issue comment <N> --body "..."` is the lightweight way to do
-this without closing.
+If you're ever unsure whether to close — e.g. the request was ambiguous
+("update the issues") — ask rather than guessing; closing is a visible,
+somewhat-hard-to-reverse action on a shared system.
 
 ## Wrapping up a session
 
 - Push the branch (`git push -u origin <branch>`) once the issue's tests pass
-  and the build is clean. Don't merge to main or open a PR unless asked.
+  and the build is clean.
+- Don't merge to main or open a PR unless asked — but per above, do close
+  the issue and make sure the pending-merge is tracked somewhere.
 - Report back: which issue(s), what changed (file:line references), what
-  tests were added/passed, and what's still open (PR/merge decision,
-  remaining issues by priority).
+  tests were added/passed, issue close/comment status, and what's still
+  open (merge decision, remaining issues by priority).
 
 ## Maintaining this skill
 
-If you find yourself repeatedly fumbling navigation or usage of this repo
-(where things live, how to run things, project conventions) beyond what's
-written here, update this file rather than just working around the gap —
-that's the whole point of it existing.
+If you find yourself repeatedly fumbling navigation or usage of the
+issue-tracking workflow beyond what's written here, update this file rather
+than just working around the gap. For general repo/code conventions, update
+`helion-conventions` instead — keep the two separated by scope.
