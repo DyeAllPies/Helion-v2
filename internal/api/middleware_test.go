@@ -11,9 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/DyeAllPies/Helion-v2/internal/api"
 	"github.com/DyeAllPies/Helion-v2/internal/audit"
 	"github.com/DyeAllPies/Helion-v2/internal/auth"
+	"github.com/DyeAllPies/Helion-v2/internal/metrics"
 	cpb "github.com/DyeAllPies/Helion-v2/internal/proto/coordinatorpb"
 )
 
@@ -88,6 +91,29 @@ func TestAuthMiddleware_InvalidToken_Returns401(t *testing.T) {
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusUnauthorized {
 		t.Errorf("want 401 for invalid token, got %d", rr.Code)
+	}
+}
+
+// TestAuthMiddleware_MissingBearer_IncrementsMetric covers issue #30's
+// alternative path: the helion_auth_fail_total Prometheus counter must
+// go up on a real 401, independent of whether an analytics eventBus is
+// wired, so Alertmanager rules can page on it without the dashboard.
+func TestAuthMiddleware_MissingBearer_IncrementsMetric(t *testing.T) {
+	before := testutil.ToFloat64(metrics.AuthFailTotal.WithLabelValues("missing_token"))
+
+	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore())
+	srv := api.NewServer(newMockJobStore(), nil, nil, nil, tm, nil, nil, nil)
+
+	req := httptest.NewRequest("GET", "/jobs", nil)
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("want 401 without bearer, got %d", rr.Code)
+	}
+
+	after := testutil.ToFloat64(metrics.AuthFailTotal.WithLabelValues("missing_token"))
+	if after != before+1 {
+		t.Errorf("want helion_auth_fail_total{reason=missing_token} to increment by 1, got %v -> %v", before, after)
 	}
 }
 

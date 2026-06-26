@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/DyeAllPies/Helion-v2/internal/events"
+	"github.com/DyeAllPies/Helion-v2/internal/metrics"
 )
 
 // submissionSourceFromUA parses the User-Agent to classify the
@@ -73,6 +74,9 @@ func truncateUA(ua string) string {
 // message on reject. The sink truncates it client-side before the
 // DB insert so a novel-length error string doesn't break the row.
 func (s *Server) recordSubmission(r *http.Request, kind, resourceID string, dryRun, accepted bool, rejectReason string) {
+	if !accepted {
+		metrics.IncSubmissionRejected(kind)
+	}
 	if s.eventBus == nil {
 		return
 	}
@@ -100,6 +104,7 @@ func (s *Server) recordAuthOK(r *http.Request, actor string) {
 // the events.AuthFailReason* constants. actor is best-effort — on
 // missing_token we don't know who tried.
 func (s *Server) recordAuthFail(r *http.Request, reason, actor string) {
+	metrics.IncAuthFail(reason)
 	if s.eventBus == nil {
 		return
 	}
