@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -23,10 +24,11 @@ type fakeS3 struct {
 	objects map[string]fakeObject
 	// putErr / getErr / statErr / removeErr let individual tests
 	// simulate backend failures on a specific call.
-	putErr    error
-	getErr    error
-	statErr   error
-	removeErr error
+	putErr     error
+	getErr     error
+	statErr    error
+	removeErr  error
+	presignErr error
 }
 
 type fakeObject struct {
@@ -86,6 +88,13 @@ func (f *fakeS3) RemoveObject(ctx context.Context, bucket, key string, _ minio.R
 	delete(f.objects, bucket+"/"+key)
 	f.mu.Unlock()
 	return nil
+}
+
+func (f *fakeS3) PresignedPutObject(ctx context.Context, bucket, key string, expiry time.Duration) (*url.URL, error) {
+	if f.presignErr != nil {
+		return nil, f.presignErr
+	}
+	return url.Parse("https://example-s3.test/" + bucket + "/" + key + "?presigned=1")
 }
 
 // noSuchKey returns a minio.ErrorResponse shaped exactly like what a
@@ -218,6 +227,33 @@ func TestS3_GetError_NonNotFoundPropagated(t *testing.T) {
 	_, err := s.Get(context.Background(), "s3://helion/k")
 	if err == nil || errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected wrapped error, got %v", err)
+	}
+}
+
+func TestS3_PresignPut(t *testing.T) {
+	s, _ := newS3(t)
+	u, err := s.PresignPut(context.Background(), "datasets/foo/1/upload", time.Minute)
+	if err != nil {
+		t.Fatalf("PresignPut: %v", err)
+	}
+	if !strings.Contains(u, "datasets/foo/1/upload") {
+		t.Fatalf("presigned URL missing key: %s", u)
+	}
+}
+
+func TestS3_PresignPut_InvalidKey(t *testing.T) {
+	s, _ := newS3(t)
+	if _, err := s.PresignPut(context.Background(), "../escape", time.Minute); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey, got %v", err)
+	}
+}
+
+func TestS3_PresignPut_Error_Propagated(t *testing.T) {
+	s, f := newS3(t)
+	f.presignErr = errors.New("presign backend down")
+	_, err := s.PresignPut(context.Background(), "k", time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "presign backend down") {
+		t.Fatalf("PresignPut error not propagated: %v", err)
 	}
 }
 

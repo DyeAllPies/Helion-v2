@@ -65,6 +65,18 @@ type Store interface {
 	Delete(ctx context.Context, uri URI) error
 }
 
+// Presigner is implemented by Store backends that can mint a one-shot
+// upload URL the caller can hand to a third party (or use directly)
+// without the coordinator mediating the actual byte transfer — e.g.
+// S3Store's presigned PUT. LocalStore does not implement this: a
+// filesystem has no out-of-band signing mechanism, so callers must
+// fall back to a coordinator-proxied upload for that backend.
+type Presigner interface {
+	// PresignPut returns a URL that accepts a single HTTP PUT of the
+	// object body within ttl. key follows the same rules as Store.Put.
+	PresignPut(ctx context.Context, key string, ttl time.Duration) (string, error)
+}
+
 // Sentinel errors returned by Store implementations.
 var (
 	// ErrNotFound is returned by Get/Stat/Delete when the requested URI

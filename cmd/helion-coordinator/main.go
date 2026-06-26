@@ -45,6 +45,7 @@ import (
 
 	"github.com/DyeAllPies/Helion-v2/internal/analytics"
 	"github.com/DyeAllPies/Helion-v2/internal/api"
+	"github.com/DyeAllPies/Helion-v2/internal/artifacts"
 	"github.com/DyeAllPies/Helion-v2/internal/audit"
 	"github.com/DyeAllPies/Helion-v2/internal/auth"
 	"github.com/DyeAllPies/Helion-v2/internal/cluster"
@@ -459,6 +460,22 @@ func main() {
 	apiSrv.SetEventBus(eventBus)
 	apiSrv.SetRegistryStore(registryStore)
 	apiSrv.SetServiceRegistry(serviceRegistry)
+
+	// Issue #44 — signed-URL dataset upload endpoint. Opt-in like the
+	// node agent's stager (cmd/helion-node/main.go): unset
+	// HELION_ARTIFACTS_BACKEND means no artifact store, so the
+	// coordinator skips wiring rather than failing a deployment that
+	// never registers datasets via upload. Reuses the same BadgerDB
+	// TokenStore as the JWT token manager for the file-backend's
+	// single-use upload tokens (distinct key prefix avoids collision).
+	if os.Getenv("HELION_ARTIFACTS_BACKEND") != "" {
+		artifactStore, err := artifacts.Open(artifacts.ConfigFromEnv())
+		if err != nil {
+			log.Error("artifact store open", slog.Any("err", err))
+			os.Exit(1)
+		}
+		apiSrv.SetArtifactStore(artifactStore, tokenStore)
+	}
 
 	// Feature 38 — group + share management. Shares the main
 	// BadgerDB with jobs / workflows / registry; group records
