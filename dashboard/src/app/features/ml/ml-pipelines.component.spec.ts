@@ -52,7 +52,7 @@ describe('MlPipelinesComponent', () => {
   it('creates', () => expect(component).toBeTruthy());
 
   it('loads workflows on init (page 0, default size 20)', () => {
-    expect(apiSpy.getWorkflows).toHaveBeenCalledWith(0, 20);
+    expect(apiSpy.getWorkflows).toHaveBeenCalledWith(0, 20, false);
   });
 
   it('renders loaded workflows', () => {
@@ -70,7 +70,15 @@ describe('MlPipelinesComponent', () => {
 
   it('paginates via onPage', () => {
     component.onPage({ pageIndex: 2, pageSize: 50, length: 100 });
-    expect(apiSpy.getWorkflows).toHaveBeenCalledWith(2, 50);
+    expect(apiSpy.getWorkflows).toHaveBeenCalledWith(2, 50, false);
+  });
+
+  it('onFilterChange resets to page 0 and refetches with the filter flag', () => {
+    component.page = 3;
+    component.hasRegisteredModel = true;
+    component.onFilterChange();
+    expect(component.page).toBe(0);
+    expect(apiSpy.getWorkflows).toHaveBeenCalledWith(0, 20, true);
   });
 
   it('countCompleted counts only completed + skipped jobs', () => {

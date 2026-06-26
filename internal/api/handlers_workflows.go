@@ -9,6 +9,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -436,6 +437,21 @@ func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
 			permitted = append(permitted, wf)
 		}
 	}
+	// Deferred/26 — optional filter to workflows that produced at
+	// least one registered model. Best-effort: a coordinator without
+	// the registry wired (s.models == nil) ignores the filter rather
+	// than 404ing, same degrade-gracefully behaviour as the lineage
+	// handler.
+	if r.URL.Query().Get("has_registered_model") == "true" && s.models != nil {
+		filtered := make([]*cpb.Workflow, 0, len(permitted))
+		for _, wf := range permitted {
+			if workflowHasRegisteredModel(r.Context(), wf, s.models) {
+				filtered = append(filtered, wf)
+			}
+		}
+		permitted = filtered
+	}
+
 	total := len(permitted)
 
 	// Paginate.
@@ -461,6 +477,27 @@ func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
 		Page:      page,
 		Size:      size,
 	})
+}
+
+// workflowHasRegisteredModel reports whether any job in wf produced a
+// model that's registered in the model store (matched by SourceJobID).
+// Mirrors the join the lineage handler already does per-job — this
+// just short-circuits on the first hit since the list view only needs
+// a boolean, not the full model list.
+func workflowHasRegisteredModel(ctx context.Context, wf *cpb.Workflow, models cluster.LineageModelReader) bool {
+	for _, wfJob := range wf.Jobs {
+		if wfJob.JobID == "" {
+			continue
+		}
+		produced, err := models.ListBySourceJob(ctx, wfJob.JobID)
+		if err != nil {
+			continue
+		}
+		if len(produced) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleCancelWorkflow(w http.ResponseWriter, r *http.Request) {

@@ -252,10 +252,13 @@ export class ApiService {
 
   // ── Workflows ───────────────────────────────────────────────────────────────
 
-  getWorkflows(page = 0, size = 20): Observable<WorkflowsPage> {
-    const params = new HttpParams()
+  getWorkflows(page = 0, size = 20, hasRegisteredModel = false): Observable<WorkflowsPage> {
+    let params = new HttpParams()
       .set('page', page + 1)
       .set('size', size);
+    if (hasRegisteredModel) {
+      params = params.set('has_registered_model', 'true');
+    }
     return this.http.get<WorkflowsPage>(`${this.base}/workflows`, { params });
   }
 
