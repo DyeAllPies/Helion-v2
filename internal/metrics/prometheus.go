@@ -14,6 +14,12 @@
 // The Collector is a pull-based prometheus.Collector: all values are computed
 // on each scrape from the live in-memory state, so no background goroutine
 // is needed.
+//
+// counters.go adds two push-based counters fed directly from
+// internal/api (helion_auth_fail_total, helion_submission_rejected_total)
+// — see issue #30's "alternative path": Alertmanager rules against these
+// cover the "page me on a threshold" use case without a bespoke
+// in-dashboard alerting system.
 
 package metrics
 
@@ -265,6 +271,7 @@ func NewRegistry(jobs JobCounter, nodes NodeCounter, dur DurationSource, registr
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		coll,
 	)
+	RegisterEventCounters(reg)
 	return reg, promhttp.HandlerFor(reg, promhttp.HandlerOpts{
 		EnableOpenMetrics: true,
 	})
