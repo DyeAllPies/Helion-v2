@@ -185,6 +185,17 @@ issues stayed open because nothing closed them).
    Example: discovering there's no `dev` branch yet to merge finished work
    into is its own issue ("merge dev into main"), not a silent addition to
    the issue you were resolving.
+
+   **Exception: bugs that block the issue's own stated acceptance
+   criteria.** A "write the missing test" issue (e.g. #39) can surface
+   production bugs that make the test's own acceptance criteria
+   unreachable — not unrelated work discovered along the way, but the
+   actual gap the test was written to catch. Fix those inline as part of
+   the same issue/branch rather than splitting them into new issues; call
+   them out explicitly in the close comment (what broke, why the e2e path
+   needed it) so the fix is traceable. If a found bug is unrelated to the
+   issue's acceptance criteria, rule 3's "open a new issue" default still
+   applies.
 4. **Closing an issue whose merge to `main` is still pending:** say so
    explicitly in the close comment, and make sure a tracking issue exists
    for the merge step (open one if it doesn't) — don't let "merge this
