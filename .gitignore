@@ -75,3 +75,6 @@ benchmarks/
 **/*_grpc.pb.go
 **/__pycache__/
 **/.pytest_cache/
+
+# Repo-local scratch space for session temp files (see helion-conventions skill)
+.tmp/

@@ -21,11 +21,34 @@ https://github.com/users/DyeAllPies/projects/4
 - Open GitHub issues (numbered, e.g. #1-#33 as of this writing) are labeled
   `deferred` plus a priority label `P1`/`P2`/`P3`. These are real, actionable
   issues — pick them up, fix them, close them.
-- Draft items on the same board (Type: "Feature spec" or "Audit") are
-  historical records (implemented feature specs, past security audits), NOT
-  actionable work. Don't try to "resolve" them; they're context only.
-- Run `gh issue list --state open` to see the live list. Prioritize
-  P1 > P2 > P3 unless told otherwise.
+- `gh issue list --state open` only shows the 30-ish items that are *linked
+  GitHub issues* on the board (Type: "Issue"). It does NOT show the other
+  ~70 items, which are `DraftIssue`s (Type: "Feature spec" or "Audit") —
+  **you must pull those separately** with
+  `gh project item-list 4 --owner DyeAllPies --format json --limit 200`
+  (the board has 100+ items total; the repo issue list alone undercounts it).
+- Most drafts genuinely are historical records (implemented feature specs,
+  past security audits) and aren't actionable — but **don't trust the
+  `Type` field alone; check the `Doc Status` field per item** (`Implemented`,
+  `Open findings`, `Closed (fixed/deferred)`). A 2026-06 sweep found 45
+  `Implemented` drafts still sitting in the board's `Status: Todo` column
+  (cosmetic drift — the doc Status was right, the board Status column was
+  stale) and 4 audit drafts mislabeled `Doc Status: Open findings` when
+  their own summary tables showed 0 actually-open rows (the field was stale,
+  not the doc). Both were corrected via
+  `gh project item-edit --id <item-id> --project-id PVT_kwHOCKwuHc4BbvYi --field-id <field-id> --single-select-option-id <option-id>`
+  (get field/option IDs with `gh project field-list 4 --owner DyeAllPies` and
+  the GraphQL `field(name:"...")` query for option IDs).
+- **If a draft's `Doc Status` actually says `Open findings`, don't take that
+  at face value either — read the doc body's own summary table.** Only
+  treat it as real open work if the table itself shows a nonzero `Open`
+  count for some severity; otherwise it's stale metadata, not unswept work.
+  Genuinely-open findings would be the one case where a draft *is*
+  actionable — file/resolve them like any other issue.
+- Run `gh issue list --state open` to see the live linked-issue list.
+  Prioritize P1 > P2 > P3 unless told otherwise. Use the project item-list
+  pull above to also confirm no draft has a real `Open findings`/un-Done
+  status before declaring the backlog swept.
 - There's also an unrelated project board
   (https://github.com/users/DyeAllPies/projects/2, "devops-capstone-project")
   — different repo, different domain. Ignore it entirely.
@@ -80,6 +103,40 @@ several issues in one session and conclude a batch should stay deferred,
 that's a signal to stop and check with the user rather than silently closing
 out the session — declining to act on the whole backlog is a judgment call
 big enough to surface, not a default.
+
+### When the blocker is a real design change, split it into a plan of issues
+
+Some deferred issues aren't blocked on a trigger — they're blocked because
+the fix is a genuine architectural change (a new state-machine state, a new
+data model) that's too large to implement as a single sitting, even though
+it's clearly in scope and worth doing eventually. Issue #35 (2026-06,
+service jobs as workflow DAG leaves) was this shape: it needed a new
+workflow lifecycle state before the actual feature was safe to build.
+
+Don't leave that issue sitting open as one big blocked item, and don't
+silently implement a multi-day design in one shot either. Instead:
+
+1. Design the breakdown — read the blocking issue's own "why deferred"
+   section for the design sketch it usually already contains, then split
+   the work into independently-actionable issues with explicit
+   `Depends on:` lines pointing at each other (foundational piece first,
+   then the pieces that build on it, then a test/integration issue last).
+2. Confirm the breakdown with the user before filing anything — `gh issue
+   create` is a visible, shared-system action; show the proposed
+   issues/titles/scopes and get a yes.
+3. File the new issues, each referencing the original as `Originating
+   issue:`.
+4. Leave the original issue open as the tracking issue with a comment
+   listing the new issue numbers and noting it should close once they're
+   all closed and integrated — don't close it yourself without separately
+   confirming that, even after the breakdown itself was approved (filing
+   new issues and closing an old one are different-enough actions to need
+   their own sign-off).
+
+This is the "divide and conquer" move for issues that are correctly
+deferred but not correctly *stuck* — it turns one unpickup-able issue into
+several that a future session (or a different contributor) can actually
+start on without re-deriving the design.
 
 ## Doing the work
 

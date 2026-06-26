@@ -72,7 +72,11 @@ workflow specifically).
   relevant to what you just touched (`go test ./internal/<pkg>/... -run
   <Test>`), and save full-suite runs for when you're about to wrap up.
 - Stay inside the repo folder. Don't read, write, or execute anything outside
-  this repo's working directory.
+  this repo's working directory — including scratch/temp files. The harness
+  defaults to a session-specific AppData/Temp scratchpad for "temporary"
+  files; for this repo, use a gitignored `.tmp/` directory at the repo root
+  instead, so working files stay visible and inspectable alongside the rest
+  of the session's output.
 - Don't worry about `gofmt -l` flagging nearly every file — this repo has a
   pervasive CRLF/LF line-ending quirk unrelated to your changes. Verify with
   `go vet ./...` and `go build ./...` instead of treating `gofmt -l` output
