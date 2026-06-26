@@ -173,6 +173,54 @@ func (s *JobStore) MarkLost(ctx context.Context, jobID string, reason string) er
 	return nil
 }
 
+// ResetForRerun forcibly moves a terminal job (completed, failed, timeout,
+// lost, cancelled, or skipped) back to pending so it can be re-dispatched.
+//
+// Unlike RetryIfEligible, this bypasses the job's RetryPolicy entirely — it
+// is the mechanism behind an explicit, operator-requested workflow re-run
+// from a given step (WorkflowStore.RetryFromStep), not the automatic
+// failure-triggered retry path. Attempt resets to 0 since this is a fresh
+// run, not a continuation of the original attempt count.
+func (s *JobStore) ResetForRerun(ctx context.Context, jobID string) error {
+	s.mu.Lock()
+	j, ok := s.jobs[jobID]
+	if !ok {
+		s.mu.Unlock()
+		return ErrJobNotFound
+	}
+	if !j.Status.IsTerminal() {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: job %s is %s, not terminal", ErrInvalidTransition, jobID, j.Status)
+	}
+
+	prev := j.Status
+	j.Status = cpb.JobStatusPending
+	j.Attempt = 0
+	j.NodeID = ""
+	j.DispatchedAt = time.Time{}
+	j.FinishedAt = time.Time{}
+	j.Error = ""
+	j.ExitCode = 0
+	j.ResolvedOutputs = nil
+	j.RetryAfter = time.Time{}
+
+	if err := s.persister.SaveJob(ctx, j); err != nil {
+		j.Status = prev
+		s.mu.Unlock()
+		return fmt.Errorf("JobStore.ResetForRerun persist: %w", err)
+	}
+	s.mu.Unlock()
+
+	s.log.Info("job reset for rerun",
+		slog.String("job_id", jobID),
+		slog.String("prev_status", prev.String()),
+	)
+	s.appendAuditAsync("job.rerun", "coordinator", jobID, fmt.Sprintf("prev=%s", prev))
+	s.publishEvent(events.JobTransition(jobID, prev.String(), cpb.JobStatusPending.String(), ""))
+
+	return nil
+}
+
 // resetToPending forcibly sets a non-terminal job's status back to pending so
 // that the normal pending→dispatching transition can be applied.
 //

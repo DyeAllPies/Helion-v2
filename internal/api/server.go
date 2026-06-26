@@ -468,6 +468,7 @@ func (s *Server) SetWorkflowStore(ws *cluster.WorkflowStore, jobs *cluster.JobSt
 	s.mux.HandleFunc("GET /workflows/{id}", s.authMiddleware(s.handleGetWorkflow))
 	s.mux.HandleFunc("GET /workflows", s.authMiddleware(s.handleListWorkflows))
 	s.mux.HandleFunc("DELETE /workflows/{id}", s.authMiddleware(s.handleCancelWorkflow))
+	s.mux.HandleFunc("POST /workflows/{id}/retry", s.authMiddleware(s.handleRetryWorkflow))
 }
 
 // SetRegistryStore enables the dataset + model registry endpoints by
