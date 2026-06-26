@@ -67,6 +67,16 @@ workflow specifically).
 - Mark new shell scripts executable from Windows with
   `git update-index --chmod=+x <file>.sh` — otherwise Linux CI exits 126.
 
+## Shared hot-path files across open issues
+
+Scheduler/dispatch code (`internal/cluster/scheduler.go`, `policy_resource.go`,
+`dispatch.go`) and other central packages get touched by multiple open
+issues over time (e.g. #15's resource tracking and #20's Rust runtime
+parity both reach into the dispatch path). Before picking up the next issue,
+a quick skim of which open issues reference the same files you're about to
+edit is cheap insurance against rebase pain later — especially if several
+P2/P3s in that area are likely to be worked in the same session or week.
+
 ## When you find something else wrong
 
 If you discover a bug, inconsistency, or follow-up item that isn't what
