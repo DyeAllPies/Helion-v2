@@ -25,6 +25,7 @@ type JobStoreAdapter struct {
 		List() []*cpb.Job
 		GetJobsByStatus(ctx context.Context, status string) ([]*cpb.Job, error)
 		CancelJob(ctx context.Context, jobID, reason string) error
+		UpdatePriority(ctx context.Context, jobID string, priority uint32) error
 		UpdateShares(ctx context.Context, jobID string, shares []authz.Share) error
 	}
 }
@@ -38,6 +39,7 @@ func NewJobStoreAdapter(store interface {
 	List() []*cpb.Job
 	GetJobsByStatus(ctx context.Context, status string) ([]*cpb.Job, error)
 	CancelJob(ctx context.Context, jobID, reason string) error
+	UpdatePriority(ctx context.Context, jobID string, priority uint32) error
 	UpdateShares(ctx context.Context, jobID string, shares []authz.Share) error
 }) *JobStoreAdapter {
 	return &JobStoreAdapter{store: store}
@@ -62,6 +64,10 @@ func (a *JobStoreAdapter) GetJobsByStatus(ctx context.Context, status string) ([
 
 func (a *JobStoreAdapter) CancelJob(ctx context.Context, jobID, reason string) error {
 	return a.store.CancelJob(ctx, jobID, reason)
+}
+
+func (a *JobStoreAdapter) UpdatePriority(ctx context.Context, jobID string, priority uint32) error {
+	return a.store.UpdatePriority(ctx, jobID, priority)
 }
 
 // List implements paginated list with filtering.

@@ -842,6 +842,69 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handlePatchJob handles PATCH /jobs/{id}. Currently the only mutable field
+// is priority — submitted via {"priority": N} — and only while the job is
+// still pending or scheduled, since a priority change can't affect a job
+// that's already been placed on a node.
+func (s *Server) handlePatchJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	// Load before mutating so the authz decision sees the authoritative
+	// OwnerPrincipal, matching the handleCancelJob / handleGetJob pattern.
+	job, err := s.jobs.Get(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if !s.authzCheck(w, r, authz.ActionCancel,
+		authz.JobResource(job.ID, job.OwnerPrincipal, job.WorkflowID, job.Shares)) {
+		return
+	}
+
+	var req UpdatePriorityRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request format")
+		return
+	}
+	if req.Priority == nil {
+		writeError(w, http.StatusBadRequest, "priority is required")
+		return
+	}
+	if *req.Priority > 100 {
+		writeError(w, http.StatusBadRequest, "priority must be between 0 and 100")
+		return
+	}
+
+	if err := s.jobs.UpdatePriority(r.Context(), id, *req.Priority); err != nil {
+		if errors.Is(err, cluster.ErrJobNotFound) {
+			writeError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		if errors.Is(err, cluster.ErrJobNotMutable) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		slog.Error("update job priority failed", slog.String("job_id", id), slog.Any("err", err))
+		writeError(w, http.StatusInternalServerError, "priority update failed")
+		return
+	}
+
+	actor := actorFromContext(r.Context())
+	if err := s.audit.Log(r.Context(), audit.EventJobPriorityEdit, actor, map[string]interface{}{
+		"job_id":   id,
+		"priority": *req.Priority,
+	}); err != nil {
+		slog.Error("audit log failed", slog.String("event", audit.EventJobPriorityEdit), slog.Any("err", err))
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	writeJSON(w, "handlePatchJob", map[string]interface{}{
+		"id":       id,
+		"priority": *req.Priority,
+		"message":  "priority updated successfully",
+	})
+}
+
 // validJobStatuses is the set of status strings accepted by the ?status= query
 // parameter. Values are uppercase to match the underlying store convention.
 var validJobStatuses = map[string]bool{
