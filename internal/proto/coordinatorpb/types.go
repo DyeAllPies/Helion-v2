@@ -649,4 +649,12 @@ type Workflow struct {
 	// through the event bus; real-world use fits comfortably
 	// inside those bounds.
 	Tags map[string]string `json:"tags,omitempty"`
+
+	// Feature 1 — workflow parameters. Submitted alongside the job
+	// templates and substituted into Command/Args/Env wherever a job
+	// references `{{key}}`. Substitution happens once, at Start() time,
+	// against the materialised Job — the WorkflowJob template itself is
+	// left untouched so the same workflow record could in principle be
+	// inspected or re-started with different params later.
+	Params map[string]string `json:"params,omitempty"`
 }

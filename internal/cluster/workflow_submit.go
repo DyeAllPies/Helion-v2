@@ -80,10 +80,14 @@ func (s *WorkflowStore) Start(ctx context.Context, workflowID string, jobs *JobS
 		}
 
 		job := &cpb.Job{
-			ID:             jobID,
-			Command:        wj.Command,
-			Args:           wj.Args,
-			Env:            wj.Env,
+			ID: jobID,
+			// Feature 1 — substitute workflow params into the
+			// template's Command/Args/Env. No-op when the workflow
+			// declares no params or the template has no `{{...}}`
+			// placeholders.
+			Command:        substituteParams(wj.Command, w.Params),
+			Args:           substituteParamsSlice(wj.Args, w.Params),
+			Env:            substituteParamsMap(wj.Env, w.Params),
 			TimeoutSeconds: wj.TimeoutSeconds,
 			Priority:       priority,
 			WorkflowID:     workflowID,

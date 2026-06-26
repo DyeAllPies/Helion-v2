@@ -80,6 +80,11 @@ type SubmitWorkflowRequest struct {
 	// validateWorkflowTags: ≤16 entries, keys + values ≤128
 	// bytes, reserved prefix `system.` rejected.
 	Tags map[string]string `json:"tags,omitempty"`
+	// Feature 1 — workflow parameters substituted into each job's
+	// Command/Args/Env wherever the template contains a `{{key}}`
+	// placeholder. Bounds enforced by validateWorkflowParams: ≤16
+	// entries, keys + values ≤128 bytes (same shape as Tags).
+	Params map[string]string `json:"params,omitempty"`
 }
 
 // WorkflowJobResponse is a single job in the workflow response.
@@ -115,6 +120,9 @@ type WorkflowResponse struct {
 	// JobResponse.OwnerPrincipal; "legacy:" for pre-feature-36
 	// records.
 	OwnerPrincipal string `json:"owner_principal,omitempty"`
+	// Feature 1 — echoed back so the dashboard can show what params a
+	// workflow was started with.
+	Params map[string]string `json:"params,omitempty"`
 }
 
 // WorkflowListResponse is the response for GET /workflows.
@@ -314,6 +322,15 @@ func (s *Server) handleSubmitWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Feature 1 — validate optional workflow params before building the
+	// cpb.Workflow. Values are substituted into Command/Args at
+	// Start()-time, so this is the only chance to catch a value that
+	// would smuggle shell metacharacters past the earlier Command check.
+	if msg := validateWorkflowParams(req.Params); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+
 	wf := &cpb.Workflow{
 		ID:   req.ID,
 		Name: req.Name,
@@ -326,6 +343,10 @@ func (s *Server) handleSubmitWorkflow(w http.ResponseWriter, r *http.Request) {
 		// persisted record. Never mutated after submission;
 		// workflow_lifecycle.go copies defensively before publishing.
 		Tags: req.Tags,
+		// Feature 1 — carry the validated param map verbatim onto the
+		// persisted record; substituted into each job's Command/Args/Env
+		// at Start() time (see cluster.WorkflowStore.Start).
+		Params: req.Params,
 	}
 	if req.Priority != nil {
 		wf.Priority = *req.Priority
@@ -693,6 +714,51 @@ func validateWorkflowTags(tags map[string]string) string {
 	return ""
 }
 
+// maxWorkflowParamEntries and maxWorkflowParamBytes mirror the Tags
+// bounds — same shape of map, same footgun (a malicious submitter
+// pushing an oversized map through the submit surface).
+const maxWorkflowParamEntries = 16
+const maxWorkflowParamBytes = 128
+
+// validateWorkflowParams returns a non-empty error string when the
+// feature-1 Workflow.Params map is malformed. Empty input passes.
+// Param values are substituted verbatim into each job's Command/Args at
+// Start() time (see cluster.substituteParams), so a value containing
+// forbiddenCommandChars would let a submitter smuggle shell
+// metacharacters past the Command-field check in this same handler —
+// reject those values here instead.
+func validateWorkflowParams(params map[string]string) string {
+	if len(params) == 0 {
+		return ""
+	}
+	if len(params) > maxWorkflowParamEntries {
+		return fmt.Sprintf(
+			"params: at most %d entries (got %d)",
+			maxWorkflowParamEntries, len(params),
+		)
+	}
+	for k, v := range params {
+		if k == "" {
+			return "params: empty key not allowed"
+		}
+		if len(k) > maxWorkflowParamBytes {
+			return fmt.Sprintf("params: key %q > %d bytes", k, maxWorkflowParamBytes)
+		}
+		if len(v) > maxWorkflowParamBytes {
+			return fmt.Sprintf("params: value for %q > %d bytes", k, maxWorkflowParamBytes)
+		}
+		for i := 0; i < len(k); i++ {
+			if k[i] < 0x20 || k[i] == 0x7f {
+				return fmt.Sprintf("params: control byte 0x%02x in key %q", k[i], k)
+			}
+		}
+		if strings.ContainsAny(v, forbiddenCommandChars) {
+			return fmt.Sprintf("params: value for %q must not contain path separators or shell metacharacters", k)
+		}
+	}
+	return ""
+}
+
 func parseCondition(s string) cpb.DependencyCondition {
 	switch strings.ToLower(s) {
 	case "on_failure":
@@ -719,6 +785,7 @@ func workflowToResponse(wf *cpb.Workflow, jobs workflowJobStoreIface) WorkflowRe
 		CreatedAt:      wf.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
 		Error:          wf.Error,
 		OwnerPrincipal: wf.OwnerPrincipal, // Feature 36
+		Params:         wf.Params,         // Feature 1
 	}
 	if !wf.StartedAt.IsZero() {
 		resp.StartedAt = wf.StartedAt.Format("2006-01-02T15:04:05Z07:00")
