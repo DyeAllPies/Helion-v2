@@ -54,6 +54,16 @@ it:
 6. **Did the user have to correct you, redirect you, or step in with a
    decision the skill should have let you make on your own?** That's a gap
    in the skill's coverage, not just a one-off.
+7. **Did any commit message, PR description, or close comment you wrote
+   this session contain deferral language without a matching tracking
+   issue?** Re-read your own write-ups (not just your memory of them) for
+   phrases like "out of scope," "future issue," "left for," "deferred to,"
+   "revisit when" — then check whether an issue actually exists for each
+   one (`gh issue list` / `gh issue view`). Issue #21 (2026-06) shipped
+   with exactly this gap — a close comment deferred two of three proposed
+   designs to "a future issue" that was never filed, and it took the user
+   spotting the phrase to catch it. Don't rely on the user catching it
+   again; this is the check that's supposed to catch it first.
 
 Only after exhausting the above: did anything work unusually smoothly
 enough that it's worth confirming as the right approach going forward?
