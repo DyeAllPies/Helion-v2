@@ -25,6 +25,21 @@ terminates, so a service inside a workflow would block the DAG from
 reaching a terminal state. The `--serve` flag on `submit.py` submits
 them in sequence for you.
 
+> **Single-submit alternative (issue #39).** Since #37/#38, a service
+> job is allowed as a workflow's terminal leaf: the first healthy
+> probe moves it `Running` → `ServeReady`, which the DAG treats the
+> same as `Completed`, so the whole `train → register → serve`
+> workflow reaches `WorkflowStatusCompleted` in one `POST /workflows`
+> instead of a separate `submit.py --serve` step. To try it, add a
+> `serve` job to `workflow.yaml` with `depends_on: [register]` and a
+> `service:` block (`port`, `health_path`) — same shape as the manual
+> serve job below, just inlined as a DAG leaf instead of a standalone
+> submit. `GET /api/services/{id}` keeps reporting the service live
+> after the workflow completes (the registry entry isn't tied to the
+> job's terminal DAG status). This repo's `scripts/run-iris-e2e.sh`
+> still exercises the two-submit path above; the single-submit shape
+> is covered by `tests/integration/workflow_service_leaf_test.go`.
+
 > **Status: acceptance-green (2026-04-18).** The
 > `docker-compose.iris.yml` + `Dockerfile.node-python` overlay runs
 > this pipeline end-to-end against a clean checkout; the workflow

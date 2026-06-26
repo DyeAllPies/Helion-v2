@@ -377,8 +377,14 @@ func main() {
 		grpcserver.WithJobCompletionCallback(func(cbCtx context.Context, jobID string, status cpb.JobStatus) {
 			workflows.OnJobCompleted(cbCtx, jobID, status, jobs)
 			// Terminal job transitions clear the service registry entry
-			// so /api/services/{id} stops returning a stale upstream URL.
-			serviceRegistry.Delete(jobID)
+			// so /api/services/{id} stops returning a stale upstream URL —
+			// except ServeReady (issue #39), which means the service is
+			// alive and healthy, not gone; the registry entry must stay so
+			// GET /api/services/{id} keeps reporting it live after the
+			// workflow containing it completes.
+			if status != cpb.JobStatusServeReady {
+				serviceRegistry.Delete(jobID)
+			}
 		}),
 		grpcserver.WithRetryChecker(jobs),
 		grpcserver.WithLogStore(logStore),

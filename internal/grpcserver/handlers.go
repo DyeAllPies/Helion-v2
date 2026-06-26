@@ -591,6 +591,14 @@ func (s *Server) ReportServiceEvent(
 		if err := s.jobs.Transition(ctx, evt.JobId, cpb.JobStatusServeReady, cluster.TransitionOptions{NodeID: evt.NodeId}); err != nil {
 			s.log.Debug("ReportServiceEvent: ServeReady transition skipped",
 				slog.String("job_id", evt.JobId), slog.Any("err", err))
+		} else if s.onJobCompleted != nil {
+			// Issue #39: without this, a workflow whose only remaining
+			// leaf is this service job never learns the job left
+			// Running — ReportJobResult (the Completed/Failed path)
+			// calls onJobCompleted, but ServeReady is reached here
+			// instead, so the same notification is needed for the
+			// workflow to ever reach WorkflowStatusCompleted.
+			s.onJobCompleted(ctx, evt.JobId, cpb.JobStatusServeReady)
 		}
 	}
 
