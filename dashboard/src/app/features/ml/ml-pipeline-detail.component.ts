@@ -143,6 +143,22 @@ import { environment } from '../../../environments/environment';
               </a>
             </span>
           </div>
+          <!--
+            Deferred/25 — diagnostic surfacing. error covers a
+            failed job's terminal message (e.g. ml.resolve_failed);
+            pending_diagnostic covers a still-pending job stuck on
+            a node-selector mismatch (job.unschedulable). Mutually
+            exclusive in practice — a job is either terminal-failed
+            or still pending, never both.
+          -->
+          <div class="job-line job-line--diagnostic" *ngIf="j.error" [title]="j.error">
+            <span class="material-icons diag-icon">error_outline</span>
+            <span class="job-value diag-text">{{ j.error }}</span>
+          </div>
+          <div class="job-line job-line--diagnostic" *ngIf="j.pending_diagnostic" [title]="j.pending_diagnostic">
+            <span class="material-icons diag-icon">hourglass_disabled</span>
+            <span class="job-value diag-text">unschedulable: {{ j.pending_diagnostic }}</span>
+          </div>
         </div>
       </div>
     </div>
@@ -225,6 +241,21 @@ import { environment } from '../../../environments/environment';
       padding-top: 2px;
     }
     .job-value { flex: 1; word-break: break-all; }
+
+    .job-line--diagnostic {
+      align-items: flex-start;
+      color: var(--color-error);
+    }
+    .diag-icon { font-size: 14px; flex-shrink: 0; }
+    .diag-text {
+      flex: 1;
+      word-break: break-all;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+    }
 
     .out-pill {
       display: inline-block;

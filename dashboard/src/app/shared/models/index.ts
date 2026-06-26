@@ -672,6 +672,12 @@ export interface LineageJob {
   node_id?:         string;
   dispatched_at?:   string;   // RFC-3339 UTC
   finished_at?:     string;   // RFC-3339 UTC
+  // Deferred/25 — diagnostic surfacing. `error` mirrors a failed
+  // job's terminal message (covers ml.resolve_failed); `pending_diagnostic`
+  // mirrors the most recent job.unschedulable reason for a job
+  // that's still pending.
+  error?:               string;
+  pending_diagnostic?:  string;
 }
 
 export interface ArtifactEdge {

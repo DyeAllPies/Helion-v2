@@ -124,6 +124,48 @@ func TestBuildWorkflowLineage_HappyPath(t *testing.T) {
 	}
 }
 
+// TestBuildWorkflowLineage_SurfacesDiagnostics covers deferred/25:
+// a job's terminal Error and a still-pending job's UnschedulableReason
+// must flow through to LineageJob.Error / .PendingDiagnostic so the
+// Pipelines view can render them without a separate audit-log scan.
+func TestBuildWorkflowLineage_SurfacesDiagnostics(t *testing.T) {
+	wf := &cpb.Workflow{
+		ID:     "wf-2",
+		Status: cpb.WorkflowStatusRunning,
+		Jobs: []cpb.WorkflowJob{
+			{Name: "resolve_failed", Command: "python", JobID: "wf-2/resolve_failed"},
+			{Name: "stuck", Command: "python", JobID: "wf-2/stuck"},
+		},
+	}
+	jobs := &fakeJobReader{jobs: map[string]*cpb.Job{
+		"wf-2/resolve_failed": {
+			ID: "wf-2/resolve_failed", Status: cpb.JobStatusFailed,
+			Error: "artifact resolution: upstream output not found",
+		},
+		"wf-2/stuck": {
+			ID: "wf-2/stuck", Status: cpb.JobStatusPending,
+			UnschedulableReason: "no_matching_label",
+		},
+	}}
+
+	got, err := cluster.BuildWorkflowLineage(
+		context.Background(), "wf-2",
+		&fakeWorkflowReader{wf: wf}, jobs, &fakeModelReader{},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got.Jobs) != 2 {
+		t.Fatalf("want 2 jobs, got %d", len(got.Jobs))
+	}
+	if got.Jobs[0].Error != "artifact resolution: upstream output not found" {
+		t.Errorf("resolve_failed.Error = %q", got.Jobs[0].Error)
+	}
+	if got.Jobs[1].PendingDiagnostic != "no_matching_label" {
+		t.Errorf("stuck.PendingDiagnostic = %q", got.Jobs[1].PendingDiagnostic)
+	}
+}
+
 func TestBuildWorkflowLineage_NotFound(t *testing.T) {
 	_, err := cluster.BuildWorkflowLineage(
 		context.Background(), "nope",

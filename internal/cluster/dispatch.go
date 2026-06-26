@@ -72,6 +72,15 @@ func (d *DispatchLoop) maybeEmitUnschedulable(job *cpb.Job, reason string) {
 		slog.String("reason", reason),
 		slog.Any("selector", job.NodeSelector))
 	d.jobs.publishEvent(events.JobUnschedulable(job.ID, job.NodeSelector, reason))
+
+	// Deferred/25 — persist the reason onto the job record so a
+	// snapshot read (workflow lineage) can show it without watching
+	// the event bus live. Best-effort: a persist failure only costs
+	// the lineage diagnostic display, not dispatch correctness.
+	if err := d.jobs.SetUnschedulableReason(context.Background(), job.ID, reason); err != nil {
+		d.log.Warn("dispatch: persist unschedulable reason failed",
+			slog.String("job_id", job.ID), slog.Any("err", err))
+	}
 }
 
 // firstFromRef returns the (upstream_job, output_name) pair of the
@@ -317,6 +326,12 @@ func (d *DispatchLoop) dispatchPending(ctx context.Context) {
 		// unschedulable transition (e.g. the matching node goes
 		// unhealthy) re-emits promptly instead of being throttled.
 		delete(d.unschedulableLastEmit, job.ID)
+		if job.UnschedulableReason != "" {
+			if err := d.jobs.SetUnschedulableReason(ctx, job.ID, ""); err != nil {
+				d.log.Warn("dispatch: clear unschedulable reason failed",
+					slog.String("job_id", job.ID), slog.Any("err", err))
+			}
+		}
 
 		// Transition pending → scheduled (node picked, RPC not yet sent).
 		opts := TransitionOptions{NodeID: node.NodeID}

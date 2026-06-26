@@ -275,6 +275,14 @@ type Job struct {
 	// registration time.
 	NodeSelector map[string]string `json:"node_selector,omitempty"`
 
+	// UnschedulableReason mirrors the most recent job.unschedulable
+	// event's reason for this job (one of events.UnschedulableReason*),
+	// so a snapshot read (the workflow lineage view) can show why a
+	// still-pending job hasn't dispatched without needing to watch
+	// the event bus live. Cleared the moment the job successfully
+	// picks a node — see DispatchLoop.dispatchPending.
+	UnschedulableReason string `json:"unschedulable_reason,omitempty"`
+
 	// ResolvedOutputs is populated by the coordinator after a successful
 	// run: for each Outputs binding the node's stager produced, we
 	// record the assigned URI, size, and SHA-256. Empty for failed runs

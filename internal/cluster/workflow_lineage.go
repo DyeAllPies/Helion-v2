@@ -62,6 +62,15 @@ type LineageJob struct {
 	NodeID         string            `json:"node_id,omitempty"`
 	DispatchedAt   *time.Time        `json:"dispatched_at,omitempty"`
 	FinishedAt     *time.Time        `json:"finished_at,omitempty"`
+
+	// Deferred/25 — Pipelines-view diagnostic surfacing. Error mirrors
+	// the job's terminal failure message verbatim (covers
+	// ml.resolve_failed: the dispatch loop sets this on the job
+	// before transitioning it to Failed). PendingDiagnostic mirrors
+	// the most recent job.unschedulable reason for a job that's
+	// still Pending — empty once the job dispatches.
+	Error             string `json:"error,omitempty"`
+	PendingDiagnostic string `json:"pending_diagnostic,omitempty"`
 }
 
 // LineageOutput is a trimmed ArtifactOutput — URI / size / sha256
@@ -172,6 +181,8 @@ func BuildWorkflowLineage(
 			if job, jerr := jobs.Get(wfJob.JobID); jerr == nil && job != nil {
 				lj.Status = job.Status.String()
 				lj.NodeID = job.NodeID
+				lj.Error = job.Error
+				lj.PendingDiagnostic = job.UnschedulableReason
 				// Serialise only non-zero timestamps — a never-
 				// dispatched pending job must not look like it
 				// started in 1970. Pointer-to-time matches the
