@@ -54,6 +54,19 @@ workflow specifically).
   you intend to land in this session is fully done. CI/Docker runs are
   expensive — save them for the end, batched on the `dev` branch, not per-fix
   iteration.
+- Treat WSL the same way as Docker — a heavy, CI-tier tool, not something to
+  invoke casually for a quick check. On a Windows host, `runtime-rust/`
+  (the Rust runtime backend) cannot build or test natively — `tokio::net`
+  gates `UnixListener`/`UnixStream` on `cfg(unix)`, so the crate fails to
+  compile on Windows regardless of your changes. WSL's default Ubuntu
+  install on this machine does not have `cargo` installed, and installing a
+  toolchain just to check a Rust diff is exactly the kind of per-iteration
+  heavy tooling this convention says to avoid. For Rust-side changes: review
+  the diff carefully by hand, lean on the existing test suite's patterns,
+  and let `ci.yml`'s Linux job (which does build + test `runtime-rust/`)
+  be the actual verification — call this out explicitly when reporting the
+  change as done, rather than silently treating an unverified Rust diff as
+  tested.
 - There are a LOT of tests in this repo. Don't run the full suite reflexively
   after every small change — run targeted tests only when they're actually
   relevant to what you just touched (`go test ./internal/<pkg>/... -run
