@@ -225,7 +225,8 @@ or the `legacy:` sentinel for pre-feature-36 records).
 - **Not authorization.** Provides the field feature 37 compares against
   the Principal. Existing RBAC checks (`claims.Subject ==
   job.SubmittedBy`) remain until feature 37 lands.
-- **No ownership transfer.** A `/chown`-style endpoint is deferred;
+- **No ownership transfer.** A `/chown`-style endpoint is deferred
+  (tracked in [GitHub issue #32](https://github.com/DyeAllPies/Helion-v2/issues/32));
   feature 38's shares cover real delegation without breaking
   immutability.
 - **No multi-owner.** Revisit if a team-scoped use case appears.
@@ -307,6 +308,7 @@ NOT audit — the filter is expected behaviour, not a security event.
 
 A scope-push-down (store-level owner filter) is deferred until
 deployments hit the filter-in-memory cliff (>10k active resources).
+Tracked in [GitHub issue #33](https://github.com/DyeAllPies/Helion-v2/issues/33).
 
 ### DisableAuth + dev mode
 
