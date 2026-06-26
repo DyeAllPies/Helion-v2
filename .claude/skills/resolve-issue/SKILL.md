@@ -116,6 +116,18 @@ issues stayed open because nothing closed them).
    for the merge step (open one if it doesn't) — don't let "merge this
    later" become implicit and undiscoverable.
 
+**Gate: before you write the close comment, re-read it for deferral
+language.** Issue #21 (2026-06) shipped option 1 of three proposed designs
+and the close comment said "left for a future issue if an operator
+actually needs X" — but no future issue was ever filed, and it took the
+user noticing the phrase in the close comment to catch it. That gap is
+exactly what this gate exists to close: scan your own draft for phrases
+like "out of scope," "future issue," "left for," "deferred to," "revisit
+when" — if any such phrase names work that isn't covered by an existing
+open issue, stop and file that issue (rule 3 above) *before* closing, not
+after. Don't rely on noticing it later; the comment text itself is the
+trigger.
+
 If you're ever unsure whether to close — e.g. the request was ambiguous
 ("update the issues") — ask rather than guessing; closing is a visible,
 somewhat-hard-to-reverse action on a shared system.
