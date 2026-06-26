@@ -10,10 +10,7 @@
 #      Files that grow past the cap are a signal to split, not a
 #      reason to raise the cap.
 #
-# Exemptions — files in docs/ that are NOT gated because they use
-# a different template (feature spec / audit) or are immutable history:
-#   - docs/audits/**                    (immutable post-mortems)
-#   - docs/planned-features/**          (feature-spec + audit templates)
+# Exemptions — files in docs/ that are NOT gated:
 #   - docs/DOCS-WORKFLOW.md             (canonical contributor doc)
 #
 # Run: ./scripts/docs-lint.sh
@@ -29,10 +26,6 @@ FAILED=0
 is_exempt() {
     local p="$1"
     case "$p" in
-        docs/audits/*)                               return 0 ;;
-        docs/planned-features/*)                     return 0 ;;
-        docs/planned-features/deferred/*)            return 0 ;;
-        docs/planned-features/implemented/*)         return 0 ;;
         docs/DOCS-WORKFLOW.md)                       return 0 ;;
     esac
     return 1

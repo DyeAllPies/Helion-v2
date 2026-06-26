@@ -239,7 +239,7 @@ full rotation runbook.
   multi-coordinator deployment would need a shared revocation store (out
   of scope until Helion gains HA).
 
-Spec: [planned-features/implemented/31-cert-revocation-crl-ocsp.md](../planned-features/implemented/31-cert-revocation-crl-ocsp.md).
+Spec: [feature 31 — Cert Revocation CRL OCSP](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 
 ## 5. Encrypted env storage (feature 30)
 
@@ -342,4 +342,4 @@ failure) with active + loaded versions and rewrap counts.
 - **No auto-expiry / forward secrecy.** KEKs live as long as the operator
   leaves them configured.
 
-Spec: [planned-features/implemented/30-encrypted-env-storage.md](../planned-features/implemented/30-encrypted-env-storage.md).
+Spec: [feature 30 — Encrypted Env Storage](https://github.com/users/DyeAllPies/projects/4 "Helion project board").

@@ -120,7 +120,7 @@ the build.
   pinning, and a build-tag-gated test harness under `tests/gpu/` that
   exercises `nvidia-smi` when present. GitHub Actions' free tier has no
   GPU runners. See
-  [`planned-features/implemented/15-ml-gpu-first-class-resource.md`](planned-features/implemented/15-ml-gpu-first-class-resource.md).
+  [feature 15 — GPU as a first-class resource](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 - **Single coordinator replica.** HA requires swapping BadgerDB for etcd
   — the interface is already designed for it.
 - **Linux-only isolation.** Node agents require Linux for namespace
@@ -130,24 +130,17 @@ the build.
   `cpu_quota_us` are honoured by `HELION_RUNTIME=rust`. The Go runtime
   ignores them.
 
-## Packing the repo without audits and planned features
+## Where audits and feature specs live
 
-`audits/` and `planned-features/` grow over time. To bundle the source
-tree for download, an AI assistant, or offline review **without** those
-directories:
-
-```bash
-# With repomix:
-npx repomix --ignore "docs/audits/**,docs/planned-features/**"
-
-# Or with git:
-git archive --format=tar.gz -o helion-v2.tar.gz HEAD \
-  -- ':(exclude)docs/audits' ':(exclude)docs/planned-features'
-```
-
-This keeps [`DOCS-WORKFLOW.md`](DOCS-WORKFLOW.md) and the three
-`TEMPLATE.md` files (so a fresh reader still sees how the process works)
-and drops only the dated audit files and the feature-spec archive.
+Audit history, feature specs, and the deferred-item backlog used to
+live under `docs/` as growing archives of dated/numbered markdown
+files. They've moved to the
+[Helion project board](https://github.com/users/DyeAllPies/projects/4)
+(feature specs and audits as draft items; deferred backlog items as
+real GitHub issues), so the repo itself stays lean — no exclusion
+flags needed when bundling for an AI assistant or offline review.
+See [`DOCS-WORKFLOW.md`](DOCS-WORKFLOW.md) for how the process works
+now.
 
 ---
 

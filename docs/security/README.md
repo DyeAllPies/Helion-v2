@@ -8,9 +8,9 @@ Security reference for the Helion v2 minimal orchestrator: post-quantum
 cryptography, JWT + policy authentication, rate limiting, audit logging,
 runtime hardening, and data-plane protections. Threats below are grouped by
 the subsystem that owns the mitigation; every row carries the feature number
-that shipped the control so back-references to
-[`../planned-features/implemented/`](../planned-features/implemented/) stay
-one click away.
+that shipped the control so back-references to the
+[Helion project board](https://github.com/users/DyeAllPies/projects/4)
+stay one click away.
 
 ## Subsystem reference
 

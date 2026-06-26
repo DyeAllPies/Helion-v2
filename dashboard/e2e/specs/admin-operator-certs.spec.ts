@@ -8,8 +8,9 @@
 // plaintext wire is itself a security incident).
 //
 // The current E2E overlay runs plain HTTP (HELION_REST_TLS=off —
-// tracked for removal in docs/planned-features/39-remove-rest-tls-
-// opt-out.md). The full issue → download → revoke round-trip will
+// tracked for removal, see feature 39 on the Helion project board:
+// https://github.com/users/DyeAllPies/projects/4). The full issue →
+// download → revoke round-trip will
 // unskip itself automatically once feature 39 lands and the
 // overlay flips to HTTPS. Today we verify:
 //
@@ -167,7 +168,7 @@ test.describe('Operator Certs admin page (feature 32)', () => {
   test('issue → download → revoke round-trip for a synthesised CN', async ({ authedPage: page }) => {
     test.skip(
       !(await issuanceEndpointAvailable()),
-      'POST /admin/operator-certs requires TLS (see docs/planned-features/39-remove-rest-tls-opt-out.md)',
+      'POST /admin/operator-certs requires TLS (see feature 39 on the Helion project board)',
     );
     test.setTimeout(60_000);
 

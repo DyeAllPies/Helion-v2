@@ -328,8 +328,8 @@ admin authority.
 
 ## 9. Cross-references
 
-- [feature 27 — browser mTLS](../planned-features/implemented/27-browser-mtls.md)
-- [feature 31 — cert revocation](../planned-features/implemented/31-cert-revocation-crl-ocsp.md)
-- [feature 33 — per-operator accountability](../planned-features/implemented/33-per-operator-accountability.md)
-- [feature 34 spec (implemented)](../planned-features/implemented/34-webauthn-fido2.md)
+- [feature 27 — browser mTLS](https://github.com/users/DyeAllPies/projects/4 "Helion project board")
+- [feature 31 — cert revocation](https://github.com/users/DyeAllPies/projects/4 "Helion project board")
+- [feature 33 — per-operator accountability](https://github.com/users/DyeAllPies/projects/4 "Helion project board")
+- [feature 34 spec (implemented)](https://github.com/users/DyeAllPies/projects/4 "Helion project board")
 - [security/](../security/) — see `operator-auth.md § 1` (mTLS) and `§ 3` (WebAuthn)

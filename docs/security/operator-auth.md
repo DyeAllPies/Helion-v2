@@ -72,11 +72,11 @@ silently weaken security below the default.
 - **In-browser compromise** — see [§ 3 WebAuthn](#3-webauthn--fido2-feature-34).
 - **Revocation** — see [crypto.md § Operator-cert revocation](crypto.md#4-operator-cert-revocation-feature-31).
 - **Cert issuance UX** — a dashboard-based admin issuance action is
-  [feature 32](../planned-features/implemented/32-web-cert-issuance-ui.md).
+  [feature 32](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 - **Per-operator accountability** — see [§ 2](#2-token--cert-cn-binding-feature-33).
 
 Operator guide: [operators/cert-rotation.md](../operators/cert-rotation.md).
-Spec: [planned-features/implemented/27-browser-mtls.md](../planned-features/implemented/27-browser-mtls.md).
+Spec: [feature 27 — Browser mTLS](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 
 ## 2. Token ↔ cert-CN binding (feature 33)
 
@@ -171,7 +171,7 @@ revoked or its TTL expires.
   runs in `on` mode. Wiring that requires exposing the tier via a
   discovery endpoint; out of scope.
 
-Spec: [planned-features/implemented/33-per-operator-accountability.md](../planned-features/implemented/33-per-operator-accountability.md).
+Spec: [feature 33 — Per Operator Accountability](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 
 ## 3. WebAuthn / FIDO2 (feature 34)
 
@@ -296,4 +296,4 @@ re-registration.
   Operators can drive the flow manually via `curl` today.
 
 Operator guide: [operators/webauthn.md](../operators/webauthn.md).
-Spec: [planned-features/implemented/34-webauthn-fido2.md](../planned-features/implemented/34-webauthn-fido2.md).
+Spec: [feature 34 — WebAuthn/FIDO2](https://github.com/users/DyeAllPies/projects/4 "Helion project board").

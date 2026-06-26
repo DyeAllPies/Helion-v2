@@ -1,128 +1,57 @@
-# Docs Workflow — audits, planned features, deferred
+# Docs Workflow — the Helion project board
 
-Three folders under `docs/` carry the project's living
-design+review process. They are meant to be read together: a feature
-moves from *plan* → *implementation* → *audit*, and anything the audit
-or the implementation team consciously pushes out lands in *deferred*.
+Feature specs, the deferred-enhancements backlog, and security/QA
+audits used to live as numbered or dated markdown files under
+`docs/planned-features/` and `docs/audits/`. Both folders are gone.
+Their content now lives on the
+[Helion project board](https://github.com/users/DyeAllPies/projects/4):
 
-```
- docs/
- ├── planned-features/    ← what we intend to build (active slices)
- │   └── deferred/        ← what we deliberately chose not to build yet
- └── audits/              ← post-implementation reviews (with IDs)
-```
+- **Deferred backlog items** → real GitHub issues, labeled `deferred`
+  + `P1`/`P2`/`P3`, added to the board.
+- **Implemented feature specs** → draft items on the board
+  (`Type: Feature spec`, `Doc Status: Implemented`), carrying the
+  full original spec + "what shipped" reconciliation text in the
+  item body.
+- **Audits** → draft items on the board (`Type: Audit`,
+  `Doc Status: Open findings` or `Closed (fixed/deferred)`), carrying
+  the full audit report in the item body.
 
-Every one of those three folders has the same shape:
+## Why the move
 
-- a `README.md` index — short, lists what's inside and points here for
-  the workflow.
-- a `TEMPLATE.md` — copied to start a new entry.
-- numbered or dated entries — one concern per file.
+The folder-based workflow (`planned-features/` → `implemented/`,
+audits `open` → `done`) was a hand-rolled kanban done in markdown.
+GitHub Issues + Projects do the same job with search, filtering,
+assignment, and a real board view, without the repo accumulating an
+ever-growing archive of dated files.
 
-## The three folders in one sentence each
+## How to work with it now
 
-| Folder | Purpose | Naming | Template |
-|--------|---------|--------|----------|
-| [`planned-features/`](planned-features/) | Active feature specs — in progress or queued for the next slice. Items that fully ship + pass a spec-vs-reality audit move to [`planned-features/implemented/`](planned-features/implemented/) keeping their original number. | `NN-kebab-slug.md` | [`planned-features/TEMPLATE.md`](planned-features/TEMPLATE.md) |
-| [`planned-features/deferred/`](planned-features/deferred/) | Items consciously deferred during a slice or audit, with the reason preserved. Items that later get built move to [`deferred/implemented/`](planned-features/deferred/implemented/) with the same number, carrying both the deferral rationale and the landed-implementation write-up. | `NN-kebab-slug.md` | [`planned-features/deferred/TEMPLATE.md`](planned-features/deferred/TEMPLATE.md) |
-| [`audits/`](audits/) | Closed security & code-quality audits, kept as a historical record. | `YYYY-MM-DD-NN.md` | [`audits/TEMPLATE.md`](audits/TEMPLATE.md) |
+**File a deferred item:** open a GitHub issue with the `deferred`
+label and a priority label (`P1`/`P2`/`P3`). State why it's deferred
+and the revisit trigger in the body — that's the part future readers
+will actually care about. Add it to the
+[Helion project](https://github.com/users/DyeAllPies/projects/4).
 
-The `NN` prefix on the two feature folders is a stable two-digit
-counter — new items take the next unused number. The `YYYY-MM-DD-NN`
-on audits keeps files sortable and lets the same day hold multiple
-audits.
+**Ship a feature:** no spec file to create first. Write the design
+rationale into the PR description, and into the relevant
+`docs/security/*.md` section if it has security-relevant surface
+area. If you want a permanent record of the spec + what shipped, add
+a draft item to the project board.
 
-## How a feature moves through the three folders
+**Run an audit:** work findings directly as GitHub issues (one per
+finding, or grouped) rather than a dated markdown report. Findings
+that get fixed in the same pass just get fixed — no audit file
+needed. Findings that get deferred follow the same path as any other
+deferred item.
 
-```
-  1. idea                2. in flight              3. landed
-  ─────────              ────────────              ─────────
-  planned-features/      planned-features/         planned-features/
-    NN-thing.md            NN-thing.md               NN-thing.md
-    Status: Pending        Status: In progress       Status: Done
-                                                       │
-                                                       ▼
-                                                  audits/
-                                                    YYYY-MM-DD-NN.md
-                                                    (reviews the slice)
-                                                       │
-                   ┌───────────────────────────────────┤
-                   ▼                                   ▼
-              finding fixed                   finding deferred
-              (✅ in audit file)                     │
-                                                     ▼
-                                            planned-features/
-                                                deferred/
-                                              NN-deferred-thing.md
-                                              back-link to audit ID
-```
+**Code comment → historical audit.** Existing code comments that cite
+an old audit ID (`AUDIT 2026-04-14-01/M1`) remain valid as bare
+citations — the audit's full text lives in its corresponding draft
+item on the project board (search the board by date to find it).
+There's no file path to update.
 
-**Start a slice:** copy `planned-features/TEMPLATE.md` to the next
-free number. Set `Status: Pending`. Fill in the spec. Commit the file
-before writing any implementation code — the spec is part of the
-review surface, not a trailing artifact.
+## Cross-repo note
 
-**Ship a slice:** flip `Status:` to `Done` on the feature file, and
-update its "Affected files" list. Do not delete the spec — it stays
-as the design record that pairs with the commit history.
-
-**Close a slice:** once a feature is fully implemented (every spec
-item shipped, audit-pass deferrals filed under `deferred/` with
-written rationales), `git mv` it from `planned-features/NN-slug.md`
-to `planned-features/implemented/NN-slug.md`. The number is
-preserved so cross-references from audits and commit messages still
-resolve. Fix the relative paths inside the moved file
-(sibling-feature links go from `NN-foo.md` to `../NN-foo.md`; a
-`../security/README.md` reference becomes `../../security/README.md`).
-Update `planned-features/README.md` to strike through the moved row.
-
-**Audit a slice:** copy `audits/TEMPLATE.md` to
-`audits/<today>-<NN>.md`, `NN` starting at `01` and incrementing for
-additional audits the same day. Work each finding to **✅ Fixed** or
-**→ Deferred**. A finding marked Deferred must have a matching file
-under `planned-features/deferred/` that back-links to the audit ID.
-
-**Defer an item:** copy `planned-features/deferred/TEMPLATE.md` to
-the next free number. Reference the originating feature and (if
-applicable) the audit ID in the frontmatter. The "Why deferred" and
-"Revisit trigger" blocks are the part future readers will actually
-care about — fill them honestly.
-
-## Cross-references
-
-- **Audit finding → deferred file.** In the audit, append
-  `→ Deferred (see [deferred/NN-slug.md](../planned-features/deferred/NN-slug.md))`
-  to the finding heading.
-- **Deferred file → audit.** In the deferred file's frontmatter, set
-  `**Audit reference:**` to a link of the form
-  `[2026-04-14-01](../../audits/2026-04-14-01.md)` plus the finding IDs.
-- **Code comment → audit.** Always use the full audit ID:
-  `AUDIT 2026-04-14-01/M1`, never bare `M1`. Bare severity+number
-  collides with every other audit's first Medium.
-- **Feature → deferred item.** When a feature spec explicitly drops
-  a sub-item into the deferred folder rather than building it now,
-  link to the deferred file inline in the spec.
-
-## Why three folders
-
-Keeping plans, reviews, and deferrals separate stops them from
-rotting into each other:
-
-- **Plans are forward-looking** — they describe intent and get
-  truncated when the work lands. A doc that mixes "what we plan to
-  do" with "what we found after doing it" loses both.
-- **Audits are immutable history** — the value is that a line-item
-  from eighteen months ago is still recoverable. Editing old audits
-  destroys that signal.
-- **Deferred items are *promises to our future selves*** — a
-  searchable record of "we saw this, we chose not to do it, here's
-  why." They need to survive the feature spec that spawned them,
-  so they live outside it.
-
-## Packing the repo without these folders
-
-`audits/` and `planned-features/` both grow over time. See
-[`README.md` § Packing the repo](README.md#packing-the-repo-without-audits-and-planned-features)
-for the `repomix` and `git archive` incantations that omit both while
-keeping `DOCS-WORKFLOW.md` (this file) and the three TEMPLATE.md
-files so a fresh checkout still explains the process.
+The [`devops-capstone-project`](https://github.com/users/DyeAllPies/projects/2)
+board is a separate, unrelated project (a different repo, different
+domain) and is not part of the Helion board.

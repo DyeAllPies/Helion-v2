@@ -183,7 +183,7 @@ features 36–38 evaluate against.
 
 See [`internal/principal/principal.go`](../../internal/principal/principal.go)
 for the types and
-[planned-features/implemented/35-principal-model.md](../planned-features/implemented/35-principal-model.md)
+[feature 35 — Principal Model](https://github.com/users/DyeAllPies/projects/4 "Helion project board")
 for the slice reconciliation.
 
 ## 5. Resource ownership (feature 36)
@@ -231,7 +231,7 @@ or the `legacy:` sentinel for pre-feature-36 records).
   immutability.
 - **No multi-owner.** Revisit if a team-scoped use case appears.
 
-Spec: [planned-features/implemented/36-resource-ownership.md](../planned-features/implemented/36-resource-ownership.md).
+Spec: [feature 36 — Resource Ownership](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 
 ## 6. Authorization policy (feature 37)
 
@@ -319,7 +319,7 @@ evaluator — and produces an unambiguous audit signal
 (`principal == user:dev-admin-disableauth`) if DisableAuth ever leaks
 into a prod binary.
 
-Spec: [planned-features/implemented/37-authorization-policy.md](../planned-features/implemented/37-authorization-policy.md).
+Spec: [feature 37 — Authorization Policy](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 
 ## 7. Groups and resource shares (feature 38)
 
@@ -398,4 +398,4 @@ Store failures log at Warn and leave `Groups` nil (inert `group:`
 shares until the store recovers). Deployments without a groups store
 skip the lookup; direct principal shares still work.
 
-Spec: [planned-features/implemented/38-groups-and-shares.md](../planned-features/implemented/38-groups-and-shares.md).
+Spec: [feature 38 — Groups And Shares](https://github.com/users/DyeAllPies/projects/4 "Helion project board").

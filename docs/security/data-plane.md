@@ -158,7 +158,7 @@ Body:
   [crypto.md § Encrypted env storage](crypto.md#5-encrypted-env-storage-feature-30)).
 - **stdout leaks mitigated by feature 29** — see [§ 4](#4-stdout-scrubbing-feature-29).
 
-Spec reconciliation: [planned-features/implemented/26-secret-env-vars.md](../planned-features/implemented/26-secret-env-vars.md).
+Spec reconciliation: [feature 26 — Secret Env Vars](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 
 ## 4. stdout scrubbing (feature 29)
 
@@ -210,7 +210,7 @@ case).
   shape) is explicitly out of scope — false-positives erode operator trust.
   Declare the secret at submit time; the scrubber takes it from there.
 
-Spec: [planned-features/implemented/29-stdout-secret-scrubbing.md](../planned-features/implemented/29-stdout-secret-scrubbing.md).
+Spec: [feature 29 — Stdout Secret Scrubbing](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 
 ## 5. Job log persistence (feature 28 — PG-authoritative)
 

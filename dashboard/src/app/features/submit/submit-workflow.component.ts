@@ -44,7 +44,7 @@ import { validateWorkflowShape } from './workflow-shape-validator';
       Paste the workflow as JSON. YAML support arrives with a
       Monaco upgrade (feature 22 open question). Validate runs
       client-side schema checks; server dry-run preflight lands
-      with <a href="https://github.com/DyeAllPies/Helion-v2/blob/main/docs/planned-features/24-dry-run-preflight.md"
+      with <a href="https://github.com/DyeAllPies/Helion-v2/blob/main/docs/security/runtime.md#4-dry-run-preflight-feature-24"
              target="_blank" rel="noopener">feature 24</a>.
     </span>
   </div>

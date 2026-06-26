@@ -889,7 +889,7 @@ func TestGetJob_LegacyJobWithoutSubmittedBy_Returns403ForNonAdmin(t *testing.T) 
 
 // ── Feature 24 — POST /jobs?dry_run=true ──────────────────────────────────────
 //
-// Invariants under test (see docs/planned-features/24-dry-run-preflight.md):
+// Invariants under test (see docs/security/runtime.md § 4, feature 24):
 //
 //   1. Validators still run. A body that would be rejected on the real
 //      path is still rejected on the dry-run path — we do NOT let
@@ -1077,7 +1077,7 @@ func TestSubmitJob_DryRun_ResponseKeysSupersetOfReal(t *testing.T) {
 
 // ── Feature 25 — env-var denylist on POST /jobs ──────────────────────────────
 //
-// Invariants (see docs/planned-features/implemented/25-env-var-denylist.md):
+// Invariants (see docs/security/runtime.md § 2, feature 25):
 //
 //   1. LD_PRELOAD and every other loader-injection env var on the
 //      denylist is rejected at 400 on the real path.

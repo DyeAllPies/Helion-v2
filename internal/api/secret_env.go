@@ -2,8 +2,8 @@
 //
 // Feature 26 — secret env-var support.
 //
-// Design deviation from the original spec (docs/planned-features/
-// implemented/26-secret-env-vars.md):
+// Design deviation from the original spec (feature 26 on the Helion
+// project board: https://github.com/users/DyeAllPies/projects/4):
 //
 //   Spec proposed a polymorphic `env` field accepting either
 //   map[string]string OR []SubmitEnvVar{Key,Value,Secret}. Shipped

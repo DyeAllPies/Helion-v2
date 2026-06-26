@@ -44,7 +44,7 @@ DAG + JWT auth; no ML-specific control plane.
 | `POST /jobs` with `"service": {...}` | a long-running job with a readiness prober | live upstream URL at `/api/services/{id}` once the `/healthz` probe passes |
 
 Nine features compose the slice (see
-[parent index](../planned-features/implemented/10-minimal-ml-pipeline.md)):
+[parent index](https://github.com/users/DyeAllPies/projects/4 "Helion project board")):
 
 - **Artifact store** (11) — S3-compatible blob storage for training
   bytes, addressed by `s3://bucket/jobs/<job-id>/<path>`. Local
@@ -667,17 +667,17 @@ HTTP error raises and fails the job.
 
 ## Reference
 
-- Parent slice: [feature 10 — ML pipeline umbrella](../planned-features/implemented/10-minimal-ml-pipeline.md)
+- Parent slice: [feature 10 — ML pipeline umbrella](https://github.com/users/DyeAllPies/projects/4 "Helion project board")
 - Implementation docs for each feature:
-  [11](../planned-features/implemented/11-ml-artifact-store.md) /
-  [12](../planned-features/implemented/12-ml-job-io-staging.md) /
-  [13](../planned-features/implemented/13-ml-workflow-artifact-passing.md) /
-  [14](../planned-features/implemented/14-ml-node-labels-and-selectors.md) /
-  [15](../planned-features/implemented/15-ml-gpu-first-class-resource.md) /
-  [16](../planned-features/implemented/16-ml-dataset-model-registry.md) /
-  [17](../planned-features/implemented/17-ml-inference-jobs.md) /
-  [18](../planned-features/implemented/18-ml-dashboard-module.md) /
-  [19](../planned-features/implemented/19-ml-end-to-end-demo.md)
+  [11](https://github.com/users/DyeAllPies/projects/4 "Helion project board") /
+  [12](https://github.com/users/DyeAllPies/projects/4 "Helion project board") /
+  [13](https://github.com/users/DyeAllPies/projects/4 "Helion project board") /
+  [14](https://github.com/users/DyeAllPies/projects/4 "Helion project board") /
+  [15](https://github.com/users/DyeAllPies/projects/4 "Helion project board") /
+  [16](https://github.com/users/DyeAllPies/projects/4 "Helion project board") /
+  [17](https://github.com/users/DyeAllPies/projects/4 "Helion project board") /
+  [18](https://github.com/users/DyeAllPies/projects/4 "Helion project board") /
+  [19](https://github.com/users/DyeAllPies/projects/4 "Helion project board")
 - Example code: [`examples/ml-iris/`](../../examples/ml-iris/)
 - Videos: [full e2e run](../e2e-full-run.mp4) · [iris walkthrough](../e2e-iris-run.mp4)
 - Security: [security/](../security/) · [operators/jwt.md](../operators/jwt.md)

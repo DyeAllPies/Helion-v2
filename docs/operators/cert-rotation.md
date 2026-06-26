@@ -150,7 +150,7 @@ Operator certs default to a 90-day TTL. There's no auto-rotation
 today — mint a new P12 ahead of expiry and have the operator
 import it. The old cert keeps working until it expires.
 
-Full revocation (before expiry) shipped in [feature 31](../planned-features/implemented/31-cert-revocation-crl-ocsp.md).
+Full revocation (before expiry) shipped in [feature 31](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 Use `POST /admin/operator-certs/{serial}/revoke` via the CLI or
 the dashboard (feature 32).
 
@@ -239,18 +239,18 @@ From the same **Operator Certs** page:
 
 - **CA is regenerated on coordinator restart.** This is a
   pre-feature-27 limitation. Until the CA is persisted (related
-  to [feature 30](../planned-features/30-encrypted-env-storage.md)),
+  to [feature 30](https://github.com/users/DyeAllPies/projects/4 "Helion project board")),
   every coordinator restart invalidates all issued operator AND
   node certs. In a production multi-operator deployment this is
   disruptive; for single-operator demos it's a non-issue.
 - **Compromised browser process.** A malicious extension or code
   running inside the operator's browser can use the imported cert
   directly. Hardware-bound keys (WebAuthn / YubiKey) mitigate this;
-  see [feature 34](../planned-features/34-webauthn-fido2.md).
+  see [feature 34](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 - **Flat authority.** Every operator cert grants the same
   coordinator access; `operator_cn` gives attribution but not
   permission scoping. Richer identity → token binding shipped
-  in [feature 33](../planned-features/implemented/33-per-operator-accountability.md):
+  in [feature 33](https://github.com/users/DyeAllPies/projects/4 "Helion project board"):
   admins mint a JWT with `bind_to_cert_cn: alice@ops` and the
   coordinator refuses the token anywhere Alice's cert isn't
   presenting. A leaked bound JWT is useless outside the

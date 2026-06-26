@@ -106,7 +106,7 @@ list. Safety properties:
 - **Dry-run doesn't bypass.** `?dry_run=true` applies the same check with
   the same audit events (`"dry_run": true` detail).
 
-Spec: [planned-features/implemented/25-env-var-denylist.md](../planned-features/implemented/25-env-var-denylist.md).
+Spec: [feature 25 — Env Var Denylist](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 
 ## 3. Service-job surface (feature 17)
 
@@ -188,7 +188,7 @@ real submissions. Key security properties:
   fallback to the real path would turn a typo into an unintended
   submission.
 
-Spec: [planned-features/implemented/24-dry-run-preflight.md](../planned-features/implemented/24-dry-run-preflight.md).
+Spec: [feature 24 — Dry Run Preflight](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 
 ## 5. ML dashboard module surface (feature 18)
 

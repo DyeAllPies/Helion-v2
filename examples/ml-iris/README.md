@@ -300,8 +300,8 @@ warning so the operator sees the downgrade.
    job or dispatch it with the unresolved URI. The README's
    "Serving — manual step" section works around this by looking
    up the concrete URI via `curl` and pasting it into the submit.
-   A proper fix is a small resolver addition — likely filed under
-   `docs/planned-features/deferred/` after first use.
+   A proper fix is a small resolver addition — likely filed as a
+   deferred issue on the Helion project board after first use.
 2. **Node image doesn't ship Python.** The local Docker-Compose
    `Dockerfile.node` builds a minimal Go binary; running Python
    jobs needs a different base image. This is a per-cluster

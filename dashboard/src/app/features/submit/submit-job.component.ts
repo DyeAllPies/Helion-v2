@@ -110,11 +110,11 @@ function commaListToArray(raw: string): string[] {
       Submitting goes through the live coordinator API. The
       <strong>Validate</strong> button runs client-side checks
       only; server dry-run preflight ships with
-      <a href="https://github.com/DyeAllPies/Helion-v2/blob/main/docs/planned-features/24-dry-run-preflight.md"
+      <a href="https://github.com/DyeAllPies/Helion-v2/blob/main/docs/security/runtime.md#4-dry-run-preflight-feature-24"
          target="_blank" rel="noopener">feature 24</a>.
       Secret env vars are masked in this form AND redacted server-
       side on every GET path
-      (<a href="https://github.com/DyeAllPies/Helion-v2/blob/main/docs/planned-features/implemented/26-secret-env-vars.md"
+      (<a href="https://github.com/DyeAllPies/Helion-v2/blob/main/docs/security/data-plane.md#3-secret-env-redaction-feature-26"
          target="_blank" rel="noopener">feature 26</a>).
       An admin can read a value back via POST /admin/jobs/&#123;id&#125;/reveal-secret;
       every reveal is audited.
