@@ -70,20 +70,54 @@ enough that it's worth confirming as the right approach going forward?
 This is the exception slot, not a second checklist of equal weight — don't
 pad the report with routine successes to balance out the negatives.
 
+## A finding is not done until it has a destination
+
+Every finding from 1-7 falls into one of two buckets, and "I mentioned it
+in the wrap-up text" is not a valid resting place for either:
+
+- **The skill's own text is wrong or missing something** (stale file path,
+  a step that needs reordering, a judgement call the skill should have
+  settled) → fix the skill file directly, per "What this is not" below.
+- **The finding is about the codebase/product** — a missing capability, an
+  architectural gap, a piece of infrastructure that turned out not to
+  exist, something a future task will trip over again → **file a GitHub
+  issue for it** (`gh issue create` + `gh project item-add`, labeled
+  `deferred` + a priority, same mechanics `resolve-issue`'s rule 3 uses for
+  "found something out of scope while working the issue"). A sentence in
+  the chat transcript is not discoverable by the next session; an issue on
+  the board is. This applies even when you already fixed the gap inline as
+  part of the current issue's own acceptance criteria — "I patched it" and
+  "the next session can find out this was a gap" are different things, and
+  a one-line issue ("X was missing until issue #N added it; flagging in
+  case other call sites need the same fix") costs little.
+- A 2026-06 session resolving issue #44 noted in its wrap-up, as plain
+  prose, that the coordinator had never wired an `artifacts.Store` into
+  the API at all before that issue — a real architectural gap, not a
+  skill-text problem — and then reported it as a finding instead of
+  filing it. That finding evaporated with the chat. Don't repeat that:
+  if you catch yourself writing "worth noting for future sessions" in the
+  report, stop and file the issue before you write that sentence, not
+  after.
+
 ## How to report it
 
 State findings plainly in the final response to the user — don't bury them
 in a footnote or wait for a follow-up question. A short paragraph or a
 couple of bullets is enough; this is not a separate document. If, after
-genuinely going through section 1-6 above, nothing held up, say so in one
+genuinely going through section 1-7 above, nothing held up, say so in one
 line ("no friction this session") — but treat that as the rare outcome,
-not the default phrasing you reach for to skip the audit.
+not the default phrasing you reach for to skip the audit. For each
+finding, report both what you found *and* where it now lives (issue
+number, or the skill edit you made) — a finding without a destination is
+an incomplete report, not a complete one.
 
 If a finding points at a concrete, durable fix (a skill's wording is wrong,
 a step is missing, a documented default doesn't match enforcement), say
 that explicitly and offer to make the edit — don't just describe the
 problem and leave it for later. Past sessions losing track of skill drift
-is exactly the failure mode this skill exists to prevent.
+is exactly the failure mode this skill exists to prevent. If a finding
+points at a codebase gap instead, file the issue per the section above —
+don't substitute describing it for filing it.
 
 ## What this is not
 
