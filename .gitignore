@@ -27,6 +27,9 @@ go.work.sum
 # env file
 .env
 
+# Personal, repo-local Claude working notes — not shared with collaborators
+CLAUDE.local.md
+
 # Editor/IDE
 # .idea/
 # .vscode/
