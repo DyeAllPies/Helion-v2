@@ -124,11 +124,29 @@ somewhat-hard-to-reverse action on a shared system.
 
 - Push the branch (`git push -u origin <branch>`) once the issue's tests pass
   and the build is clean.
-- Don't merge to main or open a PR unless asked — but per above, do close
-  the issue and make sure the pending-merge is tracked somewhere.
+- **Fold the branch into `dev`** (`git checkout dev && git merge --no-ff
+  issue-<N>-<slug>`) when the merge is a clean, conflict-free, incremental
+  addition — this is how earlier resolved issues (#3, #9, #10) actually
+  ended up integrated, and skipping it leaves closed-issue branches
+  dangling as siblings of `dev` instead of part of its history, which
+  `ship-dev`'s `git diff main...dev` would then silently miss. Run
+  `go build ./... && go vet ./...` plus the targeted package tests on the
+  merged `dev` afterward to confirm the merge itself didn't break anything
+  (this is NOT the full CI/Docker gate — that's still `ship-dev`'s job).
+  Push `dev` once it's clean.
+  - If the merge has real conflicts, or you're unsure whether it's safe,
+    stop and ask rather than resolving conflicts unilaterally on a shared
+    branch — merging to `dev` is reversible but still a shared-resource
+    action worth a beat of judgment.
+  - Don't merge to `main` or open a PR unless asked — per above, do close
+    the issue and make sure the pending `dev`→`main` merge is tracked in
+    the tracking issue.
+  - Note the merge in the tracking issue's comment thread (commit/branch
+    list) so `ship-dev` has an accurate picture of what `dev` carries.
 - Report back: which issue(s), what changed (file:line references), what
-  tests were added/passed, issue close/comment status, and what's still
-  open (merge decision, remaining issues by priority).
+  tests were added/passed, issue close/comment status, whether the branch
+  was folded into `dev`, and what's still open (the `dev`→`main` merge
+  decision, remaining issues by priority).
 
 ## Maintaining this skill
 
