@@ -158,7 +158,8 @@ start on without re-deriving the design.
 
 - Branch per issue (or per logical group of tightly related issues):
   `issue-<N>-<short-slug>` (e.g. `issue-10-event-driven-dag`).
-- Follow `helion-conventions` for code structure and testing discipline.
+- Follow `helion-conventions` for code structure and `testing-conventions`
+  for what tests to add and what to run before pushing.
 - Commit every fix before moving to the next one.
 
 ## Keeping the issue accurate — this is how we roll

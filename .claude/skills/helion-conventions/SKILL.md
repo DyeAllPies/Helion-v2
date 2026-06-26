@@ -8,7 +8,9 @@ description: Repo-wide conventions for Helion v2 (Go coordinator/agent + Angular
 Helion v2 is a Go-based distributed job scheduler with an Angular dashboard.
 This skill captures conventions that apply to *any* work in this repo, not
 just GitHub-issue resolution (see the `resolve-issue` skill for that
-workflow specifically).
+workflow specifically). For what to run before pushing, E2E/GPU/Rust-runtime
+test boundaries, and the tests+security checklist, see `testing-conventions`
+— read both together for any code change.
 
 ## Code structure
 
@@ -26,6 +28,15 @@ workflow specifically).
   `errors.Is`, audit events for admin-surface mutations (see
   `internal/audit/logger.go` for the event-name registry), and doc comments
   that explain *why*, not just what.
+- Don't use `step_N`, `phaseN`, `phase-4`, `step3`, or other doc-relative
+  labels as identifiers — for filenames, test names, symbol names, or
+  inline comments. The codebase has many feature-spec/audit documents with
+  overlapping step numbers across different docs/branches, so a name like
+  `handlers_jobs_step3_test.go` is only decipherable by someone who knows
+  *which* step 3 in *which* doc. Name by what the code does instead:
+  `dispatch_step3_test.go` → `dispatch_artifact_resolve_test.go`,
+  `handlers_workflows_step3_test.go` → `handlers_workflows_from_refs_test.go`,
+  inline `// Step 2 — ML pipeline fields.` → `// ML pipeline artifact bindings.`
 
 ## Git hygiene
 
@@ -81,8 +92,15 @@ workflow specifically).
   pervasive CRLF/LF line-ending quirk unrelated to your changes. Verify with
   `go vet ./...` and `go build ./...` instead of treating `gofmt -l` output
   as a regression signal.
-- Mark new shell scripts executable from Windows with
-  `git update-index --chmod=+x <file>.sh` — otherwise Linux CI exits 126.
+- New shell scripts added from Windows land in git with mode `100644`
+  because Windows filesystems have no execute bit to preserve, and Linux
+  CI runners then refuse to run them (`Permission denied` / exit 126 —
+  this exact thing shipped once with `scripts/docs-lint.sh`, costing a
+  follow-up commit to CI). Before committing a new `*.sh` file, set the
+  bit in git's index: `git update-index --chmod=+x scripts/new-thing.sh`,
+  then confirm with `git ls-files --stage scripts/new-thing.sh` (expect
+  `100755`, not `100644`). The file on the NTFS filesystem doesn't need
+  changing — git stores the mode in its own index.
 
 ## When you find something else wrong
 
