@@ -46,6 +46,41 @@ https://github.com/users/DyeAllPies/projects/4
    issue descriptions in this repo are detailed (context, why-deferred,
    revisit trigger) and usually point at the originating feature doc.
 
+## "Deferred" is not "do not implement"
+
+Almost every open issue on this board carries a `deferred` label plus a
+"Why deferred" section and a "Revisit trigger." Don't treat the existence of
+that rationale as a stop sign, and don't require the literal trigger
+condition to have fired before you'll act — a session in 2026-06 found that
+reading every open issue and declining to touch any of them because no
+trigger had technically fired left the entire backlog permanently
+untouched, which defeats the point of having a backlog. The goal is to
+*complete the system*, not to preserve every deferral indefinitely.
+
+Before skipping an issue as "still correctly deferred," actually evaluate
+the rationale against current code, not just restate it:
+
+- Has something the issue depended on landed since it was written (a proto
+  regen, a related feature, a data model)? Check, don't assume the issue
+  text is still accurate — `git log`/`grep` the things it references.
+- Is the stated reason for deferring still true, or was it true only
+  because of a constraint that's since been resolved?
+- Is the implementation actually small/mechanical despite a cautious
+  writeup? Several of these issues say "the fix is N lines" in their own
+  body — that's a green light, not a reason to wait.
+- Is the "trigger" something that can only be reported by a hypothetical
+  future operator (e.g. "revisit if a user complains")? If the underlying
+  work is otherwise sound and in scope, you don't need to wait for that
+  user to materialize — implementing it now is a legitimate resolution.
+
+When you do conclude an issue should stay deferred, say *why* in concrete,
+current terms (what you checked, what's still missing) — not by quoting the
+issue's own "why deferred" section back at itself. If you're working through
+several issues in one session and conclude a batch should stay deferred,
+that's a signal to stop and check with the user rather than silently closing
+out the session — declining to act on the whole backlog is a judgment call
+big enough to surface, not a default.
+
 ## Doing the work
 
 - Branch per issue (or per logical group of tightly related issues):

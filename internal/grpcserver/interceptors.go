@@ -18,9 +18,9 @@ import (
 // RPCs from nodes whose ID appears in the revocation set.
 //
 // Node ID extraction strategy: the RegisterRequest carries an explicit NodeId
-// field.  For other RPCs (Heartbeat, ReportResult) the node ID is embedded in
-// the request proto.  We extract it via a type-switch so no reflection is
-// needed in the hot path.
+// field.  For other RPCs (Heartbeat, ReportResult, ReportServiceEvent) the
+// node ID is embedded in the request proto.  We extract it via a type-switch
+// so no reflection is needed in the hot path.
 func (s *Server) revocationInterceptor() grpc.UnaryServerInterceptor {
 	return func(
 		ctx context.Context,
@@ -71,6 +71,8 @@ func extractNodeID(req interface{}) string {
 	case *pb.RegisterRequest:
 		return r.NodeId
 	case *pb.JobResult:
+		return r.NodeId
+	case *pb.ServiceEvent:
 		return r.NodeId
 	default:
 		return ""

@@ -294,3 +294,65 @@ func TestRateLimitInterceptor_ReportResult_ExtractsNodeID(t *testing.T) {
 		NodeId: "rl-node",
 	})
 }
+
+// TestRateLimitInterceptor_ReportServiceEvent_BlockedNode_ReturnsResourceExhausted
+// covers the *pb.ServiceEvent case in extractNodeID — a node flapping a
+// service's readiness state should be subject to the same per-node rate
+// limit as Register/ReportResult, not silently pass through.
+func TestRateLimitInterceptor_ReportServiceEvent_BlockedNode_ReturnsResourceExhausted(t *testing.T) {
+	coordBundle, err := auth.NewCoordinatorBundle()
+	if err != nil {
+		t.Fatalf("NewCoordinatorBundle: %v", err)
+	}
+
+	rl := &mockRateLimiter{
+		rate:    5,
+		blocked: map[string]bool{"flapping-node": true},
+	}
+	al := &mockAuditLogger{}
+
+	srv, err := grpcserver.New(coordBundle,
+		grpcserver.WithRateLimiter(rl),
+		grpcserver.WithAuditLogger(al),
+	)
+	if err != nil {
+		t.Fatalf("grpcserver.New: %v", err)
+	}
+
+	lis, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := lis.Addr().String()
+	lis.Close()
+
+	go func() { _ = srv.Serve(addr) }()
+	t.Cleanup(srv.Stop)
+	time.Sleep(40 * time.Millisecond)
+
+	nb, _ := auth.NewNodeBundle(coordBundle.CA, "flapping-node")
+	client, err := grpcclient.New(addr, "helion-coordinator", nb)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	err = client.ReportServiceEvent(ctx, &pb.ServiceEvent{
+		JobId:  "some-job",
+		NodeId: "flapping-node",
+		Ready:  true,
+	})
+	if err == nil {
+		t.Fatal("expected ResourceExhausted for rate-limited node, got nil")
+	}
+	st, ok := status.FromError(err)
+	if !ok {
+		t.Fatalf("expected gRPC status error, got: %T", err)
+	}
+	if st.Code() != codes.ResourceExhausted {
+		t.Errorf("want ResourceExhausted, got %v", st.Code())
+	}
+	if al.rateLimitHits == 0 {
+		t.Error("expected at least one rate_limit_hit audit event")
+	}
+}
