@@ -143,10 +143,18 @@ somewhat-hard-to-reverse action on a shared system.
     the tracking issue.
   - Note the merge in the tracking issue's comment thread (commit/branch
     list) so `ship-dev` has an accurate picture of what `dev` carries.
+  - **Expect the merge-to-`dev` and push-to-`dev` steps to need explicit
+    confirmation when the change is security/auth/permission-adjacent**
+    (a 2026-06 session resolving issue #7 had both blocked by the
+    permission classifier despite this section's framing — get the
+    explicit go-ahead via `AskUserQuestion` rather than treating it as the
+    usual low-friction default in that case).
 - Report back: which issue(s), what changed (file:line references), what
   tests were added/passed, issue close/comment status, whether the branch
   was folded into `dev`, and what's still open (the `dev`→`main` merge
-  decision, remaining issues by priority).
+  decision, remaining issues by priority). **Then run `wrap-up`** before
+  ending the session — raise skill/workflow friction unprompted rather
+  than only on request.
 
 ## Maintaining this skill
 

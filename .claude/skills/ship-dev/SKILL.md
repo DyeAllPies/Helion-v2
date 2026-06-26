@@ -98,6 +98,9 @@ once it's green.
     otherwise.
   - Decide whether to delete `dev` or reset it to the new `main` for the
     next batch; don't leave it pointing at an already-merged, stale tip.
+- **Then run `wrap-up`** — raise anything that didn't match this skill's
+  steps (CI gate surprises, permission denials on the final merge/push,
+  stale Makefile targets) before reporting the graduation done.
 
 ## Maintaining this skill
 

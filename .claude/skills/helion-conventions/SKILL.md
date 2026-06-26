@@ -78,6 +78,15 @@ separate concern (e.g. "merge this" when there's no dev branch yet, or a
 sub-feature that's genuinely out of scope), split it into its own issue
 rather than quietly doing less than asked or expanding scope unannounced.
 
+## Wrapping up
+
+This skill has no session of its own — it's read alongside whichever
+workflow skill (`resolve-issue`, `ship-dev`, etc.) is actually driving the
+task. When that workflow skill finishes, run `wrap-up` as usual; if any of
+*these* conventions turned out wrong, missing, or contradicted by what you
+observed in the repo, that belongs in the wrap-up report too, not just a
+silent edit here.
+
 ## Maintaining this skill
 
 If you find yourself repeatedly fumbling navigation or usage of this repo
