@@ -188,6 +188,11 @@ const (
 	EventResourceShared       = "resource_shared"
 	EventResourceShareRevoked = "resource_share_revoked"
 
+	// Issue #9 — webhook registration. Secrets are never logged;
+	// details carry only the webhook ID, URL, and topics.
+	EventWebhookCreated = "webhook_created"
+	EventWebhookDeleted = "webhook_deleted"
+
 	// Feature 30 — envelope-encryption rotation sweep. Fired
 	// by the admin rotate endpoint both on success and on
 	// failure so a sweep that fell over mid-way still leaves
