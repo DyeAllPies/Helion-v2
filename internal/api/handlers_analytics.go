@@ -95,6 +95,12 @@ func (s *Server) SetAnalyticsDB(db AnalyticsDB) {
 	// denormalised table that the sink upserts on every
 	// workflow.{completed,failed} event. See migration 006.
 	s.mux.HandleFunc("GET /api/analytics/ml-runs", s.authMiddleware(s.handleAnalyticsMLRuns))
+
+	// Issue #41 — federation read endpoint. Raw row export for an
+	// external aggregator, so it's admin-gated unlike the dashboard
+	// panel endpoints above. See handlers_analytics_federation.go.
+	s.mux.HandleFunc("GET /api/analytics/federation-export",
+		s.authMiddleware(s.adminMiddleware(s.handleAnalyticsFederationExport)))
 }
 
 // ── Shared pre-flight ────────────────────────────────────────────────────
