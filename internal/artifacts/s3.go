@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -57,6 +58,7 @@ type s3Client interface {
 	GetObject(ctx context.Context, bucket, key string, opts minio.GetObjectOptions) (io.ReadCloser, error)
 	StatObject(ctx context.Context, bucket, key string, opts minio.StatObjectOptions) (minio.ObjectInfo, error)
 	RemoveObject(ctx context.Context, bucket, key string, opts minio.RemoveObjectOptions) error
+	PresignedPutObject(ctx context.Context, bucket, key string, expiry time.Duration) (*url.URL, error)
 }
 
 // minioAdapter wraps *minio.Client so its GetObject (which returns
@@ -79,6 +81,9 @@ func (m minioAdapter) StatObject(ctx context.Context, b, k string, opts minio.St
 }
 func (m minioAdapter) RemoveObject(ctx context.Context, b, k string, opts minio.RemoveObjectOptions) error {
 	return m.c.RemoveObject(ctx, b, k, opts)
+}
+func (m minioAdapter) PresignedPutObject(ctx context.Context, b, k string, expiry time.Duration) (*url.URL, error) {
+	return m.c.PresignedPutObject(ctx, b, k, expiry)
 }
 
 // NewS3Store dials the configured endpoint and returns a ready Store.
@@ -196,6 +201,21 @@ func (s *S3Store) Stat(ctx context.Context, uri URI) (Metadata, error) {
 		SHA256:    digest,
 		UpdatedAt: info.LastModified,
 	}, nil
+}
+
+// PresignPut implements Presigner: it returns an S3 presigned PUT URL
+// that the holder can use to upload directly to the bucket within ttl,
+// without the coordinator proxying the bytes.
+func (s *S3Store) PresignPut(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	rel, err := sanitizeKey(key)
+	if err != nil {
+		return "", err
+	}
+	u, err := s.client.PresignedPutObject(ctx, s.bucket, rel, ttl)
+	if err != nil {
+		return "", fmt.Errorf("artifacts: s3 presign put: %w", err)
+	}
+	return u.String(), nil
 }
 
 // Delete removes the object.

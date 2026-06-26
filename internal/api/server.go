@@ -65,6 +65,7 @@ import (
 	"github.com/gorilla/websocket"
 	"golang.org/x/time/rate"
 
+	"github.com/DyeAllPies/Helion-v2/internal/artifacts"
 	"github.com/DyeAllPies/Helion-v2/internal/audit"
 	"github.com/DyeAllPies/Helion-v2/internal/auth"
 	"github.com/DyeAllPies/Helion-v2/internal/cluster"
@@ -97,6 +98,8 @@ type Server struct {
 	eventBus         *events.Bus            // nil if event system not enabled
 	logStore         logstore.Store         // nil if log storage not enabled
 	analyticsDB      AnalyticsDB            // nil if analytics not enabled
+	artifactStore    artifacts.Store        // nil if upload-url endpoint not enabled (issue #44)
+	uploadTokens     auth.TokenStore        // backs single-use local-proxy upload tokens (issue #44)
 	promHandler      http.Handler           // Prometheus /metrics handler; nil disables
 	mux              *http.ServeMux
 	httpSrvMu      sync.Mutex
@@ -519,6 +522,22 @@ func (s *Server) SetRegistryStore(store registry.Store) {
 	s.mux.HandleFunc("GET /api/models/{name}/latest", s.authMiddleware(s.handleLatestModel))
 	s.mux.HandleFunc("GET /api/models/{name}/{version}", s.authMiddleware(s.handleGetModel))
 	s.mux.HandleFunc("DELETE /api/models/{name}/{version}", s.authMiddleware(s.handleDeleteModel))
+}
+
+// SetArtifactStore enables the dataset upload-url endpoints (issue #44)
+// by injecting an artifacts.Store and the TokenStore used to mint
+// single-use local-proxy upload tokens (the same BadgerDB-backed store
+// the coordinator already uses for JWT JTIs, under a distinct key
+// prefix — see handlers_dataset_upload.go). Must be called before
+// Serve. Callers that don't enable uploads get 404 from the handlers
+// (via the artifactStoreConfigured guard).
+func (s *Server) SetArtifactStore(store artifacts.Store, uploadTokens auth.TokenStore) {
+	s.artifactStore = store
+	s.uploadTokens = uploadTokens
+	s.mux.HandleFunc("POST /api/datasets/upload-url", s.authMiddleware(s.handleDatasetUploadURL))
+	// Token-gated, not JWT-gated: the upload token IS the credential,
+	// mirroring how an S3 presigned URL needs no Authorization header.
+	s.mux.HandleFunc("PUT /api/datasets/upload-proxy", s.handleDatasetUploadProxy)
 }
 
 // NewServer creates an HTTP API server with all Phase 3/4 components.
