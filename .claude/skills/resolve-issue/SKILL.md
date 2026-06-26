@@ -72,6 +72,19 @@ https://github.com/users/DyeAllPies/projects/4
    sessions. A branch that already has commits resolving an issue may mean
    that issue is effectively done but never closed out — check before
    re-doing the work (see "Keeping the issue accurate" below).
+   **Also check the reverse**: a branch can belong to an issue that's
+   already *closed* but never got merged into `dev` — its own close
+   comment may even say "pending merge to dev/main" and still get
+   forgotten, because that phrase doesn't trigger any later step on its
+   own. For every local/remote branch named `issue-<N>-*`, run
+   `git merge-base --is-ancestor <branch> dev` — if it reports NOT merged,
+   that work is sitting dangling regardless of the linked issue's state. A
+   2026-06 session found 4 such branches (issues #1, #2, #6, #15, all
+   closed weeks earlier) this way. Inspect each diff, confirm it's
+   clean/tested/scoped, then merge into `dev` the same way the "Wrapping
+   up" section below describes for a branch you just finished — including
+   the close-comment follow-up noting the merge landed, and branch
+   deletion once pushed.
 4. `gh issue view <N>` to read the actual issue body before starting —
    issue descriptions in this repo are detailed (context, why-deferred,
    revisit trigger) and usually point at the originating feature doc.
