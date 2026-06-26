@@ -44,6 +44,15 @@ var (
 	ErrWorkflowExists          = errors.New("workflow: id already exists")
 	ErrWorkflowAlreadyTerminal = errors.New("workflow: already in terminal state")
 	ErrWorkflowEmpty           = errors.New("workflow: must contain at least one job")
+
+	// ErrWorkflowNotFailed is returned by RetryFromStep when the workflow is
+	// not in the failed state — retry-from-step only makes sense for a
+	// workflow that actually stopped on a failure.
+	ErrWorkflowNotFailed = errors.New("workflow: retry requires failed status")
+
+	// ErrWorkflowStepNotFound is returned by RetryFromStep when the named
+	// step does not match any job in the workflow's DAG.
+	ErrWorkflowStepNotFound = errors.New("workflow: step not found")
 )
 
 // ── WorkflowPersister ────────────────────────────────────────────────────────

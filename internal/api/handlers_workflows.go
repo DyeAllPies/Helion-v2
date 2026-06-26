@@ -581,6 +581,55 @@ func (s *Server) handleCancelWorkflow(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleRetryWorkflow re-runs a failed workflow starting at the step named
+// by the `from` query parameter, skipping jobs that already completed
+// successfully. POST /workflows/{id}/retry?from=<step-name>
+func (s *Server) handleRetryWorkflow(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	fromStep := r.URL.Query().Get("from")
+	if fromStep == "" {
+		writeError(w, http.StatusBadRequest, "from query parameter is required")
+		return
+	}
+
+	wf, err := s.workflowStore.Get(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "workflow not found")
+		return
+	}
+	if !s.authzCheck(w, r, authz.ActionCancel,
+		authz.WorkflowResource(wf.ID, wf.OwnerPrincipal, wf.Shares)) {
+		return
+	}
+
+	if err := s.workflowStore.RetryFromStep(r.Context(), id, fromStep, s.workflowJobStore); err != nil {
+		if errors.Is(err, cluster.ErrWorkflowNotFound) {
+			writeError(w, http.StatusNotFound, "workflow not found")
+			return
+		}
+		if errors.Is(err, cluster.ErrWorkflowStepNotFound) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, cluster.ErrWorkflowNotFailed) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		slog.Error("workflow retry failed", slog.String("workflow_id", id), slog.String("from", fromStep), slog.Any("err", err))
+		writeError(w, http.StatusInternalServerError, "workflow retry failed")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	writeJSON(w, "handleRetryWorkflow", map[string]interface{}{
+		"id":        id,
+		"status":    "running",
+		"from_step": fromStep,
+		"message":   "workflow retry started",
+	})
+}
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 // maxWorkflowTagEntries bounds the number of entries a single
