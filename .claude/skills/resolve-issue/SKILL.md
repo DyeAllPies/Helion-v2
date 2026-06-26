@@ -52,6 +52,13 @@ https://github.com/users/DyeAllPies/projects/4
 - There's also an unrelated project board
   (https://github.com/users/DyeAllPies/projects/2, "devops-capstone-project")
   — different repo, different domain. Ignore it entirely.
+- **Every `gh issue create` needs a matching `gh project item-add`.** They
+  are two separate API calls — creating a repo issue does not put it on the
+  board. Periodically diff `gh issue list --state all --json number` against
+  the linked-issue numbers in `gh project item-list 4 --owner DyeAllPies
+  --format json --limit 200` (filter `content.type == "Issue"`) to catch any
+  that slipped through; a 2026-06 session found 7 (#34-#40) that had never
+  been added.
 
 ## Before picking up an issue
 
@@ -125,7 +132,16 @@ silently implement a multi-day design in one shot either. Instead:
    create` is a visible, shared-system action; show the proposed
    issues/titles/scopes and get a yes.
 3. File the new issues, each referencing the original as `Originating
-   issue:`.
+   issue:`. **`gh issue create` does NOT add the issue to the project
+   board** — that's a separate step (`gh project item-add 4 --owner
+   DyeAllPies --url <issue-url>`). A 2026-06 session found issues #34-#40
+   had been created over several sessions and never wired to the board at
+   all (not stale metadata — just missing items), which would have made
+   them invisible to `gh project item-list`-based sweeps. Add every new
+   issue to the board in the same step you file it, and verify with
+   `gh issue view <N> --json projectItems` before moving on. Closed issues
+   added this way pick up `Status: Done` automatically; open ones default
+   to `Status: Todo`, which is correct — no manual field edit needed.
 4. Leave the original issue open as the tracking issue with a comment
    listing the new issue numbers and noting it should close once they're
    all closed and integrated — don't close it yourself without separately
