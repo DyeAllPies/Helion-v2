@@ -477,6 +477,19 @@ func TestWorkflowAPI_Submit_EmptyJobName(t *testing.T) {
 	}
 }
 
+func TestWorkflowAPI_Submit_ServiceJobRejected(t *testing.T) {
+	srv := newWorkflowServer()
+	rr := do(srv, "POST", "/workflows", `{
+		"id": "wf-service",
+		"jobs": [
+			{"name": "serve", "command": "echo", "service": {"port": 8080, "health_path": "/health"}}
+		]
+	}`)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400 for service job in workflow spec; body: %s", rr.Code, rr.Body.String())
+	}
+}
+
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 // repeatJSON builds a comma-separated list of n JSON objects with %d replaced by index.
