@@ -51,6 +51,7 @@ import (
 	"github.com/DyeAllPies/Helion-v2/internal/events"
 	groupspkg "github.com/DyeAllPies/Helion-v2/internal/groups"
 	registrypkg "github.com/DyeAllPies/Helion-v2/internal/registry"
+	webhookspkg "github.com/DyeAllPies/Helion-v2/internal/webhooks"
 	"github.com/DyeAllPies/Helion-v2/internal/pqcrypto"
 	"github.com/DyeAllPies/Helion-v2/internal/secretstore"
 	webauthnpkg "github.com/DyeAllPies/Helion-v2/internal/webauthn"
@@ -462,6 +463,16 @@ func main() {
 	// request.
 	groupsStore := groupspkg.NewBadgerStore(persister.DB())
 	apiSrv.SetGroupsStore(groupsStore)
+
+	// Issue #9 — webhook registration + delivery. Shares the main
+	// BadgerDB, same call-out as groups above. The dispatcher
+	// subscribes to the event bus and signs/delivers events to
+	// every enabled webhook; SetWebhooksStore only wires the CRUD
+	// surface, so both must be set up together.
+	webhooksStore := webhookspkg.NewBadgerStore(persister.DB())
+	apiSrv.SetWebhooksStore(webhooksStore)
+	webhookDispatcher := webhookspkg.NewDispatcher(webhooksStore, eventBus, nil, log)
+	go webhookDispatcher.Run(ctx)
 
 	// Feature 30 — admin rotation endpoint. Only wired when
 	// the persister carries a keyring (i.e.

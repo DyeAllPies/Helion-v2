@@ -76,6 +76,7 @@ import (
 	"github.com/DyeAllPies/Helion-v2/internal/registry"
 	"github.com/DyeAllPies/Helion-v2/internal/secretstore"
 	wauthn "github.com/DyeAllPies/Helion-v2/internal/webauthn"
+	"github.com/DyeAllPies/Helion-v2/internal/webhooks"
 
 	webauthnlib "github.com/go-webauthn/webauthn/webauthn"
 )
@@ -176,6 +177,11 @@ type Server struct {
 	// group membership entirely — shares with `group:<name>`
 	// grantees are inert, direct `user:<id>` shares still work.
 	groups groups.Store
+
+	// Issue #9 — webhook registration store. Populated via
+	// SetWebhooksStore during coordinator wiring. Nil disables the
+	// /webhooks endpoints entirely (404).
+	webhooks webhooks.Store
 
 	// Feature 30 — secretstore admin surface for the
 	// rotation endpoint. Nil on deployments without envelope
@@ -433,6 +439,27 @@ func (s *Server) SetGroupsStore(g groups.Store) {
 	s.mux.HandleFunc("POST /admin/resources/{kind}/share", s.authMiddleware(s.handleCreateShare))
 	s.mux.HandleFunc("GET /admin/resources/{kind}/shares", s.authMiddleware(s.handleListShares))
 	s.mux.HandleFunc("DELETE /admin/resources/{kind}/share", s.authMiddleware(s.handleRevokeShare))
+}
+
+// SetWebhooksStore wires the issue-#9 webhook registration store.
+//
+// Enables the admin endpoints:
+//   POST   /webhooks       — register
+//   GET    /webhooks       — list (secrets omitted)
+//   DELETE /webhooks/{id}  — delete
+//
+// Delivery itself (the event-bus subscription that POSTs to each
+// registered URL) is handled by webhooks.Dispatcher, started
+// separately by the coordinator — this only wires the CRUD surface.
+// A nil store disables the endpoints entirely (404).
+func (s *Server) SetWebhooksStore(store webhooks.Store) {
+	s.webhooks = store
+	if store == nil {
+		return
+	}
+	s.mux.HandleFunc("POST /webhooks", s.authMiddleware(s.adminMiddleware(s.handleCreateWebhook)))
+	s.mux.HandleFunc("GET /webhooks", s.authMiddleware(s.adminMiddleware(s.handleListWebhooks)))
+	s.mux.HandleFunc("DELETE /webhooks/{id}", s.authMiddleware(s.adminMiddleware(s.handleDeleteWebhook)))
 }
 
 // SetEnvDenylistExceptions installs per-node overrides for the feature-
