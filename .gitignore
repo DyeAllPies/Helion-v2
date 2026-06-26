@@ -31,8 +31,13 @@ go.work.sum
 # .idea/
 # .vscode/
 
-# Claude Code scratch directory (project-local prompts, settings, memory)
-.claude/
+# Claude Code scratch directory (project-local prompts, settings, memory).
+# Use .claude/* (not .claude/) so the !.claude/skills/ negation below can
+# still re-include skills — git can't un-ignore a file whose parent
+# directory pattern excluded the whole tree.
+.claude/*
+!.claude/skills/
+!.claude/skills/**
 
 # Local coverage output directory (profiles + HTML reports)
 .coverage/
