@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/DyeAllPies/Helion-v2/internal/cluster"
+	"github.com/DyeAllPies/Helion-v2/internal/events"
 	cpb "github.com/DyeAllPies/Helion-v2/internal/proto/coordinatorpb"
 	pb "github.com/DyeAllPies/Helion-v2/proto"
 )
@@ -124,6 +125,80 @@ func TestDispatchLoop_DispatchesPendingJobs(t *testing.T) {
 	if dispatched[0] != "dispatch-j1" {
 		t.Errorf("dispatched wrong job: got %s, want dispatch-j1", dispatched[0])
 	}
+}
+
+// ── Run: event-driven dispatch on job.completed ──────────────────────────────
+
+// TestDispatchLoop_EventBus_TriggersImmediateDispatchOfDownstreamJob verifies
+// that a downstream workflow job is dispatched promptly after its upstream
+// completes, without waiting for the dispatch ticker — see issue #10
+// (event-driven DAG evaluation). The ticker interval is set far longer than
+// the test timeout so a pass can only happen via the event-triggered path.
+func TestDispatchLoop_EventBus_TriggersImmediateDispatchOfDownstreamJob(t *testing.T) {
+	js := newTestJobStore()
+	ws, _ := newTestWorkflowStore()
+	bus := events.NewBus(16, nil)
+	js.SetEventBus(bus)
+	ws.SetEventBus(bus)
+
+	sched, _ := newSchedulerWithNodes(t)
+	d := &mockNodeDispatcher{}
+	dl := cluster.NewDispatchLoop(js, sched, d, time.Hour, slog.Default())
+	dl.SetWorkflowStore(ws)
+	dl.SetEventBus(bus)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	wf := &cpb.Workflow{
+		ID: "wf-evt-dispatch",
+		Jobs: []cpb.WorkflowJob{
+			{Name: "main", Command: "echo"},
+			{Name: "downstream", Command: "echo", DependsOn: []string{"main"}},
+		},
+	}
+	if err := ws.Submit(ctx, wf); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if err := ws.Start(ctx, "wf-evt-dispatch", js); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	go dl.Run(ctx)
+
+	// Wait for the dispatch loop's startup pass to dispatch "main".
+	deadline := time.Now().Add(2 * time.Second)
+	for len(d.dispatched()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(d.dispatched()) == 0 {
+		t.Fatal("expected main to be dispatched on startup")
+	}
+
+	// Complete "main" — this publishes job.completed on the bus, which
+	// should trigger an immediate dispatchPending pass that picks up
+	// "downstream" well before the 1-hour ticker would ever fire.
+	// The dispatch loop's startup pass already moved "main" to
+	// dispatching, so only the running/completed transitions remain.
+	if err := js.Transition(ctx, "wf-evt-dispatch/main", cpb.JobStatusRunning, cluster.TransitionOptions{}); err != nil {
+		t.Fatalf("transition to running: %v", err)
+	}
+	if err := js.Transition(ctx, "wf-evt-dispatch/main", cpb.JobStatusCompleted, cluster.TransitionOptions{}); err != nil {
+		t.Fatalf("transition to completed: %v", err)
+	}
+	ws.OnJobCompleted(ctx, "wf-evt-dispatch/main", cpb.JobStatusCompleted, js)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		dispatched := d.dispatched()
+		for _, id := range dispatched {
+			if id == "wf-evt-dispatch/downstream" {
+				return // success
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("downstream job was not dispatched promptly after upstream completed; dispatched=%v", d.dispatched())
 }
 
 // ── Run: no healthy nodes — no dispatch ──────────────────────────────────────

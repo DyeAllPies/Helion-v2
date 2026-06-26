@@ -823,6 +823,7 @@ func main() {
 	nodeDispatcher := cluster.NewGRPCNodeDispatcher(dispatchTLS)
 	dispatchLoop := cluster.NewDispatchLoop(jobs, scheduler, nodeDispatcher, 2*time.Second, log)
 	dispatchLoop.SetWorkflowStore(workflows)
+	dispatchLoop.SetEventBus(eventBus)
 	go dispatchLoop.Run(ctx)
 
 	// ── Background goroutines ─────────────────────────────────────────────
