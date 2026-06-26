@@ -366,6 +366,52 @@ func TestJobLifecycle_AllTerminalVariants(t *testing.T) {
 	}
 }
 
+// ── TestJobLifecycle_ServeReady ───────────────────────────────────────────────
+//
+// Issue #37: a service job moves Running → ServeReady once its health
+// prober confirms it healthy, instead of staying Running forever. The
+// status is terminal for DAG bookkeeping but does not set FinishedAt —
+// the underlying service process keeps running independently.
+
+func TestJobLifecycle_ServeReady(t *testing.T) {
+	ctx := context.Background()
+	p := cluster.NewMemJobPersister()
+	s := cluster.NewJobStore(p, nil)
+
+	id := "job-serve"
+	if err := s.Submit(ctx, newJob(id)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Transition(ctx, id, cpb.JobStatusDispatching, cluster.TransitionOptions{}); err != nil {
+		t.Fatalf("→ dispatching: %v", err)
+	}
+	if err := s.Transition(ctx, id, cpb.JobStatusRunning, cluster.TransitionOptions{}); err != nil {
+		t.Fatalf("→ running: %v", err)
+	}
+	if err := s.Transition(ctx, id, cpb.JobStatusServeReady, cluster.TransitionOptions{}); err != nil {
+		t.Fatalf("→ serve_ready: %v", err)
+	}
+
+	got, err := s.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Status != cpb.JobStatusServeReady {
+		t.Errorf("status = %s, want serve_ready", got.Status)
+	}
+	if !got.Status.IsTerminal() {
+		t.Error("serve_ready should be terminal for DAG bookkeeping")
+	}
+	if !got.FinishedAt.IsZero() {
+		t.Error("FinishedAt should remain unset — the service keeps running")
+	}
+
+	// Already-terminal: a further transition is rejected.
+	if err := s.Transition(ctx, id, cpb.JobStatusFailed, cluster.TransitionOptions{}); err == nil {
+		t.Error("expected ErrJobAlreadyTerminal after serve_ready, got nil")
+	}
+}
+
 // ── TestJobLifecycle_10ConcurrentJobs_AllReachTerminal ────────────────────────
 //
 // Phase 2 exit criterion:

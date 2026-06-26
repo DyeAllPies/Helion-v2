@@ -25,6 +25,7 @@ func TestJobStatus_String_AllValues(t *testing.T) {
 		{cpb.JobStatusScheduled, "scheduled"},
 		{cpb.JobStatusCancelled, "cancelled"},
 		{cpb.JobStatusSkipped, "skipped"},
+		{cpb.JobStatusServeReady, "serve_ready"},
 		{cpb.JobStatus(99), "unknown"}, // out-of-range → "unknown"
 	}
 	for _, tc := range cases {
@@ -45,6 +46,7 @@ func TestJobStatus_IsTerminal_TerminalStatuses(t *testing.T) {
 		cpb.JobStatusLost,
 		cpb.JobStatusCancelled,
 		cpb.JobStatusSkipped,
+		cpb.JobStatusServeReady,
 	}
 	for _, s := range terminals {
 		if !s.IsTerminal() {

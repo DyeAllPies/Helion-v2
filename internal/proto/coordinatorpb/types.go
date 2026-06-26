@@ -44,6 +44,12 @@ const (
 	JobStatusScheduled   JobStatus = 9
 	JobStatusCancelled   JobStatus = 10
 	JobStatusSkipped     JobStatus = 11
+
+	// JobStatusServeReady is reached by a service job once the health
+	// prober confirms it healthy. It is terminal for DAG/workflow-completion
+	// bookkeeping purposes only — the service registry entry and the
+	// underlying process keep running independently of this status.
+	JobStatusServeReady JobStatus = 12
 )
 
 func (s JobStatus) String() string {
@@ -70,16 +76,24 @@ func (s JobStatus) String() string {
 		return "cancelled"
 	case JobStatusSkipped:
 		return "skipped"
+	case JobStatusServeReady:
+		return "serve_ready"
 	default:
 		return "unknown"
 	}
 }
 
 // IsTerminal returns true for statuses from which a job will never transition.
-// Used by crash recovery to skip already-finished jobs.
+// Used by crash recovery to skip already-finished jobs, and by workflow
+// completion logic to decide a job is DAG-complete.
+//
+// JobStatusServeReady counts as terminal here even though the service it
+// fronts keeps running indefinitely: the job-level status only tracks DAG
+// bookkeeping, while actual service liveness is tracked separately by the
+// service registry (see internal/cluster/service_registry.go).
 func (s JobStatus) IsTerminal() bool {
 	switch s {
-	case JobStatusCompleted, JobStatusFailed, JobStatusTimeout, JobStatusLost, JobStatusCancelled, JobStatusSkipped:
+	case JobStatusCompleted, JobStatusFailed, JobStatusTimeout, JobStatusLost, JobStatusCancelled, JobStatusSkipped, JobStatusServeReady:
 		return true
 	}
 	return false

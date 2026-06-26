@@ -67,6 +67,34 @@ func TestWorkflowStore_EligibleJobs_AfterDependencyCompletes(t *testing.T) {
 	}
 }
 
+// Issue #37: a dependency on_success condition must treat a service job
+// that reached ServeReady the same as one that reached Completed — it
+// will never reach Completed on its own.
+func TestWorkflowStore_EligibleJobs_AfterDependencyServeReady(t *testing.T) {
+	ws, _ := newTestWorkflowStore()
+	js := newTestJobStore()
+	ctx := context.Background()
+
+	wf := &cpb.Workflow{
+		ID: "wf-serve-dep",
+		Jobs: []cpb.WorkflowJob{
+			{Name: "serve", Command: "serve"},
+			{Name: "probe", Command: "curl", DependsOn: []string{"serve"}},
+		},
+	}
+	_ = ws.Submit(ctx, wf)
+	_ = ws.Start(ctx, "wf-serve-dep", js)
+
+	_ = js.Transition(ctx, "wf-serve-dep/serve", cpb.JobStatusDispatching, cluster.TransitionOptions{})
+	_ = js.Transition(ctx, "wf-serve-dep/serve", cpb.JobStatusRunning, cluster.TransitionOptions{})
+	_ = js.Transition(ctx, "wf-serve-dep/serve", cpb.JobStatusServeReady, cluster.TransitionOptions{})
+
+	eligible := ws.EligibleJobs("wf-serve-dep", js)
+	if len(eligible) != 1 || eligible[0] != "wf-serve-dep/probe" {
+		t.Fatalf("expected probe to be eligible after serve reached ServeReady, got %v", eligible)
+	}
+}
+
 func TestWorkflowStore_EligibleJobs_BlockedByRunningDep(t *testing.T) {
 	ws, _ := newTestWorkflowStore()
 	js := newTestJobStore()
@@ -115,6 +143,35 @@ func TestWorkflowStore_OnJobCompleted_WorkflowCompletes(t *testing.T) {
 	ws.OnJobCompleted(ctx, "wf-done/only", cpb.JobStatusCompleted, js)
 
 	got, _ := ws.Get("wf-done")
+	if got.Status != cpb.WorkflowStatusCompleted {
+		t.Fatalf("expected workflow completed, got %s", got.Status)
+	}
+}
+
+// Issue #37: a workflow whose only job reaches ServeReady (not Completed)
+// must still be reported as completed — ServeReady is the service-job
+// analogue of Completed for DAG bookkeeping purposes.
+func TestWorkflowStore_OnJobCompleted_WorkflowCompletesViaServeReady(t *testing.T) {
+	ws, _ := newTestWorkflowStore()
+	js := newTestJobStore()
+	ctx := context.Background()
+
+	wf := &cpb.Workflow{
+		ID: "wf-serve-done",
+		Jobs: []cpb.WorkflowJob{
+			{Name: "serve", Command: "serve"},
+		},
+	}
+	_ = ws.Submit(ctx, wf)
+	_ = ws.Start(ctx, "wf-serve-done", js)
+
+	_ = js.Transition(ctx, "wf-serve-done/serve", cpb.JobStatusDispatching, cluster.TransitionOptions{})
+	_ = js.Transition(ctx, "wf-serve-done/serve", cpb.JobStatusRunning, cluster.TransitionOptions{})
+	_ = js.Transition(ctx, "wf-serve-done/serve", cpb.JobStatusServeReady, cluster.TransitionOptions{})
+
+	ws.OnJobCompleted(ctx, "wf-serve-done/serve", cpb.JobStatusServeReady, js)
+
+	got, _ := ws.Get("wf-serve-done")
 	if got.Status != cpb.WorkflowStatusCompleted {
 		t.Fatalf("expected workflow completed, got %s", got.Status)
 	}

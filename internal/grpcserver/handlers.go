@@ -581,6 +581,19 @@ func (s *Server) ReportServiceEvent(
 		OwnerPrincipal: ownerPrincipal,
 	})
 
+	// Feature 37 — the first healthy probe moves the job out of Running
+	// so a workflow containing this service can reach completion; the
+	// service registry entry above keeps tracking actual liveness
+	// independent of this job-level DAG bookkeeping. Already-ServeReady
+	// (terminal) or not-yet-Running jobs simply reject the transition,
+	// which is expected and not logged as an error.
+	if evt.Ready && s.jobs != nil {
+		if err := s.jobs.Transition(ctx, evt.JobId, cpb.JobStatusServeReady, cluster.TransitionOptions{NodeID: evt.NodeId}); err != nil {
+			s.log.Debug("ReportServiceEvent: ServeReady transition skipped",
+				slog.String("job_id", evt.JobId), slog.Any("err", err))
+		}
+	}
+
 	eventName := "service.ready"
 	if !evt.Ready {
 		eventName = "service.unhealthy"

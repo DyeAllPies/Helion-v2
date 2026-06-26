@@ -107,7 +107,7 @@ var allowedTransitions = map[cpb.JobStatus][]cpb.JobStatus{
 	cpb.JobStatusPending:     {cpb.JobStatusScheduled, cpb.JobStatusDispatching, cpb.JobStatusCancelled, cpb.JobStatusSkipped, cpb.JobStatusFailed},
 	cpb.JobStatusScheduled:   {cpb.JobStatusDispatching, cpb.JobStatusCancelled, cpb.JobStatusPending},
 	cpb.JobStatusDispatching: {cpb.JobStatusRunning, cpb.JobStatusFailed},
-	cpb.JobStatusRunning:     {cpb.JobStatusCompleted, cpb.JobStatusFailed, cpb.JobStatusTimeout, cpb.JobStatusCancelled},
+	cpb.JobStatusRunning:     {cpb.JobStatusCompleted, cpb.JobStatusFailed, cpb.JobStatusTimeout, cpb.JobStatusCancelled, cpb.JobStatusServeReady},
 	cpb.JobStatusFailed:      {cpb.JobStatusRetrying},
 	cpb.JobStatusTimeout:     {cpb.JobStatusRetrying},
 	cpb.JobStatusRetrying:    {cpb.JobStatusPending},
