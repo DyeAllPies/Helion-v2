@@ -233,10 +233,14 @@ somewhat-hard-to-reverse action on a shared system.
     comment`/`gh issue close` on the issue being resolved, the dev-merge
     step, and commenting on the merge-wave tracking issue (#34). A later
     2026-06 session (issue #21) needed it only for the dev-merge/push
-    step; the issue comment/close calls needed none. Don't treat either
-    outcome as the rule — when the runtime asks for confirmation on any
-    of these steps, get it via `AskUserQuestion` rather than assuming the
-    low-friction framing above always holds.
+    step; the issue comment/close calls needed none. A third 2026-06
+    session (issue #37) needed it for the dev-merge/push step, the
+    remote-branch-delete step, *and* for commenting on the tracking
+    issue (#35) — the latter despite this skill's framing of "note the
+    merge in the tracking issue" as a normal low-friction default.
+    Don't treat any single outcome as the rule — when the runtime asks
+    for confirmation on any of these steps, get it via `AskUserQuestion`
+    rather than assuming the low-friction framing above always holds.
   - **Some sessions may require an explicit instruction from the user
     before a GitHub-write or dev-merge/push step proceeds, even after an
     `AskUserQuestion` round.** If that happens, say plainly what step is
