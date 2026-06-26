@@ -36,8 +36,17 @@ workflow specifically).
   fixes into one commit, and don't leave uncommitted work lying around.
 - Once several pieces of work are done, unify them on a shared `dev` branch
   before merging to `main` — don't merge straight to `main` per-change
-  unless asked. Open (or update) a tracking issue for "merge dev into main"
-  so the pending merge + full-CI step doesn't get lost.
+  unless asked. **Check whether `dev` and a "merge dev into main" tracking
+  issue already exist before creating either** — reuse and update them
+  rather than forking duplicate integration branches/issues across
+  sessions. See `ship-dev` for the full graduate-dev-to-main procedure
+  (local pre-flight including Docker E2E, a `dev→main` PR for the real CI
+  signal, then the final authorized merge).
+- Pushing to `main` is the one truly final, irreversible action in this
+  repo — it both triggers the real CI pipeline and ships. Always ask
+  before doing it, every time, even if you did it earlier in the same
+  session. Pushing `dev` is cheap and doesn't trigger CI at all (CI only
+  fires on push/PR to `main`), so iterate freely there.
 
 ## What NOT to do
 
