@@ -157,7 +157,7 @@ The Go runtime (`internal/runtime/go_runtime.go`) implements
 `RunRequest.IsService`. The Rust runtime (`runtime-rust/`) does NOT yet —
 service jobs dispatched to a Rust-backed node run with the runtime's
 default timeout and no probe loop. Tracked in
-[planned-features/deferred/20-rust-runtime-service-parity.md](../planned-features/deferred/20-rust-runtime-service-parity.md).
+[GitHub issue #20](https://github.com/DyeAllPies/Helion-v2/issues/20).
 Operators running a Rust-backed cluster that need inference services today
 should stay on the Go runtime.
 
@@ -201,7 +201,7 @@ Feature 18 added a lazy-loaded Angular module at `/ml/datasets`,
 | New client routes | All three views are inside the existing shell, behind the same `authGuard` and JWT interceptor as every other authenticated route. The shell's auth guard rejects unauthenticated nav before any ML-API call leaves the browser. |
 | `GET /api/services` exposes node addresses | Already exposed by the per-job lookup; the list variant is the same data over the same auth middleware, just batched. Same-origin CORS via Nginx in production. |
 | Register dataset modal accepts free-form URI | Server-side validator (`registry.ValidateURI`) is the authoritative check — rejects anything outside `file://` / `s3://`. The dashboard form's hint is informational; the coordinator's 400 is what the user sees on a bad URI. |
-| Delete buttons on Datasets and Models | Confirm prompt is UX, not security. The flat "any authenticated user can delete any entry" model from feature 16 still applies (tightening to admin-only / owner-only deletion is on the [deferred backlog](../planned-features/deferred/17-registry-lineage-enforcement.md)). |
+| Delete buttons on Datasets and Models | Confirm prompt is UX, not security. The flat "any authenticated user can delete any entry" model from feature 16 still applies (tightening to admin-only / owner-only deletion is tracked in [GitHub issue #17](https://github.com/DyeAllPies/Helion-v2/issues/17)). |
 
 The Services view polls `GET /api/services` every 5 s — the same cadence
 as the node-side prober, so the dashboard is never more than one tick
