@@ -153,13 +153,13 @@ healthy service does not bloat the audit log.
 
 ### Runtime coverage
 
-The Go runtime (`internal/runtime/go_runtime.go`) implements
-`RunRequest.IsService`. The Rust runtime (`runtime-rust/`) does NOT yet —
-service jobs dispatched to a Rust-backed node run with the runtime's
-default timeout and no probe loop. Tracked in
+Both the Go runtime (`internal/runtime/go_runtime.go`) and the Rust
+runtime (`runtime-rust/src/executor.rs`) implement `RunRequest.IsService`
+(`is_service` on the wire, `proto/runtime.proto` field 8): when set, the
+runtime skips default-timeout enforcement and the process runs until the
+node's probe loop or the coordinator's `Cancel` RPC stops it.
+`TimeoutSeconds` is ignored on both backends for service jobs. Resolved in
 [GitHub issue #20](https://github.com/DyeAllPies/Helion-v2/issues/20).
-Operators running a Rust-backed cluster that need inference services today
-should stay on the Go runtime.
 
 ### GPU pinning
 

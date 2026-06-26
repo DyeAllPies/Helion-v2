@@ -150,6 +150,7 @@ mod tests {
             timeout_seconds: 30,
             limits: None,
             working_dir: String::new(),
+            is_service: false,
         };
 
         let encoded = req.encode_to_vec();
@@ -269,6 +270,7 @@ mod tests {
             timeout_seconds: 5,
             limits: None,
             working_dir: String::new(),
+            is_service: false,
         };
         let encoded = req.encode_to_vec();
         write_frame(&mut client, MSG_RUN_REQUEST, &encoded).await.unwrap();

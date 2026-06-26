@@ -106,6 +106,10 @@ func encodeRunRequest(req RunRequest) []byte {
 		b = protowire.AppendBytes(b, sub)
 	}
 	b = pbString(b, 7, req.WorkingDir)
+	if req.IsService {
+		b = protowire.AppendTag(b, 8, protowire.VarintType)
+		b = protowire.AppendVarint(b, 1)
+	}
 	return b
 }
 

@@ -45,6 +45,11 @@ message RunRequest {
   // Populated by the Go-side staging layer (internal/staging) with a per-job
   // directory so the job cannot observe another job's files.
   string              working_dir     = 7;
+
+  // IsService marks this job as a long-running inference service (feature
+  // 17). When true, the runtime must skip default-timeout enforcement and
+  // run the process until cancelled. timeout_seconds is ignored.
+  bool                is_service      = 8;
 }
 
 // RunResponse reports the outcome of a completed (or killed) job.
