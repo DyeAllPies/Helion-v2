@@ -155,6 +155,15 @@ somewhat-hard-to-reverse action on a shared system.
     the tracking issue.
   - Note the merge in the tracking issue's comment thread (commit/branch
     list) so `ship-dev` has an accurate picture of what `dev` carries.
+  - **Once the merge into `dev` is pushed and the issue is closed, delete
+    the issue branch** — `git branch -d issue-<N>-<slug>` locally, and
+    `git push origin --delete issue-<N>-<slug>` if it was pushed. A merged,
+    closed-issue branch left lying around is dead weight: it doesn't show
+    up in `git diff main...dev`, doesn't track any open work, and just
+    accumulates as branch clutter for someone to puzzle over later. Don't
+    delete it if the merge is still pending, the issue is still open, or
+    you're unsure the merge is clean — only delete once both the merge and
+    the close are confirmed done.
   - **Expect the merge-to-`dev` and push-to-`dev` steps to need explicit
     confirmation when the change is security/auth/permission-adjacent**
     (a 2026-06 session resolving issue #7 had both blocked by the
