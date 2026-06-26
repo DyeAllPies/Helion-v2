@@ -56,13 +56,14 @@ type WorkflowJobRequest struct {
 	// SubmitRequest.SecretKeys for the full contract.
 	SecretKeys []string `json:"secret_keys,omitempty"`
 
-	// Issue 21 — accepted so the field round-trips through JSON
-	// instead of silently vanishing, but rejected at validate time
-	// (see handleSubmitWorkflow). A workflow job materialises into a
-	// cpb.Job that the workflow lifecycle expects to reach a terminal
-	// state; a service job never does, so the workflow would never
-	// complete. Until that design question is resolved, services
-	// must be submitted standalone via POST /jobs.
+	// Issue 21 / Issue 38 — a service job never reaches Completed,
+	// so it's only safe inside a workflow DAG as a leaf (no
+	// downstream dependents): ServeReady (issue 37) substitutes for
+	// Completed in workflow-completion bookkeeping, but anything
+	// depending on this job would otherwise wait forever for a
+	// terminal state ServeReady can't promote to. Enforced in
+	// handleSubmitWorkflow's per-job loop, after the full job list
+	// (and hence the dependency graph) is known.
 	Service *ServiceSpecRequest `json:"service,omitempty"`
 }
 
@@ -158,6 +159,17 @@ func (s *Server) handleSubmitWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Issue 38 — names with at least one downstream dependent, so the
+	// per-job loop below can reject a `service` block on anything
+	// that isn't a DAG leaf. Computed up front because a job's
+	// dependents can appear anywhere in the list, before or after it.
+	dependedOn := make(map[string]bool, len(req.Jobs))
+	for _, j := range req.Jobs {
+		for _, dep := range j.DependsOn {
+			dependedOn[dep] = true
+		}
+	}
+
 	// Validate each job.
 	for _, j := range req.Jobs {
 		if j.Name == "" {
@@ -205,13 +217,19 @@ func (s *Server) handleSubmitWorkflow(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("job %q: %s", j.Name, msg))
 			return
 		}
-		// Issue 21 — reject rather than silently drop. A service job
-		// never reaches a terminal state, so a workflow containing one
-		// would never complete; submit it standalone via POST /jobs
-		// once the workflow's other jobs are done.
+		// Issue 38 — a service job is only safe as a DAG leaf: anything
+		// depending on it would otherwise wait on a terminal state
+		// (Completed) ServeReady never produces. Non-leaf service jobs
+		// still get rejected as issue 21 did.
 		if j.Service != nil {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("job %q: service jobs are not supported in workflow specs; submit via POST /jobs", j.Name))
-			return
+			if dependedOn[j.Name] {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("job %q: service jobs may only be workflow leaves (no downstream dependents)", j.Name))
+				return
+			}
+			if msg := validateServiceSpec(j.Service); msg != "" {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("job %q: %s", j.Name, msg))
+				return
+			}
 		}
 		// Feature 25 — env-map validation on each child job. Covers the
 		// count cap, key/value shape rules, and the dynamic-loader
@@ -274,6 +292,13 @@ func (s *Server) handleSubmitWorkflow(w http.ResponseWriter, r *http.Request) {
 			Outputs:        convertBindings(j.Outputs),
 			NodeSelector:   j.NodeSelector,
 			SecretKeys:     j.SecretKeys, // feature 26
+		}
+		if j.Service != nil {
+			wj.Service = &cpb.ServiceSpec{
+				Port:            j.Service.Port,
+				HealthPath:      j.Service.HealthPath,
+				HealthInitialMS: j.Service.HealthInitialMs,
+			}
 		}
 		if j.Priority != nil {
 			wj.Priority = *j.Priority
