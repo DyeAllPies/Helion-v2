@@ -149,14 +149,21 @@ somewhat-hard-to-reverse action on a shared system.
     permission classifier despite this section's framing — get the
     explicit go-ahead via `AskUserQuestion` rather than treating it as the
     usual low-friction default in that case).
-  - **In practice, the permission classifier has also blocked
-    `gh issue comment`/`gh issue close` on the issue being resolved, the
-    `git checkout dev && git merge` step, and commenting on the merge-wave
-    tracking issue (#34) — even for an ordinary, non-security P2 issue**
-    (2026-06, issue #20). Don't assume "this skill calls it low-friction"
-    means the classifier will allow it without a prompt: budget one
-    `AskUserQuestion` round per GitHub-write / dev-merge action and treat
-    a denial as the norm to plan around, not the exception.
+  - **Required confirmation for these steps has varied session to
+    session, even for ordinary non-security issues.** A 2026-06 session
+    (issue #20) needed explicit user sign-off for `gh issue
+    comment`/`gh issue close` on the issue being resolved, the dev-merge
+    step, and commenting on the merge-wave tracking issue (#34). A later
+    2026-06 session (issue #21) needed it only for the dev-merge/push
+    step; the issue comment/close calls needed none. Don't treat either
+    outcome as the rule — when the runtime asks for confirmation on any
+    of these steps, get it via `AskUserQuestion` rather than assuming the
+    low-friction framing above always holds.
+  - **Some sessions may require an explicit instruction from the user
+    before a GitHub-write or dev-merge/push step proceeds, even after an
+    `AskUserQuestion` round.** If that happens, say plainly what step is
+    waiting and what explicit instruction would unblock it, rather than
+    retrying the same call repeatedly or trying to phrase around it.
 - Report back: which issue(s), what changed (file:line references), what
   tests were added/passed, issue close/comment status, whether the branch
   was folded into `dev`, and what's still open (the `dev`→`main` merge
