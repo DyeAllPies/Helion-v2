@@ -25,12 +25,17 @@ type NodeDispatcher interface {
 }
 
 // DispatchLoop periodically polls for pending jobs and dispatches them.
+// It also reacts immediately to job.completed/job.failed events so that
+// downstream workflow jobs become eligible without waiting for the next
+// tick — see Run and runEventTrigger. The ticker remains as a safety net
+// (e.g. for jobs whose backoff window just expired, which no event marks).
 type DispatchLoop struct {
 	jobs       *JobStore
 	workflows  *WorkflowStore // nil if workflow support is not enabled
 	scheduler  *Scheduler
 	dispatcher NodeDispatcher
 	interval   time.Duration
+	eventBus   *events.Bus // nil if event-driven triggering is not enabled
 	log        *slog.Logger
 
 	// unschedulableLastEmit debounces `job.unschedulable` so a job
@@ -142,10 +147,21 @@ func (d *DispatchLoop) SetWorkflowStore(ws *WorkflowStore) {
 	d.workflows = ws
 }
 
+// SetEventBus attaches an event bus so the dispatch loop can react
+// immediately to job.completed/job.failed events instead of waiting for
+// the next ticker tick to notice a newly-eligible downstream workflow job.
+func (d *DispatchLoop) SetEventBus(bus *events.Bus) {
+	d.eventBus = bus
+}
+
 // Run starts the dispatch loop. It blocks until ctx is cancelled.
 func (d *DispatchLoop) Run(ctx context.Context) {
 	ticker := time.NewTicker(d.interval)
 	defer ticker.Stop()
+
+	if d.eventBus != nil {
+		go d.runEventTrigger(ctx)
+	}
 
 	// Dispatch immediately on startup, then on each tick.
 	d.dispatchPending(ctx)
@@ -155,6 +171,30 @@ func (d *DispatchLoop) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			d.dispatchPending(ctx)
+		}
+	}
+}
+
+// runEventTrigger subscribes to job completion/failure events and runs an
+// extra dispatchPending pass immediately on each one, so a downstream
+// workflow job becomes eligible within the event bus's delivery latency
+// rather than the dispatch ticker's interval. It is purely an optimisation:
+// the ticker in Run still re-evaluates everything, so a dropped or delayed
+// event (the bus is non-blocking and drops on a full subscriber channel)
+// only costs latency, never correctness.
+func (d *DispatchLoop) runEventTrigger(ctx context.Context) {
+	sub := d.eventBus.Subscribe(events.TopicJobCompleted, events.TopicJobFailed)
+	defer sub.Cancel()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-sub.C:
+			if !ok {
+				return
+			}
 			d.dispatchPending(ctx)
 		}
 	}
