@@ -58,10 +58,15 @@ impl Executor {
     }
 
     fn run_inner(&self, req: &RunRequest, cancel_rx: oneshot::Receiver<()>) -> RunResponse {
-        let timeout_secs = if req.timeout_seconds > 0 {
-            req.timeout_seconds as u64
+        // Feature 17 — service jobs run until explicitly cancelled. The
+        // node-side prober + Cancel RPC (or process self-exit) is the only
+        // thing that should stop them; timeout_seconds is ignored.
+        let timeout_secs = if req.is_service {
+            None
+        } else if req.timeout_seconds > 0 {
+            Some(req.timeout_seconds as u64)
         } else {
-            1800 // 30-minute safety default
+            Some(1800) // 30-minute safety default
         };
 
         // ── Linux: cgroup v2 setup ────────────────────────────────────────────
@@ -164,12 +169,17 @@ impl Executor {
         }
 
         // ── timeout thread ────────────────────────────────────────────────────
-        // Races against process completion via a channel.
+        // Races against process completion via a channel. Service jobs pass
+        // timeout_secs = None, so this thread blocks until done_tx fires
+        // (i.e. the process exits or is cancelled) and never kills on a clock.
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        let timeout_dur = Duration::from_secs(timeout_secs);
 
         let killer = std::thread::spawn(move || -> bool {
-            match done_rx.recv_timeout(timeout_dur) {
+            let recv = match timeout_secs {
+                Some(secs) => done_rx.recv_timeout(Duration::from_secs(secs)),
+                None => done_rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+            };
+            match recv {
                 Ok(_) => false, // process finished normally
                 Err(_) => {
                     // Timed out — kill the child.
@@ -286,6 +296,7 @@ mod tests {
             timeout_seconds: 5,
             limits: None,
             working_dir: String::new(),
+            is_service: false,
         };
         let resp = exec.run(req);
         assert_eq!(resp.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&resp.stderr));
@@ -304,6 +315,7 @@ mod tests {
             timeout_seconds: 5,
             limits: None,
             working_dir: String::new(),
+            is_service: false,
         };
         let resp = exec.run(req);
         assert_ne!(resp.exit_code, 0);
@@ -321,6 +333,7 @@ mod tests {
             timeout_seconds: 5,
             limits: None,
             working_dir: String::new(),
+            is_service: false,
         };
         let resp = exec.run(req);
         assert_eq!(resp.exit_code, 0);
@@ -343,9 +356,33 @@ mod tests {
             timeout_seconds: 1,
             limits: None,
             working_dir: String::new(),
+            is_service: false,
         };
         let resp = exec.run(req);
         assert_eq!(resp.kill_reason, "Timeout", "expected Timeout kill_reason");
+    }
+
+    /// Feature 17 parity: a service job's timeout_seconds must be ignored.
+    /// The process sleeps for longer than timeout_seconds; a non-service
+    /// job would be killed (see run_timeout_kills_job above), but a
+    /// service job must run to completion.
+    #[test]
+    #[cfg(unix)]
+    fn run_service_job_ignores_timeout() {
+        let exec = Executor::new();
+        let req = RunRequest {
+            job_id: "test-service-timeout".into(),
+            command: "/bin/sleep".into(),
+            args: vec!["2".into()],
+            env: Default::default(),
+            timeout_seconds: 1,
+            limits: None,
+            working_dir: String::new(),
+            is_service: true,
+        };
+        let resp = exec.run(req);
+        assert_eq!(resp.exit_code, 0, "service job should complete, not be killed");
+        assert_ne!(resp.kill_reason, "Timeout", "service job must not be killed by timeout_seconds");
     }
 
     #[test]
@@ -367,6 +404,7 @@ mod tests {
             timeout_seconds: 5,
             limits: None,
             working_dir: String::new(),
+            is_service: false,
         };
         let resp = exec.run(req);
         assert_ne!(resp.exit_code, 0);
@@ -384,6 +422,7 @@ mod tests {
             timeout_seconds: 0,
             limits: None,
             working_dir: String::new(),
+            is_service: false,
         };
         let resp = exec.run(req);
         assert_eq!(resp.exit_code, 0, "zero-timeout job should still succeed");
@@ -404,6 +443,7 @@ mod tests {
             timeout_seconds: 5,
             limits: None,
             working_dir: String::new(),
+            is_service: false,
         };
         let resp = exec.run(req);
         assert_eq!(resp.exit_code, 0);
@@ -423,6 +463,7 @@ mod tests {
             timeout_seconds: 5,
             limits: None,
             working_dir: String::new(),
+            is_service: false,
         };
         let resp = exec.run(req);
         assert_eq!(resp.exit_code, 0);
@@ -474,6 +515,7 @@ mod tests {
             timeout_seconds: 5,
             limits: None,
             working_dir: tmp.to_string_lossy().into_owned(),
+            is_service: false,
         };
         let resp = exec.run(req);
         let _ = std::fs::remove_dir_all(&tmp);
@@ -504,6 +546,7 @@ mod tests {
                 timeout_seconds: 30,
                 limits: None,
                 working_dir: String::new(),
+                is_service: false,
             };
             exec2.run(req)
         });

@@ -153,6 +153,24 @@ func TestEncodeRunRequestWorkingDir(t *testing.T) {
 	}
 }
 
+// TestEncodeRunRequestIsService verifies the is_service bool is emitted on
+// field 8 (varint wire type, tag 0x40) when true, and omitted when false —
+// the Rust executor relies on this field's absence/presence to decide
+// whether to enforce timeout_seconds (feature 17 service jobs).
+func TestEncodeRunRequestIsService(t *testing.T) {
+	req := RunRequest{JobID: "j", Command: "c", IsService: true}
+	b := encodeRunRequest(req)
+	// Field 8, varint type → tag byte = (8<<3)|0 = 0x40.
+	if !bytes.Contains(b, []byte{0x40, 0x01}) {
+		t.Error("encoded RunRequest missing field-8 tag+value for is_service=true")
+	}
+
+	req2 := RunRequest{JobID: "j", Command: "c"}
+	if bytes.Contains(encodeRunRequest(req2), []byte{0x40}) {
+		t.Error("is_service=false should not emit field-8 tag")
+	}
+}
+
 // ── RunResponse decode ────────────────────────────────────────────────────────
 
 func TestDecodeRunResponseFull(t *testing.T) {
