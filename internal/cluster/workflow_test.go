@@ -142,6 +142,49 @@ func TestWorkflowStore_Start_CreatesJobs(t *testing.T) {
 	}
 }
 
+func TestWorkflowStore_Start_SubstitutesParams(t *testing.T) {
+	ws, _ := newTestWorkflowStore()
+	js := newTestJobStore()
+	ctx := context.Background()
+
+	wf := &cpb.Workflow{
+		ID:     "wf-params",
+		Params: map[string]string{"version": "3.2.1", "env": "prod"},
+		Jobs: []cpb.WorkflowJob{
+			{
+				Name:    "deploy",
+				Command: "make",
+				Args:    []string{"VERSION={{version}}", "TARGET={{env}}", "unmatched={{missing}}"},
+				Env:     map[string]string{"ENV": "{{env}}"},
+			},
+		},
+	}
+	_ = ws.Submit(ctx, wf)
+	if err := ws.Start(ctx, "wf-params", js); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	job, err := js.Get("wf-params/deploy")
+	if err != nil {
+		t.Fatalf("deploy job not found: %v", err)
+	}
+	wantArgs := []string{"VERSION=3.2.1", "TARGET=prod", "unmatched={{missing}}"}
+	for i, want := range wantArgs {
+		if job.Args[i] != want {
+			t.Fatalf("args[%d]: want %q, got %q", i, want, job.Args[i])
+		}
+	}
+	if job.Env["ENV"] != "prod" {
+		t.Fatalf("env ENV: want %q, got %q", "prod", job.Env["ENV"])
+	}
+
+	// The WorkflowJob template itself stays untouched.
+	got, _ := ws.Get("wf-params")
+	if got.Jobs[0].Args[0] != "VERSION={{version}}" {
+		t.Fatalf("template should be left untouched, got %q", got.Jobs[0].Args[0])
+	}
+}
+
 // ── RunningWorkflowIDs ───────────────────────────────────────────────────────
 
 func TestWorkflowStore_RunningWorkflowIDs(t *testing.T) {

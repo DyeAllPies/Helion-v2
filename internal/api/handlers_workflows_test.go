@@ -249,6 +249,109 @@ func TestWorkflowAPI_Submit_Tags_OversizeValue_Rejected(t *testing.T) {
 	}
 }
 
+// ── Feature 1 — Workflow.Params validation + substitution ───
+
+func TestWorkflowAPI_Submit_Params_Substituted(t *testing.T) {
+	jobs := newMockJobStore()
+	srv := newServer(jobs, nil, nil)
+	p := cluster.NewMemWorkflowPersister()
+	js := cluster.NewJobStore(cluster.NewMemJobPersister(), nil)
+	ws := cluster.NewWorkflowStore(p, nil)
+	srv.SetWorkflowStore(ws, js)
+	srv.SetEventBus(events.NewBus(10, nil))
+
+	rr := do(srv, "POST", "/workflows", `{
+		"id": "wf-params-ok",
+		"name": "deploy",
+		"params": {"version": "3.2.1", "env": "prod"},
+		"jobs": [{"name": "build", "command": "make", "args": ["VERSION={{version}}"], "env": {"ENV": "{{env}}"}}]
+	}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body: %s", rr.Code, rr.Body.String())
+	}
+
+	var resp api.WorkflowResponse
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.Params["version"] != "3.2.1" {
+		t.Errorf("params.version = %q, want 3.2.1", resp.Params["version"])
+	}
+
+	// Confirm substitution happened on the materialised job, not just
+	// the stored template.
+	job, err := js.Get("wf-params-ok/build")
+	if err != nil {
+		t.Fatalf("job not found: %v", err)
+	}
+	if len(job.Args) != 1 || job.Args[0] != "VERSION=3.2.1" {
+		t.Errorf("job args = %v, want [VERSION=3.2.1]", job.Args)
+	}
+	if job.Env["ENV"] != "prod" {
+		t.Errorf("job env ENV = %q, want prod", job.Env["ENV"])
+	}
+}
+
+func TestWorkflowAPI_Submit_Params_TooMany_Rejected(t *testing.T) {
+	srv := newWorkflowServer()
+	params := ``
+	for i := 0; i < 17; i++ {
+		if i > 0 {
+			params += ", "
+		}
+		params += fmt.Sprintf(`"k%d":"v%d"`, i, i)
+	}
+	body := fmt.Sprintf(`{
+		"id": "wf-params-many",
+		"params": {%s},
+		"jobs": [{"name": "a", "command": "echo"}]
+	}`, params)
+	rr := do(srv, "POST", "/workflows", body)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400; body: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestWorkflowAPI_Submit_Params_ShellMetacharacter_Rejected(t *testing.T) {
+	// A param value containing forbiddenCommandChars would otherwise be
+	// spliced into Command/Args at Start() time, bypassing the
+	// command-field check.
+	srv := newWorkflowServer()
+	rr := do(srv, "POST", "/workflows", `{
+		"id": "wf-params-shellmeta",
+		"params": {"v": "1.0; rm -rf /"},
+		"jobs": [{"name": "a", "command": "echo", "args": ["{{v}}"]}]
+	}`)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400; body: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestWorkflowAPI_Submit_Params_UnknownPlaceholder_LeftVerbatim(t *testing.T) {
+	jobs := newMockJobStore()
+	srv := newServer(jobs, nil, nil)
+	p := cluster.NewMemWorkflowPersister()
+	js := cluster.NewJobStore(cluster.NewMemJobPersister(), nil)
+	ws := cluster.NewWorkflowStore(p, nil)
+	srv.SetWorkflowStore(ws, js)
+	srv.SetEventBus(events.NewBus(10, nil))
+
+	rr := do(srv, "POST", "/workflows", `{
+		"id": "wf-params-unknown",
+		"jobs": [{"name": "a", "command": "echo", "args": ["{{missing}}"]}]
+	}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body: %s", rr.Code, rr.Body.String())
+	}
+	job, err := js.Get("wf-params-unknown/a")
+	if err != nil {
+		t.Fatalf("job not found: %v", err)
+	}
+	if len(job.Args) != 1 || job.Args[0] != "{{missing}}" {
+		t.Errorf("job args = %v, want [{{missing}}]", job.Args)
+	}
+}
+
 func TestWorkflowAPI_Submit_InvalidBody(t *testing.T) {
 	srv := newWorkflowServer()
 	rr := do(srv, "POST", "/workflows", `{invalid json`)
