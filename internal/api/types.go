@@ -59,6 +59,11 @@ type ArtifactBindingRequest struct {
 	LocalPath string `json:"local_path"`           // required; relative, no ".."
 }
 
+// UpdatePriorityRequest is the JSON body for PATCH /jobs/{id}.
+type UpdatePriorityRequest struct {
+	Priority *uint32 `json:"priority"` // required; 0-100
+}
+
 // SubmitRequest is the JSON body for POST /jobs.
 type SubmitRequest struct {
 	ID             string              `json:"id"`              // client-generated; required
@@ -314,6 +319,9 @@ type JobStoreIface interface {
 	ListAll(ctx context.Context, statusFilter string) ([]*cpb.Job, error)
 	GetJobsByStatus(ctx context.Context, status string) ([]*cpb.Job, error)
 	CancelJob(ctx context.Context, jobID, reason string) error
+	// UpdatePriority changes a job's scheduling priority. Only valid
+	// while the job is Pending or Scheduled.
+	UpdatePriority(ctx context.Context, jobID string, priority uint32) error
 }
 
 // NodeRegistryIface is the interface for node operations.

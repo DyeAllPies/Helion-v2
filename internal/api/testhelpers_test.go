@@ -90,6 +90,18 @@ func (m *mockJobStore) CancelJob(_ context.Context, jobID, _ string) error {
 	return nil
 }
 
+func (m *mockJobStore) UpdatePriority(_ context.Context, jobID string, priority uint32) error {
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return fmt.Errorf("%w: %s", cluster.ErrJobNotFound, jobID)
+	}
+	if j.Status != cpb.JobStatusPending && j.Status != cpb.JobStatusScheduled {
+		return cluster.ErrJobNotMutable
+	}
+	j.Priority = priority
+	return nil
+}
+
 func (m *mockJobStore) GetJobsByStatus(_ context.Context, status string) ([]*cpb.Job, error) {
 	var jobs []*cpb.Job
 	for _, j := range m.jobs {

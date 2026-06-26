@@ -58,8 +58,9 @@ const (
 	//   - jobs / workflows use snake_case ("job_submit")
 	//   - dataset / model registry uses dotted names
 	//     ("dataset.registered", see handlers_registry.go)
-	EventJobDryRun      = "job_dry_run"
-	EventWorkflowSubmit = "workflow_submit"
+	EventJobDryRun       = "job_dry_run"
+	EventJobPriorityEdit = "job_priority_edit"
+	EventWorkflowSubmit  = "workflow_submit"
 	EventWorkflowDryRun = "workflow_dry_run"
 	EventDatasetRegister = "dataset.registered"
 	EventDatasetDryRun   = "dataset.dry_run"
