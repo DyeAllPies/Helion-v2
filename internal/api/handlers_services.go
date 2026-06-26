@@ -33,7 +33,10 @@ import (
 func (s *Server) SetServiceRegistry(sr *cluster.ServiceRegistry) {
 	s.services = sr
 	s.mux.HandleFunc("GET /api/services", s.authMiddleware(s.handleListServices))
-	s.mux.HandleFunc("GET /api/services/{job_id}", s.authMiddleware(s.handleGetService))
+	// {job_id...} (trailing wildcard) rather than a plain {job_id}: a
+	// workflow-leaf service job's ID is "<workflowID>/<jobName>" (issue
+	// #39), which a single-segment wildcard would never match.
+	s.mux.HandleFunc("GET /api/services/{job_id...}", s.authMiddleware(s.handleGetService))
 }
 
 // ServiceEndpointResponse is the JSON shape returned by
