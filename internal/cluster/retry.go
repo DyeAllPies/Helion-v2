@@ -14,9 +14,32 @@ import (
 	cpb "github.com/DyeAllPies/Helion-v2/internal/proto/coordinatorpb"
 )
 
-// ShouldRetry returns true if the job has a retry policy with remaining attempts.
+// permanentExitCodes are POSIX exit codes that signal the command itself is
+// broken (not found, not executable) rather than a transient runtime fault.
+// Retrying with the same command and the same node-agnostic dispatch can
+// never turn these into success, so they're excluded from retry regardless
+// of remaining attempts.
+var permanentExitCodes = map[int32]bool{
+	126: true, // found but not executable (permission denied)
+	127: true, // command not found
+}
+
+// IsPermanentFailure returns true if exitCode indicates a failure that
+// retrying cannot fix — see permanentExitCodes.
+func IsPermanentFailure(exitCode int32) bool {
+	return permanentExitCodes[exitCode]
+}
+
+// ShouldRetry returns true if the job has a retry policy with remaining
+// attempts and its failure isn't classified as permanent. Permanent
+// classification only applies to jobs that actually ran and exited
+// (JobStatusFailed); JobStatusTimeout never carries a meaningful exit code
+// and is always treated as transient.
 func ShouldRetry(job *cpb.Job) bool {
 	if job.RetryPolicy == nil {
+		return false
+	}
+	if job.Status == cpb.JobStatusFailed && IsPermanentFailure(job.ExitCode) {
 		return false
 	}
 	return job.Attempt < job.RetryPolicy.MaxAttempts

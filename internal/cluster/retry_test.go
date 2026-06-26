@@ -44,6 +44,85 @@ func TestShouldRetry_AttemptsExhausted(t *testing.T) {
 	}
 }
 
+func TestShouldRetry_PermanentExitCode_NotFound(t *testing.T) {
+	job := &cpb.Job{
+		ID:       "j4",
+		Status:   cpb.JobStatusFailed,
+		Attempt:  1,
+		ExitCode: 127,
+		RetryPolicy: &cpb.RetryPolicy{
+			MaxAttempts: 3,
+		},
+	}
+	if cluster.ShouldRetry(job) {
+		t.Error("expected false: exit code 127 (command not found) is permanent")
+	}
+}
+
+func TestShouldRetry_PermanentExitCode_PermissionDenied(t *testing.T) {
+	job := &cpb.Job{
+		ID:       "j5",
+		Status:   cpb.JobStatusFailed,
+		Attempt:  1,
+		ExitCode: 126,
+		RetryPolicy: &cpb.RetryPolicy{
+			MaxAttempts: 3,
+		},
+	}
+	if cluster.ShouldRetry(job) {
+		t.Error("expected false: exit code 126 (permission denied) is permanent")
+	}
+}
+
+func TestShouldRetry_UnknownNonZeroExitCode_StillRetries(t *testing.T) {
+	job := &cpb.Job{
+		ID:       "j6",
+		Status:   cpb.JobStatusFailed,
+		Attempt:  1,
+		ExitCode: 1,
+		RetryPolicy: &cpb.RetryPolicy{
+			MaxAttempts: 3,
+		},
+	}
+	if !cluster.ShouldRetry(job) {
+		t.Error("expected true: unrecognized non-zero exit code retries up to the limit")
+	}
+}
+
+func TestShouldRetry_TimeoutWithPermanentLookingExitCode_StillRetries(t *testing.T) {
+	// JobStatusTimeout never carries a meaningful exit code; classification
+	// only applies to JobStatusFailed.
+	job := &cpb.Job{
+		ID:       "j7",
+		Status:   cpb.JobStatusTimeout,
+		Attempt:  1,
+		ExitCode: 127,
+		RetryPolicy: &cpb.RetryPolicy{
+			MaxAttempts: 3,
+		},
+	}
+	if !cluster.ShouldRetry(job) {
+		t.Error("expected true: timeout status is always transient regardless of exit code")
+	}
+}
+
+func TestIsPermanentFailure(t *testing.T) {
+	cases := []struct {
+		exitCode int32
+		want     bool
+	}{
+		{0, false},
+		{1, false},
+		{126, true},
+		{127, true},
+	}
+	for _, c := range cases {
+		if got := cluster.IsPermanentFailure(c.exitCode); got != c.want {
+			t.Errorf("IsPermanentFailure(%d) = %v, want %v", c.exitCode, got, c.want)
+		}
+	}
+}
+
 // ── NextRetryDelay ───────────────────────────────────────────────────────────
 
 func TestNextRetryDelay_NilPolicy(t *testing.T) {
@@ -195,6 +274,36 @@ func TestRetryIfEligible_WithPolicy_RetriesJob(t *testing.T) {
 	}
 	if j.Error != "" {
 		t.Errorf("expected cleared error, got %q", j.Error)
+	}
+}
+
+func TestRetryIfEligible_PermanentExitCode_ReturnsFalse(t *testing.T) {
+	js := newTestJobStore()
+	ctx := context.Background()
+
+	_ = js.Submit(ctx, &cpb.Job{
+		ID:      "command-not-found",
+		Command: "nonexistent-binary",
+		RetryPolicy: &cpb.RetryPolicy{
+			MaxAttempts:    3,
+			Backoff:        cpb.BackoffNone,
+			InitialDelayMs: 100,
+		},
+	})
+	_ = js.Transition(ctx, "command-not-found", cpb.JobStatusDispatching, cluster.TransitionOptions{})
+	_ = js.Transition(ctx, "command-not-found", cpb.JobStatusRunning, cluster.TransitionOptions{})
+	_ = js.Transition(ctx, "command-not-found", cpb.JobStatusFailed, cluster.TransitionOptions{ExitCode: 127, ErrMsg: "exec: not found"})
+
+	if js.RetryIfEligible(ctx, "command-not-found") {
+		t.Error("expected false: exit code 127 is a permanent failure despite remaining attempts")
+	}
+
+	j, _ := js.Get("command-not-found")
+	if j.Status != cpb.JobStatusFailed {
+		t.Errorf("expected job to stay failed, got %s", j.Status)
+	}
+	if j.Attempt != 1 {
+		t.Errorf("expected attempt to stay 1 (no retry consumed), got %d", j.Attempt)
 	}
 }
 
