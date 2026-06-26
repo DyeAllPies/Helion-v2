@@ -5,11 +5,17 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/DyeAllPies/Helion-v2/internal/api"
+	"github.com/DyeAllPies/Helion-v2/internal/audit"
+	"github.com/DyeAllPies/Helion-v2/internal/auth"
 )
 
 func TestSubmitJob_WithRetryPolicy_Returns201(t *testing.T) {
@@ -168,6 +174,52 @@ func TestSubmitJob_NoPriority_Accepted(t *testing.T) {
 	rr := do(srv, "POST", "/jobs", body)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want 201", rr.Code)
+	}
+}
+
+// Issue #7 — non-admin principals are capped at maxNonAdminPriority (70);
+// only admins may set priority up to the absolute ceiling of 100.
+
+func submitJobAsUser(t *testing.T, role, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	store := newTokenStore()
+	tm, err := auth.NewTokenManager(context.Background(), store)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	auditLog := audit.NewLogger(newAuditStore(), 0)
+	srv := api.NewServer(newMockJobStore(), nil, nil, auditLog, tm, nil, nil, nil)
+
+	tok, err := tm.GenerateToken(context.Background(), "pri-user", role, time.Minute)
+	if err != nil {
+		t.Fatalf("GenerateToken: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/jobs", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	return rr
+}
+
+func TestSubmitJob_NonAdminPriorityAboveCap_Returns400(t *testing.T) {
+	rr := submitJobAsUser(t, "user", `{"id":"pri-user-over","command":"echo","priority":80}`)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400 for non-admin priority > 70; body: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestSubmitJob_NonAdminPriorityAtCap_Returns201(t *testing.T) {
+	rr := submitJobAsUser(t, "user", `{"id":"pri-user-at-cap","command":"echo","priority":70}`)
+	if rr.Code != http.StatusCreated {
+		t.Errorf("status = %d, want 201 for non-admin priority == 70; body: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestSubmitJob_AdminPriorityAboveNonAdminCap_Returns201(t *testing.T) {
+	rr := submitJobAsUser(t, "admin", `{"id":"pri-admin-over","command":"echo","priority":90}`)
+	if rr.Code != http.StatusCreated {
+		t.Errorf("status = %d, want 201 for admin priority == 90; body: %s", rr.Code, rr.Body.String())
 	}
 }
 

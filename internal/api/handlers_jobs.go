@@ -32,6 +32,10 @@ const maxSubmitBodyBytes = 1 << 20 // 1 MiB
 // [0, maxTimeoutSeconds] are rejected with 400 Bad Request.
 const maxTimeoutSeconds = 3600 // 1 hour upper bound
 
+// Issue #7 — non-admin principals cannot set priority above this ceiling;
+// only admins may reach the absolute max of 100.
+const maxNonAdminPriority = 70
+
 // AUDIT C4 / C5 (fixed): input validation bounds.
 //
 // maxArgsLen and maxEnvLen prevent a caller from exhausting memory by
@@ -566,10 +570,16 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Parse optional priority.
+	// Parse optional priority. Feature 38 — non-admin principals are capped
+	// below the absolute ceiling so a normal user can't self-escalate into
+	// admin-tier scheduling priority.
 	if req.Priority != nil {
-		if *req.Priority > 100 {
-			writeError(w, http.StatusBadRequest, "priority must be between 0 and 100")
+		maxPriority := uint32(100)
+		if !principal.FromContext(r.Context()).IsAdmin() {
+			maxPriority = maxNonAdminPriority
+		}
+		if *req.Priority > maxPriority {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("priority must be between 0 and %d", maxPriority))
 			return
 		}
 		job.Priority = *req.Priority
