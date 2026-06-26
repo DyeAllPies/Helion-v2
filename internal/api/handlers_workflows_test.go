@@ -477,16 +477,51 @@ func TestWorkflowAPI_Submit_EmptyJobName(t *testing.T) {
 	}
 }
 
-func TestWorkflowAPI_Submit_ServiceJobRejected(t *testing.T) {
+// Issue 38 — a service job with no downstream dependents is a valid
+// workflow leaf now that ServeReady (issue 37) lets workflow
+// completion bookkeeping treat it as terminal.
+func TestWorkflowAPI_Submit_ServiceLeafAccepted(t *testing.T) {
 	srv := newWorkflowServer()
 	rr := do(srv, "POST", "/workflows", `{
-		"id": "wf-service",
+		"id": "wf-service-leaf",
 		"jobs": [
-			{"name": "serve", "command": "echo", "service": {"port": 8080, "health_path": "/health"}}
+			{"name": "train", "command": "echo"},
+			{"name": "serve", "command": "echo", "depends_on": ["train"], "service": {"port": 8080, "health_path": "/health"}}
+		]
+	}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 for leaf service job; body: %s", rr.Code, rr.Body.String())
+	}
+}
+
+// Issue 38 — a service job with a downstream dependent is rejected:
+// nothing depending on it would ever see Completed.
+func TestWorkflowAPI_Submit_NonLeafServiceJobRejected(t *testing.T) {
+	srv := newWorkflowServer()
+	rr := do(srv, "POST", "/workflows", `{
+		"id": "wf-service-nonleaf",
+		"jobs": [
+			{"name": "serve", "command": "echo", "service": {"port": 8080, "health_path": "/health"}},
+			{"name": "after", "command": "echo", "depends_on": ["serve"]}
 		]
 	}`)
 	if rr.Code != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400 for service job in workflow spec; body: %s", rr.Code, rr.Body.String())
+		t.Errorf("status = %d, want 400 for non-leaf service job; body: %s", rr.Code, rr.Body.String())
+	}
+}
+
+// Issue 38 — the standalone job validator's service-spec checks
+// (port range, health_path shape) still apply inside a workflow.
+func TestWorkflowAPI_Submit_ServiceLeafInvalidSpecRejected(t *testing.T) {
+	srv := newWorkflowServer()
+	rr := do(srv, "POST", "/workflows", `{
+		"id": "wf-service-badspec",
+		"jobs": [
+			{"name": "serve", "command": "echo", "service": {"port": 80, "health_path": "/health"}}
+		]
+	}`)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400 for privileged port; body: %s", rr.Code, rr.Body.String())
 	}
 }
 

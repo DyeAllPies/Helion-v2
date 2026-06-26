@@ -118,6 +118,16 @@ func (s *WorkflowStore) Start(ctx context.Context, workflowID string, jobs *JobS
 			// sensible value for both.
 			SubmittedBy: principal.SubjectFromID(w.OwnerPrincipal),
 		}
+		if wj.Service != nil {
+			// Issue 38 — service leaves materialise the same Service
+			// spec a standalone POST /jobs would carry, so the node
+			// agent starts and health-probes it identically.
+			job.Service = &cpb.ServiceSpec{
+				Port:            wj.Service.Port,
+				HealthPath:      wj.Service.HealthPath,
+				HealthInitialMS: wj.Service.HealthInitialMS,
+			}
+		}
 
 		if err := jobs.Submit(ctx, job); err != nil {
 			// If any job creation fails, mark workflow as failed.

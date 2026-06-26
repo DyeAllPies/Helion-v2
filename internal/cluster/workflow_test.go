@@ -142,6 +142,58 @@ func TestWorkflowStore_Start_CreatesJobs(t *testing.T) {
 	}
 }
 
+// Issue 38 — a workflow job's Service spec must carry through to the
+// materialised Job exactly like a standalone POST /jobs submission,
+// so the node agent starts and health-probes a workflow-leaf service
+// the same way.
+func TestWorkflowStore_Start_PropagatesServiceSpec(t *testing.T) {
+	ws, _ := newTestWorkflowStore()
+	js := newTestJobStore()
+	ctx := context.Background()
+
+	wf := &cpb.Workflow{
+		ID: "wf-service",
+		Jobs: []cpb.WorkflowJob{
+			{Name: "train", Command: "make"},
+			{
+				Name:      "serve",
+				Command:   "make",
+				DependsOn: []string{"train"},
+				Service: &cpb.ServiceSpec{
+					Port:            8080,
+					HealthPath:      "/healthz",
+					HealthInitialMS: 5000,
+				},
+			},
+		},
+	}
+	if err := ws.Submit(ctx, wf); err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+	if err := ws.Start(ctx, "wf-service", js); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	serveJob, err := js.Get("wf-service/serve")
+	if err != nil {
+		t.Fatalf("serve job not found: %v", err)
+	}
+	if serveJob.Service == nil {
+		t.Fatal("expected Service to propagate onto the materialised job")
+	}
+	if serveJob.Service.Port != 8080 || serveJob.Service.HealthPath != "/healthz" || serveJob.Service.HealthInitialMS != 5000 {
+		t.Fatalf("Service spec mismatch: %+v", serveJob.Service)
+	}
+
+	trainJob, err := js.Get("wf-service/train")
+	if err != nil {
+		t.Fatalf("train job not found: %v", err)
+	}
+	if trainJob.Service != nil {
+		t.Fatalf("expected non-service job to have nil Service, got %+v", trainJob.Service)
+	}
+}
+
 // ── RunningWorkflowIDs ───────────────────────────────────────────────────────
 
 func TestWorkflowStore_RunningWorkflowIDs(t *testing.T) {

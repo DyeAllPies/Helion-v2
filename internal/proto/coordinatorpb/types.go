@@ -593,6 +593,12 @@ type WorkflowJob struct {
 	// decryption so the child job picks up plaintext Env just
 	// like a standalone submit.
 	EncryptedEnv map[string]*secretstore.EncryptedEnvValue `json:"encrypted_env,omitempty"`
+
+	// Issue 38 — service jobs are allowed as workflow DAG leaves
+	// only (no downstream dependents). Validated at submit time in
+	// handlers_workflows.go; propagated onto the materialised Job
+	// at Start() time same as a standalone submit.
+	Service *ServiceSpec `json:"service,omitempty"`
 }
 
 // ── Workflow ─────────────────────────────────────────────────────────────────
