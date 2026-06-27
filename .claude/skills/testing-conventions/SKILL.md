@@ -212,8 +212,8 @@ when a Rust-side diff goes unverified rather than treating it as tested;
 clippys `crates/helion-runtime` on Windows, but during the Rust rewrite
 it's an end-of-rewrite gate, not a per-change one — see
 `helion-conventions`' "What NOT to do" section for the fixed order
-(all rust-rewrite issues merged to `dev` → `make test-rust-docker` once →
-CI → `main`). Outside the rewrite (a one-off `crates/helion-runtime`
+(all rust-rewrite issues merged to `oxidation` → `make test-rust-docker`
+once → CI → `main`). Outside the rewrite (a one-off `crates/helion-runtime`
 fix), the older framing still applies: run it once the change is
 otherwise finished, as the final local gate before pushing, same role
 `make test-race`/`test-e2e` play for their respective gaps.

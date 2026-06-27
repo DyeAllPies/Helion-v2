@@ -1,12 +1,15 @@
 ---
 name: helion-rust-rewrite
-description: Pick up and resolve one phase/crate issue of the Helion Rust rewrite ("Rusty Helion" / v3) from the GitHub project board. Use when asked to "work the Rust rewrite", "port <package> to Rust", "pick up a rust-rewrite issue", or resolve a specific rust-rewrite-labeled issue.
+description: Pick up and resolve one phase/crate issue of the Helion Rust rewrite ("Rusty Helion" / v3) from the GitHub project board, on the dedicated `oxidation` integration branch. Use when asked to "work the Rust rewrite", "continue oxidation", "port <package> to Rust", "pick up a rust-rewrite issue", or resolve a specific rust-rewrite-labeled issue.
 ---
 
 # Resolve a Helion Rust-rewrite issue
 
 Your job is to port one Go package (or implement one rewrite-phase task)
-to idiomatic Rust, in place on `dev`, following the plan in
+to idiomatic Rust, in place on `oxidation` — the rust-rewrite's own
+dedicated integration branch (split off from `dev` once the rewrite's
+scope was made explicit; `dev` stays scoped to incidental Go-only fixes,
+see `ship-dev`/`ship-oxidation`) — following the plan in
 [`docs/architecture/rust-rewrite.md`](../../../docs/architecture/rust-rewrite.md) —
 read that doc first if you haven't this session, it has the phase
 breakdown, crate layout, and the architectural commitments (typestate job
@@ -28,7 +31,7 @@ shouldn't dilute `resolve-issue`'s Go-specific guidance, and vice versa.
   rust-rewrite` to see what's actionable.
 - Respect the phase dependency order in the plan doc's phase table — check
   an issue's `Depends on:` line before starting; don't start a Phase 2
-  crate if its Phase 1 dependency isn't merged to `dev` yet.
+  crate if its Phase 1 dependency isn't merged to `oxidation` yet.
 - If no rust-rewrite issue exists yet for a crate the plan doc says should
   exist (e.g. Phase 1-5 issues get filed "once Phase 0 lands," per the
   plan), file it first — `gh issue create` with the `rust-rewrite` label,
@@ -39,23 +42,23 @@ shouldn't dilute `resolve-issue`'s Go-specific guidance, and vice versa.
 ## Before picking up an issue
 
 Same git/branch hygiene as `resolve-issue` (check `git status`,
-local-vs-pushed `dev`, stale `issue-*`/crate branches, `git branch -a` for
-dangling merged-but-unintegrated work) — don't repeat that reconnaissance
-here, just do it.
+local-vs-pushed `oxidation`, stale `rust-*`/crate branches, `git branch -a`
+for dangling merged-but-unintegrated work) — don't repeat that
+reconnaissance here, just do it.
 
 Additionally for this workflow:
 
 - Confirm the `v2` branch exists and is what you'll diff against for
   behavioral parity (`git log v2 -1`). If it doesn't exist yet and you're
   *not* working the Phase 0 issue, that's Phase 0's job, not yours — stop
-  and flag it rather than inventing a substitute reference point. If you
-  *are* working Phase 0, cutting `v2` from `dev`'s tip is part of its own
-  scope (see the plan doc's Phase 0 row) — do it as the first step, don't
-  treat its absence as a blocker on yourself.
+  and flag it rather than inventing a substitute reference point. (Phase 0
+  cut `v2` from what was then `dev`'s tip, before the `dev`/`oxidation`
+  split existed — that's done and historical now; if you're ever
+  re-deriving Phase 0 from scratch, cut it from `oxidation`'s tip instead.)
 - Read the Go package(s) the issue says you're replacing on `v2`, not on
-  `dev` — `dev` may already have a partial/in-progress Rust version of
-  something adjacent, and the Go original is the spec, frozen at the
-  branch cut.
+  `oxidation` — `oxidation` may already have a partial/in-progress Rust
+  version of something adjacent, and the Go original is the spec, frozen
+  at the branch cut.
 
 ## Doing the work
 
@@ -90,7 +93,7 @@ Additionally for this workflow:
    string-based state instead of an enum, interfaces with one
    implementation. Fix what you find or note explicitly why you didn't.
 5. **Parity check**: run the new Rust path and the still-present Go path
-   (if both still exist on `dev` at this point in the migration) against
+   (if both still exist on `oxidation` at this point in the migration) against
    the same inputs where that's cheap to do, especially for anything on
    the hot path (per the plan doc, this is required for scheduler/
    persistence/gRPC serialization, optional elsewhere).
@@ -99,11 +102,12 @@ Additionally for this workflow:
    equivalent of `testing-conventions`' `make check`; don't skip it because
    the Go-focused command doesn't cover Rust. On Windows this only
    verifies crates that aren't Unix-gated, and that's fine: push the
-   phase/crate to `dev` on this alone. **`make test-rust-docker` and any
-   CI/Snyk run are end-of-rewrite gates, not per-issue ones** — don't run
-   them here. The fixed order is: every rust-rewrite phase/crate issue
-   merged to `dev` → `make test-rust-docker` once, locally → CI via
-   Phase 6 (#65) → `dev` → `main`. A Snyk scan is also part of this
+   phase/crate to `oxidation` on this alone. **`make test-rust-docker` and
+   any CI/Snyk run are end-of-rewrite gates, not per-issue ones** — don't
+   run them here. The fixed order is: every rust-rewrite phase/crate issue
+   merged to `oxidation` → `make test-rust-docker` once, locally → CI via
+   Phase 6 (#65) → `oxidation` → `main` (see `ship-oxidation`). A Snyk
+   scan is also part of this
    end-of-rewrite gate sequence somewhere before `main` — possibly before
    the full CI run rather than as part of it; its exact placement isn't
    nailed down yet, so confirm against #65 when you get there rather than
@@ -114,11 +118,12 @@ Additionally for this workflow:
 ## Keeping the issue accurate / wrapping up
 
 Identical to `resolve-issue`'s "Keeping the issue accurate" and "Wrapping
-up a session" sections — close with a comment, fold into `dev` with
+up a session" sections — close with a comment, fold into `oxidation` with
 `--no-ff`, delete the branch once merged and closed, expect
-confirmation requirements for the dev-merge/push step to vary session to
-session, run `wrap-up` before ending. Don't re-derive that here; go read
-it there if you need the specifics. The one addition: when your close
+confirmation requirements for the oxidation-merge/push step to vary
+session to session, run `wrap-up` before ending. Don't re-derive that
+here; go read it there if you need the specifics. The one addition: when
+your close
 comment would normally say "tested," also say what you parity-checked
 against (which Go behavior, which inputs) — that's the rewrite-specific
 evidence a reviewer can't get from the diff alone.
@@ -132,12 +137,13 @@ next session doesn't have to re-derive the phase table's dependency graph
 from scratch. Don't auto-file the next phase's issues yourself in the same
 session unless asked; surfacing that they're now unblocked is enough.
 
-Phase 6 (cutover: full CI on `dev`, `dev`→`main` via `ship-dev`, repo
-display-name rename, doc sweep) and Phase 7 (docs refresh) are
-higher-stakes than a normal crate-port issue — treat any step in them that
-ship-dev's own skill would flag for confirmation (pushing, merging to
-main, renaming the repo) the same way: ask first, don't assume the
-low-friction default holds just because earlier phases didn't need it.
+Phase 6 (cutover: full CI on `oxidation`, `oxidation`→`main` via
+`ship-oxidation`, repo display-name rename, doc sweep) and Phase 7 (docs
+refresh) are higher-stakes than a normal crate-port issue — treat any step
+in them that `ship-oxidation`'s own skill would flag for confirmation
+(pushing, merging to main, renaming the repo) the same way: ask first,
+don't assume the low-friction default holds just because earlier phases
+didn't need it.
 
 ## Maintaining this skill
 

@@ -41,10 +41,15 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
 ## Git hygiene
 
 - Create a new branch per logical unit of work before making changes. Don't
-  work directly on `main` — **or on `dev`**: `dev` is the integration branch
-  changes land *on*, not a workspace to edit in place, even for doc-only or
-  skill-authoring sessions with no GitHub issue attached. Branch naming
-  convention: `issue-<N>-<short-slug>` when tied to a tracked issue,
+  work directly on `main` — **or on `dev`/`oxidation`**: both are
+  integration branches changes land *on*, not a workspace to edit in
+  place, even for doc-only or skill-authoring sessions with no GitHub
+  issue attached. `dev` is the Go-backlog integration branch; `oxidation`
+  is the Rust rewrite's own dedicated one (split off from `dev` once the
+  rewrite's scope was made explicit — see `helion-rust-rewrite`/
+  `ship-oxidation`); pick whichever matches the work, never edit either
+  directly. Branch naming convention: `issue-<N>-<short-slug>` for Go work
+  tied to a tracked issue, `rust-<N>-<short-slug>` for rust-rewrite work,
   otherwise a descriptive `<verb>-<slug>` (e.g. `docs-rust-rewrite-plan`,
   `skill-issue-tracking-cleanup`). A 2026-06 planning session wrote two new
   docs and edited four skill files directly on `dev` because nothing in
@@ -63,8 +68,8 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
 - Pushing to `main` is the one truly final, irreversible action in this
   repo — it both triggers the real CI pipeline and ships. Always ask
   before doing it, every time, even if you did it earlier in the same
-  session. Pushing `dev` is cheap and doesn't trigger CI at all (CI only
-  fires on push/PR to `main`), so iterate freely there.
+  session. Pushing `dev` or `oxidation` is cheap and doesn't trigger CI at
+  all (CI only fires on push/PR to `main`), so iterate freely on either.
 
 ## What NOT to do
 
@@ -87,11 +92,13 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
   silently treating an unverified Rust diff as tested.
   **The rewrite has one fixed gate order, run once at the very end —
   not per-crate/per-issue: finish every rust-rewrite phase/crate issue on
-  `dev` first, *then* `make test-rust-docker` locally, *then* push `dev`
-  through CI (Phase 6, #65), *then* `dev` → `main`.** Don't run
+  `oxidation` (the rewrite's own dedicated integration branch, split off
+  from `dev` — see `helion-rust-rewrite`/`ship-oxidation`) first, *then*
+  `make test-rust-docker` locally, *then* push `oxidation` through CI
+  (Phase 6, #65), *then* `oxidation` → `main`.** Don't run
   `make test-rust-docker` or any CI/Docker after finishing an individual
-  phase/crate issue — push each one to `dev` on cargo build/clippy/test
-  alone (the parts that run natively per-crate; skip `helion-runtime`
+  phase/crate issue — push each one to `oxidation` on cargo build/clippy/
+  test alone (the parts that run natively per-crate; skip `helion-runtime`
   checks on Windows as above) and move to the next issue. Only once every
   rust-rewrite issue is merged and the workspace is believed complete:
   run `make test-rust-docker` (runs `cargo build/clippy/test --workspace`

@@ -1,13 +1,18 @@
 ---
 name: ship-dev
-description: Graduate the Helion v2 dev integration branch to main — local pre-flight (including Docker E2E), a dev→main PR to get a CI signal without moving main, fix-forward on red, then the final authorized merge/push and cleanup. Use when asked to "ship dev", "merge dev into main", "graduate dev", or when finishing the merge-tracking issue opened by resolve-issue.
+description: Graduate the Helion v2 dev integration branch to main — local pre-flight (including Docker E2E), a dev→main PR to get a CI signal without moving main, fix-forward on red, then the final authorized merge/push and cleanup. Use when asked to "ship dev", "merge dev into main", "graduate dev", or when finishing the merge-tracking issue opened by resolve-issue. For the Rust rewrite's own integration branch, use `ship-oxidation` instead.
 ---
 
 # Ship dev → main
 
 `dev` is the durable integration branch that accumulates resolved-but-unmerged
-issue branches (see `resolve-issue`). This skill covers turning a green `dev`
-into a green `main` — the phase neither `resolve-issue` nor
+**Go** issue branches (see `resolve-issue`). Since the Rust rewrite started,
+the Rust-rewrite track has its own dedicated integration branch,
+`oxidation` (see `helion-rust-rewrite` and `ship-oxidation`) — `dev` stays
+scoped to incidental Go-only fixes that need to land before the rewrite
+finishes, so the two tracks don't collide on one branch. Eventually `dev`
+gets absorbed once `oxidation` replaces `main`. This skill covers turning
+a green `dev` into a green `main` — the phase neither `resolve-issue` nor
 `helion-conventions` owns end-to-end.
 
 **Read `helion-conventions` first** for why CI/Docker runs are deliberately

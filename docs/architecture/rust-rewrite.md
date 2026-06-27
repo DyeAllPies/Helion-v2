@@ -4,6 +4,8 @@
 
 # The Rust rewrite ("Rusty Helion")
 
+> *We came. We Go'ed. We Rust'ed.* — the v3 motto.
+
 We have decided to rewrite Helion in Rust. The Go implementation
 (`internal/`, `cmd/helion-coordinator`, `cmd/helion-node`) is the reference
 implementation and the source of requirements — every behavior it exhibits
@@ -25,46 +27,61 @@ a smell unless this doc says otherwise.
   the transition, but no code, doc, or binary should bake "v2" or "v3" into
   itself as the rewrite completes — version it with git tags/releases, not
   the name.
-- **`v2` branch is the Go snapshot.** Before any Rust code lands on `dev`,
-  cut a `v2` branch from `dev`'s current tip. That branch is the permanent,
-  frozen reference implementation and the historical record of Helion v1's
-  successor — equivalent to how v1 itself was retired (see commit
-  `99d0eb0`, "docs: retire v1 references"). `v2` receives no new feature
-  work once cut; security-critical fixes only, by exception.
+- **`v2` branch is the Go snapshot.** Before any Rust code lands, cut a
+  `v2` branch from the integration branch's tip at the time (in practice,
+  Phase 0 cut it from what was then `dev`, before the `dev`/`oxidation`
+  split below existed). That branch is the permanent, frozen reference
+  implementation and the historical record of Helion v1's successor —
+  equivalent to how v1 itself was retired (see commit `99d0eb0`, "docs:
+  retire v1 references"). `v2` receives no new feature work once cut;
+  security-critical fixes only, by exception.
 - **The repository itself stays put.** No new repo, no rename mid-rewrite.
   The GitHub repo's display name can drop "-v2" once the rewrite is
   complete and `main` is Rust — that's a single admin action at the very
   end (Phase 6 below), not a precondition for starting.
 
-## Repo / branch strategy: in-place migration
+## Repo / branch strategy: in-place migration, on its own integration branch
 
-Given this isn't a production system, the simplest correct strategy wins:
+Given this isn't a production system, the simplest correct strategy wins —
+with one refinement made explicit once the rewrite became the project's
+primary focus: it gets its **own** integration branch, `oxidation`, rather
+than sharing `dev` with whatever incidental Go-only fixes still come up.
+`dev` and `oxidation` started as the same branch (split at the commit that
+landed Phase 1/`helion-persistence`) and are expected to reconverge once
+the rewrite finishes and `oxidation` graduates to `main` — `dev` doesn't
+get a separate `main`-graduation path of its own during the rewrite, it's
+just where Go fixes land in the meantime so they don't block or get
+blocked by Rust phase work.
 
-1. Cut `v2` from `dev` (frozen Go reference, see above).
-2. Rewrite **in place, on `dev`**, incrementally — Rust modules land
+1. Cut `v2` from the integration branch's tip (frozen Go reference, see
+   above).
+2. Rewrite **in place, on `oxidation`**, incrementally — Rust modules land
    alongside (and then replace) their Go counterparts, package by package,
    each as its own issue/PR following the loop in
-   [helion-rust-rewrite](#the-self-improving-workflow) below. `dev` is
-   allowed to be a mixed Go+Rust binary mid-rewrite; `main` is not touched.
+   [helion-rust-rewrite](#the-self-improving-workflow) below. `oxidation`
+   is allowed to be a mixed Go+Rust binary mid-rewrite; `main` is not
+   touched. Use `dev` for any Go-only fix that genuinely can't wait for the
+   rewrite to finish; don't let rust-rewrite issues drift onto it.
 3. Once every Go package in `internal/` and both `cmd/helion-coordinator`
    and `cmd/helion-node` have Rust replacements, and `dashboard/` talks to
    the Rust coordinator with no Go process in the loop, run full CI on
-   `dev` (`make check-full`, Docker E2E, the works).
-4. Only after `dev` is green end-to-end does `dev` → `main` go through
-   `ship-dev`'s usual PR-first ritual. This is the existing skill, unchanged
-   — the rewrite doesn't need a new merge process, just a new thing being
-   merged.
+   `oxidation` (`make check-full`, Docker E2E, the works).
+4. Only after `oxidation` is green end-to-end does `oxidation` → `main` go
+   through `ship-oxidation`'s PR-first ritual (mirrored from `ship-dev`'s,
+   adapted for the rewrite's end-loaded gate sequence).
 5. After `main` is Rust, do the cosmetic cleanup pass: GitHub repo display
    name, `Cargo.toml` package names, binary names (`helion-coordinator`,
-   `helion-node` stay — they were never versioned in the name), and a sweep
-   of docs for stray "v2"/"Go" references that no longer apply.
+   `helion-node` stay — they were never versioned in the name), a sweep of
+   docs for stray "v2"/"Go" references that no longer apply, and a
+   decision on what becomes of `dev`/`oxidation` themselves now that
+   `main` is Rust (see `ship-oxidation`'s "Merging" section).
 
 We are *not* doing a clean-slate new repo. The in-place approach keeps one
 git history, lets `helion-conventions`/`testing-conventions`/`resolve-issue`
 keep working with minimal changes throughout, and matches how every other
-piece of work in this repo has shipped so far (issue → branch → dev →
-eventually main). A new repo would only pay off if we needed Go and Rust
-`main` branches to coexist for outside consumers — there are none.
+piece of work in this repo has shipped so far (issue → branch → integration
+branch → eventually main). A new repo would only pay off if we needed Go
+and Rust `main` branches to coexist for outside consumers — there are none.
 
 ## Target architecture: a Cargo workspace, not a Go-shaped Rust program
 
@@ -169,17 +186,17 @@ testing the main defense against silent regressions:
   package had — `testing-conventions`' coverage gates (internal/ ≥ 85%)
   are the bar to match, not necessarily the exact tool.
 - **`tests/bench/`'s existing Go-vs-Rust-runtime benchmark pattern**
-  generalizes: once a Go package and its Rust replacement coexist on `dev`
-  briefly, benchmark them against each other before deleting the Go side.
-  This is optional per-crate (not every replacement needs a benchmark) but
-  required for anything on the hot path (scheduler, persistence, gRPC
-  serialization).
+  generalizes: once a Go package and its Rust replacement coexist on
+  `oxidation` briefly, benchmark them against each other before deleting
+  the Go side. This is optional per-crate (not every replacement needs a
+  benchmark) but required for anything on the hot path (scheduler,
+  persistence, gRPC serialization).
 - **CI gate stays Go-shaped until Phase 6.** Don't try to flip
-  `.github/workflows/ci.yml` to a pure-Rust pipeline mid-rewrite; `dev` is
-  allowed a `build` (Go) job and a `test-rust` (Rust) job running side by
-  side for the whole migration, same as today. The full cutover to a
-  Rust-only CI pipeline is itself a Phase 6 task, run once on a fully-Rust
-  `dev`, not incrementally.
+  `.github/workflows/ci.yml` to a pure-Rust pipeline mid-rewrite;
+  `oxidation` is allowed a `build` (Go) job and a `test-rust` (Rust) job
+  running side by side for the whole migration, same as today. The full
+  cutover to a Rust-only CI pipeline is itself a Phase 6 task, run once on
+  a fully-Rust `oxidation`, not incrementally.
 
 ## Phases
 
@@ -199,7 +216,7 @@ declare its `Depends on:` explicitly (e.g. `helion-scheduler` depends on
 | **3 — Auth & crypto** | `helion-auth`, `helion-secretstore`: JWT, mTLS/CA, PQC (ML-KEM/ML-DSA), WebAuthn, envelope encryption. Security-sensitive — extra scrutiny, parity tests against the existing security integration-test suite (`tests/integration/security/`). | 1 |
 | **4 — Node agent & gRPC surface** | `helion-api`, node-side gRPC server/client, `cmd/helion-node` binary talking to `helion-runtime` over the existing UDS protocol (unchanged — the IPC boundary was already Rust-shaped). | 1, 2, 3 |
 | **5 — ML subsystems & analytics** | `helion-registry`, `helion-analytics`, `helion-audit`, `helion-metrics`. Lower architectural risk, can run in parallel with 3/4 once 1 is done. | 1 |
-| **6 — Cutover** | `cmd/helion-coordinator` binary is 100% Rust-backed. Full `make check-full` + Docker E2E green on `dev`. Flip CI to Rust-only pipeline. `dev` → `main` via `ship-dev`. Repo display-name rename, doc sweep for "v2"/Go references. | 1-5 |
+| **6 — Cutover** | `cmd/helion-coordinator` binary is 100% Rust-backed. Full `make check-full` + Docker E2E green on `oxidation`. Flip CI to Rust-only pipeline. `oxidation` → `main` via `ship-oxidation`. Repo display-name rename, doc sweep for "v2"/Go references. | 1-5 |
 | **7 — Docs refresh** | Rewrite `docs/architecture/*` for the Rust implementation (this doc gets folded into history once superseded), update `docs/operators/*` for any deploy/runbook changes, regenerate `docs/architecture/performance.md` with final Rust-vs-archived-Go numbers. | 6 |
 
 File Phase 0 as a single tracking issue now; file Phase 1-5 issues once
@@ -212,7 +229,7 @@ trackers with `Depends on:` the relevant phases, same pattern
 ## The self-improving workflow
 
 Phases 1-5 get worked the same way the existing backlog does: pick up an
-issue, implement, test, close, merge to `dev` — see the new
+issue, implement, test, close, merge to `oxidation` — see the new
 `helion-rust-rewrite` skill (`.claude/skills/helion-rust-rewrite/SKILL.md`).
 It mirrors `resolve-issue`'s loop but adds rewrite-specific steps (parity
 check against the frozen `v2` Go reference, an idiomatic-Rust review pass,
@@ -221,7 +238,7 @@ for the actual workflow; this doc stays the architectural plan, not the
 process doc, so the two don't drift out of sync with each other.
 
 **Gate sequencing is fixed and end-loaded, not per-issue**: each
-phase/crate issue merges to `dev` on `cargo build/clippy/test` alone
+phase/crate issue merges to `oxidation` on `cargo build/clippy/test` alone
 (native, per-crate). `make test-rust-docker`, the Snyk scan, and the real
 CI run only happen once — after every Phase 1-5 issue (and Phase 6's own
 cutover work) is merged and the workspace is believed complete — not
