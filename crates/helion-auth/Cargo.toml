@@ -1,0 +1,18 @@
+[package]
+name = "helion-auth"
+version = "0.1.0"
+edition = "2021"
+description = "JWT issuance/validation/revocation + root-token lifecycle (replaces internal/auth)"
+
+[dependencies]
+helion-persistence = { path = "../helion-persistence" }
+helion-secretstore = { path = "../helion-secretstore" }
+jsonwebtoken = "9"
+serde = { version = "1", features = ["derive"] }
+prost = "0.13"
+thiserror = "1"
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
