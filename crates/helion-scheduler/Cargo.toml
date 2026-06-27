@@ -2,7 +2,7 @@
 name = "helion-scheduler"
 version = "0.1.0"
 edition = "2021"
-description = "Typestate job lifecycle, transition rules, retry policy, and the node/service registry (replaces internal/cluster's job/transition/retry/registry logic); dispatch and workflow orchestration are tracked as follow-up issues"
+description = "Typestate job lifecycle, transition rules, retry policy, node/service registry, and workflow-level orchestration (replaces internal/cluster's job/transition/retry/registry/workflow logic); node dispatch and scheduling heuristics are tracked as a follow-up issue"
 
 [dependencies]
 helion-dag = { path = "../helion-dag" }

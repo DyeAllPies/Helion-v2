@@ -10,7 +10,7 @@ mod store;
 
 pub use error::{Error, Result};
 pub use keys::{
-    audit_key, cert_key, job_key, node_key, token_key, PREFIX_AUDIT, PREFIX_CERTS, PREFIX_JOBS,
-    PREFIX_NODES, PREFIX_TOKENS,
+    audit_key, cert_key, job_key, node_key, token_key, workflow_key, PREFIX_AUDIT, PREFIX_CERTS,
+    PREFIX_JOBS, PREFIX_NODES, PREFIX_TOKENS, PREFIX_WORKFLOWS,
 };
 pub use store::Store;

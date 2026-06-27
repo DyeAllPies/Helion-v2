@@ -4,6 +4,7 @@
 //! ```text
 //! nodes/{addr}                  – Node record, written on every heartbeat.
 //! jobs/{id}                     – Job record, written on every state transition.
+//! workflows/{id}                – Workflow record, written on every state transition.
 //! certs/{nodeID}                – X.509 DER bytes for a node's certificate.
 //! audit/{unix-nano}-{eventID}   – Audit event; append-only, never mutated.
 //! tokens/{jti}                  – JWT metadata for revocation; carries a TTL.
@@ -14,6 +15,7 @@
 
 pub const PREFIX_NODES: &str = "nodes/";
 pub const PREFIX_JOBS: &str = "jobs/";
+pub const PREFIX_WORKFLOWS: &str = "workflows/";
 pub const PREFIX_CERTS: &str = "certs/";
 pub const PREFIX_AUDIT: &str = "audit/";
 pub const PREFIX_TOKENS: &str = "tokens/";
@@ -26,6 +28,11 @@ pub fn node_key(addr: &str) -> Vec<u8> {
 /// Key for a job record. `id` is the job's unique string identifier.
 pub fn job_key(id: &str) -> Vec<u8> {
     format!("{PREFIX_JOBS}{id}").into_bytes()
+}
+
+/// Key for a workflow record. `id` is the workflow's unique string identifier.
+pub fn workflow_key(id: &str) -> Vec<u8> {
+    format!("{PREFIX_WORKFLOWS}{id}").into_bytes()
 }
 
 /// Key for a node's X.509 certificate. `node_id` is its registration identifier.
