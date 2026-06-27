@@ -454,6 +454,60 @@ impl JobStore {
         Ok(())
     }
 
+    /// Mirrors `PendingByPriority`: every `Pending` job, sorted by
+    /// [`crate::priority::effective_priority`] (descending), then
+    /// `created_at_nanos` (ascending, FIFO within same priority).
+    pub fn pending_by_priority(&self) -> Vec<JobRecord> {
+        let jobs = self.jobs.read().expect("jobs lock poisoned");
+        let mut pending: Vec<JobRecord> = jobs.values().filter(|j| j.status() == JobStatus::Pending).cloned().collect();
+        drop(jobs);
+
+        pending.sort_by(|a, b| {
+            let pa = crate::priority::effective_priority(a);
+            let pb = crate::priority::effective_priority(b);
+            pb.cmp(&pa).then_with(|| a.created_at_nanos.cmp(&b.created_at_nanos))
+        });
+        pending
+    }
+
+    /// Mirrors `resetToPending`: bypasses the transition table to force a
+    /// non-terminal job back to `Pending`, clearing its node assignment.
+    /// Unlike [`JobStore::reset_for_rerun`] (terminal jobs only, an
+    /// operator-requested re-run), this is for crash-recovery redispatch:
+    /// a job that crashed mid-`Dispatching`/`Running` needs a fresh
+    /// `Pending` → `Dispatching` cycle on whatever node accepts it this
+    /// time. A no-op (not an error) if the job is already `Pending`.
+    pub fn reset_to_pending(&self, id: &str) -> Result<JobRecord> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        let prev = job.status();
+        if prev.is_terminal() {
+            return Err(JobStoreError::AlreadyTerminal(id.to_string(), prev));
+        }
+        if prev == JobStatus::Pending {
+            return Ok(job.clone());
+        }
+
+        let backup = job.clone();
+        job.set_status(JobStatus::Pending);
+        job.node_id = None;
+        job.dispatched_at_nanos = None;
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persistence.put(&key, job) {
+            *job = backup;
+            return Err(err.into());
+        }
+        let snapshot = job.clone();
+        drop(jobs);
+
+        self.append_audit("job.reset_to_pending", id, &format!("prev={prev:?}"));
+        Ok(snapshot)
+    }
+
     /// Mirrors `SetUnschedulableReason`: best-effort by design in the Go
     /// original (the dispatch loop logs but doesn't abort on error) — this
     /// port keeps that by returning `Result` but callers are expected to
@@ -944,6 +998,91 @@ mod tests {
         );
         store.set_unschedulable_reason("job-unsched", None).unwrap();
         assert!(store.get("job-unsched").unwrap().unschedulable_reason.is_none());
+    }
+
+    // ── pending_by_priority ──────────────────────────────────────────
+
+    #[test]
+    fn pending_by_priority_orders_high_priority_first() {
+        let (_dir, store) = open_temp();
+        let mut low = JobRecord::new("low");
+        low.priority = 10;
+        let mut high = JobRecord::new("high");
+        high.priority = 90;
+        store.submit_record(low).unwrap();
+        store.submit_record(high).unwrap();
+
+        let pending = store.pending_by_priority();
+        assert_eq!(pending[0].id, "high");
+        assert_eq!(pending[1].id, "low");
+    }
+
+    #[test]
+    fn pending_by_priority_breaks_ties_fifo() {
+        let (_dir, store) = open_temp();
+        let mut first = JobRecord::new("first");
+        first.priority = 50;
+        first.created_at_nanos = 100;
+        let mut second = JobRecord::new("second");
+        second.priority = 50;
+        second.created_at_nanos = 200;
+        store.submit_record(second).unwrap();
+        store.submit_record(first).unwrap();
+
+        let pending = store.pending_by_priority();
+        assert_eq!(pending[0].id, "first");
+        assert_eq!(pending[1].id, "second");
+    }
+
+    #[test]
+    fn pending_by_priority_excludes_non_pending() {
+        let (_dir, store) = open_temp();
+        store.submit("pending-job").unwrap();
+        store.submit("dispatching-job").unwrap();
+        store
+            .transition("dispatching-job", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap();
+
+        let pending = store.pending_by_priority();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "pending-job");
+    }
+
+    // ── reset_to_pending ─────────────────────────────────────────────
+
+    #[test]
+    fn reset_to_pending_clears_node_assignment() {
+        let (_dir, store) = open_temp();
+        store.submit("job-reset").unwrap();
+        store
+            .transition(
+                "job-reset",
+                JobStatus::Dispatching,
+                TransitionOptions { node_id: Some("node-1".to_string()), ..Default::default() },
+            )
+            .unwrap();
+
+        let got = store.reset_to_pending("job-reset").unwrap();
+        assert_eq!(got.status(), JobStatus::Pending);
+        assert!(got.node_id.is_none());
+        assert!(got.dispatched_at_nanos.is_none());
+    }
+
+    #[test]
+    fn reset_to_pending_already_pending_is_noop() {
+        let (_dir, store) = open_temp();
+        store.submit("job-reset-noop").unwrap();
+        let got = store.reset_to_pending("job-reset-noop").unwrap();
+        assert_eq!(got.status(), JobStatus::Pending);
+    }
+
+    #[test]
+    fn reset_to_pending_terminal_job_errors() {
+        let (_dir, store) = open_temp();
+        store.submit("job-reset-term").unwrap();
+        drive_to_completed(&store, "job-reset-term");
+        let err = store.reset_to_pending("job-reset-term").unwrap_err();
+        assert!(matches!(err, JobStoreError::AlreadyTerminal(_, JobStatus::Completed)));
     }
 
     // ── concurrency ──────────────────────────────────────────────────

@@ -22,9 +22,20 @@
 //!   bridges the compile-time typestate (`job.rs`) and the `HashMap`
 //!   `JobStore` needs to hold jobs of differing lifecycle stages in one
 //!   collection.
-//! - [`recovery`]: the mark-lost half of crash recovery only — on
-//!   restart, after `JobStore::restore()`, scan for in-flight jobs and
-//!   mark them `Lost`. Ported from the relevant slice of `recovery.go`.
+//! - [`recovery`]: crash recovery, mark-lost *and* redispatch. Ported
+//!   from `recovery.go` — on restart, after `JobStore::restore()`, scan
+//!   for in-flight jobs and either redispatch them via
+//!   [`scheduler::Scheduler`] + a [`recovery::NodeDispatcher`], or mark
+//!   them `Lost` if no healthy node accepts them (#75).
+//! - [`scheduler`]: `Scheduler`, `Policy` (`RoundRobinPolicy`/
+//!   `LeastLoadedPolicy`), label-selector and GPU-capacity filtering.
+//!   Ported from `scheduler.go`/`policy.go` (#75).
+//! - [`priority`]: `effective_priority`'s age-boosted priority
+//!   calculation; `JobStore::pending_by_priority` lives on
+//!   [`store::JobStore`] itself. Ported from `priority.go` (#75).
+//! - [`usage`]: `NodeUsage`/`apply_usage`, the pure half of `usage.go` —
+//!   see that module's doc comment for why `ComputeNodeUsage` itself
+//!   isn't ported yet (#75).
 //! - [`registry`]: `NodeRegistry` — node registration, heartbeat
 //!   processing, stale-node pruning, and revocation. Ported from
 //!   `registry.go`/`registry_node.go`/`registry_register.go`/
@@ -56,14 +67,22 @@
 //!   also synchronous rather than Go's fire-and-forget goroutine — there
 //!   is no async runtime in this crate to detach onto, so
 //!   `auditWG`/`Close`'s drain logic has no equivalent here.
-//! - **`RecoveryManager`'s dispatch half** (`recovery.go`'s `Dispatcher`
-//!   interface, grace-period wait, and `recoverOne`'s re-dispatch
-//!   attempt): needs the dispatch path (#75), which doesn't exist yet.
-//!   Only the mark-lost half (what happens when there is nothing to
-//!   redispatch to) is ported — see `recovery.rs`'s module doc comment.
-//! - **Node dispatch and the scheduler's node-selection heuristics**
-//!   (`dispatch.go`, `node_dispatcher.go`, `scheduler.go`, `priority.go`,
-//!   `shares.go`, `usage.go`): tracked as #75.
+//! - **The dispatch *loop*** (`dispatch.go`'s `DispatchLoop`/
+//!   `dispatchPending`: polling `JobStore` for pending jobs, applying
+//!   workflow-eligibility and artifact-resolution gates, and firing the
+//!   dispatch RPC): needs `JobRecord` to carry `node_selector`,
+//!   `Resources`, `WorkflowID`, and `Inputs`, none of which exist on it
+//!   yet — those land with the full `coordinatorpb.Job` proto in Phase 4
+//!   (`helion-api`), same gap `workflow.rs`'s doc comment already calls
+//!   out. The *pieces* the loop assembles — node selection
+//!   (`scheduler.rs`), priority ordering (`priority.rs`), usage-aware
+//!   capacity (`usage.rs`), and the redispatch half of crash recovery
+//!   (`recovery.rs`) — are all ported (#75); only the orchestrating loop
+//!   itself, and the gRPC `node_dispatcher.go` it would call through, are
+//!   deferred to Phase 4.
+//! - **`shares.go`** (`UpdateShares` on `JobStore`/`WorkflowStore`): needs
+//!   `internal/authz`'s `Share` type, which Phase 3 (#71) hasn't ported
+//!   yet.
 //! - **Workflow parameter substitution** (`workflow_params.go`),
 //!   **artifact-reference resolution** (`workflow_resolve.go`,
 //!   `job_update_inputs.go`'s `UpdateResolvedInputs`), and
@@ -77,13 +96,16 @@
 pub mod certpin;
 pub mod job;
 pub mod node_record;
+pub mod priority;
 pub mod record;
 pub mod recovery;
 pub mod registry;
 pub mod retry;
+pub mod scheduler;
 pub mod service_registry;
 pub mod status;
 pub mod store;
+pub mod usage;
 pub mod workflow;
 pub mod workflow_store;
 

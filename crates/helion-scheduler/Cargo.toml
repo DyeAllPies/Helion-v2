@@ -2,7 +2,7 @@
 name = "helion-scheduler"
 version = "0.1.0"
 edition = "2021"
-description = "Typestate job lifecycle, transition rules, retry policy, node/service registry, and workflow-level orchestration (replaces internal/cluster's job/transition/retry/registry/workflow logic); node dispatch and scheduling heuristics are tracked as a follow-up issue"
+description = "Typestate job lifecycle, transition rules, retry policy, node/service registry, scheduling heuristics, crash-recovery redispatch, and workflow-level orchestration (replaces internal/cluster's job/transition/retry/registry/scheduler/recovery/workflow logic); the dispatch loop and gRPC node dispatch are deferred to Phase 4"
 
 [dependencies]
 helion-dag = { path = "../helion-dag" }
