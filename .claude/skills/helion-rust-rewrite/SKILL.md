@@ -46,9 +46,12 @@ here, just do it.
 Additionally for this workflow:
 
 - Confirm the `v2` branch exists and is what you'll diff against for
-  behavioral parity (`git log v2 -1`). If it doesn't exist yet, that's
-  Phase 0's job, not yours — stop and flag it rather than inventing a
-  substitute reference point.
+  behavioral parity (`git log v2 -1`). If it doesn't exist yet and you're
+  *not* working the Phase 0 issue, that's Phase 0's job, not yours — stop
+  and flag it rather than inventing a substitute reference point. If you
+  *are* working Phase 0, cutting `v2` from `dev`'s tip is part of its own
+  scope (see the plan doc's Phase 0 row) — do it as the first step, don't
+  treat its absence as a blocker on yourself.
 - Read the Go package(s) the issue says you're replacing on `v2`, not on
   `dev` — `dev` may already have a partial/in-progress Rust version of
   something adjacent, and the Go original is the spec, frozen at the
