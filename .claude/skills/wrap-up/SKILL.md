@@ -19,7 +19,10 @@ time, by the workflow itself, not by the user remembering to ask it.
 Any skill whose own "wrapping up" / "session end" section says "see
 `wrap-up`" should trigger this before that skill's task is reported as
 done. Don't wait for the user to ask "how did that go?" — run this
-unprompted, as part of finishing the task.
+unprompted, as part of finishing the task. Every skill-driven task gets
+this audit, full stop — including when the answer turns out to be
+"nothing to report" (see the rubber-stamp warning above): don't skip it
+just because the task felt routine or small.
 
 ## What to do
 

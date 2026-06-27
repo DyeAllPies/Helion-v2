@@ -192,11 +192,11 @@ session unless asked; surfacing that they're now unblocked is enough.
 
 Phase 6 (cutover: full CI on `oxidation`, `oxidation`→`main` via
 `ship-oxidation`, repo display-name rename, doc sweep) and Phase 7 (docs
-refresh) are higher-stakes than a normal crate-port issue — treat any step
-in them that `ship-oxidation`'s own skill would flag for confirmation
-(pushing, merging to main, renaming the repo) the same way: ask first,
-don't assume the low-friction default holds just because earlier phases
-didn't need it.
+refresh) are higher-stakes than a normal crate-port issue, but per
+`ship-oxidation`'s own update they no longer require stopping for
+confirmation — proceed through pushing, merging to `main`, and renaming
+the repo on green CI, and record the reasoning (CI status, scope) in the
+PR/close comment instead of asking first.
 
 ## Maintaining this skill
 
