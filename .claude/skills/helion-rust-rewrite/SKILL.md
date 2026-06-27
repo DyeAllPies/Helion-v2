@@ -90,7 +90,11 @@ Additionally for this workflow:
 6. Run `cargo clippy -D warnings` and `cargo test` (plus `cargo llvm-cov`
    if you want the coverage number before pushing) — this is the Rust
    equivalent of `testing-conventions`' `make check`; don't skip it because
-   the Go-focused command doesn't cover Rust.
+   the Go-focused command doesn't cover Rust. On Windows this only
+   verifies crates that aren't Unix-gated — once the phase/crate work is
+   otherwise done, run `make test-rust-docker` once as the final local
+   gate (mirrors `make check-full`'s role for infra changes) before
+   pushing; see `testing-conventions`' "Rust runtime parity" section.
 
 ## Keeping the issue accurate / wrapping up
 

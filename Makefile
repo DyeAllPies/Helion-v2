@@ -73,6 +73,13 @@ test-rust:
 lint-rust:
 	cargo clippy --workspace -- -D warnings
 
+# test-rust-docker: last-local-check gate for the Rust workspace, same tier
+# as test-race/test-e2e — run once before pushing a finished rust-rewrite
+# phase/crate, not per-iteration. Required on Windows since
+# crates/helion-runtime is Unix-only and can't build natively there.
+test-rust-docker:
+	./scripts/test-rust-docker.sh
+
 # ── Dashboard ─────────────────────────────────────────────────────────────────
 
 test-dashboard:

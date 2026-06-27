@@ -204,9 +204,14 @@ Go-only and Rust deployments would silently lose CUDA isolation).
 binary builds in a separate Cargo workspace the Go suite never executes;
 real verification needs `make build-rust && HELION_RUNTIME=rust go test
 -tags rust ./...`, or careful manual reading of
-`crates/helion-runtime/src/executor.rs`. On a Windows dev machine this can't be
-verified locally at all — see `helion-conventions`' note on `crates/helion-runtime`
-needing Linux; call out explicitly when a Rust-side diff goes unverified.
+`crates/helion-runtime/src/executor.rs`. On a Windows dev machine this
+can't be built/tested natively at all — see `helion-conventions`' note on
+`crates/helion-runtime` needing Linux. Per-iteration, call out explicitly
+when a Rust-side diff goes unverified rather than treating it as tested;
+once the change is otherwise finished, run `make test-rust-docker` as the
+final local gate before pushing (same role `make test-race`/`test-e2e`
+play for their respective gaps) — it's the one local path that actually
+builds and clippys `crates/helion-runtime` on Windows.
 
 Practical workflow per slice: when extending `RunRequest`, immediately
 check `internal/runtime/ipc.go:encodeRunRequest` — if the new field isn't

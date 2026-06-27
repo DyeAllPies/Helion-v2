@@ -79,12 +79,22 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
   compile on Windows regardless of your changes. WSL's default Ubuntu
   install on this machine does not have `cargo` installed, and installing a
   toolchain just to check a Rust diff is exactly the kind of per-iteration
-  heavy tooling this convention says to avoid. For Rust-side changes: review
-  the diff carefully by hand, lean on the existing test suite's patterns,
-  and let `ci.yml`'s Linux job (which does build + test `crates/helion-runtime/`)
-  be the actual verification — call this out explicitly when reporting the
-  change as done, rather than silently treating an unverified Rust diff as
-  tested.
+  heavy tooling this convention says to avoid. For routine per-iteration
+  Rust-side changes: review the diff carefully by hand, lean on the
+  existing test suite's patterns, and let `ci.yml`'s Linux job (which does
+  build + test the whole Cargo workspace) be the actual verification — call
+  this out explicitly when reporting the change as done, rather than
+  silently treating an unverified Rust diff as tested.
+  **Exception**: once a rust-rewrite phase/crate is otherwise finished and
+  about to be pushed, run `make test-rust-docker` once as the final local
+  gate — same tier and same one-shot-at-the-end framing as `test-race`/
+  `test-e2e`, not a per-iteration habit. It runs `cargo build/clippy/test
+  --workspace` inside a `rust:1-bookworm` container (see
+  `scripts/test-rust-docker.sh`), which is the only way to actually build
+  `crates/helion-runtime` locally on Windows. Prefer this over installing a
+  WSL toolchain — Docker's already the repo's established "Linux sandbox"
+  tool (`test-race`, `test-e2e`), so reach for it instead of adding WSL as a
+  second, redundant one.
 - There are a LOT of tests in this repo. Don't run the full suite reflexively
   after every small change — run targeted tests only when they're actually
   relevant to what you just touched (`go test ./internal/<pkg>/... -run
