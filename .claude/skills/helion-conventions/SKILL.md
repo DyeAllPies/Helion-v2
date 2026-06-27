@@ -85,16 +85,20 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
   build + test the whole Cargo workspace) be the actual verification — call
   this out explicitly when reporting the change as done, rather than
   silently treating an unverified Rust diff as tested.
-  **Exception**: once a rust-rewrite phase/crate is otherwise finished and
-  about to be pushed, run `make test-rust-docker` once as the final local
-  gate — same tier and same one-shot-at-the-end framing as `test-race`/
-  `test-e2e`, not a per-iteration habit. It runs `cargo build/clippy/test
-  --workspace` inside a `rust:1-bookworm` container (see
-  `scripts/test-rust-docker.sh`), which is the only way to actually build
-  `crates/helion-runtime` locally on Windows. Prefer this over installing a
-  WSL toolchain — Docker's already the repo's established "Linux sandbox"
-  tool (`test-race`, `test-e2e`), so reach for it instead of adding WSL as a
-  second, redundant one.
+  **The rewrite has one fixed gate order, run once at the very end —
+  not per-crate/per-issue: finish every rust-rewrite phase/crate issue on
+  `dev` first, *then* `make test-rust-docker` locally, *then* push `dev`
+  through CI (Phase 6, #65), *then* `dev` → `main`.** Don't run
+  `make test-rust-docker` or any CI/Docker after finishing an individual
+  phase/crate issue — push each one to `dev` on cargo build/clippy/test
+  alone (the parts that run natively per-crate; skip `helion-runtime`
+  checks on Windows as above) and move to the next issue. Only once every
+  rust-rewrite issue is merged and the workspace is believed complete:
+  run `make test-rust-docker` (runs `cargo build/clippy/test --workspace`
+  inside a `rust:1-bookworm` container, see `scripts/test-rust-docker.sh`
+  — the only way to actually build `crates/helion-runtime` locally on
+  Windows; prefer it over installing a WSL toolchain), fix anything it
+  finds, and only after that's clean move to Phase 6's CI/cutover step.
 - There are a LOT of tests in this repo. Don't run the full suite reflexively
   after every small change — run targeted tests only when they're actually
   relevant to what you just touched (`go test ./internal/<pkg>/... -run

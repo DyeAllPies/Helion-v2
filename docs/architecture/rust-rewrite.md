@@ -220,6 +220,16 @@ and feeding session learnings back into its own SKILL.md) — see that file
 for the actual workflow; this doc stays the architectural plan, not the
 process doc, so the two don't drift out of sync with each other.
 
+**Gate sequencing is fixed and end-loaded, not per-issue**: each
+phase/crate issue merges to `dev` on `cargo build/clippy/test` alone
+(native, per-crate). `make test-rust-docker`, the Snyk scan, and the real
+CI run only happen once — after every Phase 1-5 issue (and Phase 6's own
+cutover work) is merged and the workspace is believed complete — not
+after each individual issue. See `helion-conventions`' "What NOT to do"
+section for the authoritative statement of this order; it lives there
+because it's a repo-wide CI/Docker-discipline convention, not something
+specific to the rewrite.
+
 ## Phase 0 decisions
 
 | Choice | Rationale |
