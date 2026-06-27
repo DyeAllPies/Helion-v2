@@ -1,0 +1,131 @@
+---
+name: helion-rust-rewrite
+description: Pick up and resolve one phase/crate issue of the Helion Rust rewrite ("Rusty Helion" / v3) from the GitHub project board. Use when asked to "work the Rust rewrite", "port <package> to Rust", "pick up a rust-rewrite issue", or resolve a specific rust-rewrite-labeled issue.
+---
+
+# Resolve a Helion Rust-rewrite issue
+
+Your job is to port one Go package (or implement one rewrite-phase task)
+to idiomatic Rust, in place on `dev`, following the plan in
+[`docs/architecture/rust-rewrite.md`](../../../docs/architecture/rust-rewrite.md) —
+read that doc first if you haven't this session, it has the phase
+breakdown, crate layout, and the architectural commitments (typestate job
+lifecycle, no reflexive trait-per-struct, etc.) this skill assumes.
+
+This skill is `resolve-issue`'s sibling, not a replacement: same
+pick-up → implement → test → close → merge loop, same `helion-conventions`
+and `testing-conventions` for things that don't change just because the
+language did. What's different is rewrite-specific: a frozen Go reference
+to check behavior against, an idiomatic-review pass, and a couple of things
+worth getting wrong once and writing down rather than rediscovering per
+session — which is also why this skill exists separately: those lessons
+shouldn't dilute `resolve-issue`'s Go-specific guidance, and vice versa.
+
+## Finding the work
+
+- Issues for this effort carry the `rust-rewrite` label (filed alongside
+  the usual `P1`/`P2`/`P3`). `gh issue list --state open --label
+  rust-rewrite` to see what's actionable.
+- Respect the phase dependency order in the plan doc's phase table — check
+  an issue's `Depends on:` line before starting; don't start a Phase 2
+  crate if its Phase 1 dependency isn't merged to `dev` yet.
+- If no rust-rewrite issue exists yet for a crate the plan doc says should
+  exist (e.g. Phase 1-5 issues get filed "once Phase 0 lands," per the
+  plan), file it first — `gh issue create` with the `rust-rewrite` label,
+  `Depends on:` line, and a scope description naming the Go package(s) it
+  replaces — then board it per `helion-conventions`' "Issue tracking"
+  section (a separate `gh project item-add` call, easy to forget).
+
+## Before picking up an issue
+
+Same git/branch hygiene as `resolve-issue` (check `git status`,
+local-vs-pushed `dev`, stale `issue-*`/crate branches, `git branch -a` for
+dangling merged-but-unintegrated work) — don't repeat that reconnaissance
+here, just do it.
+
+Additionally for this workflow:
+
+- Confirm the `v2` branch exists and is what you'll diff against for
+  behavioral parity (`git log v2 -1`). If it doesn't exist yet, that's
+  Phase 0's job, not yours — stop and flag it rather than inventing a
+  substitute reference point.
+- Read the Go package(s) the issue says you're replacing on `v2`, not on
+  `dev` — `dev` may already have a partial/in-progress Rust version of
+  something adjacent, and the Go original is the spec, frozen at the
+  branch cut.
+
+## Doing the work
+
+1. **Branch per crate/issue**: `rust-<N>-<short-slug>` (e.g.
+   `rust-12-persistence-crate`), mirroring `resolve-issue`'s
+   `issue-<N>-<slug>` convention but with a `rust-` prefix so the two
+   families of branches are visually distinguishable in `git branch -a`.
+2. **Read the Go reference on `v2`, then design the Rust shape — don't
+   transliterate.** Ask explicitly: would an idiomatic Rust author
+   structure this with ownership/enums/typestate instead of the
+   Go-interface-and-struct pattern the original uses? The plan doc's
+   "no 1:1 Go-package-to-Rust-module mapping" rule is the default;
+   deviate only when the Go interface is doing real polymorphic work
+   worth preserving (state that reasoning in the PR/close comment when you
+   do).
+3. **Implement, with tests ported from the Go package as the parity
+   baseline** (per the plan doc's testing section), then add
+   Rust-idiomatic tests on top (property tests for anything with
+   invariants — DAG validity, typestate transitions — are a particularly
+   good fit here).
+4. **Idiomatic-review pass before calling it done**: re-read your own diff
+   once specifically hunting for residual Go-isms — `Arc<Mutex<...>>`
+   where ownership would do, `Option<T>` used like Go's nil-checking
+   instead of the type system encoding the invariant away, manual
+   string-based state instead of an enum, interfaces with one
+   implementation. Fix what you find or note explicitly why you didn't.
+5. **Parity check**: run the new Rust path and the still-present Go path
+   (if both still exist on `dev` at this point in the migration) against
+   the same inputs where that's cheap to do, especially for anything on
+   the hot path (per the plan doc, this is required for scheduler/
+   persistence/gRPC serialization, optional elsewhere).
+6. Run `cargo clippy -D warnings` and `cargo test` (plus `cargo llvm-cov`
+   if you want the coverage number before pushing) — this is the Rust
+   equivalent of `testing-conventions`' `make check`; don't skip it because
+   the Go-focused command doesn't cover Rust.
+
+## Keeping the issue accurate / wrapping up
+
+Identical to `resolve-issue`'s "Keeping the issue accurate" and "Wrapping
+up a session" sections — close with a comment, fold into `dev` with
+`--no-ff`, delete the branch once merged and closed, expect
+confirmation requirements for the dev-merge/push step to vary session to
+session, run `wrap-up` before ending. Don't re-derive that here; go read
+it there if you need the specifics. The one addition: when your close
+comment would normally say "tested," also say what you parity-checked
+against (which Go behavior, which inputs) — that's the rewrite-specific
+evidence a reviewer can't get from the diff alone.
+
+## Phase transitions are a bigger deal than a normal issue
+
+Finishing the last issue in a phase (per the plan doc's phase table) is
+worth flagging explicitly in that issue's close comment — "this closes
+Phase N; Phase N+1 issues (deps satisfied: ...) can now be filed" — so the
+next session doesn't have to re-derive the phase table's dependency graph
+from scratch. Don't auto-file the next phase's issues yourself in the same
+session unless asked; surfacing that they're now unblocked is enough.
+
+Phase 6 (cutover: full CI on `dev`, `dev`→`main` via `ship-dev`, repo
+display-name rename, doc sweep) and Phase 7 (docs refresh) are
+higher-stakes than a normal crate-port issue — treat any step in them that
+ship-dev's own skill would flag for confirmation (pushing, merging to
+main, renaming the repo) the same way: ask first, don't assume the
+low-friction default holds just because earlier phases didn't need it.
+
+## Maintaining this skill
+
+This workflow will need real sessions before its rough edges show up —
+expect it to need updates once Phase 1 actually runs (the Go reference
+read, the parity-check step, and the idiomatic-review pass are written
+from the plan doc's intent, not from having done it yet). If something
+here turns out wrong or missing once you've actually ported a crate,
+update this file in the same session rather than just working around the
+gap — that's the "self-improving" half of this skill's job, same as
+`resolve-issue` does for the Go backlog. Keep rewrite-specific lessons
+here; keep general repo/code conventions in `helion-conventions`; keep
+Go-backlog-specific lessons in `resolve-issue` — don't let the three blur.

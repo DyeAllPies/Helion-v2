@@ -81,9 +81,9 @@ in the wrap-up text" is not a valid resting place for either:
 - **The finding is about the codebase/product** — a missing capability, an
   architectural gap, a piece of infrastructure that turned out not to
   exist, something a future task will trip over again → **file a GitHub
-  issue for it** (`gh issue create` + `gh project item-add`, labeled
-  `deferred` + a priority, same mechanics `resolve-issue`'s rule 3 uses for
-  "found something out of scope while working the issue"). A sentence in
+  issue for it** (`gh issue create` + `gh project item-add` — see
+  `helion-conventions`' "Issue tracking" section for the mechanics —
+  labeled `deferred` + a priority). A sentence in
   the chat transcript is not discoverable by the next session; an issue on
   the board is. This applies even when you already fixed the gap inline as
   part of the current issue's own acceptance criteria — "I patched it" and

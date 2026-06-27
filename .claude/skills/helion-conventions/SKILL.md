@@ -41,8 +41,15 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
 ## Git hygiene
 
 - Create a new branch per logical unit of work before making changes. Don't
-  work directly on `main`. Branch naming convention: `issue-<N>-<short-slug>`
-  when tied to a tracked issue, otherwise a descriptive `<verb>-<slug>`.
+  work directly on `main` — **or on `dev`**: `dev` is the integration branch
+  changes land *on*, not a workspace to edit in place, even for doc-only or
+  skill-authoring sessions with no GitHub issue attached. Branch naming
+  convention: `issue-<N>-<short-slug>` when tied to a tracked issue,
+  otherwise a descriptive `<verb>-<slug>` (e.g. `docs-rust-rewrite-plan`,
+  `skill-issue-tracking-cleanup`). A 2026-06 planning session wrote two new
+  docs and edited four skill files directly on `dev` because nothing in
+  this section called out non-issue work as needing the same treatment —
+  caught only when reviewing `git status` before wrap-up.
 - Commit every fix before moving to the next one. Don't batch unrelated
   fixes into one commit, and don't leave uncommitted work lying around.
 - Once several pieces of work are done, unify them on a shared `dev` branch
@@ -111,6 +118,50 @@ parity both reach into the dispatch path). Before picking up the next issue,
 a quick skim of which open issues reference the same files you're about to
 edit is cheap insurance against rebase pain later — especially if several
 P2/P3s in that area are likely to be worked in the same session or week.
+
+## Mechanical multi-file signature changes
+
+Changing a function signature (e.g. adding a parameter) often means
+updating dozens of call sites across `*_test.go` files. Resist doing this
+with a repo-wide sed/regex pass keyed only on a generic tail pattern like
+`, nil, nil)` — many unrelated functions end the same way, and a pass that
+broad will silently corrupt call sites that have nothing to do with the
+function you're changing (a 2026-06 session corrupted ~50 unrelated
+`api.NewServer`/`Backfill`/`validateEnvMap` call sites this way, across two
+separate over-broad attempts, before catching it via `go vet` diffing).
+Scope the fix two ways at once: the file list (`grep -rl
+"<FuncName>(" --include=*_test.go`) AND the match itself (only rewrite
+lines that literally contain the function name, e.g. iterate lines and
+only regex-substitute on `"<FuncName>(" in line`). Verify afterward with
+`git diff` filtered to lines NOT containing the function name being
+changed — that diff should be empty.
+
+## Issue tracking
+
+Issues for this repo live on the GitHub "Helion" project board
+(https://github.com/users/DyeAllPies/projects/4) — this applies to any
+skill that creates or audits issues, not just `resolve-issue`.
+
+- **`gh issue create` does NOT put the issue on the board.** That's a
+  separate call: `gh project item-add 4 --owner DyeAllPies --url
+  <issue-url>`. Every issue you create needs both steps; verify with
+  `gh issue view <N> --json projectItems` before moving on. Sessions have
+  repeatedly created issues and forgotten this second step, making them
+  invisible to board-based sweeps (`gh project item-list`).
+- `gh issue list --state open` only shows linked-issue items (Type:
+  "Issue"). The board also holds `DraftIssue`s (Type: "Feature spec" or
+  "Audit") that don't show up there — pull those separately with `gh
+  project item-list 4 --owner DyeAllPies --format json --limit 200` if you
+  need the full picture. `resolve-issue` covers how to triage those drafts
+  in depth; this is just the fact that they exist and are board-only.
+- There's an unrelated second board
+  (https://github.com/users/DyeAllPies/projects/2,
+  "devops-capstone-project") — different repo, different domain. Ignore it
+  entirely; don't let a generic "list my project items" query pull from it
+  by accident.
+- New issues get the relevant labels (`deferred` + a priority for backlog
+  items; a workflow-specific label like `rust-rewrite` when one exists for
+  the effort) so board-based sweeps can find them by topic.
 
 ## When you find something else wrong
 
