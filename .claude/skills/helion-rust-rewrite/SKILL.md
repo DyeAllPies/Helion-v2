@@ -115,6 +115,24 @@ Additionally for this workflow:
    `testing-conventions`' "Rust runtime parity" section for the full
    reasoning; don't re-derive it here.
 
+## When a phase issue turns out too big for one session
+
+The plan doc warns Phase 2 (`helion-scheduler`) would be "the largest
+single phase" but each phase is filed as one issue regardless of size —
+there's no guidance on what to do when that one issue's full scope (e.g.
+the whole `internal/cluster` package — job lifecycle, dispatch, recovery,
+registry, workflow orchestration) doesn't fit in one session. Resolved
+once (issue #70, 2026-06): deliver the architecturally-load-bearing slice
+the issue's own body calls out as the priority (here, the typestate job
+lifecycle + `helion-dag`), file separate follow-up issues for each
+remaining cluster of scope with explicit `Depends on:` lines, board them,
+then close the original issue against its now-narrower actual deliverable
+rather than leaving it open and ambiguous about what "done" means. State
+in the close comment which follow-ups carry the rest forward and confirm
+they don't block the next phase. Don't silently merge a partial slice and
+leave the issue open with no record of what's left — that's how scope
+quietly evaporates between sessions.
+
 ## Keeping the issue accurate / wrapping up
 
 Identical to `resolve-issue`'s "Keeping the issue accurate" and "Wrapping
