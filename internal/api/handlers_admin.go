@@ -17,6 +17,8 @@ import (
 
 	"github.com/DyeAllPies/Helion-v2/internal/audit"
 	"github.com/DyeAllPies/Helion-v2/internal/auth"
+	"github.com/DyeAllPies/Helion-v2/internal/principal"
+	"github.com/DyeAllPies/Helion-v2/internal/secretpolicy"
 )
 
 // handleRevokeNode handles POST /admin/nodes/{id}/revoke.
@@ -295,6 +297,25 @@ func (s *Server) handleRevealSecret(w http.ResponseWriter, r *http.Request) {
 	if !containsSecretKey(job.SecretKeys, req.Key) {
 		s.auditRevealReject(r, actor, jobID, req.Key, "key not declared secret on this job")
 		writeError(w, http.StatusNotFound, "no such secret key on this job")
+		return
+	}
+
+	// Issue #48 — key-level secret ACL. A matching rule narrows
+	// who among admins may reveal this specific key: admin role
+	// alone is necessary (adminMiddleware already enforced it)
+	// but not sufficient once an operator has flagged the key
+	// with a rule naming a group.
+	p := principal.FromContext(r.Context())
+	allowed, err := secretpolicy.Check(r.Context(), s.secretPolicy, secretpolicy.ActionReveal, req.Key, p)
+	if err != nil {
+		slog.Error("secret policy check failed", slog.String("key", req.Key), slog.Any("err", err))
+		writeError(w, http.StatusInternalServerError, "secret policy check failed")
+		return
+	}
+	if !allowed {
+		s.auditRevealReject(r, actor, jobID, req.Key, "denied by secret-policy rule")
+		s.auditSecretPolicyDeny(r, secretpolicy.ActionReveal, req.Key, jobID)
+		writeError(w, http.StatusForbidden, "not permitted to reveal this key: a secret-policy rule restricts it to a different group")
 		return
 	}
 

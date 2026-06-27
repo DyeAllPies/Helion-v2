@@ -71,6 +71,7 @@ import (
 	"github.com/DyeAllPies/Helion-v2/internal/cluster"
 	"github.com/DyeAllPies/Helion-v2/internal/events"
 	"github.com/DyeAllPies/Helion-v2/internal/groups"
+	"github.com/DyeAllPies/Helion-v2/internal/secretpolicy"
 	"github.com/DyeAllPies/Helion-v2/internal/logstore"
 	"github.com/DyeAllPies/Helion-v2/internal/pqcrypto"
 	"github.com/DyeAllPies/Helion-v2/internal/ratelimit"
@@ -180,6 +181,13 @@ type Server struct {
 	// group membership entirely — shares with `group:<name>`
 	// grantees are inert, direct `user:<id>` shares still work.
 	groups groups.Store
+
+	// Issue #48 — key-level secret ACL policy store. Populated
+	// via SetSecretPolicyStore during coordinator wiring. Nil
+	// means no policy is configured: every set/reveal call is
+	// allowed (feature 26's original admin-or-not behaviour),
+	// matching secretpolicy.Check's nil-store contract.
+	secretPolicy secretpolicy.Store
 
 	// Issue #9 — webhook registration store. Populated via
 	// SetWebhooksStore during coordinator wiring. Nil disables the
@@ -442,6 +450,31 @@ func (s *Server) SetGroupsStore(g groups.Store) {
 	s.mux.HandleFunc("POST /admin/resources/{kind}/share", s.authMiddleware(s.handleCreateShare))
 	s.mux.HandleFunc("GET /admin/resources/{kind}/shares", s.authMiddleware(s.handleListShares))
 	s.mux.HandleFunc("DELETE /admin/resources/{kind}/share", s.authMiddleware(s.handleRevokeShare))
+}
+
+// SetSecretPolicyStore wires the issue-#48 key-level secret ACL
+// rule store. Must be called BEFORE Serve starts dispatching
+// requests so the submit (set) and reveal-secret (reveal)
+// enforcement hooks see a consistent store.
+//
+// Enables the admin endpoints:
+//   POST   /admin/secret-policies          — create
+//   GET    /admin/secret-policies          — list
+//   DELETE /admin/secret-policies/{id}     — delete
+//
+// A nil store (the default) means no key-level ACL is enforced —
+// set/reveal behave exactly as feature 26 shipped them. Calling
+// this with a real store only NARROWS access for keys an admin
+// explicitly flagged with a rule; see internal/secretpolicy's
+// package doc for the default-allow / admin-bypass semantics.
+func (s *Server) SetSecretPolicyStore(sp secretpolicy.Store) {
+	s.secretPolicy = sp
+	if sp == nil {
+		return
+	}
+	s.mux.HandleFunc("POST /admin/secret-policies", s.authMiddleware(s.adminMiddleware(s.handleCreateSecretPolicy)))
+	s.mux.HandleFunc("GET /admin/secret-policies", s.authMiddleware(s.adminMiddleware(s.handleListSecretPolicies)))
+	s.mux.HandleFunc("DELETE /admin/secret-policies/{id}", s.authMiddleware(s.adminMiddleware(s.handleDeleteSecretPolicy)))
 }
 
 // SetWebhooksStore wires the issue-#9 webhook registration store.

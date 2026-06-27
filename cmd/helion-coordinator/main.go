@@ -51,6 +51,7 @@ import (
 	"github.com/DyeAllPies/Helion-v2/internal/cluster"
 	"github.com/DyeAllPies/Helion-v2/internal/events"
 	groupspkg "github.com/DyeAllPies/Helion-v2/internal/groups"
+	secretpolicypkg "github.com/DyeAllPies/Helion-v2/internal/secretpolicy"
 	registrypkg "github.com/DyeAllPies/Helion-v2/internal/registry"
 	webhookspkg "github.com/DyeAllPies/Helion-v2/internal/webhooks"
 	"github.com/DyeAllPies/Helion-v2/internal/pqcrypto"
@@ -486,6 +487,17 @@ func main() {
 	// request.
 	groupsStore := groupspkg.NewBadgerStore(persister.DB())
 	apiSrv.SetGroupsStore(groupsStore)
+
+	// Issue #48 — key-level secret ACL policy rules (part 2 of
+	// the #27 breakdown). Shares the main BadgerDB, same call-out
+	// as groups above. A nil store would mean no policy is
+	// enforced at all; always wiring a real store here keeps
+	// set/reveal-secret behaviour unchanged for deployments with
+	// zero rules configured (default-allow) while letting an
+	// admin add rules later via /admin/secret-policies without a
+	// coordinator restart needed.
+	secretPolicyStore := secretpolicypkg.NewBadgerStore(persister.DB())
+	apiSrv.SetSecretPolicyStore(secretPolicyStore)
 
 	// Issue #9 — webhook registration + delivery. Shares the main
 	// BadgerDB, same call-out as groups above. The dispatcher

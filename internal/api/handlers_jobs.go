@@ -544,6 +544,12 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
+	// Issue #48 — key-level secret ACL: a matching rule restricts
+	// which group may declare a given key as secret.
+	if res := s.checkSecretSetPolicy(r, req.SecretKeys); res.Status != 0 {
+		writeError(w, res.Status, res.Msg)
+		return
+	}
 
 	job := &cpb.Job{
 		ID:             req.ID,

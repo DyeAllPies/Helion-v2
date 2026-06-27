@@ -262,6 +262,18 @@ const (
 	EventWebAuthnLoginReject     = "webauthn_login_reject"
 	EventWebAuthnRevoked         = "webauthn_revoked"
 	EventWebAuthnRequired        = "webauthn_required"
+
+	// Issue #48 — key-level secret ACL policy rules (part 2 of
+	// the #27 breakdown). Rule CRUD is admin-only; enforcement
+	// denials are audited so a denied set/reveal attempt shows
+	// up alongside EventSecretRevealReject in the same review.
+	//
+	//   EventSecretPolicyCreated details: {id, action, key_pattern, group, created_by}
+	//   EventSecretPolicyDeleted details: {id, deleted_by}
+	//   EventSecretPolicyDeny    details: {action, key, job_id (reveal only), reason}
+	EventSecretPolicyCreated = "secret_policy_created"
+	EventSecretPolicyDeleted = "secret_policy_deleted"
+	EventSecretPolicyDeny    = "secret_policy_deny"
 )
 
 // Event represents a single audit log entry.
