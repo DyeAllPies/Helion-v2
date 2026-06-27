@@ -25,6 +25,16 @@
 //! - [`recovery`]: the mark-lost half of crash recovery only — on
 //!   restart, after `JobStore::restore()`, scan for in-flight jobs and
 //!   mark them `Lost`. Ported from the relevant slice of `recovery.go`.
+//! - [`registry`]: `NodeRegistry` — node registration, heartbeat
+//!   processing, stale-node pruning, and revocation. Ported from
+//!   `registry.go`/`registry_node.go`/`registry_register.go`/
+//!   `registry_heartbeat.go`/`registry_read.go`/`registry_revoke.go` (#74).
+//! - [`certpin`]: certificate fingerprint pinning (`certpin.go`'s
+//!   `CertPinner`/`MemCertPinner` half only — ML-DSA verification and cert
+//!   issuance are deferred, see `registry.rs`'s module doc comment) (#74).
+//! - [`service_registry`]: `ServiceRegistry`, the in-memory live
+//!   inference-service-endpoint map. Ported from `service_registry.go`
+//!   (#74).
 //! - [`dag`] re-exports `helion-dag`, carved out as its own crate per the
 //!   rewrite plan's wasm-path rationale.
 //!
@@ -40,27 +50,27 @@
 //!   drain logic has no equivalent here.
 //! - **`RecoveryManager`'s dispatch half** (`recovery.go`'s `Dispatcher`
 //!   interface, grace-period wait, and `recoverOne`'s re-dispatch
-//!   attempt): needs the node/service registry and the dispatch path,
-//!   neither of which exist yet. Only the mark-lost half (what happens
-//!   when there is nothing to redispatch to) is ported — see
-//!   `recovery.rs`'s module doc comment.
+//!   attempt): needs the dispatch path (#75), which doesn't exist yet.
+//!   Only the mark-lost half (what happens when there is nothing to
+//!   redispatch to) is ported — see `recovery.rs`'s module doc comment.
 //! - **Node dispatch and the scheduler's node-selection heuristics**
 //!   (`dispatch.go`, `node_dispatcher.go`, `scheduler.go`, `priority.go`,
-//!   `shares.go`, `usage.go`), **the node/service registry**
-//!   (`registry*.go`, `service_registry.go`), **workflow-level
-//!   orchestration** (`workflow*.go`), and `certpin.go`/`policy*.go`.
-//!   These need an async/tokio story this crate hasn't settled yet, plus
-//!   (for the registry) work tracked separately (#74) and (for workflow
-//!   orchestration) #73.
+//!   `shares.go`, `usage.go`) and **workflow-level orchestration**
+//!   (`workflow*.go`). These need an async/tokio story this crate hasn't
+//!   settled yet — tracked as #75 and #73 respectively.
 //! - **`UpdateResolvedInputs`** (`job_update_inputs.go`): workflow
 //!   artifact-rewrite plumbing that depends on the not-yet-ported
 //!   `ArtifactBinding`/workflow-resolution types (#73's territory) —
 //!   skipped rather than ported against a placeholder type.
 
+pub mod certpin;
 pub mod job;
+pub mod node_record;
 pub mod record;
 pub mod recovery;
+pub mod registry;
 pub mod retry;
+pub mod service_registry;
 pub mod status;
 pub mod store;
 
