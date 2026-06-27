@@ -71,11 +71,11 @@ import (
 	"github.com/DyeAllPies/Helion-v2/internal/cluster"
 	"github.com/DyeAllPies/Helion-v2/internal/events"
 	"github.com/DyeAllPies/Helion-v2/internal/groups"
-	"github.com/DyeAllPies/Helion-v2/internal/secretpolicy"
 	"github.com/DyeAllPies/Helion-v2/internal/logstore"
 	"github.com/DyeAllPies/Helion-v2/internal/pqcrypto"
 	"github.com/DyeAllPies/Helion-v2/internal/ratelimit"
 	"github.com/DyeAllPies/Helion-v2/internal/registry"
+	"github.com/DyeAllPies/Helion-v2/internal/secretpolicy"
 	"github.com/DyeAllPies/Helion-v2/internal/secretstore"
 	wauthn "github.com/DyeAllPies/Helion-v2/internal/webauthn"
 	"github.com/DyeAllPies/Helion-v2/internal/webhooks"
@@ -153,6 +153,19 @@ type Server struct {
 	// on the shared BadgerDB. Matches analytics shape for consistency.
 	registryMu       sync.Mutex
 	registryLimiters map[string]*rate.Limiter
+
+	// Issue #56 — tiered HTTP rate limiting. globalLimiters is a lenient
+	// per-client-IP limiter applied to every request (see Handler());
+	// webauthnLoginLimiters is a strict per-client-IP limiter applied
+	// only to the WebAuthn login ceremony (the actual credential-
+	// verification chokepoint — see SetWebAuthn). Both are keyed by IP
+	// rather than subject because the point is to slow down an attacker
+	// who hasn't authenticated yet (or is cycling through stolen
+	// credentials), not a known caller.
+	globalRateMu          sync.Mutex
+	globalLimiters        map[string]*rate.Limiter
+	webauthnLoginMu       sync.Mutex
+	webauthnLoginLimiters map[string]*rate.Limiter
 
 	// Dataset / model persistence — nil until SetRegistryStore is called
 	// (coordinator wiring). Handlers return 404 when these are nil so a
@@ -366,9 +379,9 @@ func (s *Server) SetWebAuthn(w *webauthnlib.WebAuthn, store wauthn.CredentialSto
 	s.mux.HandleFunc("POST /admin/webauthn/register-finish",
 		s.authMiddleware(s.adminMiddleware(s.handleWebAuthnRegisterFinish)))
 	s.mux.HandleFunc("POST /admin/webauthn/login-begin",
-		s.authMiddleware(s.adminMiddleware(s.handleWebAuthnLoginBegin)))
+		s.webauthnLoginRateLimitMiddleware(s.authMiddleware(s.adminMiddleware(s.handleWebAuthnLoginBegin))))
 	s.mux.HandleFunc("POST /admin/webauthn/login-finish",
-		s.authMiddleware(s.adminMiddleware(s.handleWebAuthnLoginFinish)))
+		s.webauthnLoginRateLimitMiddleware(s.authMiddleware(s.adminMiddleware(s.handleWebAuthnLoginFinish))))
 	s.mux.HandleFunc("GET /admin/webauthn/credentials",
 		s.authMiddleware(s.adminMiddleware(s.handleWebAuthnListCredentials)))
 	s.mux.HandleFunc("DELETE /admin/webauthn/credentials/{id}",
@@ -594,20 +607,22 @@ func NewServer(
 	promHandler http.Handler,
 ) *Server {
 	s := &Server{
-		jobs:                 jobs,
-		nodes:                nodes,
-		metrics:              metrics,
-		audit:                auditLog,
-		tokenManager:         tokenMgr,
-		rateLimiter:          rateLim,
-		readiness:            readiness,
-		promHandler:          promHandler,
-		mux:                  http.NewServeMux(),
-		tokenIssueLimiters:   make(map[string]*rate.Limiter),
-		revealSecretLimiters: make(map[string]*rate.Limiter),
-		issueOpCertLimiters:  make(map[string]*rate.Limiter),
-		analyticsLimiters:    make(map[string]*rate.Limiter),
-		registryLimiters:     make(map[string]*rate.Limiter),
+		jobs:                  jobs,
+		nodes:                 nodes,
+		metrics:               metrics,
+		audit:                 auditLog,
+		tokenManager:          tokenMgr,
+		rateLimiter:           rateLim,
+		readiness:             readiness,
+		promHandler:           promHandler,
+		mux:                   http.NewServeMux(),
+		tokenIssueLimiters:    make(map[string]*rate.Limiter),
+		revealSecretLimiters:  make(map[string]*rate.Limiter),
+		issueOpCertLimiters:   make(map[string]*rate.Limiter),
+		analyticsLimiters:     make(map[string]*rate.Limiter),
+		registryLimiters:      make(map[string]*rate.Limiter),
+		globalLimiters:        make(map[string]*rate.Limiter),
+		webauthnLoginLimiters: make(map[string]*rate.Limiter),
 		upgrader: websocket.Upgrader{
 			// Reject cross-origin WebSocket connections. Browsers always send an
 			// Origin header on WebSocket upgrades; we compare its host component
@@ -680,10 +695,11 @@ func (s *Server) registerRoutes() {
 // wraps the mux with clientCertMiddleware so tests see the same
 // enforcement the real Serve/ServeTLS path applies.
 func (s *Server) Handler() http.Handler {
+	h := s.mux.ServeHTTP
 	if s.clientCertTier != clientCertOff {
-		return http.HandlerFunc(s.clientCertMiddleware(s.mux.ServeHTTP))
+		h = s.clientCertMiddleware(h)
 	}
-	return s.mux
+	return http.HandlerFunc(s.globalRateLimitMiddleware(h))
 }
 
 // Serve starts listening on addr in plain HTTP. Blocks until the server
