@@ -73,7 +73,7 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
   expensive — save them for the end, batched on the `dev` branch, not per-fix
   iteration.
 - Treat WSL the same way as Docker — a heavy, CI-tier tool, not something to
-  invoke casually for a quick check. On a Windows host, `runtime-rust/`
+  invoke casually for a quick check. On a Windows host, `crates/helion-runtime/`
   (the Rust runtime backend) cannot build or test natively — `tokio::net`
   gates `UnixListener`/`UnixStream` on `cfg(unix)`, so the crate fails to
   compile on Windows regardless of your changes. WSL's default Ubuntu
@@ -81,7 +81,7 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
   toolchain just to check a Rust diff is exactly the kind of per-iteration
   heavy tooling this convention says to avoid. For Rust-side changes: review
   the diff carefully by hand, lean on the existing test suite's patterns,
-  and let `ci.yml`'s Linux job (which does build + test `runtime-rust/`)
+  and let `ci.yml`'s Linux job (which does build + test `crates/helion-runtime/`)
   be the actual verification — call this out explicitly when reporting the
   change as done, rather than silently treating an unverified Rust diff as
   tested.

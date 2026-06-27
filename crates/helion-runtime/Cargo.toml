@@ -27,8 +27,3 @@ seccompiler = "0.3"
 
 [build-dependencies]
 prost-build = "0.13"
-
-[profile.release]
-opt-level   = 3
-lto         = true
-strip       = true

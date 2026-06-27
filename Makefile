@@ -2,7 +2,7 @@ PROTO_DIR   := proto
 # runtime.proto is excluded: it's the Go<->Rust IPC contract, but the Go
 # side hand-encodes it with protowire (see internal/runtime/ipc.go) rather
 # than using generated stubs, and the Rust side regenerates its own stubs
-# via runtime-rust/build.rs. Compiling it together with node.proto also
+# via crates/helion-runtime/build.rs. Compiling it together with node.proto also
 # fails outright since both redefine ResourceLimits/CancelRequest.
 PROTO_FILES := coordinator.proto node.proto
 
@@ -62,16 +62,16 @@ lint:
 # ── Rust ──────────────────────────────────────────────────────────────────────
 
 build-rust:
-	cargo build --release --manifest-path runtime-rust/Cargo.toml
+	cargo build --release --workspace
 
 build-rust-debug:
-	cargo build --manifest-path runtime-rust/Cargo.toml
+	cargo build --workspace
 
 test-rust:
-	cargo test --manifest-path runtime-rust/Cargo.toml
+	cargo test --workspace
 
 lint-rust:
-	cargo clippy --manifest-path runtime-rust/Cargo.toml -- -D warnings
+	cargo clippy --workspace -- -D warnings
 
 # ── Dashboard ─────────────────────────────────────────────────────────────────
 

@@ -220,18 +220,20 @@ and feeding session learnings back into its own SKILL.md) — see that file
 for the actual workflow; this doc stays the architectural plan, not the
 process doc, so the two don't drift out of sync with each other.
 
+## Phase 0 decisions
+
+| Choice | Rationale |
+|---|---|
+| `tonic` + Tokio for gRPC/async | Confirmed rather than assumed: `tonic` is the only mature async gRPC stack in the Rust ecosystem with first-party mTLS support, and it's already proven in this codebase (`crates/helion-runtime` is Tokio-based, and `proto/coordinator.proto`/`node.proto` now have working tonic codegen in `crates/helion-proto`). No deviation found worth taking. |
+| KV store for `helion-persistence`: deferred to Phase 1, leaning `redb` | Not decided here — Phase 0 confirms the workspace can host the crate, not which store it uses. Recorded as a lean, not a decision: `redb` (pure Rust, single-file, ACID, no `unsafe` C bindings) over `sled` (still pre-1.0, less certain on-disk format stability) and a `rocksdb` wrapper (C++ dependency reintroduces the cross-compile/build-complexity problem BadgerDB's pure-Go nature avoided). Phase 1 issue should re-confirm against `helion-persistence`'s actual access patterns before locking it in. |
+
 ## Open questions to resolve per-phase, not now
 
 These are flagged so a phase issue doesn't silently skip them, not because
 this doc should answer them prematurely:
 
-- Embedded KV store choice for `helion-persistence` (BadgerDB has no
-  first-party Rust port; candidates include `redb`, `sled`, or a thin
-  `rocksdb` wrapper — decide in the Phase 1 issue with a short rationale,
-  same style as the "Key decisions at a glance" table in
-  [README.md](README.md)).
-- gRPC stack: `tonic` is the default assumption (async, Tokio-native,
-  mature mTLS support) but confirm in Phase 0 rather than assuming.
+- Embedded KV store choice for `helion-persistence` — see the Phase 0
+  decisions table above for the current lean; Phase 1 makes it final.
 - Async runtime: assume Tokio workspace-wide for consistency; only deviate
   if a specific crate (e.g. `helion-dag`, which should arguably be
   sync-only so it stays wasm-friendly) has a concrete reason not to.

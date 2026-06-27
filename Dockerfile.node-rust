@@ -19,10 +19,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build -o /helion-node ./cmd/helion-node
 FROM rust:1-alpine AS rust-builder
 RUN apk add --no-cache musl-dev protobuf-dev
 WORKDIR /build
-# build.rs references ../proto/runtime.proto relative to runtime-rust/
+# build.rs references ../../proto/runtime.proto relative to crates/helion-runtime/
 COPY proto/ ./proto/
-COPY runtime-rust/ ./runtime-rust/
-WORKDIR /build/runtime-rust
+COPY crates/helion-runtime/ ./crates/helion-runtime/
+WORKDIR /build/crates/helion-runtime
 RUN cargo build --release
 
 # ── Stage 3: Final image ─────────────────────────────────────────────────────
@@ -33,7 +33,7 @@ WORKDIR /app
 RUN addgroup -S helion && adduser -S -G helion helion
 
 COPY --from=go-builder /helion-node /usr/local/bin/helion-node
-COPY --from=rust-builder /build/runtime-rust/target/release/helion-runtime /usr/local/bin/helion-runtime
+COPY --from=rust-builder /build/crates/helion-runtime/target/release/helion-runtime /usr/local/bin/helion-runtime
 COPY scripts/entrypoint-node-rust.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 

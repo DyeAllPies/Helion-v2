@@ -171,7 +171,7 @@ behind `//go:build gpu` + a manual harness script; a scheduler test like
 ## Rust runtime parity
 
 The repo ships two runtime backends: `internal/runtime/go_runtime.go`
-(default subprocess executor) and `runtime-rust/` (hardened executor with
+(default subprocess executor) and `crates/helion-runtime/` (hardened executor with
 cgroup v2 + seccomp-bpf), talking over a Unix socket via
 `internal/runtime/rust_client.go` / `internal/runtime/ipc.go` /
 `proto/runtime.proto`. A node picks one via `HELION_RUNTIME=go|rust`.
@@ -183,7 +183,7 @@ of:
 
 1. **Wired through to Rust** — extend `proto/runtime.proto`,
    `encodeRunRequest` in `ipc.go`, and `executor.rs`; add a mirroring
-   `runtime-rust/` test.
+   `crates/helion-runtime/` test.
 2. **Handled above the runtime** — implementation lives in
    nodeserver/stager/coordinator, and the runtime only sees pre-resolved
    values (e.g. artifact staging sets `HELION_INPUT_*` env before calling
@@ -204,8 +204,8 @@ Go-only and Rust deployments would silently lose CUDA isolation).
 binary builds in a separate Cargo workspace the Go suite never executes;
 real verification needs `make build-rust && HELION_RUNTIME=rust go test
 -tags rust ./...`, or careful manual reading of
-`runtime-rust/src/executor.rs`. On a Windows dev machine this can't be
-verified locally at all — see `helion-conventions`' note on `runtime-rust`
+`crates/helion-runtime/src/executor.rs`. On a Windows dev machine this can't be
+verified locally at all — see `helion-conventions`' note on `crates/helion-runtime`
 needing Linux; call out explicitly when a Rust-side diff goes unverified.
 
 Practical workflow per slice: when extending `RunRequest`, immediately

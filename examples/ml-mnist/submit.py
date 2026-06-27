@@ -151,7 +151,7 @@ def _inject_api_env(spec: "dict[str, Any]", api_url: str, token: str) -> None:
     store.
 
     Also injects a minimal PATH so the Rust subprocess runtime —
-    which env_clear()s before spawn (see runtime-rust executor) —
+    which env_clear()s before spawn (see crates/helion-runtime executor) —
     can resolve `python` on nodes whose container images install
     it at /usr/local/bin. Without this, jobs pinned via
     node_selector to the Rust-runtime node fail with
