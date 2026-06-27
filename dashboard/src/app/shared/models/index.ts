@@ -594,6 +594,51 @@ export interface DatasetRef {
   version: string;
 }
 
+// ── Dataset upload (issues #44/#45) ─────────────────────────────────────────
+
+export interface DatasetUploadURLRequest {
+  name:    string;
+  version: string;
+}
+
+export interface DatasetUploadURLResponse {
+  method:     string; // always "PUT"
+  url:        string;
+  expires_at: string;
+}
+
+export interface DatasetMultipartInitRequest {
+  name:    string;
+  version: string;
+  parts:   number;
+}
+
+export interface DatasetMultipartPart {
+  part_number: number;
+  method:      string; // always "PUT"
+  url:         string;
+  expires_at:  string;
+}
+
+export interface DatasetMultipartInitResponse {
+  token: string;
+  parts: DatasetMultipartPart[];
+}
+
+export interface DatasetMultipartPartTag {
+  part_number: number;
+  etag:        string;
+}
+
+export interface DatasetMultipartCompleteRequest {
+  token: string;
+  parts: DatasetMultipartPartTag[];
+}
+
+export interface DatasetMultipartAbortRequest {
+  token: string;
+}
+
 export interface MLModel {
   name:           string;
   version:        string;

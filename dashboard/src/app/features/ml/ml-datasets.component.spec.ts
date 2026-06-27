@@ -12,6 +12,7 @@ import { MatDialog, MatDialogRef } from '@angular/material/dialog';
 import { MlDatasetsComponent } from './ml-datasets.component';
 import { ApiService } from '../../core/services/api.service';
 import { Dataset, DatasetListResponse, DatasetRegisterRequest } from '../../shared/models';
+import { RegisterDatasetDialogComponent } from './register-dataset-dialog.component';
 
 
 function makeDataset(name: string, version: string): Dataset {
@@ -32,7 +33,7 @@ describe('MlDatasetsComponent', () => {
   let fixture: ComponentFixture<MlDatasetsComponent>;
   let component: MlDatasetsComponent;
   let apiSpy: jasmine.SpyObj<ApiService>;
-  let nextAfterClosed: Observable<DatasetRegisterRequest | undefined> = of(undefined);
+  let nextAfterClosed: Observable<DatasetRegisterRequest | string | undefined> = of(undefined);
 
   beforeEach(async () => {
     apiSpy = jasmine.createSpyObj<ApiService>('ApiService', [
@@ -46,7 +47,7 @@ describe('MlDatasetsComponent', () => {
     const dialogStub = {
       open: () => ({
         afterClosed: () => nextAfterClosed,
-      } as MatDialogRef<unknown, DatasetRegisterRequest | undefined>),
+      } as MatDialogRef<unknown, DatasetRegisterRequest | string | undefined>),
     };
 
     await TestBed.configureTestingModule({
@@ -129,6 +130,14 @@ describe('MlDatasetsComponent', () => {
     tick();
     expect(apiSpy.registerDataset).not.toHaveBeenCalled();
   }));
+
+  it('picking "switch to upload" in the register modal opens the upload modal instead', () => {
+    nextAfterClosed = of(RegisterDatasetDialogComponent.SWITCH_TO_UPLOAD);
+    spyOn(component, 'openUpload');
+    component.openRegister();
+    expect(component.openUpload).toHaveBeenCalled();
+    expect(apiSpy.registerDataset).not.toHaveBeenCalled();
+  });
 
   it('onDelete only deletes when confirm() returns true', () => {
     spyOn(window, 'confirm').and.returnValue(false);

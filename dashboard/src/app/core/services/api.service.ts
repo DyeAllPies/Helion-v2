@@ -5,7 +5,7 @@
 // In production Nginx proxies /api and /ws on the same origin, so coordinatorUrl is ''.
 
 import { Injectable } from '@angular/core';
-import { HttpClient, HttpParams } from '@angular/common/http';
+import { HttpClient, HttpParams, HttpEvent } from '@angular/common/http';
 import { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { environment } from '../../../environments/environment';
@@ -16,6 +16,9 @@ import {
   AnalyticsQueueWaitResponse, AnalyticsWorkflowOutcomesResponse,
   SubmissionHistoryResponse, AuthEventsResponse,
   Dataset, DatasetListResponse, DatasetRegisterRequest,
+  DatasetUploadURLRequest, DatasetUploadURLResponse,
+  DatasetMultipartInitRequest, DatasetMultipartInitResponse,
+  DatasetMultipartCompleteRequest, DatasetMultipartAbortRequest,
   MLModel, ModelListResponse, ModelRegisterRequest,
   ServiceEndpoint, ServiceListResponse,
   WorkflowLineage,
@@ -381,6 +384,44 @@ export class ApiService {
   deleteDataset(name: string, version: string): Observable<void> {
     return this.http.delete<void>(
       `${this.base}/api/datasets/${encodeURIComponent(name)}/${encodeURIComponent(version)}`);
+  }
+
+  // ── ML registry: datasets — browser upload (issues #44/#45) ────────────────
+
+  requestDatasetUploadURL(req: DatasetUploadURLRequest): Observable<DatasetUploadURLResponse> {
+    return this.http.post<DatasetUploadURLResponse>(`${this.base}/api/datasets/upload-url`, req);
+  }
+
+  initDatasetMultipartUpload(req: DatasetMultipartInitRequest): Observable<DatasetMultipartInitResponse> {
+    return this.http.post<DatasetMultipartInitResponse>(`${this.base}/api/datasets/multipart-init`, req);
+  }
+
+  completeDatasetMultipartUpload(req: DatasetMultipartCompleteRequest): Observable<{ uri: string }> {
+    return this.http.post<{ uri: string }>(`${this.base}/api/datasets/multipart-complete`, req);
+  }
+
+  abortDatasetMultipartUpload(req: DatasetMultipartAbortRequest): Observable<{ status: string }> {
+    return this.http.post<{ status: string }>(`${this.base}/api/datasets/multipart-abort`, req);
+  }
+
+  /**
+   * putUploadBytes PUTs a slice of bytes to an upload URL handed out by
+   * the endpoints above. `url` is either the coordinator's own proxy
+   * path (already returned with the `/api/...` prefix baked in, unlike
+   * this class's other methods) or an absolute third-party presigned
+   * URL (S3) — passed straight to HttpClient either way, which resolves
+   * relative URLs against the app origin and leaves absolute ones
+   * alone. Progress events let the caller drive a progress bar; the
+   * final `Response` event carries the body (proxy: `{uri}` or
+   * `{part_number, etag}`) and headers (presigned S3 PUT: `ETag`
+   * header, no body).
+   */
+  putUploadBytes(url: string, body: Blob): Observable<HttpEvent<unknown>> {
+    return this.http.put(url, body, {
+      observe: 'events',
+      reportProgress: true,
+      responseType: 'text',
+    });
   }
 
   // ── ML registry: models ─────────────────────────────────────────────────────

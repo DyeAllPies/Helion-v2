@@ -25,7 +25,11 @@ import { DatasetRegisterRequest } from '../../shared/models';
   template: `
 <h2 mat-dialog-title>Register dataset</h2>
 <mat-dialog-content>
-  <p class="hint">Metadata only — the artifact bytes are stored in the configured artifact backend.</p>
+  <p class="hint">
+    Metadata only — the artifact bytes are stored in the configured artifact backend.
+    Already have bytes to upload?
+    <a class="switch-link" (click)="switchToUpload()">Switch to upload</a>
+  </p>
 
   <mat-form-field appearance="outline" class="full">
     <mat-label>Name</mat-label>
@@ -73,6 +77,7 @@ import { DatasetRegisterRequest } from '../../shared/models';
   styles: [`
     .full { width: 100%; margin-bottom: 8px; display: block; }
     .hint { font-size: 12px; color: var(--color-muted); margin-bottom: 16px; }
+    .switch-link { cursor: pointer; color: var(--color-primary, #1976d2); text-decoration: underline; }
     .tag-error {
       color: var(--color-error);
       font-size: 11px;
@@ -91,7 +96,21 @@ export class RegisterDatasetDialogComponent {
   /** Surfaced inline when tagsRaw fails parsing; cleared on submit/edit. */
   tagError = '';
 
-  constructor(private ref: MatDialogRef<RegisterDatasetDialogComponent, DatasetRegisterRequest | undefined>) {}
+  /** Sentinel returned via the dialog's close value when the user picks
+   * "Switch to upload" — lets the parent open UploadDatasetDialogComponent
+   * instead, without this dialog needing to know about that component. */
+  static readonly SWITCH_TO_UPLOAD = 'switch-to-upload' as const;
+
+  constructor(
+    private ref: MatDialogRef<
+      RegisterDatasetDialogComponent,
+      DatasetRegisterRequest | typeof RegisterDatasetDialogComponent.SWITCH_TO_UPLOAD | undefined
+    >,
+  ) {}
+
+  switchToUpload(): void {
+    this.ref.close(RegisterDatasetDialogComponent.SWITCH_TO_UPLOAD);
+  }
 
   canSubmit(): boolean {
     return !!this.name && !!this.version && !!this.uri

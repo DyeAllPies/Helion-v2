@@ -12,10 +12,10 @@ import { DatasetRegisterRequest } from '../../shared/models';
 describe('RegisterDatasetDialogComponent', () => {
   let fixture: ComponentFixture<RegisterDatasetDialogComponent>;
   let component: RegisterDatasetDialogComponent;
-  let dialogRef: jasmine.SpyObj<MatDialogRef<unknown, DatasetRegisterRequest | undefined>>;
+  let dialogRef: jasmine.SpyObj<MatDialogRef<unknown, DatasetRegisterRequest | string | undefined>>;
 
   beforeEach(async () => {
-    dialogRef = jasmine.createSpyObj<MatDialogRef<unknown, DatasetRegisterRequest | undefined>>('MatDialogRef', ['close']);
+    dialogRef = jasmine.createSpyObj<MatDialogRef<unknown, DatasetRegisterRequest | string | undefined>>('MatDialogRef', ['close']);
 
     await TestBed.configureTestingModule({
       imports: [RegisterDatasetDialogComponent],
@@ -88,6 +88,11 @@ describe('RegisterDatasetDialogComponent', () => {
   it('cancel closes with undefined', () => {
     component.cancel();
     expect(dialogRef.close).toHaveBeenCalledWith(undefined);
+  });
+
+  it('switchToUpload closes with the SWITCH_TO_UPLOAD sentinel', () => {
+    component.switchToUpload();
+    expect(dialogRef.close).toHaveBeenCalledWith(RegisterDatasetDialogComponent.SWITCH_TO_UPLOAD);
   });
 });
 

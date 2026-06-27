@@ -22,6 +22,7 @@ import { MatDialogModule, MatDialog } from '@angular/material/dialog';
 import { ApiService } from '../../core/services/api.service';
 import { Dataset, DatasetRegisterRequest } from '../../shared/models';
 import { RegisterDatasetDialogComponent } from './register-dataset-dialog.component';
+import { UploadDatasetDialogComponent } from './upload-dataset-dialog.component';
 
 @Component({
   selector: 'app-ml-datasets',
@@ -34,10 +35,16 @@ import { RegisterDatasetDialogComponent } from './register-dataset-dialog.compon
       <h1 class="page-title">ML · DATASETS</h1>
       <p class="page-sub">Registered datasets — metadata only; bytes live in the artifact store</p>
     </div>
-    <button class="btn-primary" (click)="openRegister()">
-      <span class="material-icons" style="font-size:16px">add</span>
-      Register
-    </button>
+    <div class="header-actions">
+      <button class="btn-secondary" (click)="openUpload()">
+        <span class="material-icons" style="font-size:16px">upload</span>
+        Upload
+      </button>
+      <button class="btn-primary" (click)="openRegister()">
+        <span class="material-icons" style="font-size:16px">add</span>
+        Register
+      </button>
+    </div>
   </header>
 
   <div class="filter-bar">
@@ -200,7 +207,12 @@ export class MlDatasetsComponent implements OnInit {
 
   openRegister(): void {
     const ref = this.dialog.open(RegisterDatasetDialogComponent, { width: '560px' });
-    ref.afterClosed().subscribe((req?: DatasetRegisterRequest) => {
+    ref.afterClosed().subscribe(result => {
+      if (result === RegisterDatasetDialogComponent.SWITCH_TO_UPLOAD) {
+        this.openUpload();
+        return;
+      }
+      const req = result as DatasetRegisterRequest | undefined;
       if (!req) return;
       this.loading = true;
       this.api.registerDataset(req).subscribe({
@@ -210,6 +222,15 @@ export class MlDatasetsComponent implements OnInit {
           this.loading = false;
         },
       });
+    });
+  }
+
+  openUpload(): void {
+    const ref = this.dialog.open(UploadDatasetDialogComponent, { width: '560px', disableClose: true });
+    ref.afterClosed().subscribe((dataset?: Dataset) => {
+      if (!dataset) return;
+      this.page = 0;
+      this.reload();
     });
   }
 

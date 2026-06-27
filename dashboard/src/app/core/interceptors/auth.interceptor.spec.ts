@@ -73,4 +73,33 @@ describe('authInterceptor', () => {
 
     expect(authSpy.onUnauthorized).not.toHaveBeenCalled();
   });
+
+  it('should NOT attach Authorization to a third-party absolute URL (e.g. an S3 presigned upload)', () => {
+    setupWithToken('my-jwt');
+    http.put('https://my-bucket.s3.amazonaws.com/datasets/iris/v1/upload?X-Amz-Signature=abc', new Blob())
+      .subscribe();
+
+    const req = httpMock.expectOne('https://my-bucket.s3.amazonaws.com/datasets/iris/v1/upload?X-Amz-Signature=abc');
+    expect(req.request.headers.has('Authorization')).toBeFalse();
+    req.flush(null);
+  });
+
+  it('should NOT call onUnauthorized on a 401 from a third-party absolute URL', () => {
+    setupWithToken('my-jwt');
+    http.put('https://my-bucket.s3.amazonaws.com/key', new Blob()).subscribe({ error: () => {} });
+
+    const req = httpMock.expectOne('https://my-bucket.s3.amazonaws.com/key');
+    req.flush({ error: 'Unauthorized' }, { status: 401, statusText: 'Unauthorized' });
+
+    expect(authSpy.onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it('should attach Authorization to an absolute URL on this app\'s own origin', () => {
+    setupWithToken('my-jwt');
+    http.get(`${window.location.origin}/api/nodes`).subscribe();
+
+    const req = httpMock.expectOne(`${window.location.origin}/api/nodes`);
+    expect(req.request.headers.get('Authorization')).toBe('Bearer my-jwt');
+    req.flush([]);
+  });
 });
