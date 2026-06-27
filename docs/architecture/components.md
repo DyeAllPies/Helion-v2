@@ -290,6 +290,50 @@ URI shape for node-generated artifacts:
 cross-job integrity attestation — `attestOutputs` rejects any
 URI that doesn't match the reporting job's ID.
 
+#### 5.1.1 Coordinator-side wiring (opt-in, separate from the node agent)
+
+The node agent and the coordinator each decide independently whether to
+open an `artifacts.Store`, both gated on the same
+`HELION_ARTIFACTS_BACKEND` env var being set, but neither implies the
+other:
+
+- **Node agent** (`cmd/helion-node/main.go`) opens a store to stage job
+  inputs/outputs (§5.2). Unset → `stager == nil`, and `Dispatch` rejects
+  any job declaring Inputs/Outputs/WorkingDir outright (§5.2's "blind
+  run" guard).
+- **Coordinator** (`cmd/helion-coordinator/main.go`) opens a store only
+  to back the dataset upload endpoints
+  (`POST /api/datasets/upload-url`, `/upload-proxy`, and the
+  `/multipart-*` family — issues #44/#45). Unset →
+  `Server.artifactStore == nil`, and those endpoints 404 with
+  `"artifact store is not configured on this coordinator"`
+  (`internal/api/handlers_dataset_upload.go`'s `artifactStoreConfigured`)
+  rather than failing further in.
+
+`POST /api/datasets` / `POST /api/models` (the registry's
+metadata-only registration calls) do **not** depend on either store
+being wired. `registry.ValidateURI` only checks the URI is
+syntactically `file://` or `s3://`-prefixed, length-bounded, and free of
+control bytes — it does not resolve the URI against a configured
+`artifacts.Store`, even when one exists. This is deliberate, not an
+oversight: the registry is metadata-only by design and accepts pointers
+to bytes that may live in a bucket or filesystem the coordinator was
+never configured to reach (a different cluster's store, a bucket this
+coordinator has no credentials for, data placed by an external `aws s3
+cp`). Adding an existence check would turn every registration into a
+network call with its own failure mode, and would only be meaningful
+for the subset of deployments that happen to have a store configured
+matching the registered URI's backend. Operators who need upload→bytes
+to coordinator-store→register to be atomic should use the upload
+endpoints above, which write through a store the coordinator knows
+about; the URI-only registration path remains the lower-level "I've
+already put the bytes somewhere" primitive.
+
+(Audited under issue #50; revisit if a future requirement needs the
+registry to assert provenance — e.g. rejecting datasets that point
+outside an allow-listed bucket — at which point this should become an
+explicit, documented validation step rather than implicit trust.)
+
 ### 5.2 Staging — `internal/staging/`
 
 Node-side orchestration of per-job working directories.
