@@ -18,6 +18,7 @@ audits, feature specs) see [`../DOCS-WORKFLOW.md`](../DOCS-WORKFLOW.md).
 | [runtime-rust.md](runtime-rust.md) | Rust runtime: cgroup v2, seccomp, IPC protocol. |
 | [dashboard.md](dashboard.md) | Angular 21 dashboard — stack, testing, local dev. |
 | [performance.md](performance.md) | Go vs Rust runtime benchmarks; cgroup + seccomp overhead measurements. |
+| [rust-rewrite.md](rust-rewrite.md) | Plan for rewriting the Go coordinator/agent in Rust ("Rusty Helion" / v3), dropping the "v2" name, and the issue-driven workflow used to execute it. |
 
 ## Repository layout
 

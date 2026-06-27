@@ -15,18 +15,19 @@ things they already answer.
 
 ## Where the work is tracked
 
-Everything lives on the "Helion" GitHub project board:
-https://github.com/users/DyeAllPies/projects/4
+See `helion-conventions`' "Issue tracking" section for the board URL, the
+two-step `gh issue create` + `gh project item-add` mechanic, and the
+unrelated board to ignore — read that first if you haven't this session.
+What follows here is specific to working the backlog itself, not generic
+issue-tracking mechanics.
 
 - Open GitHub issues (numbered, e.g. #1-#33 as of this writing) are labeled
   `deferred` plus a priority label `P1`/`P2`/`P3`. These are real, actionable
   issues — pick them up, fix them, close them.
 - `gh issue list --state open` only shows the 30-ish items that are *linked
-  GitHub issues* on the board (Type: "Issue"). It does NOT show the other
-  ~70 items, which are `DraftIssue`s (Type: "Feature spec" or "Audit") —
-  **you must pull those separately** with
-  `gh project item-list 4 --owner DyeAllPies --format json --limit 200`
-  (the board has 100+ items total; the repo issue list alone undercounts it).
+  GitHub issues* on the board. It does NOT show the ~70 `DraftIssue`s
+  (Type: "Feature spec" or "Audit") — pull those via `gh project item-list`
+  per `helion-conventions` if you need the full picture.
 - Most drafts genuinely are historical records (implemented feature specs,
   past security audits) and aren't actionable — but **don't trust the
   `Type` field alone; check the `Doc Status` field per item** (`Implemented`,
@@ -49,16 +50,11 @@ https://github.com/users/DyeAllPies/projects/4
   Prioritize P1 > P2 > P3 unless told otherwise. Use the project item-list
   pull above to also confirm no draft has a real `Open findings`/un-Done
   status before declaring the backlog swept.
-- There's also an unrelated project board
-  (https://github.com/users/DyeAllPies/projects/2, "devops-capstone-project")
-  — different repo, different domain. Ignore it entirely.
-- **Every `gh issue create` needs a matching `gh project item-add`.** They
-  are two separate API calls — creating a repo issue does not put it on the
-  board. Periodically diff `gh issue list --state all --json number` against
-  the linked-issue numbers in `gh project item-list 4 --owner DyeAllPies
-  --format json --limit 200` (filter `content.type == "Issue"`) to catch any
-  that slipped through; a 2026-06 session found 7 (#34-#40) that had never
-  been added.
+- Periodically diff `gh issue list --state all --json number` against the
+  linked-issue numbers in `gh project item-list 4 --owner DyeAllPies
+  --format json --limit 200` (filter `content.type == "Issue"`) to catch
+  any issue that was created but never boarded; a 2026-06 session found 7
+  (#34-#40) that had slipped through.
 
 ## Before picking up an issue
 
