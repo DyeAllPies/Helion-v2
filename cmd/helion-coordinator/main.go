@@ -864,6 +864,10 @@ func main() {
 	// ── Background goroutines ─────────────────────────────────────────────
 	go registry.RunPruneLoop(ctx)
 
+	// Issue #52 — daily Merkle-root chaining for tamper-evident audit
+	// log integrity. Runs once per UTC day; see audit.RunDailyRootLoop.
+	go auditLogger.RunDailyRootLoop(ctx, log)
+
 	// AUDIT M1 (fixed): rate-limiter map was previously unbounded — each node
 	// that ever connected would accumulate an entry forever. This GC goroutine
 	// evicts entries that have been idle for 2× the heartbeat interval, bounding
