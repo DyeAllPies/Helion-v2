@@ -62,7 +62,7 @@ func TestCA_PQCEnhancement(t *testing.T) {
 func TestRootToken_RotationAndRevocation(t *testing.T) {
 	ctx := context.Background()
 	store := newMockTokenStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("create token manager: %v", err)
 	}

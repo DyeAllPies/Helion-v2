@@ -49,7 +49,7 @@ func (s *fakeTokenStore) Delete(_ context.Context, key string) error {
 // We forge a token signed with RS256 and expect the validator to refuse it.
 func TestValidateToken_RS256Token_RejectsUnexpectedSigningMethod(t *testing.T) {
 	ctx := context.Background()
-	tm, err := NewTokenManager(ctx, newFakeTokenStore())
+	tm, err := NewTokenManager(ctx, newFakeTokenStore(), nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestExtractJTIUnchecked_EmptyJTI_ReturnsError(t *testing.T) {
 func TestExtractJTIFromValidatedToken_ValidButEmptyJTI(t *testing.T) {
 	ctx := context.Background()
 	store := newFakeTokenStore()
-	tm, err := NewTokenManager(ctx, store)
+	tm, err := NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

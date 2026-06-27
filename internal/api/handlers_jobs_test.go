@@ -107,7 +107,7 @@ func TestSubmitJob_WithAuditLog_LogsEvent(t *testing.T) {
 
 func TestSubmitJob_WithTokenAndAudit_ActorFromClaims(t *testing.T) {
 	store := newTokenStore()
-	tm, _ := auth.NewTokenManager(context.Background(), store)
+	tm, _ := auth.NewTokenManager(context.Background(), store, nil)
 	auditLog := audit.NewLogger(newAuditStore(), 0)
 	js := newMockJobStore()
 	srv := api.NewServer(js, nil, nil, auditLog, tm, nil, nil, nil)
@@ -773,7 +773,7 @@ func TestJobStoreAdapter_List_PageBeyondEnd_ReturnsEmpty(t *testing.T) {
 func rbacFixture(t *testing.T) (*api.Server, *auth.TokenManager, *cluster.JobStore) {
 	t.Helper()
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

@@ -70,7 +70,7 @@ func (e *mockError) Error() string {
 func TestJWTGeneration(t *testing.T) {
 	ctx := context.Background()
 	store := newMockTokenStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager failed: %v", err)
 	}
@@ -99,7 +99,7 @@ func TestJWTGeneration(t *testing.T) {
 func TestJWTValidation(t *testing.T) {
 	ctx := context.Background()
 	store := newMockTokenStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager failed: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestJWTValidation(t *testing.T) {
 func TestJWTExpiry(t *testing.T) {
 	ctx := context.Background()
 	store := newMockTokenStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager failed: %v", err)
 	}
@@ -157,7 +157,7 @@ func TestJWTExpiry(t *testing.T) {
 func TestJWTRevocation(t *testing.T) {
 	ctx := context.Background()
 	store := newMockTokenStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager failed: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestJWTRevocation(t *testing.T) {
 func TestJWTReuseAfterRevocation(t *testing.T) {
 	ctx := context.Background()
 	store := newMockTokenStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager failed: %v", err)
 	}
@@ -238,7 +238,7 @@ func TestJWTReuseAfterRevocation(t *testing.T) {
 func TestRootTokenRotation(t *testing.T) {
 	ctx := context.Background()
 	store := newMockTokenStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager failed: %v", err)
 	}
@@ -287,14 +287,14 @@ func TestRootTokenRotation(t *testing.T) {
 func TestInvalidTokenSignature(t *testing.T) {
 	ctx := context.Background()
 	store := newMockTokenStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager failed: %v", err)
 	}
 
 	// Create a token with a different manager (different secret)
 	store2 := newMockTokenStore()
-	tm2, err := auth.NewTokenManager(ctx, store2)
+	tm2, err := auth.NewTokenManager(ctx, store2, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager (2) failed: %v", err)
 	}
@@ -314,7 +314,7 @@ func TestInvalidTokenSignature(t *testing.T) {
 func TestMalformedToken(t *testing.T) {
 	ctx := context.Background()
 	store := newMockTokenStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager failed: %v", err)
 	}

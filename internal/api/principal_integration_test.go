@@ -37,7 +37,7 @@ import (
 func TestAuthMiddleware_StampsUserPrincipal(t *testing.T) {
 	store := newAuditStore()
 	auditLog := audit.NewLogger(store, 0)
-	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore())
+	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore(), nil)
 	srv := api.NewServer(newMockJobStore(), nil, nil, auditLog, tm, nil, nil, nil)
 
 	tok, err := tm.GenerateToken(context.Background(), "alice", "admin", time.Minute)
@@ -88,7 +88,7 @@ func TestAuthMiddleware_NodeRole_StampsNodePrincipal(t *testing.T) {
 	// be `node:gpu-01` (feature 35's Kind stamp is orthogonal to
 	// the authz decision), and the event type is now
 	// `authz_deny` rather than `job_submit`.
-	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore())
+	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore(), nil)
 	store := newAuditStore()
 	auditLog := audit.NewLogger(store, 0)
 	srv := api.NewServer(newMockJobStore(), nil, nil, auditLog, tm, nil, nil, nil)
@@ -134,7 +134,7 @@ func TestAuthMiddleware_OperatorCertWinsOverJWT(t *testing.T) {
 	// into context, authMiddleware's later JWT resolution must
 	// NOT overwrite it. The cert is the strictly stronger
 	// identity (feature 27).
-	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore())
+	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore(), nil)
 	store := newAuditStore()
 	auditLog := audit.NewLogger(store, 0)
 	srv := api.NewServer(newMockJobStore(), nil, nil, auditLog, tm, nil, nil, nil)

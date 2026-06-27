@@ -26,7 +26,7 @@ import (
 func patchFixture(t *testing.T) (*api.Server, *auth.TokenManager, *cluster.JobStore) {
 	t.Helper()
 	store := newTokenStore()
-	tmgr, err := auth.NewTokenManager(context.Background(), store)
+	tmgr, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

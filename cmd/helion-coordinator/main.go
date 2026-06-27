@@ -130,6 +130,11 @@ func main() {
 	// via HELION_SECRETSTORE_KEK_V<N>=<hex> env vars until
 	// the rewrap sweep completes. See SECURITY.md for the
 	// operator playbook.
+	//
+	// The same keyring also wraps the JWT signing secret and root
+	// token (issue #62) — both auth.NewTokenManager and the
+	// persister get a reference to it below.
+	var secretRing *secretstore.KeyRing
 	if kekStr := os.Getenv("HELION_SECRETSTORE_KEK"); kekStr != "" {
 		kek, err := secretstore.ParseKEK(kekStr)
 		if err != nil {
@@ -181,11 +186,12 @@ func main() {
 			}
 		}
 		persister.SetKeyRing(ring)
+		secretRing = ring
 		log.Info("secretstore keyring configured",
 			slog.Uint64("active_version", uint64(ring.ActiveVersion())),
 			slog.Int("loaded_versions", len(ring.Versions())))
 	} else {
-		log.Warn("HELION_SECRETSTORE_KEK not set — secret env values will be persisted in plaintext; set the env var to enable envelope encryption at rest")
+		log.Warn("HELION_SECRETSTORE_KEK not set — secret env values, the JWT signing secret, and the root token will be persisted in plaintext; set the env var to enable envelope encryption at rest")
 	}
 
 	// ── Business logic ────────────────────────────────────────────────────
@@ -294,7 +300,7 @@ func main() {
 	tokenStore := auth.NewStoreAdapter(persister)
 
 	// Initialize token manager
-	tokenManager, err := auth.NewTokenManager(ctx, tokenStore)
+	tokenManager, err := auth.NewTokenManager(ctx, tokenStore, secretRing)
 	if err != nil {
 		log.Error("create token manager", slog.Any("err", err))
 		os.Exit(1)

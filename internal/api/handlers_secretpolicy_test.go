@@ -28,7 +28,7 @@ import (
 func newSecretPolicyServer(t *testing.T) (*api.Server, *auth.TokenManager, groups.Store, secretpolicy.Store, *inMemoryAuditStore) {
 	t.Helper()
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -285,7 +285,7 @@ func TestSecretPolicy_AdminCRUD(t *testing.T) {
 
 func TestSecretPolicy_NotConfigured_404(t *testing.T) {
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

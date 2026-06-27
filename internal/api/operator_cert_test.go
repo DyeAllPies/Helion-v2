@@ -31,7 +31,7 @@ import (
 func newOpCertServer(t *testing.T) (*api.Server, *auth.TokenManager, *inMemoryAuditStore, *pqcrypto.CA) {
 	t.Helper()
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestIssueOperatorCertHTTP_NotConfigured_Returns501(t *testing.T) {
 	// Server without SetOperatorCA — route is not registered, so
 	// the mux returns 404 from its own not-found handler.
 	store := newTokenStore()
-	tm, _ := auth.NewTokenManager(context.Background(), store)
+	tm, _ := auth.NewTokenManager(context.Background(), store, nil)
 	auditLog := audit.NewLogger(newAuditStore(), 0)
 	srv := api.NewServer(newMockJobStore(), nil, nil, auditLog, tm, nil, nil, nil)
 	adminTok := adminToken(t, tm)

@@ -104,7 +104,7 @@ func (f *fakeRevocationStore) List(_ context.Context) ([]pqcrypto.RevocationReco
 func revocationFixture(t *testing.T) (srv *api.Server, ca *pqcrypto.CA, store *fakeRevocationStore, aStore *inMemoryAuditStore, adminTok, userTok string) {
 	t.Helper()
 	tokStore := newTokenStore()
-	tmgr, err := auth.NewTokenManager(context.Background(), tokStore)
+	tmgr, err := auth.NewTokenManager(context.Background(), tokStore, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

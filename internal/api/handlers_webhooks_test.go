@@ -23,7 +23,7 @@ import (
 func webhookFixture(t *testing.T) (*api.Server, *auth.TokenManager) {
 	t.Helper()
 	store := newTokenStore()
-	tmgr, err := auth.NewTokenManager(context.Background(), store)
+	tmgr, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

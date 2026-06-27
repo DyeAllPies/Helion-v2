@@ -17,7 +17,7 @@ import (
 // ── Root token ────────────────────────────────────────────────────────────────
 
 func TestRotateRootToken_ProducesToken(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	tok, err := tm.RotateRootToken(ctx)
 	if err != nil {
 		t.Fatalf("RotateRootToken: %v", err)
@@ -30,7 +30,7 @@ func TestRotateRootToken_ProducesToken(t *testing.T) {
 func TestRotateRootToken_AlwaysGeneratesNewToken(t *testing.T) {
 	// Each call to RotateRootToken must produce a different token so that a
 	// leaked token from a previous run is invalid after the next startup.
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	tok1, _ := tm.RotateRootToken(ctx)
 	tok2, _ := tm.RotateRootToken(ctx)
 
@@ -40,7 +40,7 @@ func TestRotateRootToken_AlwaysGeneratesNewToken(t *testing.T) {
 }
 
 func TestRotateRootToken_RevokesOldToken(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	tok1, _ := tm.RotateRootToken(ctx)
 
 	_, _ = tm.RotateRootToken(ctx)
@@ -53,7 +53,7 @@ func TestRotateRootToken_RevokesOldToken(t *testing.T) {
 
 func TestRotateRootToken_PersistedToStore(t *testing.T) {
 	store := newMockStore()
-	tm, _ := auth.NewTokenManager(ctx, store)
+	tm, _ := auth.NewTokenManager(ctx, store, nil)
 	tok, _ := tm.RotateRootToken(ctx)
 
 	stored, err := store.Get(ctx, auth.RootTokenKey)
@@ -73,7 +73,7 @@ func TestRotateRootToken_PersistedToStore(t *testing.T) {
 //  3. RotateRootToken → Put(RootTokenKey) fails  [Put #3 = failOn]
 func TestRotateRootToken_StoreFails_ReturnsError(t *testing.T) {
 	store := &failOnNthPutStore{inner: newMockStore(), failOn: 3}
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestRotateRootToken_StoreFails_ReturnsError(t *testing.T) {
 
 func TestGetRootToken_ReturnsStoredToken(t *testing.T) {
 	store := newMockStore()
-	tm, _ := auth.NewTokenManager(ctx, store)
+	tm, _ := auth.NewTokenManager(ctx, store, nil)
 
 	generated, _ := tm.RotateRootToken(ctx)
 	retrieved, err := tm.GetRootToken(ctx)
@@ -101,7 +101,7 @@ func TestGetRootToken_ReturnsStoredToken(t *testing.T) {
 }
 
 func TestGetRootToken_NoToken_ReturnsError(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	_, err := tm.GetRootToken(ctx)
 	if err == nil {
 		t.Error("GetRootToken should return error when no root token exists")

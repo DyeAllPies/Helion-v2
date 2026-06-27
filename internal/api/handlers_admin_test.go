@@ -92,7 +92,7 @@ func TestRevokeNode_EmptyBody_UsesDefaultReason(t *testing.T) {
 
 func TestRevokeNode_WithValidToken_ActorFromClaims(t *testing.T) {
 	store := newTokenStore()
-	tm, _ := auth.NewTokenManager(context.Background(), store)
+	tm, _ := auth.NewTokenManager(context.Background(), store, nil)
 	nr := &mockNodeRegistry{}
 	srv := api.NewServer(newMockJobStore(), nr, nil, nil, tm, nil, nil, nil)
 
@@ -110,7 +110,7 @@ func TestRevokeNode_WithValidToken_ActorFromClaims(t *testing.T) {
 
 func TestRevokeNode_WithAuditAndToken_LogsEvent(t *testing.T) {
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -296,7 +296,7 @@ func TestJobRoleToken_CanNotMintMoreTokens(t *testing.T) {
 // able to take nodes offline by calling it.
 func TestJobRoleToken_CanNotRevokeNodes(t *testing.T) {
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -346,7 +346,7 @@ func TestIssueToken_InvalidJSON_Returns400(t *testing.T) {
 
 func TestIssueToken_WithAuditLog_LogsEvent(t *testing.T) {
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -416,7 +416,7 @@ func TestRevokeToken_NoAuth_Returns401(t *testing.T) {
 
 func TestRevokeToken_WithAuditLog_LogsEvent(t *testing.T) {
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -515,7 +515,7 @@ func TestAdminMiddleware_NilTokenManager_RevokeTokenReturns501(t *testing.T) {
 func newRevealSecretServer(t *testing.T) (*api.Server, *auth.TokenManager, *inMemoryAuditStore) {
 	t.Helper()
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

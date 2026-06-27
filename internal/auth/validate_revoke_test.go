@@ -16,7 +16,7 @@ import (
 // ── ValidateToken ─────────────────────────────────────────────────────────────
 
 func TestValidateToken_ValidToken_ReturnsClaims(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	tok, _ := tm.GenerateToken(ctx, "alice", "admin", time.Minute)
 
 	claims, err := tm.ValidateToken(ctx, tok)
@@ -32,7 +32,7 @@ func TestValidateToken_ValidToken_ReturnsClaims(t *testing.T) {
 }
 
 func TestValidateToken_Expired_Rejected(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	tok, _ := tm.GenerateToken(ctx, "user", "node", -time.Second)
 
 	_, err := tm.ValidateToken(ctx, tok)
@@ -42,7 +42,7 @@ func TestValidateToken_Expired_Rejected(t *testing.T) {
 }
 
 func TestValidateToken_InvalidSignature_Rejected(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	tok, _ := tm.GenerateToken(ctx, "user", "admin", time.Minute)
 
 	parts := strings.SplitN(tok, ".", 3)
@@ -59,7 +59,7 @@ func TestValidateToken_InvalidSignature_Rejected(t *testing.T) {
 
 func TestValidateToken_RevokedJTI_Rejected(t *testing.T) {
 	store := newMockStore()
-	tm, _ := auth.NewTokenManager(ctx, store)
+	tm, _ := auth.NewTokenManager(ctx, store, nil)
 
 	tok, _ := tm.GenerateToken(ctx, "user", "admin", time.Minute)
 	jti, _ := auth.ExtractJTIFromValidatedToken(ctx, tok, tm)
@@ -75,7 +75,7 @@ func TestValidateToken_RevokedJTI_Rejected(t *testing.T) {
 }
 
 func TestValidateToken_GarbageString_Rejected(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	_, err := tm.ValidateToken(ctx, "not.a.jwt")
 	if err == nil {
 		t.Error("expected error for garbage token")
@@ -84,7 +84,7 @@ func TestValidateToken_GarbageString_Rejected(t *testing.T) {
 
 func TestValidateToken_TamperedSignature_Rejected(t *testing.T) {
 	store := newMockStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestValidateToken_TamperedSignature_Rejected(t *testing.T) {
 
 func TestRevokeToken_DeletesJTI_FromStore(t *testing.T) {
 	store := newMockStore()
-	tm, _ := auth.NewTokenManager(ctx, store)
+	tm, _ := auth.NewTokenManager(ctx, store, nil)
 
 	tok, _ := tm.GenerateToken(ctx, "user", "admin", time.Minute)
 	jti, _ := auth.ExtractJTIFromValidatedToken(ctx, tok, tm)
@@ -130,7 +130,7 @@ func TestRevokeToken_DeletesJTI_FromStore(t *testing.T) {
 }
 
 func TestRevokeToken_OneToken_DoesNotAffectOthers(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 
 	tok1, _ := tm.GenerateToken(ctx, "user", "admin", time.Minute)
 	tok2, _ := tm.GenerateToken(ctx, "user", "admin", time.Minute)
@@ -148,7 +148,7 @@ func TestRevokeToken_OneToken_DoesNotAffectOthers(t *testing.T) {
 func TestRevokeToken_DeleteFails_ReturnsError(t *testing.T) {
 	base := newMockStore()
 	store := &failOnDeleteStore{inner: base, deleteErr: errors.New("delete failed")}
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestRevokeToken_DeleteFails_ReturnsError(t *testing.T) {
 // ── ExtractJTIFromValidatedToken ──────────────────────────────────────────────
 
 func TestExtractJTI_ReturnsJTI(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	tok, _ := tm.GenerateToken(ctx, "u", "admin", time.Minute)
 
 	jti, err := auth.ExtractJTIFromValidatedToken(ctx, tok, tm)
@@ -173,7 +173,7 @@ func TestExtractJTI_ReturnsJTI(t *testing.T) {
 }
 
 func TestExtractJTI_InvalidToken_ReturnsError(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	_, err := auth.ExtractJTIFromValidatedToken(ctx, "garbage", tm)
 	if err == nil {
 		t.Error("expected error for invalid token")
@@ -187,7 +187,7 @@ func TestExtractJTI_InvalidToken_ReturnsError(t *testing.T) {
 // validates the signature before returning the JTI.
 func TestExtractJTI_ForgedToken_DoesNotBypassValidation(t *testing.T) {
 	store := newMockStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -210,7 +210,7 @@ func TestExtractJTI_ForgedToken_DoesNotBypassValidation(t *testing.T) {
 }
 
 func TestExtractJTI_EmptyJTI_ReturnsError(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	_, err := auth.ExtractJTIFromValidatedToken(ctx, "", tm)
 	if err == nil {
 		t.Error("expected error for empty token string, got nil")
