@@ -1,0 +1,48 @@
+//! BadgerDB-era key schema, ported 1:1 (the schema itself is not Go-shaped —
+//! it is the wire contract the scheduler/auth/audit subsystems rely on).
+//!
+//! ```text
+//! nodes/{addr}                  – Node record, written on every heartbeat.
+//! jobs/{id}                     – Job record, written on every state transition.
+//! certs/{nodeID}                – X.509 DER bytes for a node's certificate.
+//! audit/{unix-nano}-{eventID}   – Audit event; append-only, never mutated.
+//! tokens/{jti}                  – JWT metadata for revocation; carries a TTL.
+//! ```
+//!
+//! The separator is `/` so a byte-order prefix scan returns every key under a
+//! prefix in a single sequential range query.
+
+pub const PREFIX_NODES: &str = "nodes/";
+pub const PREFIX_JOBS: &str = "jobs/";
+pub const PREFIX_CERTS: &str = "certs/";
+pub const PREFIX_AUDIT: &str = "audit/";
+pub const PREFIX_TOKENS: &str = "tokens/";
+
+/// Key for a node record. `addr` is the node's address, e.g. `"10.0.0.1:8080"`.
+pub fn node_key(addr: &str) -> Vec<u8> {
+    format!("{PREFIX_NODES}{addr}").into_bytes()
+}
+
+/// Key for a job record. `id` is the job's unique string identifier.
+pub fn job_key(id: &str) -> Vec<u8> {
+    format!("{PREFIX_JOBS}{id}").into_bytes()
+}
+
+/// Key for a node's X.509 certificate. `node_id` is its registration identifier.
+pub fn cert_key(node_id: &str) -> Vec<u8> {
+    format!("{PREFIX_CERTS}{node_id}").into_bytes()
+}
+
+/// Key for an audit event.
+///
+/// Left-padded with zeros (`{:020}`) so lexicographic byte order agrees with
+/// numeric time order for any timestamp that fits in 64 bits (valid until
+/// year 2554). `event_id` disambiguates events sharing a nanosecond.
+pub fn audit_key(unix_nanos: i64, event_id: &str) -> Vec<u8> {
+    format!("{PREFIX_AUDIT}{unix_nanos:020}-{event_id}").into_bytes()
+}
+
+/// Key for a JWT revocation record. `jti` is the token's `jti` claim.
+pub fn token_key(jti: &str) -> Vec<u8> {
+    format!("{PREFIX_TOKENS}{jti}").into_bytes()
+}
