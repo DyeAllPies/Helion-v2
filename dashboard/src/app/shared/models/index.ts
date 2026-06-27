@@ -205,6 +205,28 @@ export interface RevocationListResponse {
   total:       number;
 }
 
+// ── Issue #48 — key-level secret ACL policy rules ──────────────────────────────
+
+export interface SecretPolicyCreateRequest {
+  action:      'set' | 'reveal';
+  key_pattern: string;
+  group:       string;
+}
+
+export interface SecretPolicyRule {
+  id:          string;
+  action:      'set' | 'reveal';
+  key_pattern: string;
+  group:       string;
+  created_at:  string;
+  created_by:  string;
+}
+
+export interface SecretPolicyListResponse {
+  rules: SecretPolicyRule[];
+  total: number;
+}
+
 // ── Feature 33 — per-operator accountability ──────────────────────────────────
 
 /**

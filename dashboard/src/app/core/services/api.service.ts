@@ -30,6 +30,7 @@ import {
   WebAuthnRegisterBeginRequest, WebAuthnRegisterBeginResponse,
   WebAuthnLoginBeginResponse, WebAuthnLoginFinishResponse,
   WebAuthnCredentialsListResponse, WebAuthnRevokeRequest,
+  SecretPolicyCreateRequest, SecretPolicyRule, SecretPolicyListResponse,
 } from '../../shared/models';
 
 // Raw API response shapes (may differ from dashboard models)
@@ -154,6 +155,34 @@ export class ApiService {
   listRevocations(): Observable<RevocationListResponse> {
     return this.http.get<RevocationListResponse>(
       `${this.base}/admin/operator-certs/revocations`);
+  }
+
+  // ── Issue #48 — key-level secret ACL policy rules ───────────────────────────
+
+  /**
+   * GET /admin/secret-policies — list every group->key ACL rule
+   * governing the "set" (job/workflow submit) and "reveal"
+   * actions on secret env vars.
+   */
+  listSecretPolicies(): Observable<SecretPolicyListResponse> {
+    return this.http.get<SecretPolicyListResponse>(`${this.base}/admin/secret-policies`);
+  }
+
+  /**
+   * POST /admin/secret-policies — add a new rule restricting
+   * `action` on keys matching `key_pattern` to members of
+   * `group`. Audited server-side (EventSecretPolicyCreated).
+   */
+  createSecretPolicy(req: SecretPolicyCreateRequest): Observable<SecretPolicyRule> {
+    return this.http.post<SecretPolicyRule>(`${this.base}/admin/secret-policies`, req);
+  }
+
+  /**
+   * DELETE /admin/secret-policies/{id} — remove a rule.
+   * Audited server-side (EventSecretPolicyDeleted).
+   */
+  deleteSecretPolicy(id: string): Observable<void> {
+    return this.http.delete<void>(`${this.base}/admin/secret-policies/${encodeURIComponent(id)}`);
   }
 
   // ── Feature 33 — token issuance with optional cert-CN binding ──────────────
