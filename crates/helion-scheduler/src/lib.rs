@@ -37,17 +37,25 @@
 //!   (#74).
 //! - [`dag`] re-exports `helion-dag`, carved out as its own crate per the
 //!   rewrite plan's wasm-path rationale.
+//! - [`workflow`]/[`workflow_store`]: `WorkflowStore` — workflow-level
+//!   orchestration on top of `JobStore`/`helion_dag`. Ported from
+//!   `workflow.go`/`workflow_submit.go`/`workflow_lifecycle.go`/
+//!   `workflow_read.go`/`workflow_retry.go` (#73). Turned out not to need
+//!   an async/tokio story after all — like `JobStore`, every persister
+//!   call is synchronous redb I/O, not network I/O; the async need this
+//!   crate's doc comment used to flag for #73 was actually node dispatch's
+//!   (#75's territory), not workflow orchestration's.
 //!
 //! **Deferred to follow-up issues:**
 //! - **Live event-bus publishing** (`events.Bus`/`publishEvent` in
-//!   `job.go`/`job_transition.go`/`job_retry.go`): this crate has no
-//!   event-bus abstraction to plug into yet, and none is invented here.
-//!   Every Go call site that does `publishEvent` alongside
-//!   `appendAuditAsync` is ported as an audit-only write via
-//!   `helion_persistence::Store::append_audit`. The audit write is also
-//!   synchronous rather than Go's fire-and-forget goroutine — there is no
-//!   async runtime in this crate to detach onto, so `auditWG`/`Close`'s
-//!   drain logic has no equivalent here.
+//!   `job.go`/`job_transition.go`/`job_retry.go`/`workflow_lifecycle.go`):
+//!   this crate has no event-bus abstraction to plug into yet, and none is
+//!   invented here. Every Go call site that does `publishEvent` alongside
+//!   `appendAuditAsync`/`persister.Save*` is ported as an audit-only write
+//!   via `helion_persistence::Store::append_audit`. The audit write is
+//!   also synchronous rather than Go's fire-and-forget goroutine — there
+//!   is no async runtime in this crate to detach onto, so
+//!   `auditWG`/`Close`'s drain logic has no equivalent here.
 //! - **`RecoveryManager`'s dispatch half** (`recovery.go`'s `Dispatcher`
 //!   interface, grace-period wait, and `recoverOne`'s re-dispatch
 //!   attempt): needs the dispatch path (#75), which doesn't exist yet.
@@ -55,13 +63,16 @@
 //!   redispatch to) is ported — see `recovery.rs`'s module doc comment.
 //! - **Node dispatch and the scheduler's node-selection heuristics**
 //!   (`dispatch.go`, `node_dispatcher.go`, `scheduler.go`, `priority.go`,
-//!   `shares.go`, `usage.go`) and **workflow-level orchestration**
-//!   (`workflow*.go`). These need an async/tokio story this crate hasn't
-//!   settled yet — tracked as #75 and #73 respectively.
-//! - **`UpdateResolvedInputs`** (`job_update_inputs.go`): workflow
-//!   artifact-rewrite plumbing that depends on the not-yet-ported
-//!   `ArtifactBinding`/workflow-resolution types (#73's territory) —
-//!   skipped rather than ported against a placeholder type.
+//!   `shares.go`, `usage.go`): tracked as #75.
+//! - **Workflow parameter substitution** (`workflow_params.go`),
+//!   **artifact-reference resolution** (`workflow_resolve.go`,
+//!   `job_update_inputs.go`'s `UpdateResolvedInputs`), and
+//!   **`BuildWorkflowLineage`** (`workflow_lineage.go`): all act on
+//!   job-spec fields (`Command`/`Inputs`/`Outputs`/`ResolvedOutputs`/etc.)
+//!   that `JobRecord` doesn't model yet — those land with the full
+//!   `coordinatorpb.Job` proto type in Phase 4 (`helion-api`). Lineage
+//!   additionally needs `helion-registry`'s `ModelStore` (Phase 5). See
+//!   [`workflow`]'s module doc comment.
 
 pub mod certpin;
 pub mod job;
@@ -73,5 +84,7 @@ pub mod retry;
 pub mod service_registry;
 pub mod status;
 pub mod store;
+pub mod workflow;
+pub mod workflow_store;
 
 pub use helion_dag as dag;

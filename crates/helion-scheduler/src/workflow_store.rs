@@ -1,0 +1,846 @@
+//! `WorkflowStore` — workflow-level orchestration on top of [`crate::store::JobStore`].
+//!
+//! Ported from `internal/cluster/workflow_submit.go`, `workflow_lifecycle.go`,
+//! `workflow_read.go`, and `workflow_retry.go`. See [`crate::workflow`]'s
+//! module doc comment for the data model and what's deferred
+//! (`workflow_params.go`, `workflow_resolve.go`, `workflow_lineage.go`).
+//!
+//! ## Persistence model
+//!
+//! Same choice as [`crate::store::JobStore`]: Go's `WorkflowPersister`
+//! interface exists to swap BadgerDB for a `MemWorkflowPersister` in tests;
+//! Rust has exactly one persister (`helion_persistence::Store`), so
+//! `WorkflowStore` owns it directly rather than going through a
+//! trait-for-one-impl.
+//!
+//! ## Deferred: live event-bus publishing
+//!
+//! Same as `JobStore` — no event-bus abstraction exists in this crate yet.
+//! Every place the Go code does `eventBus.Publish(...)` alongside
+//! `persister.SaveWorkflow`, this port only does the persist + a
+//! synchronous audit write via [`helion_persistence::Store::append_audit`].
+
+use std::collections::HashMap;
+use std::sync::RwLock;
+
+use helion_dag::DependencyCondition;
+use helion_persistence::Store as PersistenceStore;
+
+use crate::status::JobStatus;
+use crate::store::JobStore;
+use crate::workflow::{now_nanos, Result, Workflow, WorkflowError, WorkflowStatus};
+
+/// The coordinator's in-memory index of all workflows, durable via
+/// `helion_persistence::Store`.
+pub struct WorkflowStore {
+    workflows: RwLock<HashMap<String, Workflow>>,
+    persistence: PersistenceStore,
+}
+
+impl WorkflowStore {
+    /// Opens (or creates) the durable store at `path` with an empty
+    /// in-memory index. Call [`WorkflowStore::restore`] afterwards to
+    /// repopulate the index from a previous run.
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Ok(Self {
+            workflows: RwLock::new(HashMap::new()),
+            persistence: PersistenceStore::open(path)?,
+        })
+    }
+
+    /// Wraps an already-open [`helion_persistence::Store`] — used by tests
+    /// that need to reopen the same on-disk store to simulate a restart.
+    pub fn with_persistence(persistence: PersistenceStore) -> Self {
+        Self {
+            workflows: RwLock::new(HashMap::new()),
+            persistence,
+        }
+    }
+
+    fn append_audit(&self, event_type: &str, target: &str, detail: &str) {
+        let record = AuditRecord {
+            event_type: event_type.to_string(),
+            actor: "coordinator".to_string(),
+            target: target.to_string(),
+            detail: detail.to_string(),
+        };
+        let event_id = format!("{target}-{event_type}");
+        if let Err(err) = self.persistence.append_audit(&event_id, &record) {
+            tracing::warn!(event = event_type, target, %err, "audit write failed");
+        }
+    }
+
+    fn save(&self, w: &Workflow) -> Result<()> {
+        let key = helion_persistence::workflow_key(&w.id);
+        self.persistence.put(&key, w)?;
+        Ok(())
+    }
+
+    // ── submit / start ───────────────────────────────────────────────
+
+    /// Mirrors `Submit`: validates the DAG, persists a new workflow in
+    /// `Pending`. Does not create the individual jobs — that happens in
+    /// [`WorkflowStore::start`].
+    pub fn submit(&self, w: Workflow) -> Result<()> {
+        if w.jobs.is_empty() {
+            return Err(WorkflowError::Empty);
+        }
+        helion_dag::validate_dag(&w.dag_jobs())
+            .map_err(|e| WorkflowError::InvalidDag(w.id.clone(), e))?;
+
+        let mut workflows = self.workflows.write().expect("workflows lock poisoned");
+        if workflows.contains_key(&w.id) {
+            return Err(WorkflowError::AlreadyExists(w.id));
+        }
+        self.save(&w)?;
+        let id = w.id.clone();
+        let job_count = w.jobs.len();
+        workflows.insert(id.clone(), w);
+        drop(workflows);
+
+        self.append_audit("workflow.submitted", &id, &format!("job_count={job_count}"));
+        tracing::info!(workflow_id = id, job_count, "workflow submitted");
+        Ok(())
+    }
+
+    /// Mirrors `Start`: materializes a real job in `jobs` for each
+    /// `WorkflowJob` and transitions the workflow to `Running`. Per-job
+    /// priority overrides fall back to the workflow's default priority.
+    pub fn start(&self, workflow_id: &str, jobs: &JobStore) -> Result<()> {
+        let mut workflows = self.workflows.write().expect("workflows lock poisoned");
+        let w = workflows
+            .get_mut(workflow_id)
+            .ok_or_else(|| WorkflowError::NotFound(workflow_id.to_string()))?;
+
+        if w.status() != WorkflowStatus::Pending {
+            return Err(WorkflowError::CannotStart(workflow_id.to_string(), w.status()));
+        }
+
+        let default_priority = w.priority;
+        for i in 0..w.jobs.len() {
+            let name = w.jobs[i].name.clone();
+            let job_id = format!("{workflow_id}/{name}");
+            w.jobs[i].job_id = Some(job_id.clone());
+            let priority = w.jobs[i].priority.unwrap_or(default_priority);
+
+            let mut record = crate::record::JobRecord::new(job_id);
+            record.priority = priority;
+
+            if let Err(err) = jobs.submit_record(record) {
+                w.set_status(WorkflowStatus::Failed);
+                w.error = Some(format!("failed to create job {name:?}: {err}"));
+                w.finished_at_nanos = Some(now_nanos());
+                let _ = self.save(w);
+                return Err(WorkflowError::JobOperationFailed {
+                    workflow: workflow_id.to_string(),
+                    job: name,
+                    source: err,
+                });
+            }
+        }
+
+        w.set_status(WorkflowStatus::Running);
+        w.started_at_nanos = Some(now_nanos());
+        self.save(w)?;
+        let job_count = w.jobs.len();
+        drop(workflows);
+
+        self.append_audit("workflow.started", workflow_id, &format!("job_count={job_count}"));
+        tracing::info!(workflow_id, job_count, "workflow started");
+        Ok(())
+    }
+
+    // ── lifecycle ────────────────────────────────────────────────────
+
+    /// Mirrors `EligibleJobs`: job IDs from a running workflow whose
+    /// upstream dependencies are all satisfied and which are still
+    /// `Pending` themselves.
+    pub fn eligible_jobs(&self, workflow_id: &str, jobs: &JobStore) -> Vec<String> {
+        let by_name = {
+            let workflows = self.workflows.read().expect("workflows lock poisoned");
+            let Some(w) = workflows.get(workflow_id) else {
+                return Vec::new();
+            };
+            if w.status() != WorkflowStatus::Running {
+                return Vec::new();
+            }
+            w.jobs.clone()
+        };
+        let by_name: HashMap<&str, &crate::workflow::WorkflowJob> =
+            by_name.iter().map(|wj| (wj.name.as_str(), wj)).collect();
+
+        let mut eligible = Vec::new();
+        for wj in by_name.values() {
+            let Some(job_id) = &wj.job_id else { continue };
+            let Ok(job) = jobs.get(job_id) else { continue };
+            if job.status() != JobStatus::Pending {
+                continue;
+            }
+
+            let all_satisfied = wj.depends_on.iter().all(|dep_name| {
+                let Some(dep_wj) = by_name.get(dep_name.as_str()) else { return false };
+                let Some(dep_job_id) = &dep_wj.job_id else { return false };
+                let Ok(dep_job) = jobs.get(dep_job_id) else { return false };
+                is_dependency_satisfied(dep_job.status(), wj.condition_value())
+            });
+
+            if all_satisfied {
+                eligible.push(job_id.clone());
+            }
+        }
+        eligible
+    }
+
+    /// Mirrors `OnJobCompleted`: cascading-skips downstream jobs on
+    /// failure, and marks the workflow `Completed`/`Failed` once every job
+    /// reaches a terminal state.
+    pub fn on_job_completed(&self, job_id: &str, job_status: JobStatus, jobs: &JobStore) {
+        let mut workflows = self.workflows.write().expect("workflows lock poisoned");
+
+        let Some((workflow_id, job_name)) = workflows.iter().find_map(|(id, w)| {
+            if w.status() != WorkflowStatus::Running {
+                return None;
+            }
+            w.jobs
+                .iter()
+                .find(|wj| wj.job_id.as_deref() == Some(job_id))
+                .map(|wj| (id.clone(), wj.name.clone()))
+        }) else {
+            return;
+        };
+
+        let w = workflows.get_mut(&workflow_id).expect("just located by id");
+
+        if matches!(job_status, JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost) {
+            let dag_jobs = w.dag_jobs();
+            let descendants = helion_dag::descendants(&dag_jobs, &job_name);
+            for desc_name in &descendants {
+                if let Some(wj) = w.jobs.iter().find(|wj| &wj.name == desc_name) {
+                    if wj.condition_value() == DependencyCondition::OnSuccess {
+                        if let Some(desc_job_id) = wj.job_id.clone() {
+                            let _ = jobs.transition(
+                                &desc_job_id,
+                                JobStatus::Skipped,
+                                crate::store::TransitionOptions {
+                                    err_msg: Some(format!("upstream job {job_name:?} {job_status:?}")),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut all_terminal = true;
+        let mut any_failed = false;
+        let mut job_count = 0usize;
+        let mut success_count = 0usize;
+        let mut failed_count = 0usize;
+        for wj in &w.jobs {
+            job_count += 1;
+            let Some(jid) = &wj.job_id else { continue };
+            let Ok(j) = jobs.get(jid) else {
+                all_terminal = false;
+                continue;
+            };
+            if !j.status().is_terminal() {
+                all_terminal = false;
+                break;
+            }
+            match j.status() {
+                JobStatus::Completed | JobStatus::ServeReady => success_count += 1,
+                JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost | JobStatus::Skipped => {
+                    any_failed = true;
+                    failed_count += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if all_terminal {
+            if any_failed {
+                w.set_status(WorkflowStatus::Failed);
+            } else {
+                w.set_status(WorkflowStatus::Completed);
+            }
+            w.finished_at_nanos = Some(now_nanos());
+            let final_status = w.status();
+            let _ = self.save(w);
+            drop(workflows);
+
+            self.append_audit(
+                "workflow.finished",
+                &workflow_id,
+                &format!("status={final_status:?} jobs={job_count} success={success_count} failed={failed_count}"),
+            );
+            tracing::info!(
+                workflow_id,
+                status = ?final_status,
+                jobs = job_count,
+                success = success_count,
+                failed = failed_count,
+                "workflow finished"
+            );
+        }
+    }
+
+    /// Mirrors `Cancel`: transitions a running workflow to `Cancelled` and
+    /// marks all its non-terminal jobs lost.
+    pub fn cancel(&self, workflow_id: &str, jobs: &JobStore) -> Result<()> {
+        let mut workflows = self.workflows.write().expect("workflows lock poisoned");
+        let w = workflows
+            .get_mut(workflow_id)
+            .ok_or_else(|| WorkflowError::NotFound(workflow_id.to_string()))?;
+        if w.status().is_terminal() {
+            return Err(WorkflowError::AlreadyTerminal(workflow_id.to_string(), w.status()));
+        }
+
+        for wj in &w.jobs {
+            if let Some(job_id) = &wj.job_id {
+                let _ = jobs.mark_lost(job_id, "workflow cancelled");
+            }
+        }
+
+        w.set_status(WorkflowStatus::Cancelled);
+        w.finished_at_nanos = Some(now_nanos());
+        self.save(w)?;
+        drop(workflows);
+
+        self.append_audit("workflow.cancelled", workflow_id, "");
+        tracing::info!(workflow_id, "workflow cancelled");
+        Ok(())
+    }
+
+    // ── retry ────────────────────────────────────────────────────────
+
+    /// Mirrors `RetryFromStep`: resets the named step and everything
+    /// transitively downstream of it to `Pending`, leaving every other job
+    /// at its prior terminal state.
+    pub fn retry_from_step(&self, workflow_id: &str, from_step: &str, jobs: &JobStore) -> Result<()> {
+        let job_ids = {
+            let workflows = self.workflows.read().expect("workflows lock poisoned");
+            let w = workflows
+                .get(workflow_id)
+                .ok_or_else(|| WorkflowError::NotFound(workflow_id.to_string()))?;
+            if w.status() != WorkflowStatus::Failed {
+                return Err(WorkflowError::NotFailed(workflow_id.to_string(), w.status()));
+            }
+            if !w.jobs.iter().any(|wj| wj.name == from_step) {
+                return Err(WorkflowError::StepNotFound(from_step.to_string()));
+            }
+
+            let dag_jobs = w.dag_jobs();
+            let mut rerun: std::collections::HashSet<String> = helion_dag::descendants(&dag_jobs, from_step)
+                .into_iter()
+                .collect();
+            rerun.insert(from_step.to_string());
+
+            w.jobs
+                .iter()
+                .filter(|wj| rerun.contains(&wj.name))
+                .filter_map(|wj| wj.job_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        for job_id in &job_ids {
+            jobs.reset_for_rerun(job_id).map_err(|source| WorkflowError::JobOperationFailed {
+                workflow: workflow_id.to_string(),
+                job: job_id.clone(),
+                source,
+            })?;
+        }
+
+        let mut workflows = self.workflows.write().expect("workflows lock poisoned");
+        let w = workflows.get_mut(workflow_id).expect("checked above");
+        w.set_status(WorkflowStatus::Running);
+        w.finished_at_nanos = None;
+        w.error = None;
+        self.save(w)?;
+        drop(workflows);
+
+        self.append_audit(
+            "workflow.retried",
+            workflow_id,
+            &format!("from_step={from_step} reset_jobs={}", job_ids.len()),
+        );
+        tracing::info!(
+            workflow_id,
+            from_step,
+            reset_jobs = job_ids.len(),
+            "workflow retried from step"
+        );
+        Ok(())
+    }
+
+    // ── reads ────────────────────────────────────────────────────────
+
+    /// Mirrors `Get`: a snapshot copy.
+    pub fn get(&self, workflow_id: &str) -> Result<Workflow> {
+        let workflows = self.workflows.read().expect("workflows lock poisoned");
+        workflows
+            .get(workflow_id)
+            .cloned()
+            .ok_or_else(|| WorkflowError::NotFound(workflow_id.to_string()))
+    }
+
+    /// Mirrors `List`.
+    pub fn list(&self) -> Vec<Workflow> {
+        let workflows = self.workflows.read().expect("workflows lock poisoned");
+        workflows.values().cloned().collect()
+    }
+
+    /// Mirrors `RunningWorkflowIDs`.
+    pub fn running_workflow_ids(&self) -> Vec<String> {
+        let workflows = self.workflows.read().expect("workflows lock poisoned");
+        workflows
+            .values()
+            .filter(|w| w.status() == WorkflowStatus::Running)
+            .map(|w| w.id.clone())
+            .collect()
+    }
+
+    /// Mirrors `Restore`: loads every persisted workflow into the
+    /// in-memory index.
+    pub fn restore(&self) -> Result<()> {
+        let records: Vec<Workflow> = self
+            .persistence
+            .list(helion_persistence::PREFIX_WORKFLOWS.as_bytes())?;
+        let mut workflows = self.workflows.write().expect("workflows lock poisoned");
+        let total = records.len();
+        for w in records {
+            workflows.insert(w.id.clone(), w);
+        }
+        drop(workflows);
+
+        tracing::info!(total, "workflow store restored from persistence");
+        Ok(())
+    }
+}
+
+/// Mirrors `isDependencySatisfied`.
+fn is_dependency_satisfied(dep_status: JobStatus, condition: DependencyCondition) -> bool {
+    match condition {
+        DependencyCondition::OnSuccess => {
+            matches!(dep_status, JobStatus::Completed | JobStatus::ServeReady)
+        }
+        DependencyCondition::OnFailure => {
+            matches!(dep_status, JobStatus::Failed | JobStatus::Timeout)
+        }
+        DependencyCondition::OnComplete => dep_status.is_terminal(),
+    }
+}
+
+/// Stand-in for `coordinatorpb.AuditEvent` — see `store.rs`'s identical
+/// type for why this crate defines a small local proto message rather
+/// than depending on a not-yet-written generated crate.
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct AuditRecord {
+    #[prost(string, tag = "1")]
+    event_type: String,
+    #[prost(string, tag = "2")]
+    actor: String,
+    #[prost(string, tag = "3")]
+    target: String,
+    #[prost(string, tag = "4")]
+    detail: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::JobStore;
+    use crate::workflow::{Workflow, WorkflowJob};
+
+    fn open_temp() -> (tempfile::TempDir, WorkflowStore, JobStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wf_store = WorkflowStore::open(dir.path().join("wf-db")).expect("open wf store");
+        let job_store = JobStore::open(dir.path().join("job-db")).expect("open job store");
+        (dir, wf_store, job_store)
+    }
+
+    fn linear_workflow(id: &str) -> Workflow {
+        Workflow::new(
+            id,
+            "pipeline",
+            "owner-1",
+            50,
+            vec![
+                WorkflowJob::new("a"),
+                WorkflowJob::new("b").depends_on(["a"]),
+            ],
+        )
+    }
+
+    // ── submit ───────────────────────────────────────────────────────
+
+    #[test]
+    fn submit_rejects_empty_workflow() {
+        let (_dir, wf, _jobs) = open_temp();
+        let w = Workflow::new("wf-empty", "x", "owner", 50, vec![]);
+        assert!(matches!(wf.submit(w), Err(WorkflowError::Empty)));
+    }
+
+    #[test]
+    fn submit_rejects_invalid_dag() {
+        let (_dir, wf, _jobs) = open_temp();
+        let w = Workflow::new(
+            "wf-cycle",
+            "x",
+            "owner",
+            50,
+            vec![
+                WorkflowJob::new("a").depends_on(["b"]),
+                WorkflowJob::new("b").depends_on(["a"]),
+            ],
+        );
+        assert!(matches!(wf.submit(w), Err(WorkflowError::InvalidDag(_, _))));
+    }
+
+    #[test]
+    fn submit_duplicate_id_is_rejected() {
+        let (_dir, wf, _jobs) = open_temp();
+        wf.submit(linear_workflow("wf-dup")).unwrap();
+        let err = wf.submit(linear_workflow("wf-dup")).unwrap_err();
+        assert!(matches!(err, WorkflowError::AlreadyExists(_)));
+    }
+
+    #[test]
+    fn submit_persists_pending_workflow() {
+        let (_dir, wf, _jobs) = open_temp();
+        wf.submit(linear_workflow("wf-1")).unwrap();
+        let got = wf.get("wf-1").unwrap();
+        assert_eq!(got.status(), WorkflowStatus::Pending);
+    }
+
+    // ── start ────────────────────────────────────────────────────────
+
+    #[test]
+    fn start_materializes_jobs_and_transitions_to_running() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-2")).unwrap();
+        wf.start("wf-2", &jobs).unwrap();
+
+        let got = wf.get("wf-2").unwrap();
+        assert_eq!(got.status(), WorkflowStatus::Running);
+        assert_eq!(got.jobs[0].job_id.as_deref(), Some("wf-2/a"));
+        assert_eq!(got.jobs[1].job_id.as_deref(), Some("wf-2/b"));
+
+        assert_eq!(jobs.get("wf-2/a").unwrap().status(), JobStatus::Pending);
+        assert_eq!(jobs.get("wf-2/a").unwrap().priority, 50);
+    }
+
+    #[test]
+    fn start_uses_per_job_priority_override() {
+        let (_dir, wf, jobs) = open_temp();
+        let w = Workflow::new("wf-prio", "x", "owner", 50, vec![WorkflowJob::new("a").with_priority(90)]);
+        wf.submit(w).unwrap();
+        wf.start("wf-prio", &jobs).unwrap();
+        assert_eq!(jobs.get("wf-prio/a").unwrap().priority, 90);
+    }
+
+    #[test]
+    fn start_job_creation_failure_marks_workflow_failed() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-fail")).unwrap();
+        // Pre-create the materialized job ID so JobStore::submit_record
+        // collides with AlreadyExists, mirroring Go's
+        // TestWorkflowStore_Start_JobCreationFails fixture.
+        jobs.submit("wf-fail/a").unwrap();
+
+        let err = wf.start("wf-fail", &jobs).unwrap_err();
+        assert!(matches!(err, WorkflowError::JobOperationFailed { .. }));
+        assert_eq!(wf.get("wf-fail").unwrap().status(), WorkflowStatus::Failed);
+    }
+
+    #[test]
+    fn start_twice_is_rejected() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-3")).unwrap();
+        wf.start("wf-3", &jobs).unwrap();
+        let err = wf.start("wf-3", &jobs).unwrap_err();
+        assert!(matches!(err, WorkflowError::CannotStart(_, WorkflowStatus::Running)));
+    }
+
+    // ── eligible_jobs ────────────────────────────────────────────────
+
+    #[test]
+    fn eligible_jobs_only_returns_roots_initially() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-4")).unwrap();
+        wf.start("wf-4", &jobs).unwrap();
+
+        let eligible = wf.eligible_jobs("wf-4", &jobs);
+        assert_eq!(eligible, vec!["wf-4/a".to_string()]);
+    }
+
+    #[test]
+    fn eligible_jobs_unblocks_downstream_after_upstream_completes() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-5")).unwrap();
+        wf.start("wf-5", &jobs).unwrap();
+
+        jobs.transition("wf-5/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("wf-5/a", JobStatus::Running, Default::default()).unwrap();
+        jobs.transition("wf-5/a", JobStatus::Completed, Default::default()).unwrap();
+
+        let eligible = wf.eligible_jobs("wf-5", &jobs);
+        assert_eq!(eligible, vec!["wf-5/b".to_string()]);
+    }
+
+    #[test]
+    fn eligible_jobs_blocked_by_running_dep() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-5b")).unwrap();
+        wf.start("wf-5b", &jobs).unwrap();
+
+        jobs.transition("wf-5b/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("wf-5b/a", JobStatus::Running, Default::default()).unwrap();
+
+        assert!(wf.eligible_jobs("wf-5b", &jobs).is_empty());
+    }
+
+    #[test]
+    fn eligible_jobs_serve_ready_dependency_satisfies_on_success() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-5c")).unwrap();
+        wf.start("wf-5c", &jobs).unwrap();
+
+        jobs.transition("wf-5c/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("wf-5c/a", JobStatus::Running, Default::default()).unwrap();
+        jobs.transition("wf-5c/a", JobStatus::ServeReady, Default::default()).unwrap();
+
+        assert_eq!(wf.eligible_jobs("wf-5c", &jobs), vec!["wf-5c/b".to_string()]);
+    }
+
+    #[test]
+    fn eligible_jobs_on_failure_condition_unblocks_after_dep_fails() {
+        let (_dir, wf, jobs) = open_temp();
+        let w = Workflow::new(
+            "wf-5d",
+            "x",
+            "owner",
+            50,
+            vec![
+                WorkflowJob::new("a"),
+                WorkflowJob::new("cleanup").depends_on(["a"]).condition(DependencyCondition::OnFailure),
+            ],
+        );
+        wf.submit(w).unwrap();
+        wf.start("wf-5d", &jobs).unwrap();
+
+        jobs.transition("wf-5d/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("wf-5d/a", JobStatus::Failed, Default::default()).unwrap();
+
+        assert_eq!(wf.eligible_jobs("wf-5d", &jobs), vec!["wf-5d/cleanup".to_string()]);
+    }
+
+    #[test]
+    fn eligible_jobs_on_complete_condition_unblocks_on_either_outcome() {
+        let (_dir, wf, jobs) = open_temp();
+        let w = Workflow::new(
+            "wf-5e",
+            "x",
+            "owner",
+            50,
+            vec![
+                WorkflowJob::new("a"),
+                WorkflowJob::new("audit").depends_on(["a"]).condition(DependencyCondition::OnComplete),
+            ],
+        );
+        wf.submit(w).unwrap();
+        wf.start("wf-5e", &jobs).unwrap();
+
+        jobs.transition("wf-5e/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("wf-5e/a", JobStatus::Failed, Default::default()).unwrap();
+
+        assert_eq!(wf.eligible_jobs("wf-5e", &jobs), vec!["wf-5e/audit".to_string()]);
+    }
+
+    // ── on_job_completed ─────────────────────────────────────────────
+
+    #[test]
+    fn on_job_completed_marks_workflow_completed_when_all_jobs_done() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-6")).unwrap();
+        wf.start("wf-6", &jobs).unwrap();
+
+        for id in ["wf-6/a", "wf-6/b"] {
+            jobs.transition(id, JobStatus::Dispatching, Default::default()).unwrap();
+            jobs.transition(id, JobStatus::Running, Default::default()).unwrap();
+            jobs.transition(id, JobStatus::Completed, Default::default()).unwrap();
+            wf.on_job_completed(id, JobStatus::Completed, &jobs);
+        }
+
+        assert_eq!(wf.get("wf-6").unwrap().status(), WorkflowStatus::Completed);
+    }
+
+    #[test]
+    fn on_job_completed_marks_workflow_completed_via_serve_ready() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-6b")).unwrap();
+        wf.start("wf-6b", &jobs).unwrap();
+
+        jobs.transition("wf-6b/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("wf-6b/a", JobStatus::Running, Default::default()).unwrap();
+        jobs.transition("wf-6b/a", JobStatus::Completed, Default::default()).unwrap();
+        wf.on_job_completed("wf-6b/a", JobStatus::Completed, &jobs);
+
+        jobs.transition("wf-6b/b", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("wf-6b/b", JobStatus::Running, Default::default()).unwrap();
+        jobs.transition("wf-6b/b", JobStatus::ServeReady, Default::default()).unwrap();
+        wf.on_job_completed("wf-6b/b", JobStatus::ServeReady, &jobs);
+
+        assert_eq!(wf.get("wf-6b").unwrap().status(), WorkflowStatus::Completed);
+    }
+
+    #[test]
+    fn on_job_completed_cascades_skip_and_marks_workflow_failed() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-7")).unwrap();
+        wf.start("wf-7", &jobs).unwrap();
+
+        jobs.transition("wf-7/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition(
+            "wf-7/a",
+            JobStatus::Failed,
+            crate::store::TransitionOptions { err_msg: Some("boom".into()), ..Default::default() },
+        )
+        .unwrap();
+        wf.on_job_completed("wf-7/a", JobStatus::Failed, &jobs);
+
+        assert_eq!(jobs.get("wf-7/b").unwrap().status(), JobStatus::Skipped);
+        assert_eq!(wf.get("wf-7").unwrap().status(), WorkflowStatus::Failed);
+    }
+
+    #[test]
+    fn on_job_completed_ignores_jobs_outside_any_workflow() {
+        let (_dir, wf, jobs) = open_temp();
+        jobs.submit("standalone").unwrap();
+        // Should not panic, and there's nothing to update.
+        wf.on_job_completed("standalone", JobStatus::Completed, &jobs);
+    }
+
+    // ── cancel ───────────────────────────────────────────────────────
+
+    #[test]
+    fn cancel_marks_workflow_cancelled_and_jobs_lost() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-8")).unwrap();
+        wf.start("wf-8", &jobs).unwrap();
+
+        wf.cancel("wf-8", &jobs).unwrap();
+
+        assert_eq!(wf.get("wf-8").unwrap().status(), WorkflowStatus::Cancelled);
+        assert_eq!(jobs.get("wf-8/a").unwrap().status(), JobStatus::Lost);
+        assert_eq!(jobs.get("wf-8/b").unwrap().status(), JobStatus::Lost);
+    }
+
+    #[test]
+    fn cancel_already_terminal_errors() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-9")).unwrap();
+        wf.start("wf-9", &jobs).unwrap();
+        wf.cancel("wf-9", &jobs).unwrap();
+
+        let err = wf.cancel("wf-9", &jobs).unwrap_err();
+        assert!(matches!(err, WorkflowError::AlreadyTerminal(_, WorkflowStatus::Cancelled)));
+    }
+
+    #[test]
+    fn cancel_not_found_errors() {
+        let (_dir, wf, jobs) = open_temp();
+        let err = wf.cancel("nope", &jobs).unwrap_err();
+        assert!(matches!(err, WorkflowError::NotFound(_)));
+    }
+
+    // ── retry_from_step ──────────────────────────────────────────────
+
+    #[test]
+    fn retry_from_step_resets_step_and_descendants() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-10")).unwrap();
+        wf.start("wf-10", &jobs).unwrap();
+
+        jobs.transition("wf-10/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("wf-10/a", JobStatus::Running, Default::default()).unwrap();
+        jobs.transition("wf-10/a", JobStatus::Completed, Default::default()).unwrap();
+        jobs.mark_lost("wf-10/b", "node crashed").unwrap();
+        wf.on_job_completed("wf-10/b", JobStatus::Lost, &jobs);
+        assert_eq!(wf.get("wf-10").unwrap().status(), WorkflowStatus::Failed);
+
+        wf.retry_from_step("wf-10", "b", &jobs).unwrap();
+
+        assert_eq!(wf.get("wf-10").unwrap().status(), WorkflowStatus::Running);
+        assert_eq!(jobs.get("wf-10/b").unwrap().status(), JobStatus::Pending);
+        // "a" is upstream of the retried step, not downstream — it keeps
+        // its prior successful terminal state untouched.
+        assert_eq!(jobs.get("wf-10/a").unwrap().status(), JobStatus::Completed);
+    }
+
+    #[test]
+    fn retry_from_step_rejects_non_failed_workflow() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-11")).unwrap();
+        wf.start("wf-11", &jobs).unwrap();
+
+        let err = wf.retry_from_step("wf-11", "a", &jobs).unwrap_err();
+        assert!(matches!(err, WorkflowError::NotFailed(_, WorkflowStatus::Running)));
+    }
+
+    #[test]
+    fn retry_from_step_unknown_step_errors() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-12")).unwrap();
+        wf.start("wf-12", &jobs).unwrap();
+        jobs.mark_lost("wf-12/a", "x").unwrap();
+        wf.on_job_completed("wf-12/a", JobStatus::Lost, &jobs);
+
+        let err = wf.retry_from_step("wf-12", "nonexistent", &jobs).unwrap_err();
+        assert!(matches!(err, WorkflowError::StepNotFound(_)));
+    }
+
+    // ── reads ────────────────────────────────────────────────────────
+
+    #[test]
+    fn running_workflow_ids_only_includes_running() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-13")).unwrap();
+        wf.submit(linear_workflow("wf-14")).unwrap();
+        wf.start("wf-13", &jobs).unwrap();
+
+        assert_eq!(wf.running_workflow_ids(), vec!["wf-13".to_string()]);
+    }
+
+    #[test]
+    fn list_returns_all_workflows() {
+        let (_dir, wf, _jobs) = open_temp();
+        wf.submit(linear_workflow("wf-15")).unwrap();
+        wf.submit(linear_workflow("wf-16")).unwrap();
+        assert_eq!(wf.list().len(), 2);
+    }
+
+    // ── restore / persistence round trip ────────────────────────────
+
+    #[test]
+    fn restore_repopulates_index_from_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wf_path = dir.path().join("wf-db");
+        let job_path = dir.path().join("job-db");
+
+        {
+            let wf = WorkflowStore::open(&wf_path).unwrap();
+            let jobs = JobStore::open(&job_path).unwrap();
+            wf.submit(linear_workflow("wf-restore")).unwrap();
+            wf.start("wf-restore", &jobs).unwrap();
+        }
+
+        let wf = WorkflowStore::open(&wf_path).unwrap();
+        assert!(wf.list().is_empty());
+        wf.restore().unwrap();
+
+        let got = wf.get("wf-restore").unwrap();
+        assert_eq!(got.status(), WorkflowStatus::Running);
+        assert_eq!(got.jobs[0].job_id.as_deref(), Some("wf-restore/a"));
+    }
+}
