@@ -59,6 +59,15 @@ Additionally for this workflow:
   `oxidation` — `oxidation` may already have a partial/in-progress Rust
   version of something adjacent, and the Go original is the spec, frozen
   at the branch cut.
+- If you extract reference files to `/tmp` for a subagent to read (e.g.
+  via `git show v2:path > /tmp/foo.go`), know that on Windows Git Bash
+  `/tmp` is **not** `C:\tmp` — it's a Git-for-Windows mount, and the
+  `Read`/`Glob` tools don't resolve it the same way Bash does. Either
+  write extracted files under the session's scratchpad directory (always
+  an absolute Windows path, resolves identically for Bash and Read), or
+  if you do use `/tmp`, run `cygpath -w /tmp` first and hand the agent the
+  resulting `C:\Users\...\AppData\Local\Temp\...` path instead of the
+  bare `/tmp/...` one (confirmed friction, #72 session, 2026-06).
 
 ## Doing the work
 
