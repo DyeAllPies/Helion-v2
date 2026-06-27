@@ -5,6 +5,9 @@ members = [
     "crates/helion-persistence",
     "crates/helion-dag",
     "crates/helion-scheduler",
+    "crates/helion-secretstore",
+    "crates/helion-auth",
+    "crates/helion-authz",
 ]
 resolver = "2"
 

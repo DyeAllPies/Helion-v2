@@ -8,6 +8,8 @@
 //! certs/{nodeID}                – X.509 DER bytes for a node's certificate.
 //! audit/{unix-nano}-{eventID}   – Audit event; append-only, never mutated.
 //! tokens/{jti}                  – JWT metadata for revocation; carries a TTL.
+//! auth/jwt_secret                – HS256 signing key, sealed or plaintext.
+//! auth/root_token                – Root token, sealed or plaintext.
 //! ```
 //!
 //! The separator is `/` so a byte-order prefix scan returns every key under a
@@ -19,6 +21,27 @@ pub const PREFIX_WORKFLOWS: &str = "workflows/";
 pub const PREFIX_CERTS: &str = "certs/";
 pub const PREFIX_AUDIT: &str = "audit/";
 pub const PREFIX_TOKENS: &str = "tokens/";
+pub const PREFIX_AUTH: &str = "auth/";
+
+/// Key for the JWT signing secret (plaintext form).
+pub fn jwt_secret_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}jwt_secret").into_bytes()
+}
+
+/// Key for the JWT signing secret (envelope-encrypted form).
+pub fn jwt_secret_enc_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}jwt_secret:enc").into_bytes()
+}
+
+/// Key for the root token (plaintext form).
+pub fn root_token_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}root_token").into_bytes()
+}
+
+/// Key for the root token (envelope-encrypted form).
+pub fn root_token_enc_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}root_token:enc").into_bytes()
+}
 
 /// Key for a node record. `addr` is the node's address, e.g. `"10.0.0.1:8080"`.
 pub fn node_key(addr: &str) -> Vec<u8> {

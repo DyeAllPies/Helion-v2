@@ -142,6 +142,13 @@ impl Store {
         self.write_entry(key, value.to_vec(), None)
     }
 
+    /// Identical to [`Store::put_raw`] except the entry expires after `ttl`
+    /// (used for JTI revocation records, whose TTL matches token expiry).
+    pub fn put_raw_with_ttl(&self, key: &[u8], value: &[u8], ttl: Duration) -> Result<()> {
+        let expires_at = now_nanos() + ttl.as_nanos() as i64;
+        self.write_entry(key, value.to_vec(), Some(expires_at))
+    }
+
     /// Reads raw bytes stored at `key`. Returns [`Error::NotFound`] if absent.
     pub fn get_raw(&self, key: &[u8]) -> Result<Vec<u8>> {
         self.read_payload(key)

@@ -1,0 +1,14 @@
+[package]
+name = "helion-secretstore"
+version = "0.1.0"
+edition = "2021"
+description = "Envelope-encryption layer for secrets at rest (replaces internal/secretstore)"
+
+[dependencies]
+aes-gcm = "0.10"
+prost = "0.13"
+thiserror = "1"
+base64 = "0.22"
+hex = "0.4"
+
+[dev-dependencies]

@@ -1,0 +1,8 @@
+[package]
+name = "helion-authz"
+version = "0.1.0"
+edition = "2021"
+description = "Unified identity (replaces internal/principal) + authorization engine (replaces internal/authz)"
+
+[dependencies]
+thiserror = "1"
