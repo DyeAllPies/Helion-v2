@@ -142,6 +142,17 @@ they don't block the next phase. Don't silently merge a partial slice and
 leave the issue open with no record of what's left — that's how scope
 quietly evaporates between sessions.
 
+This can recurse: a sub-issue filed by an earlier split can itself turn
+out too big, for the same reason (its file list was scoped by which Go
+files exist, not by which Rust data-model fields already exist). #75
+(2026-06), itself split out of #72/#73, hit this when `JobRecord` turned
+out to have none of the `node_selector`/`Resources`/`WorkflowID`/`Inputs`
+fields its listed Go files (`dispatch.go`, `usage.go`, `shares.go`)
+actually operate on — discovered only after reading the current crate
+shape, not from the issue body. Apply the same playbook again rather than
+treating "this is already a follow-up issue" as a reason to force the
+full original scope through anyway.
+
 ## Keeping the issue accurate / wrapping up
 
 Identical to `resolve-issue`'s "Keeping the issue accurate" and "Wrapping
