@@ -151,18 +151,28 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            runtime-rust/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('runtime-rust/Cargo.lock') }}
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: cargo clippy
-        run: cargo clippy --manifest-path runtime-rust/Cargo.toml -- -D warnings
+      # Builds the whole workspace (helion-runtime, helion-proto, and any
+      # crate added in later rewrite phases) — not just the one crate the
+      # coverage gate below targets.
+      - name: cargo build (workspace)
+        run: cargo build --workspace
+
+      - name: cargo clippy (workspace)
+        run: cargo clippy --workspace -- -D warnings
 
       # Coverage replaces the bare `cargo test` step — llvm-cov runs the same
       # tests under instrumentation and emits both a summary and an lcov file.
+      # Scoped to helion-runtime for now: it's the only crate with hand-written
+      # logic to cover. helion-proto is generated tonic/prost code with no unit
+      # tests of its own; later-phase crates pick up their own coverage step
+      # (or join this one) as they land.
       #
       # Excluded from the denominator:
       #   main.rs    — binary entry point (signal/exec wiring, same rationale
@@ -172,9 +182,9 @@ jobs:
       #                without privileged containers
       - name: cargo llvm-cov (test + coverage)
         run: |
-          cargo llvm-cov --manifest-path runtime-rust/Cargo.toml \
+          cargo llvm-cov -p helion-runtime \
             --ignore-filename-regex '(main\.rs|proto\.rs|cgroups\.rs)' \
-            --lcov --output-path runtime-rust/lcov.info \
+            --lcov --output-path crates/helion-runtime/lcov.info \
             --fail-under-lines 85
 
       - name: Upload Rust coverage report
@@ -182,7 +192,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rust-coverage
-          path: runtime-rust/lcov.info
+          path: crates/helion-runtime/lcov.info
           retention-days: 14
 
   # ── Docs: frontmatter + line-budget lint (feature 44) ────────────────────────

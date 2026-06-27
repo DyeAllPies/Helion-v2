@@ -10,7 +10,7 @@
 // is running and HELION_RUNTIME_SOCKET points to its socket. To run them:
 //
 //	# terminal 1 — start Rust runtime
-//	./runtime-rust/target/release/helion-runtime --socket /tmp/helion-bench.sock
+//	./crates/helion-runtime/target/release/helion-runtime --socket /tmp/helion-bench.sock
 //
 //	# terminal 2 — run benchmarks
 //	HELION_RUNTIME_SOCKET=/tmp/helion-bench.sock \

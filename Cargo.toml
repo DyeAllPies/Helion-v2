@@ -1,5 +1,11 @@
 [workspace]
 members = [
-    "runtime-rust",
+    "crates/helion-runtime",
+    "crates/helion-proto",
 ]
 resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto       = true
+strip     = true

@@ -4,7 +4,7 @@
 # Combines three layers that, until now, lived in separate images:
 #
 #   1. Go node agent           (from cmd/helion-node, same as all nodes)
-#   2. Rust subprocess runtime (from runtime-rust/, like Dockerfile.node-rust)
+#   2. Rust subprocess runtime (from crates/helion-runtime/, like Dockerfile.node-rust)
 #   3. Python 3.11 + sklearn   (from requirements.txt, like Dockerfile.node-python)
 #
 # Why the combination: feature 21 demos heterogeneous scheduling by
@@ -38,8 +38,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY proto/ ./proto/
-COPY runtime-rust/ ./runtime-rust/
-WORKDIR /build/runtime-rust
+COPY crates/helion-runtime/ ./crates/helion-runtime/
+WORKDIR /build/crates/helion-runtime
 RUN cargo build --release
 
 # ── Stage 3: Final image — debian-slim + Python + both binaries ─────────────
@@ -79,7 +79,7 @@ RUN groupadd -g 101 helion && useradd -u 100 -g 101 -M helion
 # Both binaries + the existing entrypoint script that starts the
 # Rust runtime in background then execs the Go node agent.
 COPY --from=go-builder /helion-node /usr/local/bin/helion-node
-COPY --from=rust-builder /build/runtime-rust/target/release/helion-runtime /usr/local/bin/helion-runtime
+COPY --from=rust-builder /build/crates/helion-runtime/target/release/helion-runtime /usr/local/bin/helion-runtime
 COPY scripts/entrypoint-node-rust.sh /usr/local/bin/entrypoint-node-rust.sh
 RUN chmod +x /usr/local/bin/entrypoint-node-rust.sh
 

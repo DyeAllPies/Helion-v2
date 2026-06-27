@@ -12,7 +12,7 @@
 // To run locally:
 //
 //	# terminal 1
-//	./runtime-rust/target/debug/helion-runtime --socket /tmp/helion-test.sock
+//	./crates/helion-runtime/target/debug/helion-runtime --socket /tmp/helion-test.sock
 //
 //	# terminal 2
 //	HELION_RUNTIME_SOCKET=/tmp/helion-test.sock \

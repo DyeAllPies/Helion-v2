@@ -1,0 +1,13 @@
+[package]
+name = "helion-proto"
+version = "0.1.0"
+edition = "2021"
+description = "tonic-generated gRPC stubs for CoordinatorService/NodeService (replaces proto/*.pb.go)"
+
+[dependencies]
+prost = "0.13"
+prost-types = "0.13"
+tonic = "0.12"
+
+[build-dependencies]
+tonic-build = "0.12"

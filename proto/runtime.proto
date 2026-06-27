@@ -15,7 +15,7 @@
 //   protoc --go_out=proto --go_opt=paths=source_relative \
 //          --proto_path=proto runtime.proto
 //
-// Regenerate Rust stubs (handled automatically by runtime-rust/build.rs).
+// Regenerate Rust stubs (handled automatically by crates/helion-runtime/build.rs).
 
 syntax = "proto3";
 

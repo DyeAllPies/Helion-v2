@@ -24,7 +24,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// Message type constants (must match runtime-rust/src/ipc.rs).
+// Message type constants (must match crates/helion-runtime/src/ipc.rs).
 const (
 	MsgRunRequest     = uint32(1)
 	MsgRunResponse    = uint32(2)
