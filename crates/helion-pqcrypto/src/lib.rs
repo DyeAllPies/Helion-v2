@@ -1,0 +1,13 @@
+//! CA / mTLS issuance, ML-KEM-768 + ML-DSA-65 post-quantum crypto, and
+//! operator certificate revocation. Replaces Go's `internal/pqcrypto`
+//! (`internal/auth`'s `Bundle` moves to `helion-auth`; see that crate's
+//! `bundle` module).
+
+pub mod ca;
+pub mod error;
+pub mod hybrid;
+pub mod mldsa;
+pub mod revocation;
+
+pub use ca::CA;
+pub use error::{Error, Result};

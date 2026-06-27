@@ -12,6 +12,9 @@ pub enum Error {
     #[error("auth: persistence error: {0}")]
     Persistence(#[from] helion_persistence::Error),
 
+    #[error("auth: pqcrypto error: {0}")]
+    Pqcrypto(#[from] helion_pqcrypto::Error),
+
     #[error("auth: secretstore error: {0}")]
     Secretstore(#[from] helion_secretstore::Error),
 
