@@ -72,8 +72,8 @@ import (
 	"github.com/DyeAllPies/Helion-v2/internal/events"
 	"github.com/DyeAllPies/Helion-v2/internal/groups"
 	"github.com/DyeAllPies/Helion-v2/internal/logstore"
-	"github.com/DyeAllPies/Helion-v2/internal/ratelimit"
 	"github.com/DyeAllPies/Helion-v2/internal/pqcrypto"
+	"github.com/DyeAllPies/Helion-v2/internal/ratelimit"
 	"github.com/DyeAllPies/Helion-v2/internal/registry"
 	"github.com/DyeAllPies/Helion-v2/internal/secretstore"
 	wauthn "github.com/DyeAllPies/Helion-v2/internal/webauthn"
@@ -86,13 +86,13 @@ import (
 
 // Server is the coordinator's HTTP API server.
 type Server struct {
-	jobs           JobStoreIface
-	nodes          NodeRegistryIface
-	metrics        MetricsProvider
-	audit          *audit.Logger
-	tokenManager   *auth.TokenManager
-	rateLimiter    *ratelimit.NodeLimiter
-	readiness      ReadinessChecker
+	jobs             JobStoreIface
+	nodes            NodeRegistryIface
+	metrics          MetricsProvider
+	audit            *audit.Logger
+	tokenManager     *auth.TokenManager
+	rateLimiter      *ratelimit.NodeLimiter
+	readiness        ReadinessChecker
 	workflowStore    *cluster.WorkflowStore // nil if workflow support not enabled
 	workflowJobStore *cluster.JobStore      // needed to look up individual job statuses
 	eventBus         *events.Bus            // nil if event system not enabled
@@ -102,9 +102,9 @@ type Server struct {
 	uploadTokens     auth.TokenStore        // backs single-use local-proxy upload tokens (issue #44)
 	promHandler      http.Handler           // Prometheus /metrics handler; nil disables
 	mux              *http.ServeMux
-	httpSrvMu      sync.Mutex
-	httpSrv        *http.Server
-	upgrader       websocket.Upgrader
+	httpSrvMu        sync.Mutex
+	httpSrv          *http.Server
+	upgrader         websocket.Upgrader
 
 	// AUDIT H2 (fixed): disableAuth must be set explicitly — usually only by
 	// test helpers — to allow a nil tokenManager to pass auth. In production
@@ -538,6 +538,15 @@ func (s *Server) SetArtifactStore(store artifacts.Store, uploadTokens auth.Token
 	// Token-gated, not JWT-gated: the upload token IS the credential,
 	// mirroring how an S3 presigned URL needs no Authorization header.
 	s.mux.HandleFunc("PUT /api/datasets/upload-proxy", s.handleDatasetUploadProxy)
+
+	// Multipart upload endpoints (issue #45) — large datasets that
+	// don't fit the single-shot PUT above. Init/complete/abort are
+	// JWT-gated like upload-url; the part PUT is token-gated like
+	// upload-proxy, for the same reason.
+	s.mux.HandleFunc("POST /api/datasets/multipart-init", s.authMiddleware(s.handleDatasetMultipartInit))
+	s.mux.HandleFunc("PUT /api/datasets/multipart-part", s.handleDatasetMultipartPart)
+	s.mux.HandleFunc("POST /api/datasets/multipart-complete", s.handleDatasetMultipartComplete)
+	s.mux.HandleFunc("POST /api/datasets/multipart-abort", s.handleDatasetMultipartAbort)
 }
 
 // NewServer creates an HTTP API server with all Phase 3/4 components.
@@ -552,20 +561,20 @@ func NewServer(
 	promHandler http.Handler,
 ) *Server {
 	s := &Server{
-		jobs:               jobs,
-		nodes:              nodes,
-		metrics:            metrics,
-		audit:              auditLog,
-		tokenManager:       tokenMgr,
-		rateLimiter:        rateLim,
-		readiness:          readiness,
-		promHandler:        promHandler,
-		mux:                http.NewServeMux(),
+		jobs:                 jobs,
+		nodes:                nodes,
+		metrics:              metrics,
+		audit:                auditLog,
+		tokenManager:         tokenMgr,
+		rateLimiter:          rateLim,
+		readiness:            readiness,
+		promHandler:          promHandler,
+		mux:                  http.NewServeMux(),
 		tokenIssueLimiters:   make(map[string]*rate.Limiter),
 		revealSecretLimiters: make(map[string]*rate.Limiter),
 		issueOpCertLimiters:  make(map[string]*rate.Limiter),
-		analyticsLimiters:  make(map[string]*rate.Limiter),
-		registryLimiters:   make(map[string]*rate.Limiter),
+		analyticsLimiters:    make(map[string]*rate.Limiter),
+		registryLimiters:     make(map[string]*rate.Limiter),
 		upgrader: websocket.Upgrader{
 			// Reject cross-origin WebSocket connections. Browsers always send an
 			// Origin header on WebSocket upgrades; we compare its host component

@@ -520,6 +520,104 @@ func itoa(i int) string {
 	return string(buf)
 }
 
+func TestLocalStore_MultipartRoundTrip(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	uploadID, err := s.CreateMultipartUpload(ctx, "datasets/big/1/upload")
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+
+	part1, part2 := []byte("hello "), []byte("multipart")
+	etag2, err := s.PutPart(ctx, "datasets/big/1/upload", uploadID, 2, bytes.NewReader(part2), int64(len(part2)))
+	if err != nil {
+		t.Fatalf("PutPart(2): %v", err)
+	}
+	etag1, err := s.PutPart(ctx, "datasets/big/1/upload", uploadID, 1, bytes.NewReader(part1), int64(len(part1)))
+	if err != nil {
+		t.Fatalf("PutPart(1): %v", err)
+	}
+
+	uri, err := s.CompleteMultipartUpload(ctx, "datasets/big/1/upload", uploadID, []CompletedPart{
+		{PartNumber: 2, ETag: etag2},
+		{PartNumber: 1, ETag: etag1},
+	})
+	if err != nil {
+		t.Fatalf("CompleteMultipartUpload: %v", err)
+	}
+	rc, err := s.Get(ctx, uri)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	defer rc.Close()
+	got, _ := io.ReadAll(rc)
+	if string(got) != "hello multipart" {
+		t.Fatalf("assembled content = %q", got)
+	}
+	// the scratch dir should be cleaned up once complete.
+	if _, err := os.Stat(s.multipartDir(uploadID)); !os.IsNotExist(err) {
+		t.Fatalf("multipart scratch dir still present: %v", err)
+	}
+}
+
+func TestLocalStore_CompleteMultipartUpload_ETagMismatch(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	uploadID, _ := s.CreateMultipartUpload(ctx, "k")
+	if _, err := s.PutPart(ctx, "k", uploadID, 1, bytes.NewReader([]byte("data")), 4); err != nil {
+		t.Fatalf("PutPart: %v", err)
+	}
+	if _, err := s.CompleteMultipartUpload(ctx, "k", uploadID, []CompletedPart{{PartNumber: 1, ETag: "wrong"}}); err == nil {
+		t.Fatal("expected etag mismatch error")
+	}
+}
+
+func TestLocalStore_AbortMultipartUpload(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	uploadID, _ := s.CreateMultipartUpload(ctx, "k")
+	if _, err := s.PutPart(ctx, "k", uploadID, 1, bytes.NewReader([]byte("x")), 1); err != nil {
+		t.Fatalf("PutPart: %v", err)
+	}
+	if err := s.AbortMultipartUpload(ctx, "k", uploadID); err != nil {
+		t.Fatalf("AbortMultipartUpload: %v", err)
+	}
+	if _, err := os.Stat(s.multipartDir(uploadID)); !os.IsNotExist(err) {
+		t.Fatalf("scratch dir still present after abort: %v", err)
+	}
+}
+
+func TestLocalStore_Multipart_UnknownUploadID(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if _, err := s.PutPart(ctx, "k", "deadbeefdeadbeefdeadbeefdeadbeef", 1, bytes.NewReader([]byte("x")), 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("PutPart with unknown upload: %v", err)
+	}
+	if _, err := s.CompleteMultipartUpload(ctx, "k", "deadbeefdeadbeefdeadbeefdeadbeef", []CompletedPart{{PartNumber: 1, ETag: "x"}}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("CompleteMultipartUpload with unknown upload: %v", err)
+	}
+}
+
+func TestLocalStore_Multipart_RejectsTraversalUploadID(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if _, err := s.PutPart(ctx, "k", "../../etc", 1, bytes.NewReader([]byte("x")), 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for malformed upload ID, got %v", err)
+	}
+}
+
+func TestLocalStore_PutPart_InvalidPartNumber(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	uploadID, _ := s.CreateMultipartUpload(ctx, "k")
+	for _, n := range []int{0, -1, MaxMultipartParts + 1} {
+		if _, err := s.PutPart(ctx, "k", uploadID, n, bytes.NewReader([]byte("x")), 1); !errors.Is(err, ErrInvalidPart) {
+			t.Fatalf("part %d: expected ErrInvalidPart, got %v", n, err)
+		}
+	}
+}
+
 func TestFileURI_RoundTripThroughPathForURI(t *testing.T) {
 	s := newStore(t)
 	uri, err := s.Put(context.Background(), "r/t.bin", bytes.NewReader([]byte("abc")), 3)

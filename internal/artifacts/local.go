@@ -16,6 +16,7 @@ package artifacts
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -179,6 +181,204 @@ func (s *LocalStore) Delete(ctx context.Context, uri URI) error {
 		return fmt.Errorf("artifacts: delete: %w", err)
 	}
 	return nil
+}
+
+// multipartRoot holds in-progress multipart uploads, namespaced away
+// from the regular key tree so a part file can never collide with (or
+// be addressed as) a finished artifact.
+const multipartRoot = ".multipart"
+
+// CreateMultipartUpload implements Multiparter: it allocates a fresh,
+// random upload ID and a scratch directory for that upload's parts. key
+// is validated up front so a bad key fails fast rather than at Complete
+// time, but is otherwise not persisted here — callers pass it back on
+// every subsequent call, matching S3Store's signature.
+func (s *LocalStore) CreateMultipartUpload(ctx context.Context, key string) (string, error) {
+	if _, err := sanitizeKey(key); err != nil {
+		return "", err
+	}
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("artifacts: multipart upload id: %w", err)
+	}
+	uploadID := hex.EncodeToString(buf)
+	if err := os.MkdirAll(s.multipartDir(uploadID), 0o700); err != nil {
+		return "", fmt.Errorf("artifacts: create multipart dir: %w", err)
+	}
+	return uploadID, nil
+}
+
+// PutPart implements PartPutter: it streams r into a part file under
+// the upload's scratch directory and returns a content-addressed ETag
+// (hex SHA-256 of the part's bytes) that CompleteMultipartUpload later
+// verifies against.
+func (s *LocalStore) PutPart(ctx context.Context, key, uploadID string, partNumber int, r io.Reader, size int64) (string, error) {
+	if _, err := sanitizeKey(key); err != nil {
+		return "", err
+	}
+	if partNumber < 1 || partNumber > MaxMultipartParts {
+		return "", ErrInvalidPart
+	}
+	dir, err := s.validMultipartDir(uploadID)
+	if err != nil {
+		return "", err
+	}
+
+	tmp, err := os.CreateTemp(dir, ".part-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("artifacts: create part tempfile: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	h := sha256.New()
+	n, err := copyWithCtx(ctx, io.MultiWriter(tmp, h), r)
+	if err != nil {
+		cleanup()
+		return "", fmt.Errorf("artifacts: copy part: %w", err)
+	}
+	if size >= 0 && n != size {
+		cleanup()
+		return "", fmt.Errorf("artifacts: part size mismatch: declared %d, wrote %d", size, n)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return "", fmt.Errorf("artifacts: fsync part: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("artifacts: close part: %w", err)
+	}
+	if err := os.Rename(tmpPath, s.partPath(dir, partNumber)); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("artifacts: rename part: %w", err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// CompleteMultipartUpload implements Multiparter: it concatenates the
+// named parts, in PartNumber order, into the final key — verifying each
+// part's ETag as it's read so a caller-supplied bad ETag (or a part that
+// changed since PutPart) is caught rather than silently assembled.
+func (s *LocalStore) CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []CompletedPart) (URI, error) {
+	rel, err := sanitizeKey(key)
+	if err != nil {
+		return "", err
+	}
+	if len(parts) == 0 {
+		return "", fmt.Errorf("artifacts: local multipart complete: no parts")
+	}
+	dir, err := s.validMultipartDir(uploadID)
+	if err != nil {
+		return "", err
+	}
+
+	sorted := append([]CompletedPart(nil), parts...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PartNumber < sorted[j].PartNumber })
+
+	full := filepath.Join(s.root, rel)
+	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+		return "", fmt.Errorf("artifacts: mkdir: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(full), ".helion-artifact-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("artifacts: create tempfile: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	for _, p := range sorted {
+		pf, err := os.Open(s.partPath(dir, p.PartNumber))
+		if err != nil {
+			cleanup()
+			return "", fmt.Errorf("artifacts: open part %d: %w", p.PartNumber, err)
+		}
+		h := sha256.New()
+		_, err = copyWithCtx(ctx, io.MultiWriter(tmp, h), pf)
+		pf.Close()
+		if err != nil {
+			cleanup()
+			return "", fmt.Errorf("artifacts: assemble part %d: %w", p.PartNumber, err)
+		}
+		if !equalFoldHex(hex.EncodeToString(h.Sum(nil)), p.ETag) {
+			cleanup()
+			return "", fmt.Errorf("artifacts: part %d etag mismatch", p.PartNumber)
+		}
+	}
+
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return "", fmt.Errorf("artifacts: fsync: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("artifacts: close: %w", err)
+	}
+	if err := os.Rename(tmpPath, full); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("artifacts: rename: %w", err)
+	}
+	_ = os.RemoveAll(dir)
+	return fileURI(full), nil
+}
+
+// AbortMultipartUpload implements Multiparter: it discards the upload's
+// scratch directory and any parts written so far.
+func (s *LocalStore) AbortMultipartUpload(ctx context.Context, key, uploadID string) error {
+	if _, err := sanitizeKey(key); err != nil {
+		return err
+	}
+	dir, err := s.validMultipartDir(uploadID)
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("artifacts: abort multipart: %w", err)
+	}
+	return nil
+}
+
+// multipartDir returns the scratch directory for uploadID without
+// checking it exists — used at creation time.
+func (s *LocalStore) multipartDir(uploadID string) string {
+	return filepath.Join(s.root, multipartRoot, uploadID)
+}
+
+// validMultipartDir validates that uploadID is well-formed (so it can
+// never be used to escape multipartRoot via "..", separators, etc — it
+// is caller-echoed data, not trusted just because we minted it
+// originally) and that its scratch directory actually exists.
+func (s *LocalStore) validMultipartDir(uploadID string) (string, error) {
+	if len(uploadID) != 32 {
+		return "", ErrNotFound
+	}
+	for i := 0; i < len(uploadID); i++ {
+		c := uploadID[i]
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+			return "", ErrNotFound
+		}
+	}
+	dir := s.multipartDir(uploadID)
+	if _, err := os.Stat(dir); err != nil {
+		if os.IsNotExist(err) {
+			return "", ErrNotFound
+		}
+		return "", fmt.Errorf("artifacts: stat multipart dir: %w", err)
+	}
+	return dir, nil
+}
+
+// partPath returns the on-disk path for a given part number within an
+// upload's scratch directory. Zero-padded so a directory listing sorts
+// in upload order, which is convenient for debugging.
+func (s *LocalStore) partPath(dir string, partNumber int) string {
+	return filepath.Join(dir, fmt.Sprintf("part-%06d", partNumber))
 }
 
 // pathForURI resolves a file:// URI back to its on-disk path and

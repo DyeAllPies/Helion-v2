@@ -77,6 +77,56 @@ type Presigner interface {
 	PresignPut(ctx context.Context, key string, ttl time.Duration) (string, error)
 }
 
+// MaxMultipartParts bounds the number of parts a multipart upload may
+// have. 10000 matches the S3 hard limit; LocalStore enforces the same
+// ceiling for consistency across backends.
+const MaxMultipartParts = 10000
+
+// CompletedPart describes one successfully-uploaded part, as reported
+// back by the caller when finishing a multipart upload. PartNumber is
+// 1-based, matching S3's convention.
+type CompletedPart struct {
+	PartNumber int
+	ETag       string
+}
+
+// Multiparter is implemented by Store backends that support large-object
+// uploads via the multipart protocol: initiate an upload, write parts
+// independently (in any order, possibly concurrently), then complete or
+// abort. Both S3Store and LocalStore implement this; the difference is
+// how a part's bytes actually get there (see PartPresigner / PartPutter).
+type Multiparter interface {
+	// CreateMultipartUpload starts a new multipart upload for key and
+	// returns a backend-assigned upload ID. The object is not visible
+	// under key until CompleteMultipartUpload succeeds.
+	CreateMultipartUpload(ctx context.Context, key string) (uploadID string, err error)
+
+	// CompleteMultipartUpload concatenates the given parts, in
+	// PartNumber order, and commits the result under key. parts must be
+	// non-empty; backends reject mismatched ETags rather than silently
+	// assembling corrupt data.
+	CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []CompletedPart) (URI, error)
+
+	// AbortMultipartUpload discards an in-progress multipart upload and
+	// any parts already written for it. Aborting an unknown uploadID
+	// returns ErrNotFound.
+	AbortMultipartUpload(ctx context.Context, key, uploadID string) error
+}
+
+// PartPresigner is implemented by backends that can mint a presigned URL
+// for an individual part PUT (S3Store) — the caller uploads part bytes
+// directly to the backend, without the coordinator proxying them.
+type PartPresigner interface {
+	PresignUploadPart(ctx context.Context, key, uploadID string, partNumber int, ttl time.Duration) (string, error)
+}
+
+// PartPutter is implemented by backends with no out-of-band part-signing
+// mechanism (LocalStore) — the coordinator must proxy each part's bytes
+// itself by reading r and writing it into the backend.
+type PartPutter interface {
+	PutPart(ctx context.Context, key, uploadID string, partNumber int, r io.Reader, size int64) (etag string, err error)
+}
+
 // Sentinel errors returned by Store implementations.
 var (
 	// ErrNotFound is returned by Get/Stat/Delete when the requested URI
@@ -87,6 +137,10 @@ var (
 	// (empty, absolute, contains "..", or otherwise cannot be mapped
 	// onto the backend's namespace).
 	ErrInvalidKey = errors.New("artifacts: invalid key")
+
+	// ErrInvalidPart is returned by multipart operations when a part
+	// number is out of range (must be 1..MaxMultipartParts).
+	ErrInvalidPart = errors.New("artifacts: invalid part number")
 
 	// ErrInvalidURI is returned by Get/Stat/Delete when a URI does not
 	// belong to the Store it was passed to (wrong scheme, wrong root,

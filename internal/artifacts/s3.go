@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,12 +61,29 @@ type s3Client interface {
 	StatObject(ctx context.Context, bucket, key string, opts minio.StatObjectOptions) (minio.ObjectInfo, error)
 	RemoveObject(ctx context.Context, bucket, key string, opts minio.RemoveObjectOptions) error
 	PresignedPutObject(ctx context.Context, bucket, key string, expiry time.Duration) (*url.URL, error)
+
+	// Multipart operations — backed by minio.Core, which exposes the
+	// low-level S3 multipart API that *minio.Client alone does not.
+	NewMultipartUpload(ctx context.Context, bucket, key string, opts minio.PutObjectOptions) (string, error)
+	CompleteMultipartUpload(ctx context.Context, bucket, key, uploadID string, parts []minio.CompletePart, opts minio.PutObjectOptions) (minio.UploadInfo, error)
+	AbortMultipartUpload(ctx context.Context, bucket, key, uploadID string) error
+
+	// Presign signs an arbitrary method/query-param request — used here
+	// to mint per-part PUT URLs (?partNumber=N&uploadId=...), which the
+	// PresignedPutObject helper above cannot express.
+	Presign(ctx context.Context, method, bucket, key string, expiry time.Duration, reqParams url.Values) (*url.URL, error)
 }
 
 // minioAdapter wraps *minio.Client so its GetObject (which returns
 // a concrete *minio.Object) matches our s3Client interface (which
-// returns io.ReadCloser).
-type minioAdapter struct{ c *minio.Client }
+// returns io.ReadCloser). It also carries a minio.Core built from the
+// same *minio.Client (Core just adds low-level methods on top of
+// Client, so this does not open a second connection) to reach the
+// multipart API, which *minio.Client alone does not expose.
+type minioAdapter struct {
+	c    *minio.Client
+	core minio.Core
+}
 
 func (m minioAdapter) PutObject(ctx context.Context, b, k string, r io.Reader, n int64, opts minio.PutObjectOptions) (minio.UploadInfo, error) {
 	return m.c.PutObject(ctx, b, k, r, n, opts)
@@ -84,6 +103,18 @@ func (m minioAdapter) RemoveObject(ctx context.Context, b, k string, opts minio.
 }
 func (m minioAdapter) PresignedPutObject(ctx context.Context, b, k string, expiry time.Duration) (*url.URL, error) {
 	return m.c.PresignedPutObject(ctx, b, k, expiry)
+}
+func (m minioAdapter) NewMultipartUpload(ctx context.Context, b, k string, opts minio.PutObjectOptions) (string, error) {
+	return m.core.NewMultipartUpload(ctx, b, k, opts)
+}
+func (m minioAdapter) CompleteMultipartUpload(ctx context.Context, b, k, uploadID string, parts []minio.CompletePart, opts minio.PutObjectOptions) (minio.UploadInfo, error) {
+	return m.core.CompleteMultipartUpload(ctx, b, k, uploadID, parts, opts)
+}
+func (m minioAdapter) AbortMultipartUpload(ctx context.Context, b, k, uploadID string) error {
+	return m.core.AbortMultipartUpload(ctx, b, k, uploadID)
+}
+func (m minioAdapter) Presign(ctx context.Context, method, b, k string, expiry time.Duration, reqParams url.Values) (*url.URL, error) {
+	return m.c.Presign(ctx, method, b, k, expiry, reqParams)
 }
 
 // NewS3Store dials the configured endpoint and returns a ready Store.
@@ -117,7 +148,7 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 			slog.String("bucket", cfg.Bucket),
 			slog.String("hint", "set HELION_ARTIFACTS_S3_USE_SSL=1 in production"))
 	}
-	return &S3Store{client: minioAdapter{c: cli}, bucket: cfg.Bucket}, nil
+	return &S3Store{client: minioAdapter{c: cli, core: minio.Core{Client: cli}}, bucket: cfg.Bucket}, nil
 }
 
 // newS3StoreWithClient is the test constructor — it lets unit tests
@@ -216,6 +247,76 @@ func (s *S3Store) PresignPut(ctx context.Context, key string, ttl time.Duration)
 		return "", fmt.Errorf("artifacts: s3 presign put: %w", err)
 	}
 	return u.String(), nil
+}
+
+// CreateMultipartUpload implements Multiparter by initiating a real S3
+// multipart upload and returning its upload ID.
+func (s *S3Store) CreateMultipartUpload(ctx context.Context, key string) (string, error) {
+	rel, err := sanitizeKey(key)
+	if err != nil {
+		return "", err
+	}
+	uploadID, err := s.client.NewMultipartUpload(ctx, s.bucket, rel, minio.PutObjectOptions{ContentType: "application/octet-stream"})
+	if err != nil {
+		return "", fmt.Errorf("artifacts: s3 multipart init: %w", err)
+	}
+	return uploadID, nil
+}
+
+// PresignUploadPart implements PartPresigner: it signs a PUT for the
+// given part number/upload ID so the caller can upload that part's
+// bytes directly to S3 without the coordinator proxying them.
+func (s *S3Store) PresignUploadPart(ctx context.Context, key, uploadID string, partNumber int, ttl time.Duration) (string, error) {
+	rel, err := sanitizeKey(key)
+	if err != nil {
+		return "", err
+	}
+	if partNumber < 1 || partNumber > MaxMultipartParts {
+		return "", ErrInvalidPart
+	}
+	q := url.Values{}
+	q.Set("partNumber", strconv.Itoa(partNumber))
+	q.Set("uploadId", uploadID)
+	u, err := s.client.Presign(ctx, http.MethodPut, s.bucket, rel, ttl, q)
+	if err != nil {
+		return "", fmt.Errorf("artifacts: s3 presign part: %w", err)
+	}
+	return u.String(), nil
+}
+
+// CompleteMultipartUpload implements Multiparter: it concatenates the
+// given parts in PartNumber order and commits the object. S3 itself
+// validates that each ETag matches what it received for that part, so a
+// caller-supplied bad ETag is rejected by the backend rather than this
+// code.
+func (s *S3Store) CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []CompletedPart) (URI, error) {
+	rel, err := sanitizeKey(key)
+	if err != nil {
+		return "", err
+	}
+	if len(parts) == 0 {
+		return "", fmt.Errorf("artifacts: s3 multipart complete: no parts")
+	}
+	cps := make([]minio.CompletePart, len(parts))
+	for i, p := range parts {
+		cps[i] = minio.CompletePart{PartNumber: p.PartNumber, ETag: p.ETag}
+	}
+	if _, err := s.client.CompleteMultipartUpload(ctx, s.bucket, rel, uploadID, cps, minio.PutObjectOptions{}); err != nil {
+		return "", fmt.Errorf("artifacts: s3 multipart complete: %w", err)
+	}
+	return s3URI(s.bucket, rel), nil
+}
+
+// AbortMultipartUpload implements Multiparter.
+func (s *S3Store) AbortMultipartUpload(ctx context.Context, key, uploadID string) error {
+	rel, err := sanitizeKey(key)
+	if err != nil {
+		return err
+	}
+	if err := s.client.AbortMultipartUpload(ctx, s.bucket, rel, uploadID); err != nil {
+		return fmt.Errorf("artifacts: s3 multipart abort: %w", err)
+	}
+	return nil
 }
 
 // Delete removes the object.

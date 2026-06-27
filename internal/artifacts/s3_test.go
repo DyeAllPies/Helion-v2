@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,13 +24,16 @@ import (
 type fakeS3 struct {
 	mu      sync.Mutex
 	objects map[string]fakeObject
+	uploads map[string]map[int][]byte // uploadID -> partNumber -> bytes
+	nextID  int
 	// putErr / getErr / statErr / removeErr let individual tests
 	// simulate backend failures on a specific call.
-	putErr     error
-	getErr     error
-	statErr    error
-	removeErr  error
-	presignErr error
+	putErr       error
+	getErr       error
+	statErr      error
+	removeErr    error
+	presignErr   error
+	multipartErr error
 }
 
 type fakeObject struct {
@@ -37,7 +42,7 @@ type fakeObject struct {
 }
 
 func newFakeS3() *fakeS3 {
-	return &fakeS3{objects: map[string]fakeObject{}}
+	return &fakeS3{objects: map[string]fakeObject{}, uploads: map[string]map[int][]byte{}}
 }
 
 func (f *fakeS3) PutObject(ctx context.Context, bucket, key string, r io.Reader, size int64, _ minio.PutObjectOptions) (minio.UploadInfo, error) {
@@ -95,6 +100,72 @@ func (f *fakeS3) PresignedPutObject(ctx context.Context, bucket, key string, exp
 		return nil, f.presignErr
 	}
 	return url.Parse("https://example-s3.test/" + bucket + "/" + key + "?presigned=1")
+}
+
+func (f *fakeS3) NewMultipartUpload(ctx context.Context, bucket, key string, _ minio.PutObjectOptions) (string, error) {
+	if f.multipartErr != nil {
+		return "", f.multipartErr
+	}
+	f.mu.Lock()
+	f.nextID++
+	id := "upload-" + strconv.Itoa(f.nextID)
+	f.uploads[id] = map[int][]byte{}
+	f.mu.Unlock()
+	return id, nil
+}
+
+func (f *fakeS3) CompleteMultipartUpload(ctx context.Context, bucket, key, uploadID string, parts []minio.CompletePart, _ minio.PutObjectOptions) (minio.UploadInfo, error) {
+	if f.multipartErr != nil {
+		return minio.UploadInfo{}, f.multipartErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	byPart, ok := f.uploads[uploadID]
+	if !ok {
+		return minio.UploadInfo{}, noSuchKey()
+	}
+	sorted := append([]minio.CompletePart(nil), parts...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PartNumber < sorted[j].PartNumber })
+	var buf bytes.Buffer
+	for _, p := range sorted {
+		b, ok := byPart[p.PartNumber]
+		if !ok {
+			return minio.UploadInfo{}, errors.New("fakeS3: missing part")
+		}
+		buf.Write(b)
+	}
+	f.objects[bucket+"/"+key] = fakeObject{data: buf.Bytes(), modified: time.Now()}
+	delete(f.uploads, uploadID)
+	return minio.UploadInfo{Bucket: bucket, Key: key, Size: int64(buf.Len())}, nil
+}
+
+func (f *fakeS3) AbortMultipartUpload(ctx context.Context, bucket, key, uploadID string) error {
+	if f.multipartErr != nil {
+		return f.multipartErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.uploads[uploadID]; !ok {
+		return noSuchKey()
+	}
+	delete(f.uploads, uploadID)
+	return nil
+}
+
+// putPart is a test helper standing in for the part of a real S3 PUT
+// that this fake doesn't otherwise model (presigned part URLs are
+// signed-but-not-executed by this fake — see Presign below).
+func (f *fakeS3) putPart(uploadID string, partNumber int, data []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.uploads[uploadID][partNumber] = data
+}
+
+func (f *fakeS3) Presign(ctx context.Context, method, bucket, key string, expiry time.Duration, reqParams url.Values) (*url.URL, error) {
+	if f.presignErr != nil {
+		return nil, f.presignErr
+	}
+	return url.Parse("https://example-s3.test/" + bucket + "/" + key + "?" + reqParams.Encode())
 }
 
 // noSuchKey returns a minio.ErrorResponse shaped exactly like what a
@@ -254,6 +325,91 @@ func TestS3_PresignPut_Error_Propagated(t *testing.T) {
 	_, err := s.PresignPut(context.Background(), "k", time.Minute)
 	if err == nil || !strings.Contains(err.Error(), "presign backend down") {
 		t.Fatalf("PresignPut error not propagated: %v", err)
+	}
+}
+
+func TestS3_MultipartRoundTrip(t *testing.T) {
+	s, f := newS3(t)
+	ctx := context.Background()
+
+	uploadID, err := s.CreateMultipartUpload(ctx, "datasets/big/1/upload")
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+
+	part1, part2 := []byte("hello "), []byte("multipart")
+	url1, err := s.PresignUploadPart(ctx, "datasets/big/1/upload", uploadID, 1, time.Minute)
+	if err != nil {
+		t.Fatalf("PresignUploadPart(1): %v", err)
+	}
+	if !strings.Contains(url1, "partNumber=1") || !strings.Contains(url1, "uploadId="+uploadID) {
+		t.Fatalf("part URL missing partNumber/uploadId: %s", url1)
+	}
+	if _, err := s.PresignUploadPart(ctx, "datasets/big/1/upload", uploadID, 2, time.Minute); err != nil {
+		t.Fatalf("PresignUploadPart(2): %v", err)
+	}
+	// Simulate the caller's direct-to-S3 PUTs that the presigned URLs
+	// above would otherwise drive.
+	f.putPart(uploadID, 1, part1)
+	f.putPart(uploadID, 2, part2)
+
+	uri, err := s.CompleteMultipartUpload(ctx, "datasets/big/1/upload", uploadID, []CompletedPart{
+		{PartNumber: 2, ETag: "ignored-by-fake-2"},
+		{PartNumber: 1, ETag: "ignored-by-fake-1"},
+	})
+	if err != nil {
+		t.Fatalf("CompleteMultipartUpload: %v", err)
+	}
+	rc, err := s.Get(ctx, uri)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	defer rc.Close()
+	got, _ := io.ReadAll(rc)
+	if string(got) != "hello multipart" {
+		t.Fatalf("assembled content = %q", got)
+	}
+}
+
+func TestS3_MultipartUpload_InvalidKey(t *testing.T) {
+	s, _ := newS3(t)
+	if _, err := s.CreateMultipartUpload(context.Background(), "../escape"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey, got %v", err)
+	}
+}
+
+func TestS3_PresignUploadPart_InvalidPartNumber(t *testing.T) {
+	s, _ := newS3(t)
+	ctx := context.Background()
+	uploadID, _ := s.CreateMultipartUpload(ctx, "k")
+	for _, n := range []int{0, -1, MaxMultipartParts + 1} {
+		if _, err := s.PresignUploadPart(ctx, "k", uploadID, n, time.Minute); !errors.Is(err, ErrInvalidPart) {
+			t.Fatalf("part %d: expected ErrInvalidPart, got %v", n, err)
+		}
+	}
+}
+
+func TestS3_CompleteMultipartUpload_NoParts(t *testing.T) {
+	s, _ := newS3(t)
+	ctx := context.Background()
+	uploadID, _ := s.CreateMultipartUpload(ctx, "k")
+	if _, err := s.CompleteMultipartUpload(ctx, "k", uploadID, nil); err == nil {
+		t.Fatal("expected error for empty parts")
+	}
+}
+
+func TestS3_AbortMultipartUpload(t *testing.T) {
+	s, f := newS3(t)
+	ctx := context.Background()
+	uploadID, _ := s.CreateMultipartUpload(ctx, "k")
+	if err := s.AbortMultipartUpload(ctx, "k", uploadID); err != nil {
+		t.Fatalf("AbortMultipartUpload: %v", err)
+	}
+	if _, ok := f.uploads[uploadID]; ok {
+		t.Fatal("upload should be discarded after abort")
+	}
+	if err := s.AbortMultipartUpload(ctx, "k", uploadID); err == nil {
+		t.Fatal("double abort: expected error for unknown upload ID")
 	}
 }
 
