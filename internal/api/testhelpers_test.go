@@ -246,7 +246,7 @@ func newServer(jobs api.JobStoreIface, nodes api.NodeRegistryIface, metrics api.
 func newAuthServer(t *testing.T) (*api.Server, *auth.TokenManager) {
 	t.Helper()
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

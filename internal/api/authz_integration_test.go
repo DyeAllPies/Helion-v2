@@ -42,7 +42,7 @@ import (
 func authzFixture(t *testing.T) (srv *api.Server, tm *auth.TokenManager, auditStore *inMemoryAuditStore) {
 	t.Helper()
 	store := newTokenStore()
-	tmgr, err := auth.NewTokenManager(context.Background(), store)
+	tmgr, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

@@ -24,7 +24,7 @@ import (
 func secretStoreFixture(t *testing.T, adm api.SecretStoreAdmin) (*api.Server, string, string, *inMemoryAuditStore) {
 	t.Helper()
 	store := newTokenStore()
-	tmgr, err := auth.NewTokenManager(context.Background(), store)
+	tmgr, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

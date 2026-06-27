@@ -17,7 +17,7 @@ import (
 
 func TestNewTokenManager_GeneratesSecret_OnFirstStart(t *testing.T) {
 	store := newMockStore()
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -38,7 +38,7 @@ func TestNewTokenManager_LoadsExistingSecret(t *testing.T) {
 	}
 	store.data[auth.JWTSecretKey] = existingSecret
 
-	tm1, err := auth.NewTokenManager(ctx, store)
+	tm1, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("first NewTokenManager: %v", err)
 	}
@@ -48,7 +48,7 @@ func TestNewTokenManager_LoadsExistingSecret(t *testing.T) {
 		t.Fatalf("GenerateToken: %v", err)
 	}
 
-	tm2, err := auth.NewTokenManager(ctx, store)
+	tm2, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("second NewTokenManager: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestNewTokenManager_LoadsExistingSecret(t *testing.T) {
 
 func TestNewTokenManager_PutFails_ReturnsError(t *testing.T) {
 	store := &failOnPutStore{putErr: errors.New("disk full")}
-	_, err := auth.NewTokenManager(ctx, store)
+	_, err := auth.NewTokenManager(ctx, store, nil)
 	if err == nil {
 		t.Error("expected error when Put fails during secret storage, got nil")
 	}
@@ -69,7 +69,7 @@ func TestNewTokenManager_PutFails_ReturnsError(t *testing.T) {
 // ── GenerateToken ─────────────────────────────────────────────────────────────
 
 func TestGenerateToken_ReturnsNonEmptyString(t *testing.T) {
-	tm, _ := auth.NewTokenManager(ctx, newMockStore())
+	tm, _ := auth.NewTokenManager(ctx, newMockStore(), nil)
 	tok, err := tm.GenerateToken(ctx, "user-1", "admin", time.Minute)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -81,7 +81,7 @@ func TestGenerateToken_ReturnsNonEmptyString(t *testing.T) {
 
 func TestGenerateToken_StoresJTI(t *testing.T) {
 	store := newMockStore()
-	tm, _ := auth.NewTokenManager(ctx, store)
+	tm, _ := auth.NewTokenManager(ctx, store, nil)
 
 	_, err := tm.GenerateToken(ctx, "user-1", "admin", time.Minute)
 	if err != nil {
@@ -102,7 +102,7 @@ func TestGenerateToken_StoresJTI(t *testing.T) {
 
 func TestGenerateToken_UniqueJTIs(t *testing.T) {
 	store := newMockStore()
-	tm, _ := auth.NewTokenManager(ctx, store)
+	tm, _ := auth.NewTokenManager(ctx, store, nil)
 
 	tok1, _ := tm.GenerateToken(ctx, "u", "admin", time.Minute)
 	tok2, _ := tm.GenerateToken(ctx, "u", "admin", time.Minute)
@@ -122,7 +122,7 @@ func TestGenerateToken_UniqueJTIs(t *testing.T) {
 
 func TestGenerateToken_JTIStoreFails_ReturnsError(t *testing.T) {
 	store := &failOnJTIPutStore{inner: newMockStore()}
-	tm, err := auth.NewTokenManager(ctx, store)
+	tm, err := auth.NewTokenManager(ctx, store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -139,7 +139,7 @@ func TestGenerateToken_JTIStoreFails_ReturnsError(t *testing.T) {
 // must NOT stamp a `required_cn` claim. Any token minted by
 // an older call path continues to behave as unbound.
 func TestGenerateToken_OmitsRequiredCNByDefault(t *testing.T) {
-	tm, err := auth.NewTokenManager(ctx, newMockStore())
+	tm, err := auth.NewTokenManager(ctx, newMockStore(), nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestGenerateToken_OmitsRequiredCNByDefault(t *testing.T) {
 // TestGenerateTokenWithCN_RoundTrip proves the claim is
 // signed + round-trips through ValidateToken unchanged.
 func TestGenerateTokenWithCN_RoundTrip(t *testing.T) {
-	tm, err := auth.NewTokenManager(ctx, newMockStore())
+	tm, err := auth.NewTokenManager(ctx, newMockStore(), nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -185,7 +185,7 @@ func TestGenerateTokenWithCN_RoundTrip(t *testing.T) {
 // TestGenerateTokenWithCN_EmptyCN is equivalent to
 // GenerateToken; no required_cn is emitted.
 func TestGenerateTokenWithCN_EmptyCN(t *testing.T) {
-	tm, err := auth.NewTokenManager(ctx, newMockStore())
+	tm, err := auth.NewTokenManager(ctx, newMockStore(), nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
@@ -208,7 +208,7 @@ func TestGenerateTokenWithCN_EmptyCN(t *testing.T) {
 // signature and fail ValidateToken. This guards against a
 // token holder editing the claim to match their own CN.
 func TestGenerateTokenWithCN_JWTSignatureProtectsBinding(t *testing.T) {
-	tm, err := auth.NewTokenManager(ctx, newMockStore())
+	tm, err := auth.NewTokenManager(ctx, newMockStore(), nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

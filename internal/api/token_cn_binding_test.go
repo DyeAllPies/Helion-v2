@@ -47,7 +47,7 @@ import (
 func bindingFixture(t *testing.T) (srv *api.Server, tm *auth.TokenManager, aStore *inMemoryAuditStore, ca *pqcrypto.CA) {
 	t.Helper()
 	tokStore := newTokenStore()
-	tmgr, err := auth.NewTokenManager(context.Background(), tokStore)
+	tmgr, err := auth.NewTokenManager(context.Background(), tokStore, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

@@ -69,7 +69,7 @@ func TestWsEndpoint_WithoutUpgrade_RejectsPlainHTTP(t *testing.T) {
 }
 
 func TestAuthMiddleware_MissingBearer_Returns401(t *testing.T) {
-	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore())
+	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore(), nil)
 	srv := api.NewServer(newMockJobStore(), nil, nil, nil, tm, nil, nil, nil)
 
 	req := httptest.NewRequest("GET", "/jobs", nil)
@@ -82,7 +82,7 @@ func TestAuthMiddleware_MissingBearer_Returns401(t *testing.T) {
 }
 
 func TestAuthMiddleware_InvalidToken_Returns401(t *testing.T) {
-	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore())
+	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore(), nil)
 	srv := api.NewServer(newMockJobStore(), nil, nil, nil, tm, nil, nil, nil)
 
 	req := httptest.NewRequest("GET", "/jobs", nil)
@@ -101,7 +101,7 @@ func TestAuthMiddleware_InvalidToken_Returns401(t *testing.T) {
 func TestAuthMiddleware_MissingBearer_IncrementsMetric(t *testing.T) {
 	before := testutil.ToFloat64(metrics.AuthFailTotal.WithLabelValues("missing_token"))
 
-	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore())
+	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore(), nil)
 	srv := api.NewServer(newMockJobStore(), nil, nil, nil, tm, nil, nil, nil)
 
 	req := httptest.NewRequest("GET", "/jobs", nil)
@@ -119,7 +119,7 @@ func TestAuthMiddleware_MissingBearer_IncrementsMetric(t *testing.T) {
 
 func TestAuthMiddleware_ValidToken_Passes(t *testing.T) {
 	store := newTokenStore()
-	tm, _ := auth.NewTokenManager(context.Background(), store)
+	tm, _ := auth.NewTokenManager(context.Background(), store, nil)
 	js := newMockJobStore()
 	js.jobs["j1"] = &cpb.Job{ID: "j1", Command: "ls"}
 	srv := api.NewServer(js, nil, nil, nil, tm, nil, nil, nil)
@@ -141,7 +141,7 @@ func TestAuthMiddleware_ValidToken_Passes(t *testing.T) {
 // ── authMiddleware with audit log ─────────────────────────────────────────────
 
 func TestAuthMiddleware_MissingBearer_WithAuditLog_LogsFailure(t *testing.T) {
-	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore())
+	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore(), nil)
 	auditLog := audit.NewLogger(newAuditStore(), 0)
 	srv := api.NewServer(newMockJobStore(), nil, nil, auditLog, tm, nil, nil, nil)
 
@@ -155,7 +155,7 @@ func TestAuthMiddleware_MissingBearer_WithAuditLog_LogsFailure(t *testing.T) {
 }
 
 func TestAuthMiddleware_InvalidToken_WithAuditLog_LogsFailure(t *testing.T) {
-	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore())
+	tm, _ := auth.NewTokenManager(context.Background(), newTokenStore(), nil)
 	auditLog := audit.NewLogger(newAuditStore(), 0)
 	srv := api.NewServer(newMockJobStore(), nil, nil, auditLog, tm, nil, nil, nil)
 

@@ -183,7 +183,7 @@ func TestSubmitJob_NoPriority_Accepted(t *testing.T) {
 func submitJobAsUser(t *testing.T, role, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	store := newTokenStore()
-	tm, err := auth.NewTokenManager(context.Background(), store)
+	tm, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

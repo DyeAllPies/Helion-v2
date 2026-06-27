@@ -43,20 +43,48 @@
 // The JWT signing key is a 256-bit random value generated on first start
 // and stored in BadgerDB at key "auth:jwt_secret". It's loaded on every
 // start and never changes (preserves existing tokens across restarts).
+//
+// At-rest encryption (issue #62):
+// ───────────────────────────────
+// Both the JWT signing secret and the root token are read directly from
+// BadgerDB by anyone with filesystem access — no token needs to be
+// "stolen" first. When a secretstore.KeyRing is configured (the same
+// HELION_SECRETSTORE_KEK already used for job-secret envelopes, feature
+// 30), both values are wrapped in an EncryptedEnvValue envelope before
+// they hit BadgerDB, under a distinct "...:enc" key. The legacy plaintext
+// key is consulted as a fallback so a coordinator that already has a
+// plaintext secret on disk keeps working; the first read with a keyring
+// configured re-encrypts it under the enc key and deletes the plaintext
+// copy (one-time migration, not a flag day).
+//
+// Without a keyring, behaviour is unchanged: plaintext at the legacy key.
+// If an enc-key record exists but no keyring is configured, we fail
+// closed (consistent with secretstore's own "reads without KEK are
+// impossible by design") rather than silently leaving auth broken.
 
 package auth
 
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/DyeAllPies/Helion-v2/internal/secretstore"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 )
+
+// errSealedSecretLocked is returned by getSealedSecret when an encrypted
+// record exists but no keyring is configured to open it. Distinguished
+// from "not found" so callers don't mistake a key-compromise/config
+// mistake for an empty store and silently generate (and persist) a brand
+// new secret over it.
+var errSealedSecretLocked = fmt.Errorf("secret is encrypted but no keyring is configured")
 
 const (
 	// TokenExpiry is the default token lifetime (15 minutes).
@@ -68,11 +96,22 @@ const (
 	// JTIPrefix is the BadgerDB key prefix for JTI records.
 	JTIPrefix = "auth:jti:"
 
-	// RootTokenKey is the BadgerDB key for the root token.
+	// RootTokenKey is the BadgerDB key for the plaintext (legacy) root
+	// token.
 	RootTokenKey = "auth:root_token"
 
-	// JWTSecretKey is the BadgerDB key for the JWT signing secret.
+	// RootTokenEncKey is the BadgerDB key for the envelope-encrypted root
+	// token (issue #62). Distinct from RootTokenKey so a record's
+	// encryption state is unambiguous on read — no parse-and-guess.
+	RootTokenEncKey = "auth:root_token:enc"
+
+	// JWTSecretKey is the BadgerDB key for the plaintext (legacy) JWT
+	// signing secret.
 	JWTSecretKey = "auth:jwt_secret"
+
+	// JWTSecretEncKey is the BadgerDB key for the envelope-encrypted JWT
+	// signing secret (issue #62).
+	JWTSecretEncKey = "auth:jwt_secret:enc"
 )
 
 // Claims represents the JWT claims for Helion tokens.
@@ -119,6 +158,7 @@ type Claims struct {
 type TokenManager struct {
 	secret []byte // HS256 signing key
 	store  TokenStore
+	ring   *secretstore.KeyRing // issue #62 — nil means plaintext fallback
 }
 
 // TokenStore is the interface for BadgerDB storage operations.
@@ -130,23 +170,102 @@ type TokenStore interface {
 	Delete(ctx context.Context, key string) error
 }
 
-// NewTokenManager creates a TokenManager with the given secret and store.
-// If no secret is found in the store, a new random secret is generated and
-// persisted for future starts.
-func NewTokenManager(ctx context.Context, store TokenStore) (*TokenManager, error) {
-	secret, err := store.Get(ctx, JWTSecretKey)
+// NewTokenManager creates a TokenManager with the given store. If no secret
+// is found in the store, a new random secret is generated and persisted for
+// future starts.
+//
+// ring may be nil — see the at-rest-encryption note in this file's header
+// comment. When non-nil, it is the same secretstore.KeyRing the coordinator
+// uses for job-secret envelopes (feature 30); NewTokenManager wraps/unwraps
+// the JWT secret under it transparently.
+func NewTokenManager(ctx context.Context, store TokenStore, ring *secretstore.KeyRing) (*TokenManager, error) {
+	secret, migrated, err := getSealedSecret(ctx, store, ring, JWTSecretKey, JWTSecretEncKey)
+	needsPersist := migrated
 	if err != nil {
-		// No secret exists; generate a new one.
+		if errors.Is(err, errSealedSecretLocked) {
+			// Fail closed: there IS a secret, we just can't open it.
+			// Generating a new one would silently invalidate every
+			// existing token rather than surface the real config
+			// problem (missing/wrong HELION_SECRETSTORE_KEK).
+			return nil, fmt.Errorf("load JWT secret: %w", err)
+		}
+		// Anything else (including "not found") lands here, matching the
+		// legacy behaviour of treating any Get error as "doesn't exist
+		// yet". Generate a fresh secret.
 		secret = make([]byte, 32) // 256 bits
 		if _, err := rand.Read(secret); err != nil {
 			return nil, fmt.Errorf("generate JWT secret: %w", err)
 		}
-		if err := store.Put(ctx, JWTSecretKey, secret, 0); err != nil {
+		needsPersist = true
+	}
+	if needsPersist {
+		if err := putSealedSecret(ctx, store, ring, JWTSecretKey, JWTSecretEncKey, secret); err != nil {
 			return nil, fmt.Errorf("store JWT secret: %w", err)
 		}
 	}
 
-	return &TokenManager{secret: secret, store: store}, nil
+	return &TokenManager{secret: secret, store: store, ring: ring}, nil
+}
+
+// getSealedSecret reads a secret that may be stored either as a legacy
+// plaintext value (plainKey) or as a secretstore envelope (encKey).
+//
+// Returns (value, false, nil) on a normal successful read.
+// Returns (value, true, nil) when a legacy plaintext value was found and
+// ring is non-nil — the caller MUST re-persist it via putSealedSecret to
+// complete the one-time migration to the encrypted form.
+// Returns (nil, false, err) when neither key has a value, or any other
+// read/decrypt error occurs (including the fail-closed case: an encrypted
+// record exists but no keyring is configured).
+func getSealedSecret(ctx context.Context, store TokenStore, ring *secretstore.KeyRing, plainKey, encKey string) ([]byte, bool, error) {
+	if encData, encErr := store.Get(ctx, encKey); encErr == nil && len(encData) > 0 {
+		if ring == nil {
+			return nil, false, fmt.Errorf("%s: %w", encKey, errSealedSecretLocked)
+		}
+		var env secretstore.EncryptedEnvValue
+		if err := json.Unmarshal(encData, &env); err != nil {
+			return nil, false, fmt.Errorf("unmarshal encrypted %s: %w", encKey, err)
+		}
+		plaintext, err := ring.Decrypt(&env)
+		if err != nil {
+			return nil, false, fmt.Errorf("decrypt %s: %w", encKey, err)
+		}
+		return plaintext, false, nil
+	}
+
+	plain, err := store.Get(ctx, plainKey)
+	if err != nil {
+		return nil, false, err
+	}
+	if ring != nil {
+		// Legacy plaintext found with a keyring now configured — signal
+		// the caller to migrate it.
+		return plain, true, nil
+	}
+	return plain, false, nil
+}
+
+// putSealedSecret persists value under encKey (wrapped) when ring is
+// non-nil, or under plainKey (raw) otherwise. When wrapping, any stale
+// plaintext copy at plainKey is removed so the secret doesn't linger in
+// both forms.
+func putSealedSecret(ctx context.Context, store TokenStore, ring *secretstore.KeyRing, plainKey, encKey string, value []byte) error {
+	if ring == nil {
+		return store.Put(ctx, plainKey, value, 0)
+	}
+	env, err := ring.Encrypt(value)
+	if err != nil {
+		return fmt.Errorf("encrypt %s: %w", encKey, err)
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("marshal encrypted %s: %w", encKey, err)
+	}
+	if err := store.Put(ctx, encKey, data, 0); err != nil {
+		return err
+	}
+	_ = store.Delete(ctx, plainKey)
+	return nil
 }
 
 // GenerateToken creates a new JWT with the given subject and role.
@@ -283,12 +402,18 @@ func (tm *TokenManager) RotateRootToken(ctx context.Context) (string, error) {
 	// parsing instead of ParseUnverified. If signature validation fails (e.g.
 	// the secret was regenerated), the old token is already invalid under the
 	// new secret — skip revocation entirely rather than parsing untrusted data.
-	existing, err := tm.store.Get(ctx, RootTokenKey)
+	existing, _, err := getSealedSecret(ctx, tm.store, tm.ring, RootTokenKey, RootTokenEncKey)
 	if err == nil && len(existing) > 0 {
 		if claims, err := tm.ValidateToken(ctx, string(existing)); err == nil {
 			_ = tm.RevokeToken(ctx, claims.ID)
 		}
 		_ = tm.store.Delete(ctx, RootTokenKey)
+		_ = tm.store.Delete(ctx, RootTokenEncKey)
+	} else if errors.Is(err, errSealedSecretLocked) {
+		// A root token exists but we can't open it to revoke its JTI.
+		// Fail closed rather than silently minting a second live root
+		// token alongside one we can no longer track.
+		return "", fmt.Errorf("rotate root token: %w", err)
 	}
 
 	token, err := tm.GenerateToken(ctx, "root", "admin", RootTokenExpiry)
@@ -296,7 +421,7 @@ func (tm *TokenManager) RotateRootToken(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("generate root token: %w", err)
 	}
 
-	if err := tm.store.Put(ctx, RootTokenKey, []byte(token), 0); err != nil {
+	if err := putSealedSecret(ctx, tm.store, tm.ring, RootTokenKey, RootTokenEncKey, []byte(token)); err != nil {
 		return "", fmt.Errorf("store root token: %w", err)
 	}
 
@@ -306,9 +431,14 @@ func (tm *TokenManager) RotateRootToken(ctx context.Context) (string, error) {
 // GetRootToken retrieves the current root token from BadgerDB.
 // Returns an error if no root token exists.
 func (tm *TokenManager) GetRootToken(ctx context.Context) (string, error) {
-	token, err := tm.store.Get(ctx, RootTokenKey)
+	token, migrated, err := getSealedSecret(ctx, tm.store, tm.ring, RootTokenKey, RootTokenEncKey)
 	if err != nil {
 		return "", fmt.Errorf("get root token: %w", err)
+	}
+	if migrated {
+		if err := putSealedSecret(ctx, tm.store, tm.ring, RootTokenKey, RootTokenEncKey, token); err != nil {
+			return "", fmt.Errorf("migrate root token: %w", err)
+		}
 	}
 	return string(token), nil
 }

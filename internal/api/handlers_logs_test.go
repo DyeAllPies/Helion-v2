@@ -41,7 +41,7 @@ import (
 func logsFixture(t *testing.T) (srv *api.Server, tm *auth.TokenManager, cs *cluster.JobStore, rawLog *logstore.MemLogStore, scrubLog *logstore.ScrubbingStore) {
 	t.Helper()
 	store := newTokenStore()
-	tmgr, err := auth.NewTokenManager(context.Background(), store)
+	tmgr, err := auth.NewTokenManager(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}

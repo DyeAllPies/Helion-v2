@@ -173,7 +173,7 @@ func TestGroups_NotConfigured_404(t *testing.T) {
 	// Build a server WITHOUT SetGroupsStore so the 404 guard
 	// branches fire.
 	store := newTokenStore()
-	tmgr, _ := auth.NewTokenManager(context.Background(), store)
+	tmgr, _ := auth.NewTokenManager(context.Background(), store, nil)
 	srv := api.NewServer(newMockJobStore(), nil, nil,
 		audit.NewLogger(newAuditStore(), 0),
 		tmgr, nil, nil, nil)
@@ -345,7 +345,7 @@ func (errGroupsStore) GroupsFor(context.Context, string) ([]string, error) {
 
 func TestGroups_StoreError_Surfaces500(t *testing.T) {
 	store := newTokenStore()
-	tmgr, _ := auth.NewTokenManager(context.Background(), store)
+	tmgr, _ := auth.NewTokenManager(context.Background(), store, nil)
 	srv := api.NewServer(newMockJobStore(), nil, nil,
 		audit.NewLogger(newAuditStore(), 0), tmgr, nil, nil, nil)
 	srv.SetGroupsStore(errGroupsStore{})

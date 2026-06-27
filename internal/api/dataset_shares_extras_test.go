@@ -32,7 +32,7 @@ import (
 func registryShareFixture(t *testing.T) (*api.Server, *auth.TokenManager) {
 	t.Helper()
 	tokstore := newTokenStore()
-	tmgr, err := auth.NewTokenManager(context.Background(), tokstore)
+	tmgr, err := auth.NewTokenManager(context.Background(), tokstore, nil)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
