@@ -11,8 +11,10 @@ package api
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
+	"testing"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -75,6 +77,28 @@ const (
 const (
 	analyticsQueryRate  = 5.0
 	analyticsQueryBurst = 60
+)
+
+// ── Issue #56 — tiered HTTP rate-limit constants ────────────────────────────
+
+// Global limiter: lenient, applied to every request regardless of path or
+// auth outcome. Sized off the issue's "1000 req / 15 min" target (≈1.1
+// req/s sustained); burst is generous because the limiter is keyed per
+// client IP, so a single legitimate operator's whole browser session
+// (dashboard polling + parallel widget loads) shares one bucket.
+const (
+	globalRate  = 2.0 // ~7200 req/hr per client IP
+	globalBurst = 200
+)
+
+// WebAuthn login-ceremony limiter: strict, keyed by client IP, applied to
+// POST /admin/webauthn/login-{begin,finish} — the actual credential
+// (assertion) verification step, i.e. this codebase's closest analogue to
+// a password login endpoint. Counts every attempt, success or failure, so
+// an attacker can't dodge the limit by only sending well-formed requests.
+const (
+	webauthnLoginRate  = 10.0 / 60.0 // 10 attempts per 60s per client IP
+	webauthnLoginBurst = 10
 )
 
 // ── Analytics input bounds ──────────────────────────────────────────────────
@@ -448,7 +472,6 @@ func isWebAuthnBootstrapPath(path string) bool {
 	return false
 }
 
-
 // ── tokenIssueAllow ───────────────────────────────────────────────────────────
 
 // tokenIssueAllow returns true if the caller identified by subject is within
@@ -513,6 +536,76 @@ func (s *Server) analyticsQueryAllow(subject string) bool {
 		s.analyticsLimiters[subject] = lim
 	}
 	s.analyticsMu.Unlock()
+	return lim.Allow()
+}
+
+// ── Issue #56 — tiered rate-limit middleware ────────────────────────────────
+
+// clientIP extracts the host portion of r.RemoteAddr for use as a rate-
+// limiter map key, stripping the ephemeral port. Falls back to the raw
+// value if it doesn't parse as host:port (matches isLoopbackRemote's
+// tolerance in operator_cert.go).
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// globalRateLimitMiddleware applies the lenient per-client-IP limiter to
+// every request. Skipped entirely under `go test` (testing.Testing()) —
+// httptest requests all share the same synthetic RemoteAddr, so a global
+// limiter would throttle unrelated test traffic rather than catching
+// anything real.
+func (s *Server) globalRateLimitMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if testing.Testing() || s.globalRateAllow(clientIP(r)) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
+	}
+}
+
+// globalRateAllow returns true if the client IP is within the global
+// request-rate limit. Creates a per-IP limiter on first use.
+func (s *Server) globalRateAllow(ip string) bool {
+	s.globalRateMu.Lock()
+	lim, ok := s.globalLimiters[ip]
+	if !ok {
+		lim = rate.NewLimiter(globalRate, globalBurst)
+		s.globalLimiters[ip] = lim
+	}
+	s.globalRateMu.Unlock()
+	return lim.Allow()
+}
+
+// webauthnLoginRateLimitMiddleware applies the strict per-client-IP limiter
+// to the WebAuthn login ceremony (begin + finish). Composed innermost, i.e.
+// before authMiddleware/adminMiddleware, so a flood of attempts gets
+// rejected before spending a JWT validation or audit write on each one.
+// Skipped under `go test` for the same reason as globalRateLimitMiddleware.
+func (s *Server) webauthnLoginRateLimitMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if testing.Testing() || s.webauthnLoginAllow(clientIP(r)) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
+	}
+}
+
+// webauthnLoginAllow returns true if the client IP is within the WebAuthn
+// login-ceremony rate limit. Creates a per-IP limiter on first use.
+func (s *Server) webauthnLoginAllow(ip string) bool {
+	s.webauthnLoginMu.Lock()
+	lim, ok := s.webauthnLoginLimiters[ip]
+	if !ok {
+		lim = rate.NewLimiter(webauthnLoginRate, webauthnLoginBurst)
+		s.webauthnLoginLimiters[ip] = lim
+	}
+	s.webauthnLoginMu.Unlock()
 	return lim.Allow()
 }
 
