@@ -604,6 +604,7 @@ export interface DatasetUploadURLRequest {
 export interface DatasetUploadURLResponse {
   method:     string; // always "PUT"
   url:        string;
+  uri?:       string; // final artifact-store URI; populated for presigned (s3) backends
   expires_at: string;
 }
 

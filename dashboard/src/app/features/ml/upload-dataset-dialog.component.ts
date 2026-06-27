@@ -243,7 +243,7 @@ export class UploadDatasetDialogComponent {
 
     const resp = await this.putWithProgress(init.url, file, loaded => { this.singleShotLoaded = loaded; });
     if (absolute) {
-      return deriveS3UriFromPresignedUrl(init.url, datasetUploadKey(name, version));
+      return init.uri ?? deriveS3UriFromPresignedUrl(init.url, datasetUploadKey(name, version));
     }
     const body = JSON.parse(resp.body as string) as { uri: string };
     return body.uri;

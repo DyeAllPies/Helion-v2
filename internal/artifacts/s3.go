@@ -249,6 +249,18 @@ func (s *S3Store) PresignPut(ctx context.Context, key string, ttl time.Duration)
 	return u.String(), nil
 }
 
+// URIForKey implements KeyURIer: it computes the s3:// URI a PresignPut
+// URL for key will resolve to, without making any S3 call. Lets callers
+// of PresignPut hand back the final URI up front instead of requiring
+// the caller to derive it from the presigned URL's bucket/key shape.
+func (s *S3Store) URIForKey(key string) (URI, error) {
+	rel, err := sanitizeKey(key)
+	if err != nil {
+		return "", err
+	}
+	return s3URI(s.bucket, rel), nil
+}
+
 // CreateMultipartUpload implements Multiparter by initiating a real S3
 // multipart upload and returning its upload ID.
 func (s *S3Store) CreateMultipartUpload(ctx context.Context, key string) (string, error) {

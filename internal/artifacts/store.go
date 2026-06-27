@@ -77,6 +77,16 @@ type Presigner interface {
 	PresignPut(ctx context.Context, key string, ttl time.Duration) (string, error)
 }
 
+// KeyURIer is implemented by Store backends that can compute the final
+// URI a given key will resolve to without performing any I/O. Backends
+// whose Presigner hands callers a URL the coordinator never sees the
+// completion of (e.g. S3Store's presigned PUT) implement this so callers
+// minting that URL can also return the URI the caller will have written
+// to, instead of leaving it to be derived from the presigned URL itself.
+type KeyURIer interface {
+	URIForKey(key string) (URI, error)
+}
+
 // MaxMultipartParts bounds the number of parts a multipart upload may
 // have. 10000 matches the S3 hard limit; LocalStore enforces the same
 // ceiling for consistency across backends.
