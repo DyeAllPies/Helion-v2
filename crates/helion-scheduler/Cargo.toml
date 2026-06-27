@@ -6,7 +6,11 @@ description = "Typestate job lifecycle, transition rules, and retry policy (repl
 
 [dependencies]
 helion-dag = { path = "../helion-dag" }
+helion-persistence = { path = "../helion-persistence" }
+prost = "0.13"
 thiserror = "1"
+tracing = "0.1"
 
 [dev-dependencies]
 proptest = "1"
+tempfile = "3"

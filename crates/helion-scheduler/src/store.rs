@@ -1,0 +1,1006 @@
+//! `JobStore` — the I/O-coupled half of the job lifecycle.
+//!
+//! Ported from `internal/cluster/job.go`, `job_submit.go`, `job_read.go`,
+//! `job_cancel.go`, `job_transition.go`, `job_retry.go`,
+//! `job_update_priority.go`, and `job_unschedulable_reason.go`. Crash
+//! recovery (`recovery.go`'s mark-lost half only — see module-level notes
+//! on what's deferred) lives in [`crate::recovery`].
+//!
+//! ## Why a runtime-checked tag here, when `job.rs` has a typestate
+//!
+//! [`crate::job`]'s `Job<S>` encodes "what transitions are legal from
+//! here" at the type level — but that only works when the concrete state
+//! is known at *compile* time. `JobStore` holds an unbounded number of
+//! jobs in arbitrary, independent lifecycle stages inside one
+//! `HashMap<String, JobRecord>` — the map's value type has to be a single
+//! concrete Rust type, so it cannot be `Job<S>` for a `S` that varies per
+//! entry. [`crate::record::JobRecord`] carries a [`crate::status::JobStatus`]
+//! tag instead and `JobStore::transition` re-derives the legality check at
+//! runtime via [`crate::status::is_allowed`] — the same tradeoff
+//! `status.rs`'s own doc comment makes for keeping the transition table as
+//! data: a `HashMap` of typestated jobs literally cannot type-check, so
+//! the runtime check here isn't a missed opportunity for typestate, it's
+//! the one place in this crate where typestate doesn't apply.
+//!
+//! ## Persistence model
+//!
+//! Go's `JobPersister` interface exists so production (BadgerDB) and tests
+//! (`MemJobPersister`) can swap implementations. Rust has exactly one
+//! persister — `helion_persistence::Store` — so `JobStore` owns it
+//! directly; there is no trait for a single implementation. The in-memory
+//! `HashMap` plus the durable `Store` mirrors `mem_job_persister.go`'s
+//! role being folded into the "index" instead of being a swappable layer:
+//! every mutation updates the map and `Store::put` inside the same lock
+//! scope, exactly like the Go `Transition`'s "persist-before-unlock"
+//! comment describes.
+//!
+//! ## Deferred: live event-bus publishing
+//!
+//! `events.Bus`/`publishEvent` (job.go) has no Rust equivalent yet — this
+//! crate has no event-bus abstraction to plug into, and inventing one
+//! nobody asked for is out of scope. Every place the Go code calls
+//! `publishEvent` alongside `appendAuditAsync`, this port only does the
+//! audit write, via [`helion_persistence::Store::append_audit`]. The audit
+//! write is also synchronous, not fire-and-forget — there's no
+//! tokio/async runtime in this crate yet (see `lib.rs`), so there is no
+//! goroutine-equivalent to detach onto; `auditWG`/`Close`'s drain logic is
+//! therefore moot here and not ported.
+
+use std::collections::HashMap;
+use std::sync::RwLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use helion_persistence::Store as PersistenceStore;
+
+use crate::record::JobRecord;
+use crate::retry::{self, RetryContext};
+use crate::status::{self, JobStatus};
+
+/// Mirrors the Go sentinel errors in `job.go`/`job_update_priority.go`.
+#[derive(Debug, thiserror::Error)]
+pub enum JobStoreError {
+    #[error("job: not found: {0}")]
+    NotFound(String),
+
+    #[error("job: id already exists: {0}")]
+    AlreadyExists(String),
+
+    #[error("job: invalid state transition: {from:?} -> {to:?} not permitted")]
+    InvalidTransition { from: JobStatus, to: JobStatus },
+
+    #[error("job: already in terminal state: {0} is {1:?}")]
+    AlreadyTerminal(String, JobStatus),
+
+    #[error("job: priority can only be changed while pending or scheduled")]
+    NotMutable,
+
+    #[error("persistence error: {0}")]
+    Persistence(#[from] helion_persistence::Error),
+}
+
+pub type Result<T> = std::result::Result<T, JobStoreError>;
+
+/// Optional metadata for a transition. Mirrors Go's `TransitionOptions`;
+/// `Default` (all `None`/zero) is valid for any transition, same as Go's
+/// zero value.
+#[derive(Debug, Default, Clone)]
+pub struct TransitionOptions {
+    pub node_id: Option<String>,
+    pub exit_code: i32,
+    pub err_msg: Option<String>,
+}
+
+/// The coordinator's in-memory index of all jobs, durable via
+/// `helion_persistence::Store`. See the module doc comment for the
+/// typestate-vs-runtime-tag tradeoff and what's deferred.
+pub struct JobStore {
+    jobs: RwLock<HashMap<String, JobRecord>>,
+    persistence: PersistenceStore,
+}
+
+impl JobStore {
+    /// Opens (or creates) the durable store at `path` with an empty
+    /// in-memory index. Call [`JobStore::restore`] afterwards to repopulate
+    /// the index from a previous run.
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Ok(Self {
+            jobs: RwLock::new(HashMap::new()),
+            persistence: PersistenceStore::open(path)?,
+        })
+    }
+
+    /// Wraps an already-open [`helion_persistence::Store`] — used by tests
+    /// that need to reopen the same on-disk store to simulate a restart.
+    pub fn with_persistence(persistence: PersistenceStore) -> Self {
+        Self {
+            jobs: RwLock::new(HashMap::new()),
+            persistence,
+        }
+    }
+
+    fn append_audit(&self, event_type: &str, target: &str, detail: &str) {
+        // Best-effort, like the Go fire-and-forget audit write, but
+        // synchronous since this crate has no async runtime to detach
+        // onto (see module doc comment). A failed audit write costs
+        // observability, not correctness, so it is logged-and-swallowed
+        // rather than propagated — mirroring `appendAuditAsync`'s
+        // warn-and-continue behavior.
+        let record = AuditRecord {
+            event_type: event_type.to_string(),
+            actor: "coordinator".to_string(),
+            target: target.to_string(),
+            detail: detail.to_string(),
+        };
+        let event_id = format!("{target}-{event_type}");
+        if let Err(err) = self.persistence.append_audit(&event_id, &record) {
+            tracing::warn!(event = event_type, target, %err, "audit write failed");
+        }
+    }
+
+    // ── submit ───────────────────────────────────────────────────────
+
+    /// Mirrors `Submit`: inserts a new job in `Pending`, persisted before
+    /// returning. Defaults `attempt` to 1 and `priority` to 50 if unset —
+    /// callers wanting different defaults should construct the record via
+    /// [`JobRecord::from_data`] directly and call [`JobStore::submit_record`].
+    pub fn submit(&self, id: impl Into<String>) -> Result<()> {
+        self.submit_record(JobRecord::new(id))
+    }
+
+    /// Mirrors `Submit` but accepts a fully-populated [`JobRecord`] (e.g.
+    /// with a non-default `RetryPolicy` or `priority`) — still forced to
+    /// `Pending`, same as the Go original always sets `j.Status = Pending`
+    /// regardless of what the caller passed in.
+    pub fn submit_record(&self, mut record: JobRecord) -> Result<()> {
+        record.set_status(JobStatus::Pending);
+
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        if jobs.contains_key(&record.id) {
+            return Err(JobStoreError::AlreadyExists(record.id.clone()));
+        }
+        let key = helion_persistence::job_key(&record.id);
+        self.persistence.put(&key, &record)?;
+        let id = record.id.clone();
+        jobs.insert(id.clone(), record);
+        drop(jobs);
+
+        self.append_audit("job.submitted", &id, "");
+        Ok(())
+    }
+
+    // ── reads ────────────────────────────────────────────────────────
+
+    /// Mirrors `Get`: a snapshot copy, not a live reference, so callers
+    /// can't observe a transition mid-flight.
+    pub fn get(&self, id: &str) -> Result<JobRecord> {
+        let jobs = self.jobs.read().expect("jobs lock poisoned");
+        jobs.get(id)
+            .cloned()
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))
+    }
+
+    /// Mirrors `List`.
+    pub fn list(&self) -> Vec<JobRecord> {
+        let jobs = self.jobs.read().expect("jobs lock poisoned");
+        jobs.values().cloned().collect()
+    }
+
+    /// Mirrors `NonTerminal` — used by crash recovery to find jobs that
+    /// were in-flight when the coordinator went down.
+    pub fn non_terminal(&self) -> Vec<JobRecord> {
+        let jobs = self.jobs.read().expect("jobs lock poisoned");
+        jobs.values()
+            .filter(|j| !j.status().is_terminal())
+            .cloned()
+            .collect()
+    }
+
+    /// Mirrors `GetJobsByStatus`/`CountByStatus`.
+    pub fn jobs_by_status(&self, status: JobStatus) -> Vec<JobRecord> {
+        let jobs = self.jobs.read().expect("jobs lock poisoned");
+        jobs.values()
+            .filter(|j| j.status() == status)
+            .cloned()
+            .collect()
+    }
+
+    /// Mirrors `CountTotal`.
+    pub fn count_total(&self) -> usize {
+        self.jobs.read().expect("jobs lock poisoned").len()
+    }
+
+    /// Mirrors `Restore`: loads every persisted job into the in-memory
+    /// index. Does **not** mark anything lost — see [`crate::recovery`]
+    /// for the part of crash recovery that does.
+    pub fn restore(&self) -> Result<()> {
+        let records: Vec<JobRecord> = self.persistence.list(helion_persistence::PREFIX_JOBS.as_bytes())?;
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        for r in records {
+            jobs.insert(r.id.clone(), r);
+        }
+        Ok(())
+    }
+
+    // ── transition ───────────────────────────────────────────────────
+
+    /// Mirrors `Transition`. Validates against
+    /// [`crate::status::is_allowed`], applies the same per-target-status
+    /// field mutations as the Go switch statement, persists, then audits.
+    pub fn transition(&self, id: &str, to: JobStatus, opts: TransitionOptions) -> Result<JobRecord> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        let from = job.status();
+        if from.is_terminal() {
+            return Err(JobStoreError::AlreadyTerminal(id.to_string(), from));
+        }
+        if !status::is_allowed(from, to) {
+            return Err(JobStoreError::InvalidTransition { from, to });
+        }
+
+        apply_transition_fields(job, to, &opts);
+        job.set_status(to);
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persistence.put(&key, job) {
+            // Roll back the in-memory mutation on persist failure, mirroring
+            // `Transition`'s `j.Status = from` rollback.
+            job.set_status(from);
+            return Err(err.into());
+        }
+
+        let snapshot = job.clone();
+        drop(jobs);
+
+        let mut detail = format!("from={from:?} to={to:?}");
+        if let Some(node_id) = &opts.node_id {
+            detail.push_str(&format!(" node={node_id}"));
+        }
+        if let Some(err_msg) = &snapshot.error {
+            detail.push_str(&format!(" error={err_msg}"));
+        }
+        self.append_audit("job.transition", id, &detail);
+
+        Ok(snapshot)
+    }
+
+    /// Mirrors `CancelJob`: cancels from any non-terminal state, falling
+    /// back to the mark-lost bypass for states (e.g. `Dispatching`) that
+    /// have no direct `-> Cancelled` table entry.
+    pub fn cancel_job(&self, id: &str, reason: &str) -> Result<JobRecord> {
+        let current_status = {
+            let jobs = self.jobs.read().expect("jobs lock poisoned");
+            let job = jobs
+                .get(id)
+                .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+            let status = job.status();
+            if status.is_terminal() {
+                return Err(JobStoreError::AlreadyTerminal(id.to_string(), status));
+            }
+            status
+        };
+
+        if status::is_allowed(current_status, JobStatus::Cancelled) {
+            self.transition(
+                id,
+                JobStatus::Cancelled,
+                TransitionOptions {
+                    err_msg: Some(reason.to_string()),
+                    ..Default::default()
+                },
+            )
+        } else {
+            self.mark_lost(id, &format!("cancelled: {reason}"))
+        }
+    }
+
+    /// Mirrors `MarkLost`: bypasses the transition table — reachable from
+    /// any non-terminal state, idempotent (a no-op, not an error) if the
+    /// job is already terminal.
+    pub fn mark_lost(&self, id: &str, reason: &str) -> Result<JobRecord> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        let prev = job.status();
+        if prev.is_terminal() {
+            return Ok(job.clone());
+        }
+
+        job.set_status(JobStatus::Lost);
+        job.finished_at_nanos = Some(now_nanos());
+        job.error = Some(reason.to_string());
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persistence.put(&key, job) {
+            job.set_status(prev);
+            job.finished_at_nanos = None;
+            job.error = None;
+            return Err(err.into());
+        }
+        let snapshot = job.clone();
+        drop(jobs);
+
+        self.append_audit("job.lost", id, &format!("prev={prev:?} reason={reason}"));
+        Ok(snapshot)
+    }
+
+    /// Mirrors `ResetForRerun`: forcibly moves a terminal job back to
+    /// `Pending`, bypassing `RetryPolicy` — an operator-requested re-run,
+    /// not the automatic retry path. Attempt resets to 0.
+    pub fn reset_for_rerun(&self, id: &str) -> Result<JobRecord> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        let prev = job.status();
+        if !prev.is_terminal() {
+            return Err(JobStoreError::InvalidTransition {
+                from: prev,
+                to: JobStatus::Pending,
+            });
+        }
+
+        let backup = job.clone();
+        job.set_status(JobStatus::Pending);
+        job.attempt = 0;
+        job.node_id = None;
+        job.dispatched_at_nanos = None;
+        job.finished_at_nanos = None;
+        job.error = None;
+        job.exit_code = 0;
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persistence.put(&key, job) {
+            *job = backup;
+            return Err(err.into());
+        }
+        let snapshot = job.clone();
+        drop(jobs);
+
+        self.append_audit("job.rerun", id, &format!("prev={prev:?}"));
+        Ok(snapshot)
+    }
+
+    /// Mirrors `RetryIfEligible`: the stateful half of retry, built on top
+    /// of the pure [`crate::retry::should_retry`]/[`crate::retry::next_retry_delay`].
+    /// Returns `true` if the job was retried (now `Pending` again), `false`
+    /// if it stays terminal. `jitter_fraction` is threaded through to
+    /// `next_retry_delay` for deterministic tests — see that function's
+    /// doc comment.
+    pub fn retry_if_eligible(&self, id: &str, jitter_fraction: f64) -> bool {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let Some(job) = jobs.get_mut(id) else {
+            return false;
+        };
+
+        let status = job.status();
+        if !status::is_retryable(status) {
+            return false;
+        }
+
+        let ctx = RetryContext {
+            status_is_failed: status == JobStatus::Failed,
+            attempt: job.attempt,
+            exit_code: job.exit_code,
+            retry_policy: job.retry_policy(),
+        };
+        if !retry::should_retry(&ctx) {
+            return false;
+        }
+
+        let backup = job.clone();
+        let policy = job.retry_policy();
+
+        // Mirrors the Go transition through `Retrying` before landing on
+        // `Pending` — the intermediate status exists in the Go original
+        // purely as an audit/observability waypoint (see status.rs's doc
+        // comment: `Retrying` is dead in the *typestate* graph but still
+        // meaningful here as a transient record-only marker).
+        job.set_status(JobStatus::Retrying);
+        job.attempt += 1;
+        let delay = retry::next_retry_delay(policy.as_ref(), job.attempt, jitter_fraction);
+
+        job.set_status(JobStatus::Pending);
+        job.node_id = None;
+        job.dispatched_at_nanos = None;
+        job.finished_at_nanos = None;
+        job.error = None;
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persistence.put(&key, job) {
+            *job = backup;
+            tracing::warn!(job_id = id, %err, "retry persist failed");
+            return false;
+        }
+        let attempt = job.attempt;
+        let max_attempts = policy.map(|p| p.max_attempts).unwrap_or(0);
+        drop(jobs);
+
+        self.append_audit(
+            "job.retry",
+            id,
+            &format!(
+                "attempt={attempt} max={max_attempts} delay={delay:?} prev={status:?}"
+            ),
+        );
+        true
+    }
+
+    /// Mirrors `UpdatePriority`: only permitted while `Pending`/`Scheduled`.
+    pub fn update_priority(&self, id: &str, priority: u32) -> Result<()> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        let status = job.status();
+        if status != JobStatus::Pending && status != JobStatus::Scheduled {
+            return Err(JobStoreError::NotMutable);
+        }
+
+        let previous = job.priority;
+        job.priority = priority;
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persistence.put(&key, job) {
+            job.priority = previous;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Mirrors `SetUnschedulableReason`: best-effort by design in the Go
+    /// original (the dispatch loop logs but doesn't abort on error) — this
+    /// port keeps that by returning `Result` but callers are expected to
+    /// log-and-continue rather than propagate, same as the Go caller.
+    pub fn set_unschedulable_reason(&self, id: &str, reason: Option<&str>) -> Result<()> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        let reason = reason.map(|r| r.to_string());
+        if job.unschedulable_reason == reason {
+            return Ok(());
+        }
+        let previous = job.unschedulable_reason.clone();
+        job.unschedulable_reason = reason;
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persistence.put(&key, job) {
+            job.unschedulable_reason = previous;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+/// Applies the same per-target-status field mutations as `Transition`'s Go
+/// switch statement (dispatched_at on `Dispatching`, node_id on
+/// `Dispatching`/`Scheduled`, finished_at/exit_code/error on every terminal
+/// target). Split out from [`JobStore::transition`] so the lock-holding
+/// method body stays focused on the lock/validate/persist/audit shape.
+fn apply_transition_fields(job: &mut JobRecord, to: JobStatus, opts: &TransitionOptions) {
+    let now = now_nanos();
+    match to {
+        JobStatus::Dispatching => {
+            job.dispatched_at_nanos = Some(now);
+            if let Some(node_id) = &opts.node_id {
+                job.node_id = Some(node_id.clone());
+            }
+        }
+        JobStatus::Scheduled => {
+            if let Some(node_id) = &opts.node_id {
+                job.node_id = Some(node_id.clone());
+            }
+        }
+        JobStatus::Completed | JobStatus::Failed | JobStatus::Timeout => {
+            job.finished_at_nanos = Some(now);
+            job.exit_code = opts.exit_code;
+            if let Some(err_msg) = &opts.err_msg {
+                job.error = Some(err_msg.clone());
+            }
+        }
+        JobStatus::Cancelled | JobStatus::Skipped => {
+            job.finished_at_nanos = Some(now);
+            if let Some(err_msg) = &opts.err_msg {
+                job.error = Some(err_msg.clone());
+            }
+        }
+        // ServeReady deliberately does NOT set finished_at — the
+        // underlying service process keeps running (see job.rs's
+        // `serve_ready` doc comment).
+        _ => {}
+    }
+}
+
+fn now_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+/// Stand-in for `coordinatorpb.AuditEvent` — see `record.rs`'s doc comment
+/// for why this crate defines a small local proto message rather than
+/// depending on a not-yet-written generated crate.
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct AuditRecord {
+    #[prost(string, tag = "1")]
+    event_type: String,
+    #[prost(string, tag = "2")]
+    actor: String,
+    #[prost(string, tag = "3")]
+    target: String,
+    #[prost(string, tag = "4")]
+    detail: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::retry::RetryPolicy;
+
+    fn open_temp() -> (tempfile::TempDir, JobStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = JobStore::open(dir.path().join("db")).expect("open");
+        (dir, store)
+    }
+
+    fn drive_to_completed(store: &JobStore, id: &str) {
+        store
+            .transition(
+                id,
+                JobStatus::Dispatching,
+                TransitionOptions {
+                    node_id: Some("node-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("-> dispatching");
+        store
+            .transition(id, JobStatus::Running, TransitionOptions::default())
+            .expect("-> running");
+        store
+            .transition(id, JobStatus::Completed, TransitionOptions::default())
+            .expect("-> completed");
+    }
+
+    // ── happy path ───────────────────────────────────────────────────
+
+    #[test]
+    fn happy_path_pending_to_completed() {
+        let (_dir, store) = open_temp();
+        store.submit("job-happy").unwrap();
+
+        let got = store.get("job-happy").unwrap();
+        assert_eq!(got.status(), JobStatus::Pending);
+
+        let got = store
+            .transition(
+                "job-happy",
+                JobStatus::Dispatching,
+                TransitionOptions {
+                    node_id: Some("node-42".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(got.status(), JobStatus::Dispatching);
+        assert_eq!(got.node_id.as_deref(), Some("node-42"));
+        assert!(got.dispatched_at_nanos.is_some());
+
+        store
+            .transition("job-happy", JobStatus::Running, TransitionOptions::default())
+            .unwrap();
+        let got = store
+            .transition(
+                "job-happy",
+                JobStatus::Completed,
+                TransitionOptions {
+                    exit_code: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(got.status(), JobStatus::Completed);
+        assert!(got.finished_at_nanos.is_some());
+        assert!(got.status().is_terminal());
+
+        // Persisted, not just in memory.
+        let persisted: JobRecord = store
+            .persistence
+            .get(&helion_persistence::job_key("job-happy"))
+            .unwrap();
+        assert_eq!(persisted.status(), JobStatus::Completed);
+    }
+
+    // ── invalid transitions ──────────────────────────────────────────
+
+    #[test]
+    fn pending_to_running_is_rejected() {
+        let (_dir, store) = open_temp();
+        store.submit("j1").unwrap();
+        let err = store
+            .transition("j1", JobStatus::Running, TransitionOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, JobStoreError::InvalidTransition { .. }));
+    }
+
+    #[test]
+    fn completed_job_rejects_further_transitions() {
+        let (_dir, store) = open_temp();
+        store.submit("j2").unwrap();
+        drive_to_completed(&store, "j2");
+
+        let err = store
+            .transition("j2", JobStatus::Failed, TransitionOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, JobStoreError::AlreadyTerminal(_, JobStatus::Completed)));
+    }
+
+    #[test]
+    fn unknown_job_returns_not_found() {
+        let (_dir, store) = open_temp();
+        let err = store
+            .transition("does-not-exist", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, JobStoreError::NotFound(_)));
+    }
+
+    #[test]
+    fn submit_duplicate_id_is_rejected() {
+        let (_dir, store) = open_temp();
+        store.submit("dup").unwrap();
+        let err = store.submit("dup").unwrap_err();
+        assert!(matches!(err, JobStoreError::AlreadyExists(_)));
+    }
+
+    // ── terminal variants ────────────────────────────────────────────
+
+    type TerminalCase = (&'static str, JobStatus, fn(&JobStore, &str));
+
+    #[test]
+    fn all_terminal_variants_are_terminal_and_set_finished_at() {
+        let cases: &[TerminalCase] = &[
+            ("completed", JobStatus::Completed, |s, id| {
+                s.transition(id, JobStatus::Dispatching, TransitionOptions::default()).unwrap();
+                s.transition(id, JobStatus::Running, TransitionOptions::default()).unwrap();
+                s.transition(id, JobStatus::Completed, TransitionOptions::default()).unwrap();
+            }),
+            ("failed_from_running", JobStatus::Failed, |s, id| {
+                s.transition(id, JobStatus::Dispatching, TransitionOptions::default()).unwrap();
+                s.transition(id, JobStatus::Running, TransitionOptions::default()).unwrap();
+                s.transition(
+                    id,
+                    JobStatus::Failed,
+                    TransitionOptions { exit_code: 1, err_msg: Some("exit 1".into()), ..Default::default() },
+                )
+                .unwrap();
+            }),
+            ("failed_from_dispatching", JobStatus::Failed, |s, id| {
+                s.transition(id, JobStatus::Dispatching, TransitionOptions::default()).unwrap();
+                s.transition(
+                    id,
+                    JobStatus::Failed,
+                    TransitionOptions { err_msg: Some("dispatch rpc error".into()), ..Default::default() },
+                )
+                .unwrap();
+            }),
+            ("timeout", JobStatus::Timeout, |s, id| {
+                s.transition(id, JobStatus::Dispatching, TransitionOptions::default()).unwrap();
+                s.transition(id, JobStatus::Running, TransitionOptions::default()).unwrap();
+                s.transition(
+                    id,
+                    JobStatus::Timeout,
+                    TransitionOptions { err_msg: Some("exceeded 30s limit".into()), ..Default::default() },
+                )
+                .unwrap();
+            }),
+        ];
+
+        for (name, terminal, setup) in cases {
+            let (_dir, store) = open_temp();
+            let id = format!("job-{name}");
+            store.submit(id.clone()).unwrap();
+            setup(&store, &id);
+
+            let got = store.get(&id).unwrap();
+            assert_eq!(got.status(), *terminal, "case {name}");
+            assert!(got.status().is_terminal(), "case {name}");
+            assert!(got.finished_at_nanos.is_some(), "case {name}: finished_at not set");
+        }
+    }
+
+    #[test]
+    fn lost_via_mark_lost() {
+        let (_dir, store) = open_temp();
+        store.submit("job-lost").unwrap();
+        store
+            .transition("job-lost", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap();
+        store.mark_lost("job-lost", "coordinator restarted").unwrap();
+
+        let got = store.get("job-lost").unwrap();
+        assert_eq!(got.status(), JobStatus::Lost);
+        assert!(got.status().is_terminal());
+        assert!(got.finished_at_nanos.is_some());
+    }
+
+    #[test]
+    fn serve_ready_does_not_set_finished_at_and_is_terminal() {
+        let (_dir, store) = open_temp();
+        store.submit("job-serve").unwrap();
+        store
+            .transition("job-serve", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap();
+        store
+            .transition("job-serve", JobStatus::Running, TransitionOptions::default())
+            .unwrap();
+        let got = store
+            .transition("job-serve", JobStatus::ServeReady, TransitionOptions::default())
+            .unwrap();
+
+        assert_eq!(got.status(), JobStatus::ServeReady);
+        assert!(got.status().is_terminal());
+        assert!(got.finished_at_nanos.is_none());
+
+        let err = store
+            .transition("job-serve", JobStatus::Failed, TransitionOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, JobStoreError::AlreadyTerminal(_, JobStatus::ServeReady)));
+    }
+
+    // ── cancel ───────────────────────────────────────────────────────
+
+    #[test]
+    fn cancel_job_from_pending() {
+        let (_dir, store) = open_temp();
+        store.submit("job-cancel").unwrap();
+        let got = store.cancel_job("job-cancel", "user requested").unwrap();
+        assert_eq!(got.status(), JobStatus::Cancelled);
+        assert_eq!(got.error.as_deref(), Some("user requested"));
+    }
+
+    #[test]
+    fn cancel_job_from_dispatching_falls_back_to_mark_lost() {
+        let (_dir, store) = open_temp();
+        store.submit("job-cancel-disp").unwrap();
+        store
+            .transition("job-cancel-disp", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap();
+        // Dispatching has no direct -> Cancelled edge in the transition
+        // table, so this should fall back to the mark-lost bypass.
+        let got = store.cancel_job("job-cancel-disp", "operator abort").unwrap();
+        assert_eq!(got.status(), JobStatus::Lost);
+        assert_eq!(got.error.as_deref(), Some("cancelled: operator abort"));
+    }
+
+    #[test]
+    fn cancel_job_already_terminal_errors() {
+        let (_dir, store) = open_temp();
+        store.submit("job-cancel-term").unwrap();
+        drive_to_completed(&store, "job-cancel-term");
+        let err = store.cancel_job("job-cancel-term", "too late").unwrap_err();
+        assert!(matches!(err, JobStoreError::AlreadyTerminal(_, JobStatus::Completed)));
+    }
+
+    #[test]
+    fn cancel_unknown_job_errors() {
+        let (_dir, store) = open_temp();
+        let err = store.cancel_job("nope", "x").unwrap_err();
+        assert!(matches!(err, JobStoreError::NotFound(_)));
+    }
+
+    // ── reset for rerun ──────────────────────────────────────────────
+
+    #[test]
+    fn reset_for_rerun_from_terminal_clears_fields() {
+        let (_dir, store) = open_temp();
+        store.submit("job-rerun").unwrap();
+        drive_to_completed(&store, "job-rerun");
+
+        let got = store.reset_for_rerun("job-rerun").unwrap();
+        assert_eq!(got.status(), JobStatus::Pending);
+        assert_eq!(got.attempt, 0);
+        assert!(got.node_id.is_none());
+        assert!(got.finished_at_nanos.is_none());
+        assert_eq!(got.exit_code, 0);
+    }
+
+    #[test]
+    fn reset_for_rerun_non_terminal_errors() {
+        let (_dir, store) = open_temp();
+        store.submit("job-rerun-bad").unwrap();
+        let err = store.reset_for_rerun("job-rerun-bad").unwrap_err();
+        assert!(matches!(err, JobStoreError::InvalidTransition { .. }));
+    }
+
+    // ── retry ────────────────────────────────────────────────────────
+
+    fn submit_with_policy(store: &JobStore, id: &str, policy: RetryPolicy) {
+        let mut record = JobRecord::new(id);
+        record.retry_policy = Some(policy.into());
+        store.submit_record(record).unwrap();
+    }
+
+    #[test]
+    fn retry_if_eligible_transitions_failed_back_to_pending() {
+        let (_dir, store) = open_temp();
+        let policy = RetryPolicy { max_attempts: 3, ..Default::default() };
+        submit_with_policy(&store, "job-retry", policy);
+
+        store
+            .transition("job-retry", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap();
+        store
+            .transition("job-retry", JobStatus::Running, TransitionOptions::default())
+            .unwrap();
+        store
+            .transition(
+                "job-retry",
+                JobStatus::Failed,
+                TransitionOptions { exit_code: 1, err_msg: Some("boom".into()), ..Default::default() },
+            )
+            .unwrap();
+
+        let retried = store.retry_if_eligible("job-retry", 0.0);
+        assert!(retried);
+
+        let got = store.get("job-retry").unwrap();
+        assert_eq!(got.status(), JobStatus::Pending);
+        assert_eq!(got.attempt, 2);
+        assert!(got.node_id.is_none());
+        assert!(got.error.is_none());
+    }
+
+    #[test]
+    fn retry_if_eligible_false_when_attempts_exhausted() {
+        let (_dir, store) = open_temp();
+        let policy = RetryPolicy { max_attempts: 1, ..Default::default() };
+        submit_with_policy(&store, "job-retry-exhausted", policy);
+
+        store
+            .transition("job-retry-exhausted", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap();
+        store
+            .transition("job-retry-exhausted", JobStatus::Running, TransitionOptions::default())
+            .unwrap();
+        store
+            .transition("job-retry-exhausted", JobStatus::Failed, TransitionOptions::default())
+            .unwrap();
+
+        assert!(!store.retry_if_eligible("job-retry-exhausted", 0.0));
+        let got = store.get("job-retry-exhausted").unwrap();
+        assert_eq!(got.status(), JobStatus::Failed);
+    }
+
+    #[test]
+    fn retry_if_eligible_false_for_non_retryable_status() {
+        let (_dir, store) = open_temp();
+        store.submit("job-no-retry").unwrap();
+        assert!(!store.retry_if_eligible("job-no-retry", 0.0));
+    }
+
+    #[test]
+    fn retry_if_eligible_false_for_permanent_exit_code() {
+        let (_dir, store) = open_temp();
+        let policy = RetryPolicy { max_attempts: 5, ..Default::default() };
+        submit_with_policy(&store, "job-retry-permanent", policy);
+
+        store
+            .transition("job-retry-permanent", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap();
+        store
+            .transition("job-retry-permanent", JobStatus::Running, TransitionOptions::default())
+            .unwrap();
+        store
+            .transition(
+                "job-retry-permanent",
+                JobStatus::Failed,
+                TransitionOptions { exit_code: 127, ..Default::default() },
+            )
+            .unwrap();
+
+        assert!(!store.retry_if_eligible("job-retry-permanent", 0.0));
+    }
+
+    // ── priority ─────────────────────────────────────────────────────
+
+    #[test]
+    fn update_priority_while_pending() {
+        let (_dir, store) = open_temp();
+        store.submit("job-prio").unwrap();
+        store.update_priority("job-prio", 90).unwrap();
+        assert_eq!(store.get("job-prio").unwrap().priority, 90);
+    }
+
+    #[test]
+    fn update_priority_after_dispatch_rejected() {
+        let (_dir, store) = open_temp();
+        store.submit("job-prio-2").unwrap();
+        store
+            .transition("job-prio-2", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap();
+        let err = store.update_priority("job-prio-2", 90).unwrap_err();
+        assert!(matches!(err, JobStoreError::NotMutable));
+    }
+
+    // ── unschedulable reason ─────────────────────────────────────────
+
+    #[test]
+    fn set_and_clear_unschedulable_reason() {
+        let (_dir, store) = open_temp();
+        store.submit("job-unsched").unwrap();
+        store.set_unschedulable_reason("job-unsched", Some("no healthy nodes")).unwrap();
+        assert_eq!(
+            store.get("job-unsched").unwrap().unschedulable_reason.as_deref(),
+            Some("no healthy nodes")
+        );
+        store.set_unschedulable_reason("job-unsched", None).unwrap();
+        assert!(store.get("job-unsched").unwrap().unschedulable_reason.is_none());
+    }
+
+    // ── concurrency ──────────────────────────────────────────────────
+
+    #[test]
+    fn ten_concurrent_jobs_all_reach_terminal() {
+        let (_dir, store) = open_temp();
+        let store = std::sync::Arc::new(store);
+
+        let ids: Vec<String> = (0..10).map(|i| format!("concurrent-job-{i:02}")).collect();
+        for id in &ids {
+            store.submit(id.clone()).unwrap();
+        }
+
+        let handles: Vec<_> = ids
+            .iter()
+            .cloned()
+            .map(|id| {
+                let store = std::sync::Arc::clone(&store);
+                std::thread::spawn(move || drive_to_completed(&store, &id))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        for id in &ids {
+            let got = store.get(id).unwrap();
+            assert!(got.status().is_terminal(), "{id} did not reach terminal");
+            assert_eq!(got.status(), JobStatus::Completed);
+        }
+        assert_eq!(store.count_total(), 10);
+    }
+
+    // ── restore / persistence round trip ────────────────────────────
+
+    #[test]
+    fn restore_repopulates_index_from_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("db");
+
+        {
+            let store = JobStore::open(&db_path).unwrap();
+            store.submit("job-a").unwrap();
+            store.submit("job-b").unwrap();
+            store
+                .transition("job-b", JobStatus::Dispatching, TransitionOptions::default())
+                .unwrap();
+        }
+
+        // Simulate a restart: fresh JobStore, same on-disk path.
+        let store = JobStore::open(&db_path).unwrap();
+        assert_eq!(store.count_total(), 0);
+        store.restore().unwrap();
+        assert_eq!(store.count_total(), 2);
+
+        assert_eq!(store.get("job-a").unwrap().status(), JobStatus::Pending);
+        assert_eq!(store.get("job-b").unwrap().status(), JobStatus::Dispatching);
+    }
+}
