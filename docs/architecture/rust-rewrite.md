@@ -220,20 +220,29 @@ and feeding session learnings back into its own SKILL.md) — see that file
 for the actual workflow; this doc stays the architectural plan, not the
 process doc, so the two don't drift out of sync with each other.
 
+**Gate sequencing is fixed and end-loaded, not per-issue**: each
+phase/crate issue merges to `dev` on `cargo build/clippy/test` alone
+(native, per-crate). `make test-rust-docker`, the Snyk scan, and the real
+CI run only happen once — after every Phase 1-5 issue (and Phase 6's own
+cutover work) is merged and the workspace is believed complete — not
+after each individual issue. See `helion-conventions`' "What NOT to do"
+section for the authoritative statement of this order; it lives there
+because it's a repo-wide CI/Docker-discipline convention, not something
+specific to the rewrite.
+
 ## Phase 0 decisions
 
 | Choice | Rationale |
 |---|---|
 | `tonic` + Tokio for gRPC/async | Confirmed rather than assumed: `tonic` is the only mature async gRPC stack in the Rust ecosystem with first-party mTLS support, and it's already proven in this codebase (`crates/helion-runtime` is Tokio-based, and `proto/coordinator.proto`/`node.proto` now have working tonic codegen in `crates/helion-proto`). No deviation found worth taking. |
 | KV store for `helion-persistence`: deferred to Phase 1, leaning `redb` | Not decided here — Phase 0 confirms the workspace can host the crate, not which store it uses. Recorded as a lean, not a decision: `redb` (pure Rust, single-file, ACID, no `unsafe` C bindings) over `sled` (still pre-1.0, less certain on-disk format stability) and a `rocksdb` wrapper (C++ dependency reintroduces the cross-compile/build-complexity problem BadgerDB's pure-Go nature avoided). Phase 1 issue should re-confirm against `helion-persistence`'s actual access patterns before locking it in. |
+| KV store for `helion-persistence`: **finalized as `redb`** (Phase 1, issue #68) | The Phase 0 lean held up against real access patterns (typed put/get/delete/list-by-prefix, raw-bytes escape hatch, append-only audit log). One real gap: `redb` has no built-in TTL (BadgerDB's `WithTTL`/value-log GC). Closed it with an explicit per-entry tag byte (`0` = no expiry, `1` + 8-byte big-endian unix-nanos = expiry) checked at read time, plus a `Store::run_gc()` that sweeps expired entries in a write transaction — same contract as the Go store's `PutWithTTL`/`RunGC`, no BadgerDB-specific discard-ratio knob since `redb` doesn't share that GC model. |
 
 ## Open questions to resolve per-phase, not now
 
 These are flagged so a phase issue doesn't silently skip them, not because
 this doc should answer them prematurely:
 
-- Embedded KV store choice for `helion-persistence` — see the Phase 0
-  decisions table above for the current lean; Phase 1 makes it final.
 - Async runtime: assume Tokio workspace-wide for consistency; only deviate
   if a specific crate (e.g. `helion-dag`, which should arguably be
   sync-only so it stays wasm-friendly) has a concrete reason not to.

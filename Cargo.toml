@@ -2,6 +2,7 @@
 members = [
     "crates/helion-runtime",
     "crates/helion-proto",
+    "crates/helion-persistence",
 ]
 resolver = "2"
 

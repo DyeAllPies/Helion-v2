@@ -91,10 +91,18 @@ Additionally for this workflow:
    if you want the coverage number before pushing) — this is the Rust
    equivalent of `testing-conventions`' `make check`; don't skip it because
    the Go-focused command doesn't cover Rust. On Windows this only
-   verifies crates that aren't Unix-gated — once the phase/crate work is
-   otherwise done, run `make test-rust-docker` once as the final local
-   gate (mirrors `make check-full`'s role for infra changes) before
-   pushing; see `testing-conventions`' "Rust runtime parity" section.
+   verifies crates that aren't Unix-gated, and that's fine: push the
+   phase/crate to `dev` on this alone. **`make test-rust-docker` and any
+   CI/Snyk run are end-of-rewrite gates, not per-issue ones** — don't run
+   them here. The fixed order is: every rust-rewrite phase/crate issue
+   merged to `dev` → `make test-rust-docker` once, locally → CI via
+   Phase 6 (#65) → `dev` → `main`. A Snyk scan is also part of this
+   end-of-rewrite gate sequence somewhere before `main` — possibly before
+   the full CI run rather than as part of it; its exact placement isn't
+   nailed down yet, so confirm against #65 when you get there rather than
+   assuming. See `helion-conventions`' "What NOT to do" section and
+   `testing-conventions`' "Rust runtime parity" section for the full
+   reasoning; don't re-derive it here.
 
 ## Keeping the issue accurate / wrapping up
 

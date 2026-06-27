@@ -208,10 +208,15 @@ real verification needs `make build-rust && HELION_RUNTIME=rust go test
 can't be built/tested natively at all — see `helion-conventions`' note on
 `crates/helion-runtime` needing Linux. Per-iteration, call out explicitly
 when a Rust-side diff goes unverified rather than treating it as tested;
-once the change is otherwise finished, run `make test-rust-docker` as the
-final local gate before pushing (same role `make test-race`/`test-e2e`
-play for their respective gaps) — it's the one local path that actually
-builds and clippys `crates/helion-runtime` on Windows.
+`make test-rust-docker` is the one local path that actually builds and
+clippys `crates/helion-runtime` on Windows, but during the Rust rewrite
+it's an end-of-rewrite gate, not a per-change one — see
+`helion-conventions`' "What NOT to do" section for the fixed order
+(all rust-rewrite issues merged to `dev` → `make test-rust-docker` once →
+CI → `main`). Outside the rewrite (a one-off `crates/helion-runtime`
+fix), the older framing still applies: run it once the change is
+otherwise finished, as the final local gate before pushing, same role
+`make test-race`/`test-e2e` play for their respective gaps.
 
 Practical workflow per slice: when extending `RunRequest`, immediately
 check `internal/runtime/ipc.go:encodeRunRequest` — if the new field isn't

@@ -1,0 +1,13 @@
+[package]
+name = "helion-persistence"
+version = "0.1.0"
+edition = "2021"
+description = "Embedded KV store wrapper + key schema (replaces internal/persistence)"
+
+[dependencies]
+redb = "2"
+prost = "0.13"
+thiserror = "1"
+
+[dev-dependencies]
+tempfile = "3"
