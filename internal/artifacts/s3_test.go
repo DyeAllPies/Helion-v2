@@ -328,6 +328,24 @@ func TestS3_PresignPut_Error_Propagated(t *testing.T) {
 	}
 }
 
+func TestS3_URIForKey(t *testing.T) {
+	s, _ := newS3(t)
+	uri, err := s.URIForKey("datasets/foo/1/upload")
+	if err != nil {
+		t.Fatalf("URIForKey: %v", err)
+	}
+	if uri != "s3://helion/datasets/foo/1/upload" {
+		t.Fatalf("URIForKey: got %q", uri)
+	}
+}
+
+func TestS3_URIForKey_InvalidKey(t *testing.T) {
+	s, _ := newS3(t)
+	if _, err := s.URIForKey("../escape"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey, got %v", err)
+	}
+}
+
 func TestS3_MultipartRoundTrip(t *testing.T) {
 	s, f := newS3(t)
 	ctx := context.Background()

@@ -142,6 +142,31 @@ describe('UploadDatasetDialogComponent', () => {
     }));
   }));
 
+  it('single-shot upload to a presigned S3 URL: uses the server-computed uri when present, skipping derivation', fakeAsync(() => {
+    component.file = makeFile('iris.csv', 100);
+    component.name = 'iris';
+    component.version = 'v1';
+
+    const key = datasetUploadKey('iris', 'v1');
+    const urlResp: DatasetUploadURLResponse = {
+      method: 'PUT', url: `https://my-bucket.s3.amazonaws.com/${key}?X-Amz-Signature=abc`,
+      uri: 's3://server-computed-bucket/' + key, expires_at: '2026-01-01T00:00:00Z',
+    };
+    apiSpy.requestDatasetUploadURL.and.returnValue(of(urlResp));
+    apiSpy.putUploadBytes.and.returnValue(progressThenResponse(100, 100, ''));
+    apiSpy.registerDataset.and.returnValue(of({
+      name: 'iris', version: 'v1', uri: 's3://server-computed-bucket/' + key,
+      created_at: '2026-01-01T00:00:00Z', created_by: 'tester',
+    }));
+
+    component.submit();
+    tick();
+
+    expect(apiSpy.registerDataset).toHaveBeenCalledWith(jasmine.objectContaining({
+      uri: 's3://server-computed-bucket/' + key,
+    }));
+  }));
+
   it('multipart upload: uploads every part, completes, then registers with the completed URI', fakeAsync(() => {
     const size = 10 * 1024 * 1024; // > PART_SIZE_BYTES (8 MiB) ⇒ 2 parts
     component.file = makeFile('big.bin', size);

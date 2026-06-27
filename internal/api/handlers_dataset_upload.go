@@ -62,9 +62,17 @@ type DatasetUploadURLRequest struct {
 }
 
 // DatasetUploadURLResponse describes how to perform the upload.
+//
+// URI is the final artifact-store URI the upload will resolve to once
+// the PUT succeeds. For backends that implement artifacts.KeyURIer
+// (currently S3Store) it is computed server-side and always populated;
+// for the file-backend proxy flow it is empty here since the coordinator
+// only learns the URI once the proxied PUT actually completes, and that
+// response already carries it directly (see handleDatasetUploadProxy).
 type DatasetUploadURLResponse struct {
 	Method    string    `json:"method"` // always "PUT"
 	URL       string    `json:"url"`
+	URI       string    `json:"uri,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
@@ -194,6 +202,14 @@ func (s *Server) handleDatasetUploadURL(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		resp = DatasetUploadURLResponse{Method: "PUT", URL: url, ExpiresAt: expiresAt}
+		if urier, ok := s.artifactStore.(artifacts.KeyURIer); ok {
+			uri, err := urier.URIForKey(key)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "uri compute failed")
+				return
+			}
+			resp.URI = string(uri)
+		}
 	} else {
 		token, err := s.issueUploadToken(r.Context(), actor, key)
 		if err != nil {

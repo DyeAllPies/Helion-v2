@@ -48,6 +48,9 @@ func (f *fakePresignStore) Delete(context.Context, artifacts.URI) error { return
 func (f *fakePresignStore) PresignPut(_ context.Context, key string, ttl time.Duration) (string, error) {
 	return "https://example-s3.test/bucket/" + key + "?ttl=" + ttl.String(), nil
 }
+func (f *fakePresignStore) URIForKey(key string) (artifacts.URI, error) {
+	return artifacts.URI("s3://bucket/" + key), nil
+}
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -119,6 +122,9 @@ func TestDatasetUploadURL_S3Backend_ReturnsPresignedURL(t *testing.T) {
 	if !strings.Contains(resp.URL, "example-s3.test") {
 		t.Errorf("url: got %q, want a presigned s3 url", resp.URL)
 	}
+	if resp.URI != "s3://bucket/datasets/foo/1/upload" {
+		t.Errorf("uri: got %q, want the server-computed s3 uri", resp.URI)
+	}
 	if resp.ExpiresAt.Before(time.Now()) {
 		t.Errorf("expires_at: got %v, want in the future", resp.ExpiresAt)
 	}
@@ -142,6 +148,9 @@ func TestDatasetUploadURL_LocalBackend_ReturnsProxyURL(t *testing.T) {
 	}
 	if !strings.HasPrefix(resp.URL, "/api/datasets/upload-proxy?token=") {
 		t.Errorf("url: got %q, want a proxy url", resp.URL)
+	}
+	if resp.URI != "" {
+		t.Errorf("uri: got %q, want empty for the proxy flow (uri only known once the PUT completes)", resp.URI)
 	}
 }
 
