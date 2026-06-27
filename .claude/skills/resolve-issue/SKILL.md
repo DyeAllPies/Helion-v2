@@ -240,12 +240,19 @@ somewhat-hard-to-reverse action on a shared system.
 
 - Push the branch (`git push -u origin <branch>`) once the issue's tests pass
   and the build is clean.
-- **Fold the branch into `dev`** (`git checkout dev && git merge --no-ff
-  issue-<N>-<slug>`) when the merge is a clean, conflict-free, incremental
-  addition — this is how earlier resolved issues (#3, #9, #10) actually
-  ended up integrated, and skipping it leaves closed-issue branches
-  dangling as siblings of `dev` instead of part of its history, which
-  `ship-dev`'s `git diff main...dev` would then silently miss. Run
+- **Fold the branch into `dev`** (`git checkout dev` then, as a SEPARATE
+  command, `git merge --no-ff issue-<N>-<slug>`) when the merge is a
+  clean, conflict-free, incremental addition — this is how earlier
+  resolved issues (#3, #9, #10) actually ended up integrated, and
+  skipping it leaves closed-issue branches dangling as siblings of `dev`
+  instead of part of its history, which `ship-dev`'s `git diff
+  main...dev` would then silently miss. Keep checkout and merge as two
+  calls, not one chained `&&` command: a security/auth-adjacent merge
+  (see the confirmation note below) gets blocked by the permission
+  classifier as a single atomic unit, and a chained command makes it
+  unclear whether the checkout itself landed before retrying — a 2026-06
+  session (issue #48) had to run `git branch -a` just to check. Two
+  separate calls make the retry unambiguous. Run
   `go build ./... && go vet ./...` plus the targeted package tests on the
   merged `dev` afterward to confirm the merge itself didn't break anything
   (this is NOT the full CI/Docker gate — that's still `ship-dev`'s job).
