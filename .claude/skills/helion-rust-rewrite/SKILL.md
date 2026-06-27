@@ -75,7 +75,14 @@ Additionally for this workflow:
    baseline** (per the plan doc's testing section), then add
    Rust-idiomatic tests on top (property tests for anything with
    invariants — DAG validity, typestate transitions — are a particularly
-   good fit here).
+   good fit here). The Go suite's tests typically use a generic stand-in
+   proto message (`wrapperspb.StringValue`) instead of the real
+   `helionpb` types, since `helionpb`'s Rust stubs don't exist yet either
+   — don't assume `prost_types` ships an equivalent wrapper-message crate
+   (it doesn't; `prost_types::StringValue` is not a real type as of
+   prost 0.13). Define a small local `#[derive(prost::Message)]` struct
+   in the test file instead, same role `wrapperspb.StringValue` plays in
+   the Go suite (confirmed in `helion-persistence`/#68).
 4. **Idiomatic-review pass before calling it done**: re-read your own diff
    once specifically hunting for residual Go-isms — `Arc<Mutex<...>>`
    where ownership would do, `Option<T>` used like Go's nil-checking
