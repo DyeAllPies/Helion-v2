@@ -83,7 +83,22 @@ Additionally for this workflow:
    deviate only when the Go interface is doing real polymorphic work
    worth preserving (state that reasoning in the PR/close comment when you
    do).
-3. **Implement, with tests ported from the Go package as the parity
+3. **When a phase introduces a new crate dependency, verify its actual API
+   shape from source before writing code against it** — pre-1.0 crates
+   (common for PQC/crypto: `rcgen`, `ml-kem`, `ml-dsa`, `rustls`'s own
+   verifier-builder surface) change signatures across minor versions often
+   enough that guessing from a half-remembered example is a poor bet. Run
+   `cargo fetch` once the dependency is in `Cargo.toml`, then read the
+   vendored source directly under
+   `~/.cargo/registry/src/index.crates.io-*/<crate>-<version>/src/` (use
+   `Bash`/`Grep`, not `WebFetch` — no docs.rs round trip needed and it's
+   usually faster). Confirmed in #80 (2026-06): `ml-dsa`'s `Generate` trait
+   needed an explicit `features = ["rand_core"]` not on by default, and
+   `rcgen` 0.14's `CertificateParams::from_ca_cert_pem` turned out to be
+   `pub(crate)`-only despite being usable in the crate's own doc examples —
+   both were only discoverable by reading the actual source, not by
+   pattern-matching on the crate's README.
+4. **Implement, with tests ported from the Go package as the parity
    baseline** (per the plan doc's testing section), then add
    Rust-idiomatic tests on top (property tests for anything with
    invariants — DAG validity, typestate transitions — are a particularly
@@ -95,18 +110,18 @@ Additionally for this workflow:
    prost 0.13). Define a small local `#[derive(prost::Message)]` struct
    in the test file instead, same role `wrapperspb.StringValue` plays in
    the Go suite (confirmed in `helion-persistence`/#68).
-4. **Idiomatic-review pass before calling it done**: re-read your own diff
+5. **Idiomatic-review pass before calling it done**: re-read your own diff
    once specifically hunting for residual Go-isms — `Arc<Mutex<...>>`
    where ownership would do, `Option<T>` used like Go's nil-checking
    instead of the type system encoding the invariant away, manual
    string-based state instead of an enum, interfaces with one
    implementation. Fix what you find or note explicitly why you didn't.
-5. **Parity check**: run the new Rust path and the still-present Go path
+6. **Parity check**: run the new Rust path and the still-present Go path
    (if both still exist on `oxidation` at this point in the migration) against
    the same inputs where that's cheap to do, especially for anything on
    the hot path (per the plan doc, this is required for scheduler/
    persistence/gRPC serialization, optional elsewhere).
-6. Run `cargo clippy -D warnings` and `cargo test` (plus `cargo llvm-cov`
+7. Run `cargo clippy -D warnings` and `cargo test` (plus `cargo llvm-cov`
    if you want the coverage number before pushing) — this is the Rust
    equivalent of `testing-conventions`' `make check`; don't skip it because
    the Go-focused command doesn't cover Rust. On Windows this only
