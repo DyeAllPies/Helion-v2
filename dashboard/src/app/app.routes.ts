@@ -73,6 +73,14 @@ export const routes: Routes = [
         loadComponent: () =>
           import('./features/admin/operator-certs.component').then(m => m.OperatorCertsComponent),
       },
+      // Issue #49 — group->key secret ACL policy management.
+      // Same adminGuard convention as operator-certs above.
+      {
+        path: 'admin/secret-policies',
+        canActivate: [adminGuard],
+        loadComponent: () =>
+          import('./features/admin/secret-policies.component').then(m => m.SecretPoliciesComponent),
+      },
       // Feature 18 — ML module. Three lazy-loaded views; `ml` alone
       // redirects to the Datasets view so sidebar clicks land on a
       // meaningful page rather than a blank outlet.

@@ -205,6 +205,8 @@ export class AuditLogComponent implements OnInit {
     'node_register', 'node_revoke',
     'security_violation', 'auth_failure', 'rate_limit_hit',
     'coordinator_start', 'coordinator_stop',
+    // Issue #48 — key-level secret ACL policy events.
+    'secret_policy_deny', 'secret_policy_created', 'secret_policy_deleted',
   ];
 
   constructor(private api: ApiService) {}

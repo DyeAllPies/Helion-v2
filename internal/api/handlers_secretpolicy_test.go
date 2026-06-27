@@ -25,24 +25,53 @@ import (
 // newSecretPolicyServer builds a server with groups + secret
 // policy wired, so set/reveal enforcement has both halves of its
 // substrate (group membership and policy rules) available.
-func newSecretPolicyServer(t *testing.T) (*api.Server, *auth.TokenManager, groups.Store, secretpolicy.Store) {
+func newSecretPolicyServer(t *testing.T) (*api.Server, *auth.TokenManager, groups.Store, secretpolicy.Store, *inMemoryAuditStore) {
 	t.Helper()
 	store := newTokenStore()
 	tm, err := auth.NewTokenManager(context.Background(), store)
 	if err != nil {
 		t.Fatalf("NewTokenManager: %v", err)
 	}
-	auditLog := audit.NewLogger(newAuditStore(), 0)
+	auditStore := newAuditStore()
+	auditLog := audit.NewLogger(auditStore, 0)
 	srv := api.NewServer(newMockJobStore(), nil, nil, auditLog, tm, nil, nil, nil)
 	gs := groups.NewMemStore()
 	srv.SetGroupsStore(gs)
 	sp := secretpolicy.NewMemStore()
 	srv.SetSecretPolicyStore(sp)
-	return srv, tm, gs, sp
+	return srv, tm, gs, sp, auditStore
+}
+
+// findDenyEvent scans the audit store for a EventSecretPolicyDeny
+// entry matching action/key, so tests can assert the denial was
+// actually recorded rather than only checking the HTTP status.
+func findDenyEvent(t *testing.T, auditStore *inMemoryAuditStore, action, key string) *audit.Event {
+	t.Helper()
+	entries, err := auditStore.Scan(context.Background(), "audit:", 0)
+	if err != nil {
+		t.Fatalf("scan audit store: %v", err)
+	}
+	for _, raw := range entries {
+		var ev audit.Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			continue
+		}
+		if ev.Type != audit.EventSecretPolicyDeny {
+			continue
+		}
+		if a, _ := ev.Details["action"].(string); a != action {
+			continue
+		}
+		if k, _ := ev.Details["key"].(string); k != key {
+			continue
+		}
+		return &ev
+	}
+	return nil
 }
 
 func TestSecretPolicy_Set_DeniedForNonMember(t *testing.T) {
-	srv, tm, _, sp := newSecretPolicyServer(t)
+	srv, tm, _, sp, auditStore := newSecretPolicyServer(t)
 	if _, err := sp.Create(context.Background(), secretpolicy.Rule{
 		Action:     secretpolicy.ActionSet,
 		KeyPattern: "HF_TOKEN",
@@ -61,10 +90,18 @@ func TestSecretPolicy_Set_DeniedForNonMember(t *testing.T) {
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("want 403, got %d: %s", rr.Code, rr.Body.String())
 	}
+
+	ev := findDenyEvent(t, auditStore, "set", "HF_TOKEN")
+	if ev == nil {
+		t.Fatal("expected a secret_policy_deny audit event for the denied set")
+	}
+	if ev.Actor != "user:bob" {
+		t.Errorf("audit actor: want user:bob, got %q", ev.Actor)
+	}
 }
 
 func TestSecretPolicy_Set_AllowedForMember(t *testing.T) {
-	srv, tm, gs, sp := newSecretPolicyServer(t)
+	srv, tm, gs, sp, _ := newSecretPolicyServer(t)
 	if _, err := sp.Create(context.Background(), secretpolicy.Rule{
 		Action:     secretpolicy.ActionSet,
 		KeyPattern: "HF_TOKEN",
@@ -92,7 +129,7 @@ func TestSecretPolicy_Set_AllowedForMember(t *testing.T) {
 }
 
 func TestSecretPolicy_Set_UnrestrictedKey_StillAllowed(t *testing.T) {
-	srv, tm, _, sp := newSecretPolicyServer(t)
+	srv, tm, _, sp, _ := newSecretPolicyServer(t)
 	if _, err := sp.Create(context.Background(), secretpolicy.Rule{
 		Action:     secretpolicy.ActionSet,
 		KeyPattern: "HF_TOKEN",
@@ -121,7 +158,7 @@ func TestSecretPolicy_Reveal_DeniedForAdminNotInGroup(t *testing.T) {
 	// of sre may reveal AWS_SECRET_ACCESS_KEY"). An admin token
 	// with no group membership must still be denied, or the rule
 	// would be a no-op.
-	srv, tm, _, sp := newSecretPolicyServer(t)
+	srv, tm, _, sp, auditStore := newSecretPolicyServer(t)
 	adminTok := adminToken(t, tm)
 	submitJobWithSecret(t, srv, adminTok, "job-reveal-policy-denied", "AWS_SECRET_ACCESS_KEY", "shh")
 
@@ -139,10 +176,18 @@ func TestSecretPolicy_Reveal_DeniedForAdminNotInGroup(t *testing.T) {
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("admin not in matching group: want 403, got %d: %s", rr.Code, rr.Body.String())
 	}
+
+	ev := findDenyEvent(t, auditStore, "reveal", "AWS_SECRET_ACCESS_KEY")
+	if ev == nil {
+		t.Fatal("expected a secret_policy_deny audit event for the denied reveal")
+	}
+	if jid, _ := ev.Details["job_id"].(string); jid != "job-reveal-policy-denied" {
+		t.Errorf("audit job_id: want job-reveal-policy-denied, got %v", ev.Details["job_id"])
+	}
 }
 
 func TestSecretPolicy_Reveal_AllowedForAdminInGroup(t *testing.T) {
-	srv, tm, gs, sp := newSecretPolicyServer(t)
+	srv, tm, gs, sp, _ := newSecretPolicyServer(t)
 	adminTok := adminToken(t, tm)
 	submitJobWithSecret(t, srv, adminTok, "job-reveal-policy-allowed", "AWS_SECRET_ACCESS_KEY", "shh")
 
@@ -173,7 +218,7 @@ func TestSecretPolicy_Reveal_NonAdminWithMatchingRule(t *testing.T) {
 	// reveal-secret is admin-only at the HTTP layer regardless of
 	// secret-policy rules — a non-admin gets 403 from
 	// adminMiddleware before secretpolicy.Check ever runs.
-	srv, tm, _, sp := newSecretPolicyServer(t)
+	srv, tm, _, sp, _ := newSecretPolicyServer(t)
 	adminTok := adminToken(t, tm)
 	submitJobWithSecret(t, srv, adminTok, "job-reveal-nonadmin-policy", "HF_TOKEN", "x")
 	if _, err := sp.Create(context.Background(), secretpolicy.Rule{
@@ -199,7 +244,7 @@ func TestSecretPolicy_Reveal_NonAdminWithMatchingRule(t *testing.T) {
 // ── Admin CRUD ──────────────────────────────────────────────
 
 func TestSecretPolicy_AdminCRUD(t *testing.T) {
-	srv, tm, _, _ := newSecretPolicyServer(t)
+	srv, tm, _, _, _ := newSecretPolicyServer(t)
 	adminTok := adminToken(t, tm)
 
 	createBody := `{"action":"set","key_pattern":"HF_TOKEN","group":"ml-training"}`

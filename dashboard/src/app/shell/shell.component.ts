@@ -224,6 +224,8 @@ export class ShellComponent {
   // isAdmin$ in the template. Non-admins never see them.
   readonly adminNavItems: NavItem[] = [
     { path: '/admin/operator-certs', label: 'Operator Certs', icon: 'verified_user' },
+    // Issue #49 — group->key secret ACL policy management.
+    { path: '/admin/secret-policies', label: 'Secret Policies', icon: 'key' },
   ];
 
   readonly isAdmin$;
