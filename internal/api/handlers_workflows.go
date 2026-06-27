@@ -281,6 +281,11 @@ func (s *Server) handleSubmitWorkflow(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("job %q: %s", j.Name, msg))
 			return
 		}
+		// Issue #48 — key-level secret ACL, same check as POST /jobs.
+		if res := s.checkSecretSetPolicy(r, j.SecretKeys); res.Status != 0 {
+			writeError(w, res.Status, fmt.Sprintf("job %q: %s", j.Name, res.Msg))
+			return
+		}
 	}
 
 	// Convert request to internal types.
