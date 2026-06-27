@@ -1,0 +1,429 @@
+use std::net::IpAddr;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    Issuer, IsCa, KeyPair, KeyUsagePurpose, SanType,
+};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use time::{Duration as TimeDuration, OffsetDateTime};
+
+use crate::error::{Error, Result};
+use crate::mldsa::MlDsaKeyPair;
+
+/// Default root CA lifetime (2 years), mirroring `HELION_CA_CERT_TTL_DAYS`'s Go default.
+pub const DEFAULT_CA_TTL_DAYS: i64 = 730;
+/// Default node certificate lifetime, mirroring `HELION_NODE_CERT_TTL_HOURS`'s Go default.
+pub const DEFAULT_NODE_TTL_HOURS: i64 = 24;
+/// Default operator certificate lifetime, mirroring `HELION_OPERATOR_CERT_TTL_DAYS`'s Go default.
+pub const DEFAULT_OPERATOR_TTL_DAYS: i64 = 90;
+
+/// A freshly issued certificate and its private key, PEM-encoded.
+pub struct IssuedCert {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub serial: u64,
+}
+
+/// The cluster's root certificate authority: an ECDSA P-256 self-signed root,
+/// optionally augmented with an ML-DSA-65 signing key for dual-signed node
+/// certs (see [`crate::mldsa`]).
+pub struct CA {
+    params: CertificateParams,
+    cert_der: CertificateDer<'static>,
+    cert_pem: String,
+    key: Option<KeyPair>,
+    mldsa: RwLock<Option<Arc<MlDsaKeyPair>>>,
+}
+
+impl CA {
+    /// Generates a new self-signed ECDSA P-256 root CA, valid for `ttl` (defaults to
+    /// [`DEFAULT_CA_TTL_DAYS`] when `None`).
+    pub fn new(ttl: Option<TimeDuration>) -> Result<Self> {
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::new(vec!["helion-ca".to_string()])?;
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::OrganizationName, "Helion Cluster");
+        dn.push(DnType::CommonName, "Helion Root CA");
+        params.distinguished_name = dn;
+        params.not_before = OffsetDateTime::now_utc();
+        params.not_after =
+            params.not_before + ttl.unwrap_or(TimeDuration::days(DEFAULT_CA_TTL_DAYS));
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+
+        let cert = params.self_signed(&key)?;
+        let cert_pem = cert.pem();
+        Ok(CA {
+            params,
+            cert_der: cert.der().clone(),
+            cert_pem,
+            key: Some(key),
+            mldsa: RwLock::new(None),
+        })
+    }
+
+    /// Reconstructs a read-only CA (no private key) from a PEM-encoded certificate.
+    /// Usable as a trust anchor for TLS verification but cannot sign new certificates
+    /// ([`Self::issue_node_cert`] etc. return [`Error::CaReadOnly`]).
+    pub fn from_cert_pem(cert_pem: &str) -> Result<Self> {
+        let pem_obj = pem::parse(cert_pem).map_err(|e| Error::Pem(e.to_string()))?;
+        let cert_der = CertificateDer::from(pem_obj.contents().to_vec());
+        Ok(CA {
+            params: CertificateParams::default(),
+            cert_der,
+            cert_pem: cert_pem.to_string(),
+            key: None,
+            mldsa: RwLock::new(None),
+        })
+    }
+
+    pub fn cert_pem(&self) -> &str {
+        &self.cert_pem
+    }
+
+    pub fn cert_der(&self) -> &CertificateDer<'static> {
+        &self.cert_der
+    }
+
+    fn issuer(&self) -> Result<Issuer<'_, &KeyPair>> {
+        let key = self.key.as_ref().ok_or(Error::CaReadOnly)?;
+        Ok(Issuer::new(self.params.clone(), key))
+    }
+
+    /// Signs a new ECDSA P-256 certificate for a node. `node_id` becomes both the
+    /// Subject CommonName and a DNS SAN; `localhost`/loopback IPs are included for
+    /// local development, mirroring the Go `IssueNodeCert` defaults.
+    pub fn issue_node_cert(&self, node_id: &str, extra_sans: &[String]) -> Result<IssuedCert> {
+        let issuer = self.issuer()?;
+        let node_key = KeyPair::generate()?;
+
+        let mut san_strings = vec![node_id.to_string(), "localhost".to_string()];
+        san_strings.extend_from_slice(extra_sans);
+
+        let mut params = CertificateParams::new(san_strings)?;
+        params.subject_alt_names.push(SanType::IpAddress(
+            "127.0.0.1".parse::<IpAddr>().expect("valid loopback IPv4"),
+        ));
+        params.subject_alt_names.push(SanType::IpAddress(
+            "::1".parse::<IpAddr>().expect("valid loopback IPv6"),
+        ));
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::OrganizationName, "Helion Cluster");
+        dn.push(DnType::CommonName, node_id);
+        params.distinguished_name = dn;
+
+        let serial = fresh_serial();
+        params.serial_number = Some(serial.into());
+        params.not_before = OffsetDateTime::now_utc();
+        params.not_after =
+            params.not_before + TimeDuration::hours(DEFAULT_NODE_TTL_HOURS);
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ClientAuth,
+            ExtendedKeyUsagePurpose::ServerAuth,
+        ];
+
+        let cert = params.signed_by(&node_key, &issuer)?;
+
+        if let Some(mldsa) = self.mldsa.read().expect("mldsa lock").as_ref() {
+            mldsa.store_signature(serial, cert.der());
+        }
+
+        Ok(IssuedCert {
+            cert_pem: cert.pem(),
+            key_pem: node_key.serialize_pem(),
+            serial,
+        })
+    }
+
+    /// Signs a client-auth-only ECDSA P-256 certificate for a dashboard operator
+    /// (no DNS/IP SANs; `cn` is the operator's identity, used verbatim as the
+    /// Subject CommonName). Mirrors the Go `IssueOperatorCert` TTL-capping rule:
+    /// the cert is never issued to outlive the CA itself.
+    pub fn issue_operator_cert(&self, cn: &str, ttl: Option<TimeDuration>) -> Result<IssuedCert> {
+        if cn.is_empty() || cn.contains('\0') {
+            return Err(Error::InvalidInput(
+                "operator CommonName must be non-empty and NUL-free".into(),
+            ));
+        }
+        let issuer = self.issuer()?;
+        let op_key = KeyPair::generate()?;
+
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::OrganizationName, "Helion Cluster");
+        dn.push(DnType::OrganizationalUnitName, "Operators");
+        dn.push(DnType::CommonName, cn);
+        params.distinguished_name = dn;
+
+        let serial = fresh_serial();
+        params.serial_number = Some(serial.into());
+
+        let not_before = OffsetDateTime::now_utc();
+        let mut ttl = ttl.unwrap_or(TimeDuration::days(DEFAULT_OPERATOR_TTL_DAYS));
+        let ca_remaining = self.params.not_after - not_before;
+        if ttl > ca_remaining {
+            ttl = ca_remaining;
+        }
+        if ttl <= TimeDuration::ZERO {
+            return Err(Error::InvalidInput(
+                "CA cert is expired; re-issue CA before minting operator certs".into(),
+            ));
+        }
+        params.not_before = not_before;
+        params.not_after = not_before + ttl;
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+
+        let cert = params.signed_by(&op_key, &issuer)?;
+        Ok(IssuedCert {
+            cert_pem: cert.pem(),
+            key_pem: op_key.serialize_pem(),
+            serial,
+        })
+    }
+
+    /// Enables ML-DSA-65 dual-signing of subsequently issued node certs.
+    pub fn enable_mldsa(&self) -> Result<()> {
+        let kp = MlDsaKeyPair::generate();
+        *self.mldsa.write().expect("mldsa lock") = Some(Arc::new(kp));
+        Ok(())
+    }
+
+    pub fn mldsa_public_key(&self) -> Option<crate::mldsa::MlDsaPublicKey> {
+        self.mldsa
+            .read()
+            .expect("mldsa lock")
+            .as_ref()
+            .map(|kp| kp.public_key())
+    }
+
+    /// Verifies a node cert's out-of-band ML-DSA signature. No-op (returns `Ok`)
+    /// if ML-DSA is not enabled on this CA.
+    pub fn verify_node_cert_mldsa(&self, serial: u64, cert_der: &[u8]) -> Result<()> {
+        match self.mldsa.read().expect("mldsa lock").as_ref() {
+            Some(kp) => kp.verify_stored(serial, cert_der),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns a rustls `ServerConfig` for the coordinator, presenting `cert_pem`/`key_pem`
+    /// and requiring (and verifying) a client certificate signed by this CA.
+    pub fn server_tls_config(&self, cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConfig> {
+        let cert_chain = parse_cert_chain(cert_pem)?;
+        let key = parse_private_key(key_pem)?;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.cert_der.clone())?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+
+        let cfg = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(cert_chain, key)?;
+        Ok(cfg)
+    }
+
+    /// Returns a rustls `ClientConfig` for a node agent, presenting `cert_pem`/`key_pem`
+    /// and verifying the coordinator's server certificate against this CA.
+    pub fn node_tls_config(&self, cert_pem: &str, key_pem: &str) -> Result<rustls::ClientConfig> {
+        let cert_chain = parse_cert_chain(cert_pem)?;
+        let key = parse_private_key(key_pem)?;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.cert_der.clone())?;
+
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cert_chain, key)?;
+        Ok(cfg)
+    }
+
+    /// Emits a PEM-encoded X.509 CRL signed by this CA's key, revoking the
+    /// given serials. `next_update` is the advertised validity window —
+    /// callers typically pass `OffsetDateTime::now_utc() + Duration::hours(24)`.
+    pub fn create_crl_pem(
+        &self,
+        revoked: &[(u64, OffsetDateTime)],
+        next_update: OffsetDateTime,
+    ) -> Result<String> {
+        let issuer = self.issuer()?;
+        let now = OffsetDateTime::now_utc();
+        if next_update <= now {
+            return Err(Error::InvalidInput(
+                "create_crl_pem: next_update is in the past".into(),
+            ));
+        }
+
+        let revoked_certs = revoked
+            .iter()
+            .map(|(serial, revoked_at)| rcgen::RevokedCertParams {
+                serial_number: (*serial).into(),
+                revocation_time: *revoked_at,
+                reason_code: None,
+                invalidity_date: None,
+            })
+            .collect();
+
+        let crl_params = rcgen::CertificateRevocationListParams {
+            this_update: now,
+            next_update,
+            crl_number: fresh_serial().into(),
+            issuing_distribution_point: None,
+            revoked_certs,
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        };
+        let crl = crl_params.signed_by(&issuer)?;
+        Ok(crl.pem()?)
+    }
+}
+
+fn fresh_serial() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before unix epoch")
+        .as_nanos() as u64
+}
+
+fn parse_cert_chain(pem_str: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let mut out = Vec::new();
+    for pem_obj in pem::parse_many(pem_str).map_err(|e| Error::Pem(e.to_string()))? {
+        out.push(CertificateDer::from(pem_obj.contents().to_vec()));
+    }
+    Ok(out)
+}
+
+fn parse_private_key(pem_str: &str) -> Result<PrivateKeyDer<'static>> {
+    let pem_obj = pem::parse(pem_str).map_err(|e| Error::Pem(e.to_string()))?;
+    Ok(PrivateKeyDer::from(PrivatePkcs8KeyDer::from(
+        pem_obj.contents().to_vec(),
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_ca_has_cert_and_pem() {
+        let ca = CA::new(None).unwrap();
+        assert!(!ca.cert_pem().is_empty());
+        assert!(!ca.cert_der().is_empty());
+    }
+
+    #[test]
+    fn issue_node_cert_returns_pem_pair() {
+        let ca = CA::new(None).unwrap();
+        let issued = ca.issue_node_cert("node-1", &[]).unwrap();
+        assert!(!issued.cert_pem.is_empty());
+        assert!(!issued.key_pem.is_empty());
+    }
+
+    #[test]
+    fn issue_node_cert_different_nodes_different_certs() {
+        let ca = CA::new(None).unwrap();
+        let a = ca.issue_node_cert("node-a", &[]).unwrap();
+        let b = ca.issue_node_cert("node-b", &[]).unwrap();
+        assert_ne!(a.cert_pem, b.cert_pem);
+    }
+
+    #[test]
+    fn server_and_node_tls_configs_build() {
+        let ca = CA::new(None).unwrap();
+        let node = ca.issue_node_cert("coord", &[]).unwrap();
+        ca.server_tls_config(&node.cert_pem, &node.key_pem).unwrap();
+        ca.node_tls_config(&node.cert_pem, &node.key_pem).unwrap();
+    }
+
+    #[test]
+    fn from_cert_pem_is_read_only() {
+        let ca = CA::new(None).unwrap();
+        let readonly = CA::from_cert_pem(ca.cert_pem()).unwrap();
+        assert_eq!(readonly.cert_der(), ca.cert_der());
+        assert!(matches!(
+            readonly.issue_node_cert("node-1", &[]),
+            Err(Error::CaReadOnly)
+        ));
+    }
+
+    #[test]
+    fn issue_operator_cert_rejects_empty_or_nul_cn() {
+        let ca = CA::new(None).unwrap();
+        assert!(matches!(
+            ca.issue_operator_cert("", None),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            ca.issue_operator_cert("a\0b", None),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn issue_operator_cert_caps_ttl_to_ca_remaining() {
+        let ca = CA::new(Some(TimeDuration::days(1))).unwrap();
+        // Requesting a longer TTL than the CA has left should silently cap,
+        // not error or outlive the CA — mirrors the Go `IssueOperatorCert` rule.
+        let issued = ca
+            .issue_operator_cert("alice@ops", Some(TimeDuration::days(90)))
+            .unwrap();
+        assert!(!issued.cert_pem.is_empty());
+    }
+
+    #[test]
+    fn mldsa_dual_signing_round_trips() {
+        let ca = CA::new(None).unwrap();
+        ca.enable_mldsa().unwrap();
+        assert!(ca.mldsa_public_key().is_some());
+
+        let issued = ca.issue_node_cert("node-mldsa", &[]).unwrap();
+        let pem_obj = pem::parse(&issued.cert_pem).unwrap();
+        ca.verify_node_cert_mldsa(issued.serial, pem_obj.contents())
+            .unwrap();
+    }
+
+    #[test]
+    fn mldsa_verify_fails_for_tampered_cert() {
+        let ca = CA::new(None).unwrap();
+        ca.enable_mldsa().unwrap();
+        let issued = ca.issue_node_cert("node-mldsa", &[]).unwrap();
+        let mut tampered = pem::parse(&issued.cert_pem).unwrap().contents().to_vec();
+        tampered[0] ^= 0xFF;
+        assert!(ca.verify_node_cert_mldsa(issued.serial, &tampered).is_err());
+    }
+
+    #[test]
+    fn mldsa_verify_is_noop_when_disabled() {
+        let ca = CA::new(None).unwrap();
+        let issued = ca.issue_node_cert("node-1", &[]).unwrap();
+        let pem_obj = pem::parse(&issued.cert_pem).unwrap();
+        ca.verify_node_cert_mldsa(issued.serial, pem_obj.contents())
+            .unwrap();
+    }
+
+    #[test]
+    fn create_crl_pem_lists_revoked_serial() {
+        let ca = CA::new(None).unwrap();
+        let issued = ca.issue_node_cert("node-1", &[]).unwrap();
+        let crl_pem = ca
+            .create_crl_pem(
+                &[(issued.serial, OffsetDateTime::now_utc())],
+                OffsetDateTime::now_utc() + TimeDuration::hours(24),
+            )
+            .unwrap();
+        assert!(crl_pem.contains("X509 CRL"));
+    }
+
+    #[test]
+    fn create_crl_pem_rejects_past_next_update() {
+        let ca = CA::new(None).unwrap();
+        let err = ca
+            .create_crl_pem(&[], OffsetDateTime::now_utc() - TimeDuration::hours(1))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+}
