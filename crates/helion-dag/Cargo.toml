@@ -1,0 +1,11 @@
+[package]
+name = "helion-dag"
+version = "0.1.0"
+edition = "2021"
+description = "Pure DAG validation + topological sort for workflow job dependencies (replaces internal/cluster's dag.go); no I/O so it can later target wasm32"
+
+[dependencies]
+thiserror = "1"
+
+[dev-dependencies]
+proptest = "1"

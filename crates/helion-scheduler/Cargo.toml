@@ -1,0 +1,12 @@
+[package]
+name = "helion-scheduler"
+version = "0.1.0"
+edition = "2021"
+description = "Typestate job lifecycle, transition rules, and retry policy (replaces internal/cluster's job/transition/retry logic); crash recovery, dispatch, and registry are tracked as follow-up issues"
+
+[dependencies]
+helion-dag = { path = "../helion-dag" }
+thiserror = "1"
+
+[dev-dependencies]
+proptest = "1"
