@@ -373,6 +373,28 @@ impl WorkflowStore {
         Ok(())
     }
 
+    // ── shares ───────────────────────────────────────────────────────
+
+    /// Mirrors `shares.go`'s `WorkflowStore.UpdateShares` — same contract
+    /// as [`crate::store::JobStore::update_shares`]: read-modify-write
+    /// under the existing lock, persisted before unlock, only `Shares`
+    /// changes.
+    pub fn update_shares(&self, workflow_id: &str, shares: &[helion_authz::Share]) -> Result<()> {
+        let mut workflows = self.workflows.write().expect("workflows lock poisoned");
+        let w = workflows
+            .get_mut(workflow_id)
+            .ok_or_else(|| WorkflowError::NotFound(workflow_id.to_string()))?;
+
+        let previous = w.shares.clone();
+        w.set_shares(shares);
+
+        if let Err(err) = self.save(w) {
+            w.shares = previous;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     // ── reads ────────────────────────────────────────────────────────
 
     /// Mirrors `Get`: a snapshot copy.
@@ -818,6 +840,54 @@ mod tests {
         wf.submit(linear_workflow("wf-15")).unwrap();
         wf.submit(linear_workflow("wf-16")).unwrap();
         assert_eq!(wf.list().len(), 2);
+    }
+
+    // ── shares ───────────────────────────────────────────────────────
+
+    #[test]
+    fn update_shares_replaces_list_and_persists() {
+        use helion_authz::{Action, Share};
+        let (_dir, wf, _jobs) = open_temp();
+        wf.submit(linear_workflow("wf-shares")).unwrap();
+
+        let shares = vec![Share {
+            grantee: "group:ml-team".to_string(),
+            actions: vec![Action::Read, Action::Cancel],
+            granted_by: "user:owner-1".to_string(),
+            granted_at: std::time::SystemTime::now(),
+        }];
+        wf.update_shares("wf-shares", &shares).unwrap();
+
+        let got = wf.get("wf-shares").unwrap();
+        assert_eq!(got.shares().len(), 1);
+        assert_eq!(got.shares()[0].grantee, "group:ml-team");
+    }
+
+    #[test]
+    fn update_shares_empty_revokes_all() {
+        use helion_authz::{Action, Share};
+        let (_dir, wf, _jobs) = open_temp();
+        wf.submit(linear_workflow("wf-revoke")).unwrap();
+        wf.update_shares(
+            "wf-revoke",
+            &[Share {
+                grantee: "user:bob".to_string(),
+                actions: vec![Action::Read],
+                granted_by: "user:owner-1".to_string(),
+                granted_at: std::time::SystemTime::now(),
+            }],
+        )
+        .unwrap();
+
+        wf.update_shares("wf-revoke", &[]).unwrap();
+        assert!(wf.get("wf-revoke").unwrap().shares().is_empty());
+    }
+
+    #[test]
+    fn update_shares_unknown_workflow_errors() {
+        let (_dir, wf, _jobs) = open_temp();
+        let err = wf.update_shares("nope", &[]).unwrap_err();
+        assert!(matches!(err, WorkflowError::NotFound(_)));
     }
 
     // ── restore / persistence round trip ────────────────────────────
