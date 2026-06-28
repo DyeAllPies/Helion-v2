@@ -5,6 +5,7 @@ edition = "2021"
 description = "Typestate job lifecycle, transition rules, retry policy, node/service registry, scheduling heuristics, crash-recovery redispatch, and workflow-level orchestration (replaces internal/cluster's job/transition/retry/registry/scheduler/recovery/workflow logic); the dispatch loop and gRPC node dispatch are deferred to Phase 4"
 
 [dependencies]
+helion-authz = { path = "../helion-authz" }
 helion-dag = { path = "../helion-dag" }
 helion-persistence = { path = "../helion-persistence" }
 prost = "0.13"

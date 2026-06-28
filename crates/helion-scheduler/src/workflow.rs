@@ -218,6 +218,10 @@ pub struct Workflow {
     pub started_at_nanos: Option<i64>,
     #[prost(int64, optional, tag = "10")]
     pub finished_at_nanos: Option<i64>,
+    /// Grantee list widening this workflow's default owner-or-admin access
+    /// policy. Mutated only via [`crate::workflow_store::WorkflowStore::update_shares`].
+    #[prost(message, repeated, tag = "11")]
+    pub shares: Vec<crate::record::ShareRecord>,
 }
 
 impl Workflow {
@@ -244,6 +248,7 @@ impl Workflow {
             created_at_nanos: now_nanos(),
             started_at_nanos: None,
             finished_at_nanos: None,
+            shares: Vec::new(),
         }
     }
 
@@ -257,6 +262,17 @@ impl Workflow {
 
     pub(crate) fn dag_jobs(&self) -> Vec<helion_dag::WorkflowJob> {
         self.jobs.iter().map(WorkflowJob::to_dag).collect()
+    }
+
+    /// Decodes [`Self::shares`] back into [`helion_authz::Share`]s.
+    pub fn shares(&self) -> Vec<helion_authz::Share> {
+        self.shares.iter().map(helion_authz::Share::from).collect()
+    }
+
+    /// Replaces [`Self::shares`] wholesale — mirrors Go's
+    /// `wf.Shares = append([]authz.Share(nil), shares...)` copy-in.
+    pub fn set_shares(&mut self, shares: &[helion_authz::Share]) {
+        self.shares = shares.iter().map(crate::record::ShareRecord::from).collect();
     }
 }
 

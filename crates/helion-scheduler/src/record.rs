@@ -13,9 +13,83 @@
 //! `helionpb`'s not-yet-written messages — see
 //! `crates/helion-persistence/tests/store_tests.rs`'s doc comment.
 
+use std::time::{Duration, UNIX_EPOCH};
+
+use helion_authz::{Action, Share};
+
 use crate::job::JobData;
 use crate::retry::RetryPolicy;
 use crate::status::JobStatus;
+
+/// Wire-format encoding of [`Action`], following the same manual
+/// `_to_i32`/`_from_i32` pattern as [`JobStatus`] and `Backoff` below
+/// rather than a `prost::Enumeration` derive — `prost` enums must be
+/// plain `i32` on the wire either way, and this keeps one conversion
+/// idiom for the whole file.
+fn action_to_i32(a: Action) -> i32 {
+    use Action::*;
+    match a {
+        Read => 0,
+        List => 1,
+        Write => 2,
+        Cancel => 3,
+        Delete => 4,
+        Reveal => 5,
+        Admin => 6,
+    }
+}
+
+fn action_from_i32(v: i32) -> Option<Action> {
+    use Action::*;
+    match v {
+        0 => Some(Read),
+        1 => Some(List),
+        2 => Some(Write),
+        3 => Some(Cancel),
+        4 => Some(Delete),
+        5 => Some(Reveal),
+        6 => Some(Admin),
+        _ => None,
+    }
+}
+
+/// Wire-format mirror of [`Share`] — `Share` itself isn't `prost::Message`
+/// (it lives in `helion-authz`, which has no `prost` dependency), so the
+/// persisted job/workflow record needs its own flattened encoding, same
+/// rationale as [`RetryPolicyRecord`] below.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ShareRecord {
+    #[prost(string, tag = "1")]
+    pub grantee: String,
+    #[prost(int32, repeated, tag = "2")]
+    pub actions: Vec<i32>,
+    #[prost(string, tag = "3")]
+    pub granted_by: String,
+    #[prost(int64, tag = "4")]
+    pub granted_at_nanos: i64,
+}
+
+impl From<&Share> for ShareRecord {
+    fn from(s: &Share) -> Self {
+        Self {
+            grantee: s.grantee.clone(),
+            actions: s.actions.iter().map(|&a| action_to_i32(a)).collect(),
+            granted_by: s.granted_by.clone(),
+            granted_at_nanos: system_time_to_nanos(s.granted_at),
+        }
+    }
+}
+
+impl From<&ShareRecord> for Share {
+    fn from(r: &ShareRecord) -> Self {
+        Self {
+            grantee: r.grantee.clone(),
+            actions: r.actions.iter().filter_map(|&v| action_from_i32(v)).collect(),
+            granted_by: r.granted_by.clone(),
+            granted_at: UNIX_EPOCH + Duration::from_nanos(r.granted_at_nanos.max(0) as u64),
+        }
+    }
+}
 
 /// Wire-format encoding of [`JobStatus`]. `prost` enums must be `i32`;
 /// kept private since callers only ever see [`JobStatus`] itself.
@@ -151,6 +225,12 @@ pub struct JobRecord {
     pub priority: u32,
     #[prost(string, optional, tag = "12")]
     pub unschedulable_reason: Option<String>,
+    /// Grantee list widening this job's default owner-or-admin access
+    /// policy. Mutated only via [`crate::store::JobStore::update_shares`] —
+    /// see `shares.rs`'s module doc comment for the ownership-preservation
+    /// invariant this field alone (never `node_id`/`status`/etc.) carries.
+    #[prost(message, repeated, tag = "13")]
+    pub shares: Vec<ShareRecord>,
 }
 
 impl JobRecord {
@@ -181,6 +261,7 @@ impl JobRecord {
             retry_policy: retry_policy.map(Into::into),
             priority,
             unschedulable_reason: None,
+            shares: Vec::new(),
         }
     }
 
@@ -194,6 +275,17 @@ impl JobRecord {
 
     pub fn retry_policy(&self) -> Option<RetryPolicy> {
         self.retry_policy.clone().map(Into::into)
+    }
+
+    /// Decodes [`Self::shares`] back into [`Share`]s.
+    pub fn shares(&self) -> Vec<Share> {
+        self.shares.iter().map(Share::from).collect()
+    }
+
+    /// Replaces [`Self::shares`] wholesale — mirrors Go's
+    /// `j.Shares = append([]authz.Share(nil), shares...)` copy-in.
+    pub fn set_shares(&mut self, shares: &[Share]) {
+        self.shares = shares.iter().map(ShareRecord::from).collect();
     }
 }
 
@@ -220,6 +312,41 @@ mod tests {
         assert_eq!(decoded.id, "job-1");
         assert_eq!(decoded.status(), JobStatus::Dispatching);
         assert_eq!(decoded.node_id.as_deref(), Some("node-7"));
+    }
+
+    #[test]
+    fn share_round_trips_through_record() {
+        let share = Share {
+            grantee: "user:bob".to_string(),
+            actions: vec![helion_authz::Action::Read, helion_authz::Action::Cancel],
+            granted_by: "user:owner".to_string(),
+            granted_at: std::time::SystemTime::now(),
+        };
+
+        let record = ShareRecord::from(&share);
+        let bytes = record.encode_to_vec();
+        let decoded = ShareRecord::decode(bytes.as_slice()).expect("decode");
+        let back = Share::from(&decoded);
+
+        assert_eq!(back.grantee, "user:bob");
+        assert_eq!(back.actions, vec![helion_authz::Action::Read, helion_authz::Action::Cancel]);
+        assert_eq!(back.granted_by, "user:owner");
+    }
+
+    #[test]
+    fn job_record_shares_round_trip() {
+        let mut r = JobRecord::new("job-shares");
+        r.set_shares(&[Share {
+            grantee: "group:ml-team".to_string(),
+            actions: vec![helion_authz::Action::Read],
+            granted_by: "user:owner".to_string(),
+            granted_at: std::time::SystemTime::now(),
+        }]);
+
+        let bytes = r.encode_to_vec();
+        let decoded = JobRecord::decode(bytes.as_slice()).expect("decode");
+        assert_eq!(decoded.shares().len(), 1);
+        assert_eq!(decoded.shares()[0].grantee, "group:ml-team");
     }
 
     #[test]

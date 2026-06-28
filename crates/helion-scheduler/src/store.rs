@@ -508,6 +508,30 @@ impl JobStore {
         Ok(snapshot)
     }
 
+    /// Mirrors `shares.go`'s `UpdateShares`: read-modify-write of `Shares`
+    /// under the store's existing lock, persisted before the lock is
+    /// released so in-memory and on-disk state stay consistent — same
+    /// pattern every other mutator in this file already follows. Does
+    /// **not** touch `OwnerPrincipal`/`status`/any other field, matching
+    /// the Go original's ownership-preservation invariant. A nil/empty
+    /// `shares` is a valid revoke-all, same as Go.
+    pub fn update_shares(&self, id: &str, shares: &[helion_authz::Share]) -> Result<()> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        let previous = job.shares.clone();
+        job.set_shares(shares);
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persistence.put(&key, job) {
+            job.shares = previous;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
     /// Mirrors `SetUnschedulableReason`: best-effort by design in the Go
     /// original (the dispatch loop logs but doesn't abort on error) — this
     /// port keeps that by returning `Result` but callers are expected to
@@ -1115,6 +1139,80 @@ mod tests {
             assert_eq!(got.status(), JobStatus::Completed);
         }
         assert_eq!(store.count_total(), 10);
+    }
+
+    // ── shares ───────────────────────────────────────────────────────
+
+    #[test]
+    fn update_shares_replaces_list_and_persists() {
+        use helion_authz::{Action, Share};
+        let (_dir, store) = open_temp();
+        store.submit("job-shares").unwrap();
+
+        let shares = vec![Share {
+            grantee: "user:bob".to_string(),
+            actions: vec![Action::Read],
+            granted_by: "user:owner".to_string(),
+            granted_at: std::time::SystemTime::now(),
+        }];
+        store.update_shares("job-shares", &shares).unwrap();
+
+        let got = store.get("job-shares").unwrap();
+        assert_eq!(got.shares().len(), 1);
+        assert_eq!(got.shares()[0].grantee, "user:bob");
+
+        let persisted: JobRecord = store
+            .persistence
+            .get(&helion_persistence::job_key("job-shares"))
+            .unwrap();
+        assert_eq!(persisted.shares().len(), 1);
+    }
+
+    #[test]
+    fn update_shares_empty_revokes_all() {
+        use helion_authz::{Action, Share};
+        let (_dir, store) = open_temp();
+        store.submit("job-revoke").unwrap();
+        store
+            .update_shares(
+                "job-revoke",
+                &[Share {
+                    grantee: "user:bob".to_string(),
+                    actions: vec![Action::Read],
+                    granted_by: "user:owner".to_string(),
+                    granted_at: std::time::SystemTime::now(),
+                }],
+            )
+            .unwrap();
+
+        store.update_shares("job-revoke", &[]).unwrap();
+        assert!(store.get("job-revoke").unwrap().shares().is_empty());
+    }
+
+    #[test]
+    fn update_shares_unknown_job_errors() {
+        let (_dir, store) = open_temp();
+        let err = store.update_shares("nope", &[]).unwrap_err();
+        assert!(matches!(err, JobStoreError::NotFound(_)));
+    }
+
+    #[test]
+    fn update_shares_does_not_touch_other_fields() {
+        let (_dir, store) = open_temp();
+        store.submit("job-isolated").unwrap();
+        store
+            .transition(
+                "job-isolated",
+                JobStatus::Dispatching,
+                TransitionOptions { node_id: Some("node-9".to_string()), ..Default::default() },
+            )
+            .unwrap();
+
+        store.update_shares("job-isolated", &[]).unwrap();
+
+        let got = store.get("job-isolated").unwrap();
+        assert_eq!(got.status(), JobStatus::Dispatching);
+        assert_eq!(got.node_id.as_deref(), Some("node-9"));
     }
 
     // ── restore / persistence round trip ────────────────────────────
