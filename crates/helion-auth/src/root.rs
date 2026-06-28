@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 /// access controls. The parent directory is created (0700) if missing.
 #[cfg(unix)]
 pub fn write_root_token(token: &str, path: impl AsRef<Path>) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let path = path.as_ref();
     if let Some(dir) = path.parent() {

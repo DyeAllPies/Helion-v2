@@ -1,0 +1,18 @@
+[package]
+name = "helion-webauthn"
+version = "0.1.0"
+edition = "2021"
+description = "FIDO2 / WebAuthn credential storage and session state for admin endpoints (replaces internal/webauthn)"
+
+[dependencies]
+helion-persistence = { path = "../helion-persistence" }
+time = { version = "0.3", features = ["serde-well-known"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+prost = "0.13"
+thiserror = "1"
+sha2 = "0.10"
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
