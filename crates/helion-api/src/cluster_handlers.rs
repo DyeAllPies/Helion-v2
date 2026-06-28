@@ -7,10 +7,19 @@
 //! Job/workflow CRUD (`handlers_jobs.go`, `handlers_workflows.go`) and the
 //! WebSocket surface are separate, larger follow-ups — see #86's own
 //! "split further" note.
+//!
+//! ## Authn (#92)
+//!
+//! `/healthz` and `/readyz` stay unauthenticated, matching the Go original
+//! (probes need to work before a caller has a token). `/nodes` requires a
+//! valid bearer token — `ResourceKind` has no `Node` variant in
+//! `helion-authz`, so unlike `workflow_handlers` there's no per-resource
+//! `authz_check` to add here, only the authentication gate `handleListNodes`
+//! sits behind via `authMiddleware`.
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{FromRef, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use axum::routing::get;
@@ -18,9 +27,18 @@ use axum::Router;
 use helion_scheduler::registry::NodeRegistry;
 use serde::Serialize;
 
+use crate::auth::{AuthState, AuthenticatedPrincipal};
+
 #[derive(Clone)]
 pub struct ClusterApiState {
     pub registry: Arc<NodeRegistry>,
+    pub auth: AuthState,
+}
+
+impl FromRef<ClusterApiState> for AuthState {
+    fn from_ref(state: &ClusterApiState) -> AuthState {
+        state.auth.clone()
+    }
 }
 
 pub fn router(state: ClusterApiState) -> Router {
@@ -112,7 +130,10 @@ struct NodeListResponse {
     total: usize,
 }
 
-async fn list_nodes(State(state): State<ClusterApiState>) -> Json<NodeListResponse> {
+async fn list_nodes(
+    State(state): State<ClusterApiState>,
+    AuthenticatedPrincipal(_principal): AuthenticatedPrincipal,
+) -> Json<NodeListResponse> {
     let stale_after = state.registry.stale_after();
     let nodes: Vec<NodeInfo> = state
         .registry
@@ -137,10 +158,31 @@ async fn list_nodes(State(state): State<ClusterApiState>) -> Json<NodeListRespon
 mod tests {
     use super::*;
     use helion_scheduler::registry::HeartbeatCapacity;
+    use reqwest::header;
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    /// Builds a state + a bearer token good enough to pass `/nodes`'
+    /// authentication gate. The registry's tempdir is separate from the
+    /// auth store's so each test only needs to track the one it cares about.
+    fn auth_state(registry: Arc<NodeRegistry>) -> (tempfile::TempDir, ClusterApiState, String) {
+        let auth_dir = tempdir().unwrap();
+        let store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
+        let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        (auth_dir, ClusterApiState { registry, auth: AuthState { tokens } }, token)
+    }
+
+    fn auth_client(token: &str) -> reqwest::Client {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("valid header value"),
+        );
+        reqwest::Client::builder().default_headers(headers).build().unwrap()
+    }
 
     async fn spawn(state: ClusterApiState) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -155,7 +197,8 @@ mod tests {
     async fn healthz_always_ok() {
         let dir = tempdir().unwrap();
         let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
-        let addr = spawn(ClusterApiState { registry }).await;
+        let (_auth_dir, state, _token) = auth_state(registry);
+        let addr = spawn(state).await;
 
         let resp = reqwest::get(format!("http://{addr}/healthz")).await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -165,7 +208,8 @@ mod tests {
     async fn readyz_unready_with_no_nodes() {
         let dir = tempdir().unwrap();
         let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
-        let addr = spawn(ClusterApiState { registry }).await;
+        let (_auth_dir, state, _token) = auth_state(registry);
+        let addr = spawn(state).await;
 
         let resp = reqwest::get(format!("http://{addr}/readyz")).await.unwrap();
         assert_eq!(resp.status(), 503);
@@ -176,10 +220,22 @@ mod tests {
         let dir = tempdir().unwrap();
         let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         registry.register("node-1", "127.0.0.1:9000", HashMap::new(), None).unwrap();
-        let addr = spawn(ClusterApiState { registry }).await;
+        let (_auth_dir, state, _token) = auth_state(registry);
+        let addr = spawn(state).await;
 
         let resp = reqwest::get(format!("http://{addr}/readyz")).await.unwrap();
         assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn list_nodes_requires_a_bearer_token() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, _token) = auth_state(registry);
+        let addr = spawn(state).await;
+
+        let resp = reqwest::get(format!("http://{addr}/nodes")).await.unwrap();
+        assert_eq!(resp.status(), 401);
     }
 
     #[tokio::test]
@@ -194,9 +250,10 @@ mod tests {
                 HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, total_gpus: 0 },
             )
             .unwrap();
-        let addr = spawn(ClusterApiState { registry }).await;
+        let (_auth_dir, state, token) = auth_state(registry);
+        let addr = spawn(state).await;
 
-        let resp = reqwest::get(format!("http://{addr}/nodes")).await.unwrap();
+        let resp = auth_client(&token).get(format!("http://{addr}/nodes")).send().await.unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 1);
@@ -210,9 +267,10 @@ mod tests {
     async fn list_nodes_empty_when_no_nodes_registered() {
         let dir = tempdir().unwrap();
         let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
-        let addr = spawn(ClusterApiState { registry }).await;
+        let (_auth_dir, state, token) = auth_state(registry);
+        let addr = spawn(state).await;
 
-        let resp = reqwest::get(format!("http://{addr}/nodes")).await.unwrap();
+        let resp = auth_client(&token).get(format!("http://{addr}/nodes")).send().await.unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 0);
         assert!(body["nodes"].as_array().unwrap().is_empty());
