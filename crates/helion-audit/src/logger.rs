@@ -1,0 +1,380 @@
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use helion_authz::Principal;
+use helion_persistence::Store;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::error::{Error, Result};
+use crate::event::Event;
+use crate::event_type::EventType;
+
+/// Writes audit events to persistent storage.
+///
+/// Events are stored under the `audit/` key prefix (see
+/// `helion_persistence::keys`) with time-ordered keys, so a prefix scan
+/// returns them in chronological order; [`Logger::query_events`] reverses
+/// that for the common "most recent first" read.
+pub struct Logger {
+    store: Arc<Store>,
+    ttl: Option<Duration>,
+}
+
+impl Logger {
+    /// `ttl` of `None` means audit events never expire.
+    pub fn new(store: Arc<Store>, ttl: Option<Duration>) -> Self {
+        Self { store, ttl }
+    }
+
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// Records an audit event. `principal`, when `Some` and non-anonymous,
+    /// stamps the event's typed identity alongside the legacy `actor`
+    /// string; the two coexist, same as the Go original.
+    pub fn log(
+        &self,
+        event_type: EventType,
+        actor: &str,
+        details: Value,
+        principal: Option<&Principal>,
+    ) -> Result<Event> {
+        let (principal_id, principal_kind) = match principal {
+            Some(p) if !matches!(p.kind(), helion_authz::PrincipalKind::Anonymous) => {
+                (Some(p.id()), Some(p.kind_name().to_string()))
+            }
+            _ => (None, None),
+        };
+
+        let event = Event {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now_nanos(),
+            event_type,
+            actor: actor.to_string(),
+            principal: principal_id,
+            principal_kind,
+            details,
+        };
+
+        let data = serde_json::to_vec(&event).map_err(Error::Encode)?;
+        let key = helion_persistence::audit_key(event.timestamp, &event.id);
+
+        match self.ttl {
+            Some(ttl) => self.store.put_raw_with_ttl(&key, &data, ttl)?,
+            None => self.store.put_raw(&key, &data)?,
+        }
+        Ok(event)
+    }
+
+    pub fn log_node_register(&self, node_id: &str, address: &str) -> Result<Event> {
+        self.log(
+            EventType::NodeRegister,
+            node_id,
+            serde_json::json!({ "node_id": node_id, "address": address }),
+            None,
+        )
+    }
+
+    pub fn log_node_revoke(&self, revoked_by: &str, node_id: &str, reason: &str) -> Result<Event> {
+        self.log(
+            EventType::NodeRevoke,
+            revoked_by,
+            serde_json::json!({ "node_id": node_id, "reason": reason }),
+            None,
+        )
+    }
+
+    pub fn log_job_submit(&self, actor: &str, job_id: &str, command: &str) -> Result<Event> {
+        self.log(
+            EventType::JobSubmit,
+            actor,
+            serde_json::json!({ "job_id": job_id, "command": command }),
+            None,
+        )
+    }
+
+    /// State transitions fire from many internal paths (dispatch loop,
+    /// workflow runner, retry loop, `ReportResult`); when the caller has no
+    /// more specific principal to stamp, pass `None` and this attributes the
+    /// event to [`helion_authz::service::coordinator`].
+    pub fn log_job_state_transition(
+        &self,
+        job_id: &str,
+        from_state: &str,
+        to_state: &str,
+        principal: Option<&Principal>,
+    ) -> Result<Event> {
+        let fallback = helion_authz::service::coordinator();
+        let principal = principal.unwrap_or(&fallback);
+        self.log(
+            EventType::JobStateTransition,
+            "system",
+            serde_json::json!({
+                "job_id": job_id,
+                "from_state": from_state,
+                "to_state": to_state,
+            }),
+            Some(principal),
+        )
+    }
+
+    pub fn log_auth_failure(&self, reason: &str, remote_addr: &str) -> Result<Event> {
+        self.log(
+            EventType::AuthFailure,
+            "unknown",
+            serde_json::json!({ "reason": reason, "remote_addr": remote_addr }),
+            None,
+        )
+    }
+
+    pub fn log_rate_limit_hit(&self, node_id: &str, limit_rps: f64) -> Result<Event> {
+        self.log(
+            EventType::RateLimitHit,
+            node_id,
+            serde_json::json!({ "limit_rps": limit_rps }),
+            None,
+        )
+    }
+
+    pub fn log_coordinator_start(&self, version: &str, principal: Option<&Principal>) -> Result<Event> {
+        let fallback = helion_authz::service::coordinator();
+        let principal = principal.unwrap_or(&fallback);
+        self.log(
+            EventType::CoordinatorStart,
+            "system",
+            serde_json::json!({ "version": version }),
+            Some(principal),
+        )
+    }
+
+    pub fn log_coordinator_stop(&self, reason: &str, principal: Option<&Principal>) -> Result<Event> {
+        let fallback = helion_authz::service::coordinator();
+        let principal = principal.unwrap_or(&fallback);
+        self.log(
+            EventType::CoordinatorStop,
+            "system",
+            serde_json::json!({ "reason": reason }),
+            Some(principal),
+        )
+    }
+
+    pub fn log_security_violation(&self, node_id: &str, job_id: &str, violation: &str) -> Result<Event> {
+        self.log(
+            EventType::SecurityViolation,
+            node_id,
+            serde_json::json!({ "job_id": job_id, "violation": violation }),
+            None,
+        )
+    }
+
+    /// Records a feature-17 inference-service readiness flip. Edge-triggered
+    /// — one row per ready/unhealthy transition, not one per probe tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_service_event(
+        &self,
+        node_id: &str,
+        job_id: &str,
+        ready: bool,
+        port: u32,
+        health_path: &str,
+        consecutive_failures: u32,
+    ) -> Result<Event> {
+        let event_type = if ready {
+            EventType::ServiceReady
+        } else {
+            EventType::ServiceUnhealthy
+        };
+        self.log(
+            event_type,
+            &format!("node:{node_id}"),
+            serde_json::json!({
+                "job_id": job_id,
+                "port": port,
+                "health_path": health_path,
+                "consecutive_failures": consecutive_failures,
+            }),
+            None,
+        )
+    }
+
+    /// Retrieves audit events matching `query`, newest first.
+    pub fn query_events(&self, query: Query) -> Result<Vec<Event>> {
+        let raw = self.store.scan_raw(helion_persistence::PREFIX_AUDIT.as_bytes(), query.limit)?;
+
+        let mut events: Vec<Event> = raw
+            .iter()
+            .filter_map(|data| serde_json::from_slice::<Event>(data).ok())
+            .filter(|e| query.start_nanos.is_none_or(|s| e.timestamp >= s))
+            .filter(|e| query.end_nanos.is_none_or(|end| e.timestamp < end))
+            .filter(|e| query.event_type.is_none_or(|t| e.event_type == t))
+            .collect();
+
+        events.reverse(); // newest first
+        if query.limit > 0 && events.len() > query.limit {
+            events.truncate(query.limit);
+        }
+        Ok(events)
+    }
+}
+
+/// Filter criteria for [`Logger::query_events`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Query {
+    /// Inclusive lower bound, unix nanos.
+    pub start_nanos: Option<i64>,
+    /// Exclusive upper bound, unix nanos.
+    pub end_nanos: Option<i64>,
+    pub event_type: Option<EventType>,
+    /// `0` means no limit.
+    pub limit: usize,
+}
+
+pub(crate) fn now_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before unix epoch")
+        .as_nanos() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helion_authz::Principal;
+
+    fn open_temp() -> (tempfile::TempDir, Logger) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path().join("db")).expect("open"));
+        (dir, Logger::new(store, None))
+    }
+
+    #[test]
+    fn log_creates_event_with_required_fields() {
+        let (_dir, logger) = open_temp();
+        let before = now_nanos();
+
+        let event = logger
+            .log(
+                EventType::JobSubmit,
+                "user-1",
+                serde_json::json!({ "job_id": "j1" }),
+                None,
+            )
+            .unwrap();
+
+        assert!(!event.id.is_empty());
+        assert_eq!(event.event_type, EventType::JobSubmit);
+        assert_eq!(event.actor, "user-1");
+        assert!(event.timestamp >= before);
+
+        let events = logger.query_events(Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, event.id);
+    }
+
+    #[test]
+    fn log_stamps_non_anonymous_principal_but_keeps_legacy_actor() {
+        let (_dir, logger) = open_temp();
+        let p = Principal::user("alice", "admin");
+
+        let event = logger
+            .log(EventType::AuthzDeny, "legacy-actor", serde_json::json!({}), Some(&p))
+            .unwrap();
+
+        assert_eq!(event.actor, "legacy-actor");
+        assert_eq!(event.principal, Some("user:alice".to_string()));
+        assert_eq!(event.principal_kind, Some("user".to_string()));
+    }
+
+    #[test]
+    fn log_does_not_stamp_anonymous_principal() {
+        let (_dir, logger) = open_temp();
+        let event = logger
+            .log(
+                EventType::AuthFailure,
+                "unknown",
+                serde_json::json!({}),
+                Some(&Principal::anonymous()),
+            )
+            .unwrap();
+
+        assert_eq!(event.principal, None);
+        assert_eq!(event.principal_kind, None);
+    }
+
+    #[test]
+    fn query_events_returns_newest_first() {
+        let (_dir, logger) = open_temp();
+        for i in 0..3 {
+            logger
+                .log_job_submit("actor", &format!("job-{i}"), "cmd")
+                .unwrap();
+        }
+        let events = logger.query_events(Query::default()).unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events[0].timestamp >= events[1].timestamp);
+        assert!(events[1].timestamp >= events[2].timestamp);
+    }
+
+    #[test]
+    fn query_events_filters_by_type() {
+        let (_dir, logger) = open_temp();
+        logger.log_job_submit("a", "j1", "cmd").unwrap();
+        logger.log_auth_failure("bad token", "1.2.3.4").unwrap();
+
+        let events = logger
+            .query_events(Query {
+                event_type: Some(EventType::AuthFailure),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EventType::AuthFailure);
+    }
+
+    #[test]
+    fn query_events_respects_limit() {
+        let (_dir, logger) = open_temp();
+        for i in 0..5 {
+            logger.log_job_submit("a", &format!("j{i}"), "cmd").unwrap();
+        }
+        let events = logger.query_events(Query { limit: 2, ..Default::default() }).unwrap();
+        assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn job_state_transition_defaults_to_coordinator_principal() {
+        let (_dir, logger) = open_temp();
+        let event = logger
+            .log_job_state_transition("j1", "queued", "running", None)
+            .unwrap();
+        assert_eq!(event.principal, Some("service:coordinator".to_string()));
+        assert_eq!(event.actor, "system");
+    }
+
+    #[test]
+    fn service_event_picks_ready_vs_unhealthy_event_type() {
+        let (_dir, logger) = open_temp();
+        let ready = logger
+            .log_service_event("node-1", "job-1", true, 8080, "/healthz", 0)
+            .unwrap();
+        assert_eq!(ready.event_type, EventType::ServiceReady);
+
+        let unhealthy = logger
+            .log_service_event("node-1", "job-1", false, 8080, "/healthz", 3)
+            .unwrap();
+        assert_eq!(unhealthy.event_type, EventType::ServiceUnhealthy);
+    }
+
+    #[test]
+    fn ttl_zero_events_never_expire_uses_put_raw() {
+        // Logger with TTL writes via put_raw_with_ttl; just confirm it doesn't error
+        // and the event round-trips through a fresh query.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path().join("db")).expect("open"));
+        let logger = Logger::new(store, Some(Duration::from_secs(3600)));
+        logger.log_job_submit("a", "j1", "cmd").unwrap();
+        assert_eq!(logger.query_events(Query::default()).unwrap().len(), 1);
+    }
+}

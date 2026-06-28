@@ -12,6 +12,7 @@ members = [
     "crates/helion-webauthn",
     "crates/helion-node",
     "crates/helion-api",
+    "crates/helion-audit",
 ]
 resolver = "2"
 

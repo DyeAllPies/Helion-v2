@@ -144,6 +144,39 @@ impl Store {
         })
     }
 
+    /// Returns the raw, non-proto-decoded values whose keys begin with
+    /// `prefix`, in key order, skipping expired entries. `limit` of `0`
+    /// means no limit. Used by `helion-audit`, whose events are JSON (not
+    /// proto) and whose retrieval needs raw bytes rather than [`Store::list`]'s
+    /// proto decode.
+    pub fn scan_raw(&self, prefix: &[u8], limit: usize) -> Result<Vec<Vec<u8>>> {
+        self.with_db(|db| {
+            let txn = db.begin_read().map_err(Box::new)?;
+            let table = match txn.open_table(TABLE) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+                Err(e) => return Err(Box::new(e).into()),
+            };
+
+            let mut results = Vec::new();
+            for entry in table.iter().map_err(Box::new)? {
+                let (key, value) = entry.map_err(Box::new)?;
+                if !key.value().starts_with(prefix) {
+                    continue;
+                }
+                let (expires_at, payload) = decode_entry(value.value());
+                if is_expired(expires_at) {
+                    continue;
+                }
+                results.push(payload.to_vec());
+                if limit > 0 && results.len() >= limit {
+                    break;
+                }
+            }
+            Ok(results)
+        })
+    }
+
     /// Writes raw, non-proto bytes under `key` (used for X.509 DER bytes).
     pub fn put_raw(&self, key: &[u8], value: &[u8]) -> Result<()> {
         self.write_entry(key, value.to_vec(), None)
