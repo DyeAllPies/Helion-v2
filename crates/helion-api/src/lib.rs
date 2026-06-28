@@ -16,6 +16,10 @@
 //! sends a `DispatchRequest` carrying only `job_id`; the real command
 //! payload is a follow-up, not something this crate can backfill.
 
+mod coordinator_server;
+
+pub use coordinator_server::CoordinatorServer;
+
 use helion_proto::node_service_client::NodeServiceClient;
 use helion_proto::DispatchRequest;
 use helion_scheduler::node_record::NodeRecord;

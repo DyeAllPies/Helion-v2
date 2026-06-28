@@ -2,27 +2,35 @@
 // internal/nodeserver/server.go's `Dispatch`/`Cancel`/`GetMetrics`, minus
 // the scope explicitly deferred to Phase-4 follow-ups (see this crate's
 // module doc comment in main.rs): artifact staging, GPU device
-// allocation, long-running service jobs, and the ReportResult/StreamLogs
-// callbacks to the coordinator. A job that needs any of those is
-// rejected up front with a clear error rather than silently dropping the
-// behavior.
+// allocation, and long-running service jobs. A job that needs any of
+// those is rejected up front with a clear error rather than silently
+// dropping the behavior.
+//
+// ReportResult/StreamLogs (#85) ARE wired here: after a (non-rejected)
+// job finishes, `report_result_and_logs` mirrors `server.go`'s
+// `reportResult` + the stdout/stderr `StreamLogs` call, best-effort —
+// a callback failure is logged and does not change the DispatchAck.
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use helion_proto::coordinator_service_client::CoordinatorServiceClient;
 use helion_proto::node_service_server::NodeService;
 use helion_proto::{
-    Ack, CancelRequest as PbCancelRequest, DispatchAck, DispatchRequest, Empty, NodeMetrics,
+    Ack, CancelRequest as PbCancelRequest, DispatchAck, DispatchRequest, Empty, JobResult,
+    LogChunk, NodeMetrics,
 };
+use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
 use crate::runtime_client::RuntimeClient;
-use crate::runtime_proto::{ResourceLimits as RtResourceLimits, RunRequest};
+use crate::runtime_proto::{ResourceLimits as RtResourceLimits, RunRequest, RunResponse};
 
 pub struct Server {
     runtime: RuntimeClient,
     node_id: String,
     running_jobs: AtomicI32,
     total_jobs: AtomicI32,
+    coordinator: Option<CoordinatorServiceClient<Channel>>,
 }
 
 impl Server {
@@ -32,6 +40,74 @@ impl Server {
             node_id: node_id.into(),
             running_jobs: AtomicI32::new(0),
             total_jobs: AtomicI32::new(0),
+            coordinator: None,
+        }
+    }
+
+    /// Attaches a coordinator client used for the post-job ReportResult/
+    /// StreamLogs callbacks. `addr` is dialed lazily (mirrors
+    /// `grpcclient.New`'s eager-but-cheap dial; `connect_lazy` defers the
+    /// actual connection to first use so a coordinator that isn't up yet
+    /// doesn't block node-agent startup).
+    pub fn with_coordinator(mut self, addr: &str) -> anyhow::Result<Self> {
+        let endpoint = if addr.starts_with("http://") || addr.starts_with("https://") {
+            addr.to_string()
+        } else {
+            format!("http://{addr}")
+        };
+        let channel = Channel::from_shared(endpoint)?.connect_lazy();
+        self.coordinator = Some(CoordinatorServiceClient::new(channel));
+        Ok(self)
+    }
+
+    /// Mirrors `server.go`'s `reportResult` + the unconditional
+    /// `StreamLogs` call on the batch-dispatch tail. Best-effort: failures
+    /// are logged, never surfaced to the Dispatch caller.
+    async fn report_result_and_logs(&self, job_id: &str, result: &RunResponse) {
+        let Some(mut client) = self.coordinator.clone() else {
+            return;
+        };
+
+        let err_msg = if !result.kill_reason.is_empty() {
+            result.kill_reason.clone()
+        } else {
+            result.error.clone()
+        };
+        let success = result.exit_code == 0 && result.kill_reason.is_empty();
+
+        if let Err(e) = client
+            .report_result(JobResult {
+                job_id: job_id.to_string(),
+                node_id: self.node_id.clone(),
+                success,
+                exit_code: result.exit_code,
+                error: err_msg,
+                runtime: "rust".to_string(),
+                ..Default::default()
+            })
+            .await
+        {
+            tracing::warn!(job_id, error = %e, "ReportResult failed");
+        }
+
+        if !result.stdout.is_empty() || !result.stderr.is_empty() {
+            let chunks: Vec<LogChunk> = [(&result.stdout, 1u64), (&result.stderr, 2u64)]
+                .into_iter()
+                .filter(|(data, _)| !data.is_empty())
+                .map(|(data, seq)| LogChunk {
+                    job_id: job_id.to_string(),
+                    node_id: self.node_id.clone(),
+                    data: data.clone(),
+                    seq,
+                    sent_at: None,
+                })
+                .collect();
+            if let Err(e) = client
+                .stream_logs(tokio_stream::iter(chunks))
+                .await
+            {
+                tracing::warn!(job_id, error = %e, "StreamLogs failed");
+            }
         }
     }
 }
@@ -89,9 +165,13 @@ impl NodeService for Server {
 
         match result {
             Ok(resp) if resp.error.is_empty() => {
+                self.report_result_and_logs(&req.job_id, &resp).await;
                 Ok(Response::new(DispatchAck { job_id: req.job_id, accepted: true, error: String::new() }))
             }
-            Ok(resp) => Ok(Response::new(reject(&req.job_id, &resp.error))),
+            Ok(resp) => {
+                self.report_result_and_logs(&req.job_id, &resp).await;
+                Ok(Response::new(reject(&req.job_id, &resp.error)))
+            }
             Err(e) => Ok(Response::new(reject(&req.job_id, &format!("runtime dispatch failed: {e:#}")))),
         }
     }
@@ -184,5 +264,138 @@ mod tests {
         assert_eq!(metrics.node_id, "node-1");
         assert_eq!(metrics.running_jobs, 0);
         assert_eq!(metrics.total_jobs, 0);
+    }
+
+    /// Captures every `ReportResult`/`StreamLogs` call it receives so
+    /// `report_result_and_logs`'s mapping (success/error/kill_reason ->
+    /// `JobResult`, stdout/stderr -> `LogChunk`s) can be asserted against,
+    /// same loopback-gRPC pattern `helion-api`'s dispatcher tests use.
+    struct RecordingCoordinator {
+        results: std::sync::Mutex<Vec<JobResult>>,
+        log_chunks: std::sync::Mutex<Vec<LogChunk>>,
+    }
+
+    #[tonic::async_trait]
+    impl helion_proto::coordinator_service_server::CoordinatorService for RecordingCoordinator {
+        async fn register(
+            &self,
+            _request: Request<helion_proto::RegisterRequest>,
+        ) -> Result<Response<helion_proto::RegisterResponse>, Status> {
+            unimplemented!()
+        }
+
+        type HeartbeatStream = std::pin::Pin<
+            Box<dyn tonic::codegen::tokio_stream::Stream<Item = Result<helion_proto::HeartbeatAck, Status>> + Send>,
+        >;
+
+        async fn heartbeat(
+            &self,
+            _request: Request<tonic::Streaming<helion_proto::HeartbeatMessage>>,
+        ) -> Result<Response<Self::HeartbeatStream>, Status> {
+            unimplemented!()
+        }
+
+        async fn report_result(&self, request: Request<JobResult>) -> Result<Response<Ack>, Status> {
+            self.results.lock().unwrap().push(request.into_inner());
+            Ok(Response::new(Ack { ok: true }))
+        }
+
+        async fn stream_logs(
+            &self,
+            request: Request<tonic::Streaming<LogChunk>>,
+        ) -> Result<Response<Ack>, Status> {
+            let mut stream = request.into_inner();
+            while let Some(chunk) = stream.message().await? {
+                self.log_chunks.lock().unwrap().push(chunk);
+            }
+            Ok(Response::new(Ack { ok: true }))
+        }
+
+        async fn report_service_event(
+            &self,
+            _request: Request<helion_proto::ServiceEvent>,
+        ) -> Result<Response<Ack>, Status> {
+            unimplemented!()
+        }
+    }
+
+    async fn spawn_recording_coordinator() -> (std::net::SocketAddr, std::sync::Arc<RecordingCoordinator>) {
+        use helion_proto::coordinator_service_server::CoordinatorServiceServer;
+
+        let coordinator = std::sync::Arc::new(RecordingCoordinator {
+            results: std::sync::Mutex::new(Vec::new()),
+            log_chunks: std::sync::Mutex::new(Vec::new()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let served = coordinator.clone();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CoordinatorServiceServer::from_arc(served))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        (addr, coordinator)
+    }
+
+    #[tokio::test]
+    async fn report_result_and_logs_reports_success_and_streams_output() {
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let server = Server::new("/nonexistent.sock", "node-1")
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+
+        server
+            .report_result_and_logs(
+                "job-1",
+                &RunResponse {
+                    job_id: "job-1".into(),
+                    exit_code: 0,
+                    stdout: b"hello".to_vec(),
+                    stderr: Vec::new(),
+                    error: String::new(),
+                    kill_reason: String::new(),
+                },
+            )
+            .await;
+
+        let results = coordinator.results.lock().unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].success);
+        assert_eq!(results[0].node_id, "node-1");
+        assert_eq!(results[0].runtime, "rust");
+
+        let chunks = coordinator.log_chunks.lock().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].data, b"hello");
+    }
+
+    #[tokio::test]
+    async fn report_result_and_logs_prefers_kill_reason_as_error() {
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let server = Server::new("/nonexistent.sock", "node-1")
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+
+        server
+            .report_result_and_logs(
+                "job-1",
+                &RunResponse {
+                    job_id: "job-1".into(),
+                    exit_code: -1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    error: "exec failed".into(),
+                    kill_reason: "OOMKilled".into(),
+                },
+            )
+            .await;
+
+        let results = coordinator.results.lock().unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].success);
+        assert_eq!(results[0].error, "OOMKilled");
     }
 }

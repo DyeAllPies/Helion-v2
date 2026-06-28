@@ -33,6 +33,12 @@ struct Args {
     /// This node's identifier, reported in NodeMetrics.
     #[arg(long)]
     node_id: String,
+
+    /// Coordinator address for the ReportResult/StreamLogs callbacks. When
+    /// omitted, those callbacks are skipped (mirrors `nodeserver.New` being
+    /// passed a nil `*grpcclient.Client`).
+    #[arg(long)]
+    coordinator_addr: Option<String>,
 }
 
 #[tokio::main]
@@ -45,7 +51,10 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let addr = args.listen.parse()?;
-    let server = server::Server::new(args.runtime_socket, args.node_id);
+    let mut server = server::Server::new(args.runtime_socket, args.node_id);
+    if let Some(coordinator_addr) = &args.coordinator_addr {
+        server = server.with_coordinator(coordinator_addr)?;
+    }
 
     tracing::info!(%addr, "helion-node listening");
     tonic::transport::Server::builder()
