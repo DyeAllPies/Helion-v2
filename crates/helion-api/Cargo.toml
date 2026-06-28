@@ -10,7 +10,10 @@ helion-scheduler = { path = "../helion-scheduler" }
 tonic   = "0.12"
 tokio   = { version = "1", features = ["rt-multi-thread"] }
 thiserror = "1"
+tracing = "0.1"
+rand    = "0.8"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
+tempfile = "3"
