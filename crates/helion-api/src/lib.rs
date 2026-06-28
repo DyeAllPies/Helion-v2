@@ -7,8 +7,10 @@
 //! This crate is also where the rest of Phase 4 (`internal/api`'s
 //! REST/WebSocket handler surface) lands — see issue #83 and its filed
 //! follow-ups. [`cluster_router`]/[`ClusterApiState`] (#86's first slice)
-//! covers `/healthz`, `/readyz`, `/nodes`; job/workflow CRUD and the
-//! WebSocket surface remain follow-up work.
+//! covers `/healthz`, `/readyz`, `/nodes`; [`workflow_router`]/
+//! [`WorkflowApiState`] (#89) covers workflow submit/get/list/cancel/retry
+//! (narrower than the Go original — see that module's doc comment for what's
+//! deferred). Job CRUD (#88) and the WebSocket surface remain follow-up work.
 //!
 //! `JobRecord` (helion-scheduler) has no `command`/`args`/`env`/
 //! `resources` fields yet — the same gap `helion_scheduler::scheduler`,
@@ -19,9 +21,11 @@
 
 mod cluster_handlers;
 mod coordinator_server;
+mod workflow_handlers;
 
 pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::CoordinatorServer;
+pub use workflow_handlers::{router as workflow_router, WorkflowApiState};
 
 use helion_proto::node_service_client::NodeServiceClient;
 use helion_proto::DispatchRequest;
