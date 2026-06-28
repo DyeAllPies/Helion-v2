@@ -1,0 +1,163 @@
+//! Coordinator-side gRPC client surface for Phase 4 ("Node agent & gRPC
+//! surface"). [`GrpcNodeDispatcher`] is the production implementation of
+//! `helion_scheduler::recovery::NodeDispatcher` the module doc comment on
+//! that trait calls out as missing — it dials a node's `NodeService`
+//! (proto/node.proto) over gRPC and sends the `Dispatch` RPC.
+//!
+//! This crate is also where the rest of Phase 4 (`internal/api`'s
+//! REST/WebSocket handler surface) lands eventually — see issue #83 and
+//! its filed follow-ups for the rest of that scope; this first cut only
+//! covers the dispatch client.
+//!
+//! `JobRecord` (helion-scheduler) has no `command`/`args`/`env`/
+//! `resources` fields yet — the same gap `helion_scheduler::scheduler`,
+//! `::usage`, and `::recovery`'s module doc comments already flag. Until
+//! a follow-up adds the full job-spec fields, [`GrpcNodeDispatcher`]
+//! sends a `DispatchRequest` carrying only `job_id`; the real command
+//! payload is a follow-up, not something this crate can backfill.
+
+use helion_proto::node_service_client::NodeServiceClient;
+use helion_proto::DispatchRequest;
+use helion_scheduler::node_record::NodeRecord;
+use helion_scheduler::record::JobRecord;
+use helion_scheduler::recovery::NodeDispatcher;
+use tonic::transport::Channel;
+
+/// Dials each node fresh per dispatch call (mirrors `node_dispatcher.go`'s
+/// `GRPCNodeDispatcher`, which also does not pool connections — node
+/// dispatch is infrequent enough per-node that connection reuse isn't
+/// load-bearing here). `NodeDispatcher::dispatch_to_node` is sync because
+/// the trait is shared with the (sync) recovery-loop call site; this
+/// blocks the given Tokio runtime handle for the duration of the RPC.
+pub struct GrpcNodeDispatcher {
+    runtime: tokio::runtime::Handle,
+}
+
+impl GrpcNodeDispatcher {
+    pub fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self { runtime }
+    }
+
+    async fn dispatch_async(node: &NodeRecord, job: &JobRecord) -> Result<(), String> {
+        let endpoint = if node.address.starts_with("http://") || node.address.starts_with("https://") {
+            node.address.clone()
+        } else {
+            format!("http://{}", node.address)
+        };
+
+        let channel: Channel = Channel::from_shared(endpoint)
+            .map_err(|e| format!("node {}: invalid address: {e}", node.node_id))?
+            .connect()
+            .await
+            .map_err(|e| format!("node {}: connect failed: {e}", node.node_id))?;
+
+        let mut client = NodeServiceClient::new(channel);
+        let ack = client
+            .dispatch(DispatchRequest { job_id: job.id.clone(), ..Default::default() })
+            .await
+            .map_err(|e| format!("node {}: dispatch RPC failed: {e}", node.node_id))?
+            .into_inner();
+
+        if !ack.accepted {
+            return Err(format!("node {} rejected job {}: {}", node.node_id, job.id, ack.error));
+        }
+        Ok(())
+    }
+}
+
+impl NodeDispatcher for GrpcNodeDispatcher {
+    fn dispatch_to_node(&self, node: &NodeRecord, job: &JobRecord) -> Result<(), String> {
+        self.runtime.block_on(Self::dispatch_async(node, job))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helion_proto::node_service_server::{NodeService, NodeServiceServer};
+    use helion_proto::{Ack, CancelRequest, Empty, NodeMetrics};
+    use std::net::SocketAddr;
+    use tonic::{Request, Response, Status};
+
+    struct FakeNode {
+        accept: bool,
+    }
+
+    #[tonic::async_trait]
+    impl NodeService for FakeNode {
+        async fn dispatch(
+            &self,
+            request: Request<DispatchRequest>,
+        ) -> Result<Response<helion_proto::DispatchAck>, Status> {
+            let job_id = request.into_inner().job_id;
+            Ok(Response::new(helion_proto::DispatchAck {
+                job_id,
+                accepted: self.accept,
+                error: if self.accept { String::new() } else { "no capacity".into() },
+            }))
+        }
+
+        async fn cancel(&self, _request: Request<CancelRequest>) -> Result<Response<Ack>, Status> {
+            Ok(Response::new(Ack { ok: true }))
+        }
+
+        async fn get_metrics(&self, _request: Request<Empty>) -> Result<Response<NodeMetrics>, Status> {
+            Ok(Response::new(NodeMetrics::default()))
+        }
+    }
+
+    async fn spawn_fake_node(accept: bool) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(NodeServiceServer::new(FakeNode { accept }))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn dispatch_to_node_succeeds_when_accepted() {
+        let addr = spawn_fake_node(true).await;
+        let handle = tokio::runtime::Handle::current();
+        let dispatcher = GrpcNodeDispatcher::new(handle);
+        let node = NodeRecord::new("node-1", addr.to_string());
+        let job = JobRecord::new("job-1");
+
+        let result = tokio::task::spawn_blocking(move || dispatcher.dispatch_to_node(&node, &job))
+            .await
+            .unwrap();
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn dispatch_to_node_surfaces_rejection() {
+        let addr = spawn_fake_node(false).await;
+        let handle = tokio::runtime::Handle::current();
+        let dispatcher = GrpcNodeDispatcher::new(handle);
+        let node = NodeRecord::new("node-1", addr.to_string());
+        let job = JobRecord::new("job-1");
+
+        let result = tokio::task::spawn_blocking(move || dispatcher.dispatch_to_node(&node, &job))
+            .await
+            .unwrap();
+        assert!(result.unwrap_err().contains("no capacity"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_to_node_surfaces_connect_failure() {
+        let handle = tokio::runtime::Handle::current();
+        let dispatcher = GrpcNodeDispatcher::new(handle);
+        let node = NodeRecord::new("node-1", "127.0.0.1:1");
+        let job = JobRecord::new("job-1");
+
+        let result = tokio::task::spawn_blocking(move || dispatcher.dispatch_to_node(&node, &job))
+            .await
+            .unwrap();
+        assert!(result.is_err());
+    }
+}

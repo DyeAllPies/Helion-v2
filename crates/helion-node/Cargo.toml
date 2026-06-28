@@ -1,0 +1,25 @@
+[package]
+name = "helion-node"
+version = "0.1.0"
+edition = "2021"
+description = "Helion node agent — gRPC NodeService server, forwards Dispatch/Cancel to helion-runtime over UDS"
+
+[[bin]]
+name = "helion-node"
+path = "src/main.rs"
+
+[dependencies]
+helion-proto = { path = "../helion-proto" }
+prost   = "0.13"
+tonic   = "0.12"
+tokio   = { version = "1", features = ["full"] }
+anyhow  = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap    = { version = "4", features = ["derive"] }
+
+[build-dependencies]
+prost-build = "0.13"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
