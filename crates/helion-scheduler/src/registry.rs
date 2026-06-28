@@ -282,6 +282,20 @@ impl NodeRegistry {
         self.len() == 0
     }
 
+    /// Exposes the staleness window so callers (e.g. the REST node-listing
+    /// handler) can derive per-node health the same way [`Self::healthy_nodes`]
+    /// does, without duplicating the 2x-heartbeat-interval computation.
+    pub fn stale_after(&self) -> Duration {
+        self.stale_after
+    }
+
+    /// Forwards to the underlying store's liveness check — see
+    /// [`helion_persistence::Store::ping`]. Exposed here so the `/readyz`
+    /// REST handler doesn't need its own handle to the persistence layer.
+    pub fn ping(&self) -> helion_persistence::Result<()> {
+        self.persistence.ping()
+    }
+
     /// Mirrors `CountTotal`/`CountHealthy`.
     pub fn count_healthy(&self) -> usize {
         self.healthy_nodes().len()
