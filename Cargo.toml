@@ -9,6 +9,7 @@ members = [
     "crates/helion-auth",
     "crates/helion-authz",
     "crates/helion-pqcrypto",
+    "crates/helion-webauthn",
 ]
 resolver = "2"
 
