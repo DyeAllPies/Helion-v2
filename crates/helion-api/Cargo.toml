@@ -2,13 +2,17 @@
 name = "helion-api"
 version = "0.1.0"
 edition = "2021"
-description = "Coordinator-side gRPC client surface (replaces internal/api's node-dispatch half) — Phase 4 of the Rust rewrite"
+description = "Coordinator-side gRPC client surface and REST API surface — Phase 4 of the Rust rewrite"
 
 [dependencies]
-helion-proto     = { path = "../helion-proto" }
-helion-scheduler = { path = "../helion-scheduler" }
+helion-proto       = { path = "../helion-proto" }
+helion-scheduler   = { path = "../helion-scheduler" }
+helion-persistence = { path = "../helion-persistence" }
 tonic   = "0.12"
 tokio   = { version = "1", features = ["rt-multi-thread"] }
+axum    = "0.8"
+serde   = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "1"
 tracing = "0.1"
 rand    = "0.8"
@@ -17,3 +21,4 @@ rand    = "0.8"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }

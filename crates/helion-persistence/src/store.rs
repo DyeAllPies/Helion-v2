@@ -44,6 +44,13 @@ impl Store {
         f(db)
     }
 
+    /// Liveness check for the `/readyz` handler: confirms the database is
+    /// open and can begin a read transaction, mirroring the Go store's
+    /// `Ping` (a BadgerDB no-op transaction).
+    pub fn ping(&self) -> Result<()> {
+        self.with_db(|db| db.begin_read().map(|_| ()).map_err(|e| Box::new(e).into()))
+    }
+
     /// Serializes `value` and writes it under `key` with no expiry.
     pub fn put<T: Message>(&self, key: &[u8], value: &T) -> Result<()> {
         self.write_entry(key, value.encode_to_vec(), None)

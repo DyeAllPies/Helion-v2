@@ -5,9 +5,10 @@
 //! (proto/node.proto) over gRPC and sends the `Dispatch` RPC.
 //!
 //! This crate is also where the rest of Phase 4 (`internal/api`'s
-//! REST/WebSocket handler surface) lands eventually — see issue #83 and
-//! its filed follow-ups for the rest of that scope; this first cut only
-//! covers the dispatch client.
+//! REST/WebSocket handler surface) lands — see issue #83 and its filed
+//! follow-ups. [`cluster_router`]/[`ClusterApiState`] (#86's first slice)
+//! covers `/healthz`, `/readyz`, `/nodes`; job/workflow CRUD and the
+//! WebSocket surface remain follow-up work.
 //!
 //! `JobRecord` (helion-scheduler) has no `command`/`args`/`env`/
 //! `resources` fields yet — the same gap `helion_scheduler::scheduler`,
@@ -16,8 +17,10 @@
 //! sends a `DispatchRequest` carrying only `job_id`; the real command
 //! payload is a follow-up, not something this crate can backfill.
 
+mod cluster_handlers;
 mod coordinator_server;
 
+pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::CoordinatorServer;
 
 use helion_proto::node_service_client::NodeServiceClient;
