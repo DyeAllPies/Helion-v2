@@ -8,6 +8,7 @@ description = "Coordinator-side gRPC client surface and REST API surface — Pha
 helion-proto       = { path = "../helion-proto" }
 helion-scheduler   = { path = "../helion-scheduler" }
 helion-persistence = { path = "../helion-persistence" }
+helion-dag         = { path = "../helion-dag" }
 tonic   = "0.12"
 tokio   = { version = "1", features = ["rt-multi-thread"] }
 axum    = "0.8"
