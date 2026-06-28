@@ -1,0 +1,16 @@
+[package]
+name = "helion-api"
+version = "0.1.0"
+edition = "2021"
+description = "Coordinator-side gRPC client surface (replaces internal/api's node-dispatch half) — Phase 4 of the Rust rewrite"
+
+[dependencies]
+helion-proto     = { path = "../helion-proto" }
+helion-scheduler = { path = "../helion-scheduler" }
+tonic   = "0.12"
+tokio   = { version = "1", features = ["rt-multi-thread"] }
+thiserror = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net"] }
