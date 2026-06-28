@@ -83,13 +83,15 @@ Additionally for this workflow:
    deviate only when the Go interface is doing real polymorphic work
    worth preserving (state that reasoning in the PR/close comment when you
    do).
-3. **When a phase introduces a new crate dependency, verify its actual API
-   shape from source before writing code against it** — pre-1.0 crates
-   (common for PQC/crypto: `rcgen`, `ml-kem`, `ml-dsa`, `rustls`'s own
-   verifier-builder surface) change signatures across minor versions often
-   enough that guessing from a half-remembered example is a poor bet. Run
-   `cargo fetch` once the dependency is in `Cargo.toml`, then read the
-   vendored source directly under
+3. **When a phase introduces a new crate dependency — or a new consumer of
+   this repo's own tonic/prost-generated code — verify the actual API
+   shape from source before writing code against it.** This applies to
+   two distinct traps: pre-1.0 external crates (common for PQC/crypto:
+   `rcgen`, `ml-kem`, `ml-dsa`, `rustls`'s own verifier-builder surface)
+   change signatures across minor versions often enough that guessing
+   from a half-remembered example is a poor bet — run `cargo fetch` once
+   the dependency is in `Cargo.toml`, then read the vendored source
+   directly under
    `~/.cargo/registry/src/index.crates.io-*/<crate>-<version>/src/` (use
    `Bash`/`Grep`, not `WebFetch` — no docs.rs round trip needed and it's
    usually faster). Confirmed in #80 (2026-06): `ml-dsa`'s `Generate` trait
@@ -97,7 +99,18 @@ Additionally for this workflow:
    `rcgen` 0.14's `CertificateParams::from_ca_cert_pem` turned out to be
    `pub(crate)`-only despite being usable in the crate's own doc examples —
    both were only discoverable by reading the actual source, not by
-   pattern-matching on the crate's README.
+   pattern-matching on the crate's README. The second trap: this repo's
+   own `helion-proto` types do **not** live under a `helion::` submodule
+   despite the proto `package helion;` declaration — `tonic::include_proto!`
+   expands the generated code directly at the crate root, so the path is
+   `helion_proto::DispatchRequest`/`helion_proto::node_service_server::
+   NodeService`, not `helion_proto::helion::DispatchRequest`. Confirmed in
+   #83 (2026-06): guessed the nested-module form, got `E0432`/unresolved-
+   import errors, and had to run `cargo doc -p helion-proto --no-deps` (or
+   grep `target/debug/build/helion-proto-*/out/helion.rs` directly) to
+   find the real layout. Check the actual generated output the same way
+   before importing from `helion-proto` (or any future tonic/prost crate
+   in this workspace) rather than assuming the package name nests.
 4. **Implement, with tests ported from the Go package as the parity
    baseline** (per the plan doc's testing section), then add
    Rust-idiomatic tests on top (property tests for anything with
