@@ -9,6 +9,8 @@ helion-proto       = { path = "../helion-proto" }
 helion-scheduler   = { path = "../helion-scheduler" }
 helion-persistence = { path = "../helion-persistence" }
 helion-dag         = { path = "../helion-dag" }
+helion-auth        = { path = "../helion-auth" }
+helion-authz       = { path = "../helion-authz" }
 tonic   = "0.12"
 tokio   = { version = "1", features = ["rt-multi-thread"] }
 axum    = "0.8"

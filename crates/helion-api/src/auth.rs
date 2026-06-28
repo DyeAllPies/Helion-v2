@@ -1,0 +1,120 @@
+//! Authn/authz wiring for `helion-api`'s REST surface — replaces
+//! `internal/api/middleware.go`'s `authMiddleware` and `internal/api/authz.go`'s
+//! `authzCheck` for the routes this crate has ported so far
+//! (`cluster_handlers`, `workflow_handlers`).
+//!
+//! [`AuthenticatedPrincipal`] is an axum extractor: it validates the
+//! `Authorization: Bearer <jwt>` header against a [`helion_auth::TokenManager`]
+//! and resolves a [`helion_authz::Principal`], the same role→kind mapping
+//! `resolvePrincipalFromClaims` uses on the Go side. [`authz_check`] is the
+//! handler-side adapter mirroring `authzCheck`: it turns a
+//! [`helion_authz::DenyError`] into a 403 with the same `{error, code}` body
+//! shape.
+//!
+//! ## Narrower than the Go original
+//!
+//! No equivalent of `DisableAuth` (Go's dev-mode bypass that stamps a
+//! synthetic `dev-admin` principal) — every request needs a valid bearer
+//! token. No cert-CN binding check (feature 33, needs the mTLS surface this
+//! crate doesn't have yet), no WebAuthn-tier enforcement (feature 34, no
+//! routes ported yet that need it), no group-membership lookup (feature 38's
+//! `populateGroups` — needs a Rust groups store), and no persisted audit
+//! trail: `EventAuthzDeny`/`LogAuthFailure` have no Rust port (`internal/audit`
+//! isn't ported), so denies and auth failures are only `tracing::warn!`'d,
+//! not durably recorded. A Rust audit crate is a separate follow-up; until
+//! it lands, this is "wired but not yet auditable."
+
+use axum::extract::{FromRef, FromRequestParts};
+use axum::http::{header, request::Parts, StatusCode};
+use axum::response::{IntoResponse, Json};
+use helion_authz::{Action, DenyError, Principal, Resource};
+use serde::Serialize;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct AuthState {
+    pub tokens: Arc<helion_auth::TokenManager>,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+fn unauthorized(message: &str) -> axum::response::Response {
+    (StatusCode::UNAUTHORIZED, Json(ErrorResponse { error: message.into() })).into_response()
+}
+
+/// An authenticated caller, resolved from a validated bearer token.
+/// Extracting this is the only way a handler observes a [`Principal`] —
+/// there is no "trust the request body" path, unlike the pre-#92 handlers
+/// that read `owner_principal` straight off the JSON body.
+pub struct AuthenticatedPrincipal(pub Principal);
+
+impl<S> FromRequestParts<S> for AuthenticatedPrincipal
+where
+    AuthState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let auth_state = AuthState::from_ref(state);
+
+        let header_value = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| unauthorized("missing or invalid authorization header"))?;
+        let token = header_value
+            .strip_prefix("Bearer ")
+            .ok_or_else(|| unauthorized("missing or invalid authorization header"))?;
+
+        let claims = auth_state.tokens.validate_token(token).map_err(|err| {
+            tracing::warn!(error = %err, "token validation failed");
+            unauthorized("authentication failed")
+        })?;
+
+        Ok(AuthenticatedPrincipal(principal_from_claims(&claims)))
+    }
+}
+
+/// Mirrors `resolvePrincipalFromClaims`'s role→kind table:
+/// `"node"` → `Node`, `"job"` → `Job`, anything else (`"admin"`, `"user"`,
+/// empty, future roles) → `User`.
+fn principal_from_claims(claims: &helion_auth::Claims) -> Principal {
+    match claims.role.as_str() {
+        "node" => Principal::node(claims.sub.clone()),
+        "job" => Principal::job(claims.sub.clone()),
+        _ => Principal::user(claims.sub.clone(), claims.role.clone()),
+    }
+}
+
+#[derive(Serialize)]
+struct ForbiddenResponse {
+    error: &'static str,
+    code: String,
+}
+
+/// Mirrors `Server.authzCheck`: evaluates `p` against `action`/`res` and, on
+/// deny, returns the 403 response a handler should return immediately.
+/// Allow returns `Ok(())` with no side effects.
+#[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
+pub fn authz_check(p: &Principal, action: Action, res: &Resource) -> Result<(), axum::response::Response> {
+    helion_authz::allow(p, action, res).map_err(|de: DenyError| {
+        tracing::warn!(
+            code = %de.code,
+            action = ?de.action,
+            resource_kind = ?de.resource_kind,
+            resource_id = %res.id,
+            principal_kind = de.principal_kind,
+            reason = %de.reason,
+            "authz deny"
+        );
+        (
+            StatusCode::FORBIDDEN,
+            Json(ForbiddenResponse { error: "forbidden", code: de.code.to_string() }),
+        )
+            .into_response()
+    })
+}

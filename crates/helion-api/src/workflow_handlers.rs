@@ -19,25 +19,33 @@
 //! `WorkflowResponse` in the Go original — they round-trip exactly what
 //! `Workflow`/`WorkflowJob` can hold today, nothing more.
 //!
-//! No authz/audit layer is wired into `helion-api` yet (same gap
-//! `cluster_handlers` notes) — `OwnerPrincipal` is accepted from the
-//! request body rather than stamped from an authenticated principal, and
-//! none of the Go handler's `authzCheck`/audit-log calls have an
-//! equivalent here. A follow-up that wires authentication into this crate
-//! should revisit both.
+//! ## Authn/authz (#92)
+//!
+//! Every route requires a valid bearer token (see [`crate::auth`]):
+//! `owner_principal` is stamped from the authenticated [`helion_authz::Principal`]
+//! on submit, never read from the request body; get/cancel/retry run the
+//! resource through [`crate::authz_check`] (owner-or-share, mirroring
+//! `handleGetWorkflow`/`handleCancelWorkflow`'s `authzCheck(ActionRead/
+//! ActionCancel, ...)`); list filters per-row the same way
+//! `handleListWorkflows` does. No audit-log persistence yet — denies are
+//! `tracing::warn!`'d, not written to a durable trail (no Rust audit-log
+//! port exists; see `crate::auth`'s doc comment).
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRef, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
+use helion_authz::{Action, Resource};
 use helion_dag::DependencyCondition;
 use helion_scheduler::store::JobStore;
 use helion_scheduler::workflow::{Workflow, WorkflowError, WorkflowJob};
 use helion_scheduler::workflow_store::WorkflowStore;
 use serde::{Deserialize, Serialize};
+
+use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
 
 /// Mirrors `handleSubmitWorkflow`'s `maxWorkflowJobs` cap.
 const MAX_WORKFLOW_JOBS: usize = 100;
@@ -46,6 +54,17 @@ const MAX_WORKFLOW_JOBS: usize = 100;
 pub struct WorkflowApiState {
     pub workflows: Arc<WorkflowStore>,
     pub jobs: Arc<JobStore>,
+    pub auth: AuthState,
+}
+
+impl FromRef<WorkflowApiState> for AuthState {
+    fn from_ref(state: &WorkflowApiState) -> AuthState {
+        state.auth.clone()
+    }
+}
+
+fn workflow_resource(wf: &Workflow) -> Resource {
+    Resource::workflow(wf.id.clone(), wf.owner_principal.clone()).with_shares(wf.shares())
 }
 
 pub fn router(state: WorkflowApiState) -> Router {
@@ -74,8 +93,6 @@ struct SubmitWorkflowRequest {
     id: String,
     #[serde(default)]
     name: String,
-    #[serde(default)]
-    owner_principal: String,
     #[serde(default)]
     priority: Option<u32>,
     #[serde(default)]
@@ -238,6 +255,7 @@ fn workflow_error_response(err: WorkflowError) -> axum::response::Response {
 
 async fn submit_workflow(
     State(state): State<WorkflowApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Json(req): Json<SubmitWorkflowRequest>,
 ) -> axum::response::Response {
     if req.id.is_empty() {
@@ -273,7 +291,12 @@ async fn submit_workflow(
         })
         .collect();
 
-    let wf = Workflow::new(req.id.clone(), req.name, req.owner_principal, priority, jobs);
+    let owner_principal = principal.id();
+    let wf = Workflow::new(req.id.clone(), req.name, owner_principal.clone(), priority, jobs);
+
+    if let Err(resp) = authz_check(&principal, Action::Write, &workflow_resource(&wf)) {
+        return resp;
+    }
 
     if let Err(err) = state.workflows.submit(wf) {
         return workflow_error_response(err);
@@ -288,12 +311,17 @@ async fn submit_workflow(
 
 async fn get_workflow(
     State(state): State<WorkflowApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    match state.workflows.get(&id) {
-        Ok(wf) => Json(workflow_to_response(&wf, &state.jobs)).into_response(),
-        Err(err) => workflow_error_response(err),
+    let wf = match state.workflows.get(&id) {
+        Ok(wf) => wf,
+        Err(err) => return workflow_error_response(err),
+    };
+    if let Err(resp) = authz_check(&principal, Action::Read, &workflow_resource(&wf)) {
+        return resp;
     }
+    Json(workflow_to_response(&wf, &state.jobs)).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -304,6 +332,7 @@ struct ListQuery {
 
 async fn list_workflows(
     State(state): State<WorkflowApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(q): Query<ListQuery>,
 ) -> axum::response::Response {
     let page = match q.page {
@@ -322,22 +351,38 @@ async fn list_workflows(
     let mut all = state.workflows.list();
     all.sort_by_key(|w| std::cmp::Reverse(w.created_at_nanos));
 
-    let total = all.len();
+    // Per-row filter, not `authz_check` — a denial here is expected
+    // behaviour (the caller just can't see someone else's workflow), not a
+    // security event worth logging, mirroring `handleListWorkflows`'s
+    // comment that per-row denials do NOT audit.
+    let permitted: Vec<&Workflow> = all
+        .iter()
+        .filter(|wf| helion_authz::allow(&principal, Action::Read, &workflow_resource(wf)).is_ok())
+        .collect();
+
+    let total = permitted.len();
     let start = ((page - 1) * size).min(total);
     let end = (start + size).min(total);
 
-    let responses: Vec<WorkflowResponse> = all[start..end]
-        .iter()
-        .map(|wf| workflow_to_response(wf, &state.jobs))
-        .collect();
+    let responses: Vec<WorkflowResponse> =
+        permitted[start..end].iter().map(|wf| workflow_to_response(wf, &state.jobs)).collect();
 
     Json(WorkflowListResponse { workflows: responses, total, page, size }).into_response()
 }
 
 async fn cancel_workflow(
     State(state): State<WorkflowApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path(id): Path<String>,
 ) -> axum::response::Response {
+    let wf = match state.workflows.get(&id) {
+        Ok(wf) => wf,
+        Err(err) => return workflow_error_response(err),
+    };
+    if let Err(resp) = authz_check(&principal, Action::Cancel, &workflow_resource(&wf)) {
+        return resp;
+    }
+
     match state.workflows.cancel(&id, &state.jobs) {
         Ok(()) => Json(serde_json::json!({
             "id": id,
@@ -356,6 +401,7 @@ struct RetryQuery {
 
 async fn retry_workflow(
     State(state): State<WorkflowApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path(id): Path<String>,
     Query(q): Query<RetryQuery>,
 ) -> axum::response::Response {
@@ -363,6 +409,17 @@ async fn retry_workflow(
         Some(f) if !f.is_empty() => f,
         _ => return error_response(StatusCode::BAD_REQUEST, "from query parameter is required"),
     };
+
+    let wf = match state.workflows.get(&id) {
+        Ok(wf) => wf,
+        Err(err) => return workflow_error_response(err),
+    };
+    // Mirrors the Go original: retry is gated by `ActionCancel`, not a
+    // distinct retry action — retrying is "cancel the failed run and
+    // restart from a step," authority-wise the same as cancelling it.
+    if let Err(resp) = authz_check(&principal, Action::Cancel, &workflow_resource(&wf)) {
+        return resp;
+    }
 
     match state.workflows.retry_from_step(&id, &from_step, &state.jobs) {
         Ok(()) => Json(serde_json::json!({
@@ -379,14 +436,18 @@ async fn retry_workflow(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::header;
     use std::net::SocketAddr;
     use tempfile::tempdir;
 
-    fn open_state() -> (tempfile::TempDir, WorkflowApiState) {
+    fn open_state() -> (tempfile::TempDir, WorkflowApiState, Arc<helion_auth::TokenManager>) {
         let dir = tempdir().unwrap();
         let workflows = Arc::new(WorkflowStore::open(dir.path().join("wf")).unwrap());
         let jobs = Arc::new(JobStore::open(dir.path().join("jobs")).unwrap());
-        (dir, WorkflowApiState { workflows, jobs })
+        let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
+        let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
+        let state = WorkflowApiState { workflows, jobs, auth: AuthState { tokens: Arc::clone(&tokens) } };
+        (dir, state, tokens)
     }
 
     async fn spawn(state: WorkflowApiState) -> SocketAddr {
@@ -398,15 +459,27 @@ mod tests {
         addr
     }
 
+    /// A `reqwest::Client` that sends `token` as a bearer credential on
+    /// every request — every route requires one since #92.
+    fn auth_client(token: &str) -> reqwest::Client {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("valid header value"),
+        );
+        reqwest::Client::builder().default_headers(headers).build().unwrap()
+    }
+
     fn submit_body(id: &str, jobs: serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "id": id, "name": "wf", "jobs": jobs })
     }
 
     #[tokio::test]
     async fn submit_and_get_round_trips() {
-        let (_dir, state) = open_state();
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let client = reqwest::Client::new();
+        let client = auth_client(&token);
 
         let resp = client
             .post(format!("http://{addr}/workflows"))
@@ -420,6 +493,7 @@ mod tests {
         assert_eq!(body["status"], "running");
         assert_eq!(body["jobs"][0]["name"], "a");
         assert!(body["jobs"][0]["job_id"].as_str().unwrap().contains("wf-1"));
+        assert_eq!(body["owner_principal"], "user:alice");
 
         let resp = client.get(format!("http://{addr}/workflows/wf-1")).send().await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -428,10 +502,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_rejects_empty_jobs() {
-        let (_dir, state) = open_state();
+    async fn submit_without_bearer_token_is_401() {
+        let (_dir, state, _tokens) = open_state();
         let addr = spawn(state).await;
         let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body("wf-1", serde_json::json!([{"name": "a"}])))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn get_denies_a_non_owning_non_admin_caller() {
+        let (_dir, state, tokens) = open_state();
+        let owner_token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let other_token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+
+        let owner_client = auth_client(&owner_token);
+        let resp = owner_client
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body("wf-1", serde_json::json!([{"name": "a"}])))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+
+        let other_client = auth_client(&other_token);
+        let resp = other_client.get(format!("http://{addr}/workflows/wf-1")).send().await.unwrap();
+        assert_eq!(resp.status(), 403);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "not_owner");
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_empty_jobs() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
 
         let resp = client
             .post(format!("http://{addr}/workflows"))
@@ -444,9 +557,10 @@ mod tests {
 
     #[tokio::test]
     async fn submit_rejects_duplicate_id() {
-        let (_dir, state) = open_state();
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let client = reqwest::Client::new();
+        let client = auth_client(&token);
 
         let body = submit_body("wf-1", serde_json::json!([{"name": "a"}]));
         client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
@@ -456,9 +570,10 @@ mod tests {
 
     #[tokio::test]
     async fn submit_rejects_invalid_dag() {
-        let (_dir, state) = open_state();
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let client = reqwest::Client::new();
+        let client = auth_client(&token);
 
         let resp = client
             .post(format!("http://{addr}/workflows"))
@@ -474,17 +589,20 @@ mod tests {
 
     #[tokio::test]
     async fn get_unknown_workflow_is_404() {
-        let (_dir, state) = open_state();
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let resp = reqwest::get(format!("http://{addr}/workflows/missing")).await.unwrap();
+        let client = auth_client(&token);
+        let resp = client.get(format!("http://{addr}/workflows/missing")).send().await.unwrap();
         assert_eq!(resp.status(), 404);
     }
 
     #[tokio::test]
     async fn list_paginates_and_sorts_newest_first() {
-        let (_dir, state) = open_state();
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let client = reqwest::Client::new();
+        let client = auth_client(&token);
 
         for i in 0..3 {
             let body = submit_body(&format!("wf-{i}"), serde_json::json!([{"name": "a"}]));
@@ -501,18 +619,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_rejects_invalid_size() {
-        let (_dir, state) = open_state();
+    async fn list_only_returns_workflows_the_caller_can_read() {
+        let (_dir, state, tokens) = open_state();
+        let alice_token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let bob_token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let resp = reqwest::get(format!("http://{addr}/workflows?size=0")).await.unwrap();
+
+        let alice = auth_client(&alice_token);
+        alice
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body("wf-alice", serde_json::json!([{"name": "a"}])))
+            .send()
+            .await
+            .unwrap();
+
+        let bob = auth_client(&bob_token);
+        let resp = bob.get(format!("http://{addr}/workflows")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 0);
+        assert!(body["workflows"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_rejects_invalid_size() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        let resp = client.get(format!("http://{addr}/workflows?size=0")).send().await.unwrap();
         assert_eq!(resp.status(), 400);
     }
 
     #[tokio::test]
     async fn cancel_transitions_to_cancelled() {
-        let (_dir, state) = open_state();
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let client = reqwest::Client::new();
+        let client = auth_client(&token);
 
         let body = submit_body("wf-1", serde_json::json!([{"name": "a"}]));
         client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
@@ -527,18 +671,20 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_unknown_workflow_is_404() {
-        let (_dir, state) = open_state();
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let client = reqwest::Client::new();
+        let client = auth_client(&token);
         let resp = client.delete(format!("http://{addr}/workflows/missing")).send().await.unwrap();
         assert_eq!(resp.status(), 404);
     }
 
     #[tokio::test]
     async fn cancel_already_terminal_is_409() {
-        let (_dir, state) = open_state();
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let client = reqwest::Client::new();
+        let client = auth_client(&token);
 
         let body = submit_body("wf-1", serde_json::json!([{"name": "a"}]));
         client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
@@ -550,18 +696,20 @@ mod tests {
 
     #[tokio::test]
     async fn retry_requires_from_param() {
-        let (_dir, state) = open_state();
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let client = reqwest::Client::new();
+        let client = auth_client(&token);
         let resp = client.post(format!("http://{addr}/workflows/wf-1/retry")).send().await.unwrap();
         assert_eq!(resp.status(), 400);
     }
 
     #[tokio::test]
     async fn retry_rejects_non_failed_workflow() {
-        let (_dir, state) = open_state();
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
-        let client = reqwest::Client::new();
+        let client = auth_client(&token);
 
         let body = submit_body("wf-1", serde_json::json!([{"name": "a"}]));
         client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
