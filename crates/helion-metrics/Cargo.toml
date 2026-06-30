@@ -1,0 +1,16 @@
+[package]
+name = "helion-metrics"
+version = "0.1.0"
+edition = "2021"
+description = "Cluster metrics: REST snapshot provider + Prometheus exposition (replaces internal/metrics)"
+
+[dependencies]
+prometheus = "0.14"
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies.prometheus]
+version = "0.14"
+features = ["process"]
+
+[dev-dependencies]
+serde_json = "1"
