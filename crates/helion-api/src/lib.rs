@@ -22,18 +22,23 @@
 //! original.
 //!
 //! `JobRecord::owner_principal` (helion-scheduler, #107) is now stamped at
-//! submit time and read by `job_handlers`' authz checks. The remaining gap
-//! `helion_scheduler::scheduler`, `::usage`, and `::recovery`'s module doc
-//! comments flag (other job-spec fields) still applies: [`GrpcNodeDispatcher`]
-//! sends a `DispatchRequest` carrying only `job_id`, not the full command
-//! payload now available on `JobSpec`; wiring that through is a separate
-//! follow-up from this crate's REST surface.
+//! submit time and read by `job_handlers`' authz checks. [`GrpcNodeDispatcher`]
+//! now sends the full `DispatchRequest` payload (command/args/env/limits/
+//! inputs/outputs/node_selector/gpus/service) via [`build_dispatch_request`],
+//! not just `job_id` (#77).
 //!
 //! [`service_router`]/[`ServiceApiState`] (#109) covers the read-only
 //! `GET /api/services/{job_id}` lookup against the `ServiceRegistry` writes
 //! land in via `ReportServiceEvent` (#104/#107) — see `service_handlers`'s
 //! module doc comment for what's narrower than the Go original (no list
 //! route in this slice).
+//!
+//! [`dispatch::DispatchLoop`] (#77) is the dispatch *loop* — polling
+//! `JobStore` for pending jobs, workflow-eligibility gating, node
+//! selection, and firing [`GrpcNodeDispatcher`] (or any other
+//! `NodeDispatcher`) — see that module's doc comment for what's deferred
+//! (artifact resolution, event-bus publishing, per-tick usage refresh,
+//! retry backoff windows).
 
 mod auth;
 mod cluster_handlers;
@@ -50,11 +55,58 @@ pub use service_handlers::{router as service_router, ServiceApiState};
 pub use workflow_handlers::{router as workflow_router, WorkflowApiState};
 
 use helion_proto::node_service_client::NodeServiceClient;
-use helion_proto::DispatchRequest;
+use helion_proto::{
+    ArtifactBinding, DispatchRequest, ResourceLimits as ProtoResourceLimits,
+    ServiceSpec as ProtoServiceSpec,
+};
 use helion_scheduler::node_record::NodeRecord;
-use helion_scheduler::record::JobRecord;
+use helion_scheduler::record::{ArtifactBindingRecord, JobRecord};
 use helion_scheduler::recovery::NodeDispatcher;
 use tonic::transport::Channel;
+
+mod dispatch;
+pub use dispatch::DispatchLoop;
+
+/// Maps `job`'s `spec` (if any) onto the wire `DispatchRequest` the node's
+/// `NodeService::Dispatch` RPC expects. Mirrors `node_dispatcher.go`'s
+/// request construction. A job with no `spec` (legacy/test record) sends a
+/// bare `job_id`, same as before this field mapping existed.
+fn build_dispatch_request(job: &JobRecord) -> DispatchRequest {
+    let Some(spec) = &job.spec else {
+        return DispatchRequest { job_id: job.id.clone(), ..Default::default() };
+    };
+    DispatchRequest {
+        job_id: job.id.clone(),
+        command: spec.command.clone(),
+        args: spec.args.clone(),
+        env: spec.env.clone(),
+        timeout_seconds: spec.timeout_seconds as i64,
+        limits: spec.limits.as_ref().map(|l| ProtoResourceLimits {
+            memory_bytes: l.memory_bytes,
+            cpu_quota_us: l.cpu_quota_us,
+            cpu_period_us: l.cpu_period_us,
+        }),
+        working_dir: spec.working_dir.clone(),
+        inputs: spec.inputs.iter().map(to_proto_binding).collect(),
+        outputs: spec.outputs.iter().map(to_proto_binding).collect(),
+        node_selector: spec.node_selector.clone(),
+        gpus: spec.resources.as_ref().map(|r| r.gpus).unwrap_or(0),
+        service: spec.service.as_ref().map(|s| ProtoServiceSpec {
+            port: s.port,
+            health_path: s.health_path.clone(),
+            health_initial_ms: s.health_initial_ms,
+        }),
+    }
+}
+
+fn to_proto_binding(b: &ArtifactBindingRecord) -> ArtifactBinding {
+    ArtifactBinding {
+        name: b.name.clone(),
+        uri: b.uri.clone().unwrap_or_default(),
+        local_path: b.local_path.clone().unwrap_or_default(),
+        sha256: b.sha256.clone().unwrap_or_default(),
+    }
+}
 
 /// Dials each node fresh per dispatch call (mirrors `node_dispatcher.go`'s
 /// `GRPCNodeDispatcher`, which also does not pool connections — node
@@ -86,7 +138,7 @@ impl GrpcNodeDispatcher {
 
         let mut client = NodeServiceClient::new(channel);
         let ack = client
-            .dispatch(DispatchRequest { job_id: job.id.clone(), ..Default::default() })
+            .dispatch(build_dispatch_request(job))
             .await
             .map_err(|e| format!("node {}: dispatch RPC failed: {e}", node.node_id))?
             .into_inner();
