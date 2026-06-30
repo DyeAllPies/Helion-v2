@@ -4,24 +4,15 @@
 //!
 //! ## Narrower than the Go original
 //!
-//! [`helion_scheduler::record::JobSpec`] has no `timeout_seconds`,
-//! `working_dir`, or cgroup `ResourceLimits` (`memory_bytes`/`cpu_quota_us`/
-//! `cpu_period_us`) fields — those never landed in the Rust job-spec port
-//! (#103 added `command`/`args`/`env`/`secret_keys`/`service`/`inputs`/
-//! `outputs`/`resources`/`node_selector` only). This handler's
-//! `SubmitRequest` is correspondingly narrower: it accepts and validates
-//! everything `JobSpec` can hold, and silently has no field for the rest,
-//! same approach `workflow_handlers.rs` already took for `Workflow`/
-//! `WorkflowJob`. A follow-up extending `JobSpec` should extend this
-//! handler's request/response shape and validation to match.
-//!
-//! Also not ported: the `?dry_run=` preflight (feature 24), the
-//! env-var dynamic-loader denylist (feature 25, needs a per-node exception
-//! config this crate has no store for), and the key-level secret-ACL
-//! policy check (`checkSecretSetPolicy`, issue #27 — key-level ACL
-//! tracking is still an open backlog item). `secret_keys` declaration
-//! shape validation and GET-time redaction (feature 26) *are* ported, since
-//! both are pure functions with no external policy dependency.
+//! #106 closed the `timeout_seconds`/`working_dir`/cgroup `ResourceLimits`
+//! gap and ported the `?dry_run=` preflight (feature 24). Still not
+//! ported: the env-var dynamic-loader denylist (feature 25, needs a
+//! per-node exception config this crate has no store for), and the
+//! key-level secret-ACL policy check (`checkSecretSetPolicy`, issue #27 —
+//! key-level ACL tracking is still an open backlog item). `secret_keys`
+//! declaration shape validation and GET-time redaction (feature 26) *are*
+//! ported, since both are pure functions with no external policy
+//! dependency.
 //!
 //! No audit-log persistence for submit/cancel/patch (mirrors
 //! `workflow_handlers.rs`: optional `audit` field, `tracing::warn!` only
@@ -41,7 +32,8 @@ use axum::routing::{get, post};
 use axum::Router;
 use helion_authz::{Action, Resource};
 use helion_scheduler::record::{
-    ArtifactBindingRecord, JobRecord, JobSpec, ResourceRequestRecord, ServiceSpecRecord,
+    ArtifactBindingRecord, JobRecord, JobSpec, ResourceLimitsRecord, ResourceRequestRecord,
+    ServiceSpecRecord,
 };
 use helion_scheduler::retry::{Backoff, RetryPolicy};
 use helion_scheduler::status::JobStatus;
@@ -71,6 +63,18 @@ const MAX_SECRET_KEYS: usize = 32;
 const MAX_NON_ADMIN_PRIORITY: u32 = 70;
 const FORBIDDEN_COMMAND_CHARS: &[char] = &['/', '\\', '`', '$', '|', '&', ';', '<', '>', '\0'];
 const REDACTION_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Mirrors `maxTimeoutSeconds`.
+const MAX_TIMEOUT_SECONDS: u32 = 3600;
+/// Mirrors `maxWorkingDirLen`.
+const MAX_WORKING_DIR_LEN: usize = 512;
+/// Mirrors `minMemoryBytes`.
+const MIN_MEMORY_BYTES: u64 = 4 << 20;
+/// Mirrors `minCPUPeriodUS`/`maxCPUPeriodUS`.
+const MIN_CPU_PERIOD_US: u64 = 1_000;
+const MAX_CPU_PERIOD_US: u64 = 1_000_000;
+/// Mirrors `maxCPUCores`.
+const MAX_CPU_CORES: u64 = 512;
 
 #[derive(Clone)]
 pub struct JobApiState {
@@ -130,6 +134,16 @@ struct ResourceRequest {
 }
 
 #[derive(Deserialize, Default)]
+struct ResourceLimitsRequest {
+    #[serde(default)]
+    memory_bytes: u64,
+    #[serde(default)]
+    cpu_quota_us: u64,
+    #[serde(default)]
+    cpu_period_us: u64,
+}
+
+#[derive(Deserialize, Default)]
 struct RetryPolicyRequest {
     #[serde(default)]
     max_attempts: u32,
@@ -167,6 +181,29 @@ struct SubmitRequest {
     priority: Option<u32>,
     #[serde(default)]
     retry_policy: Option<RetryPolicyRequest>,
+    #[serde(default)]
+    timeout_seconds: u32,
+    #[serde(default)]
+    working_dir: String,
+    #[serde(default)]
+    limits: Option<ResourceLimitsRequest>,
+}
+
+#[derive(Deserialize, Default)]
+struct SubmitQuery {
+    #[serde(default)]
+    dry_run: Option<String>,
+}
+
+/// Mirrors `ParseDryRunParam`: accepts `?dry_run=true|1` (case-insensitive),
+/// rejects any other non-empty value.
+fn parse_dry_run(q: &SubmitQuery) -> Result<bool, String> {
+    match q.dry_run.as_deref() {
+        None => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("false") || v == "0" || v.is_empty() => Ok(false),
+        Some(_) => Err("dry_run must be true or false".into()),
+    }
 }
 
 #[derive(Serialize)]
@@ -191,6 +228,13 @@ struct ResourceResponse {
     memory_bytes: u64,
     slots: u32,
     gpus: u32,
+}
+
+#[derive(Serialize, Default)]
+struct ResourceLimitsResponse {
+    memory_bytes: u64,
+    cpu_quota_us: u64,
+    cpu_period_us: u64,
 }
 
 #[derive(Serialize)]
@@ -229,6 +273,16 @@ struct JobResponse {
     owner_principal: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     workflow_id: String,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    timeout_seconds: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    working_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<ResourceLimitsResponse>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize)]
@@ -422,6 +476,26 @@ fn validate_secret_keys(env: &HashMap<String, String>, secret_keys: &[String]) -
     Ok(())
 }
 
+/// Mirrors the `MemoryBytes`/`CPUPeriodUS`/`CPUQuotaUS` checks in
+/// `validateSubmitRequest`.
+fn validate_resource_limits(limits: &ResourceLimitsRequest) -> Result<(), String> {
+    if limits.memory_bytes > 0 && limits.memory_bytes < MIN_MEMORY_BYTES {
+        return Err(format!("limits.memory_bytes must be at least {MIN_MEMORY_BYTES} when set"));
+    }
+    if limits.cpu_period_us > 0
+        && !(MIN_CPU_PERIOD_US..=MAX_CPU_PERIOD_US).contains(&limits.cpu_period_us)
+    {
+        return Err(format!("limits.cpu_period_us must be in [{MIN_CPU_PERIOD_US}, {MAX_CPU_PERIOD_US}]"));
+    }
+    if limits.cpu_quota_us > 0
+        && limits.cpu_period_us > 0
+        && limits.cpu_quota_us > limits.cpu_period_us * MAX_CPU_CORES
+    {
+        return Err(format!("limits.cpu_quota_us must not exceed {MAX_CPU_CORES} \u{d7} cpu_period_us"));
+    }
+    Ok(())
+}
+
 fn validate_submit_request(req: &SubmitRequest) -> Result<(), String> {
     if req.command.contains(FORBIDDEN_COMMAND_CHARS) {
         return Err("command must not contain path separators or shell metacharacters".into());
@@ -442,6 +516,18 @@ fn validate_submit_request(req: &SubmitRequest) -> Result<(), String> {
         if v.contains('\0') {
             return Err("env values must not contain NUL".into());
         }
+    }
+    if req.timeout_seconds > MAX_TIMEOUT_SECONDS {
+        return Err(format!("timeout_seconds must not exceed {MAX_TIMEOUT_SECONDS}"));
+    }
+    if req.working_dir.len() > MAX_WORKING_DIR_LEN {
+        return Err(format!("working_dir must not exceed {MAX_WORKING_DIR_LEN} bytes"));
+    }
+    if req.working_dir.contains('\0') {
+        return Err("working_dir must not contain NUL".into());
+    }
+    if let Some(limits) = &req.limits {
+        validate_resource_limits(limits)?;
     }
     if let Some(r) = &req.resources {
         if r.gpus > MAX_GPUS {
@@ -543,6 +629,17 @@ fn job_to_response(job: &JobRecord) -> JobResponse {
         resources: spec.resources.map(resource_to_response),
         owner_principal: job.owner_principal(),
         workflow_id: job.workflow_id(),
+        timeout_seconds: spec.timeout_seconds,
+        working_dir: spec.working_dir,
+        limits: spec.limits.map(limits_to_response),
+    }
+}
+
+fn limits_to_response(l: ResourceLimitsRecord) -> ResourceLimitsResponse {
+    ResourceLimitsResponse {
+        memory_bytes: l.memory_bytes,
+        cpu_quota_us: l.cpu_quota_us,
+        cpu_period_us: l.cpu_period_us,
     }
 }
 
@@ -582,8 +679,16 @@ fn job_store_error_response(err: JobStoreError) -> axum::response::Response {
 async fn submit_job(
     State(state): State<JobApiState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(q): Query<SubmitQuery>,
     Json(req): Json<SubmitRequest>,
 ) -> axum::response::Response {
+    // Feature 24 — parsed before any other validation so an obvious typo
+    // (?dry_run=maybe) rejects cheap.
+    let dry_run = match parse_dry_run(&q) {
+        Ok(d) => d,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+    };
+
     if req.id.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "id is required");
     }
@@ -648,6 +753,13 @@ async fn submit_job(
         }),
         node_selector: req.node_selector,
         workflow_id: None,
+        timeout_seconds: req.timeout_seconds,
+        working_dir: req.working_dir,
+        limits: req.limits.map(|l| ResourceLimitsRecord {
+            memory_bytes: l.memory_bytes,
+            cpu_quota_us: l.cpu_quota_us,
+            cpu_period_us: l.cpu_period_us,
+        }),
     };
 
     let record = JobRecord::from_data(
@@ -665,6 +777,16 @@ async fn submit_job(
     // for parity with `workflow_handlers.rs`'s authz-before-persist shape.
     if let Err(resp) = authz_check(&principal, Action::Write, &job_resource(&record)) {
         return resp;
+    }
+
+    // Feature 24 — every validator above has already run; at this point
+    // the request would be accepted on the real path. Skip persistence
+    // and respond with the would-be record so the caller can diff
+    // against the real response without any state change.
+    if dry_run {
+        let mut body = serde_json::to_value(job_to_response(&record)).expect("JobResponse serializes");
+        body["dry_run"] = serde_json::Value::Bool(true);
+        return (StatusCode::OK, Json(body)).into_response();
     }
 
     if let Err(err) = state.jobs.submit_record(record) {
@@ -1089,6 +1211,97 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 3);
         assert_eq!(body["jobs"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_timeout_seconds_over_max() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({ "id": "job-1", "command": "echo", "timeout_seconds": 3601 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_memory_bytes_below_floor() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({
+                "id": "job-1", "command": "echo",
+                "limits": {"memory_bytes": 1024},
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_round_trips_timeout_working_dir_and_limits() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        client
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({
+                "id": "job-1", "command": "echo",
+                "timeout_seconds": 30, "working_dir": "/work",
+                "limits": {"memory_bytes": 536870912, "cpu_quota_us": 50000, "cpu_period_us": 100000},
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["timeout_seconds"], 30);
+        assert_eq!(body["working_dir"], "/work");
+        assert_eq!(body["limits"]["memory_bytes"], 536870912);
+        assert_eq!(body["limits"]["cpu_quota_us"], 50000);
+    }
+
+    #[tokio::test]
+    async fn submit_dry_run_does_not_persist() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client
+            .post(format!("http://{addr}/jobs?dry_run=true"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["dry_run"], true);
+
+        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_invalid_dry_run_value() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs?dry_run=maybe"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
     }
 
     #[tokio::test]
