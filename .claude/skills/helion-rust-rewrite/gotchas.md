@@ -52,6 +52,12 @@ the lib scaffold before committing — the crate itself stays bin-only.
 Don't add a permanent `[lib]` target just to route around this; it
 changes the crate's public shape for a one-session verification need.
 
+**Setting a directory's mtime for a "stale entry" test fails on Windows**
+(#84): `std::fs::File::open(dir).unwrap().set_modified(t)` works on Unix
+but returns `PermissionDenied` opening a directory as a file on Windows.
+Use the `filetime` crate's `filetime::set_file_mtime` instead — it's
+cross-platform and doesn't require opening the path as a file handle.
+
 **No `wrapperspb.StringValue` equivalent in Rust**: `prost_types` doesn't
 ship a generic wrapper-message type (`prost_types::StringValue` isn't
 real as of prost 0.13). Define a small local `#[derive(prost::Message)]`
