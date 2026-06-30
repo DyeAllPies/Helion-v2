@@ -38,6 +38,20 @@ form, got `E0432`). Verify with `cargo doc -p helion-proto --no-deps` or by
 grepping `target/debug/build/helion-proto-*/out/helion.rs` before importing
 from any tonic/prost crate in this workspace.
 
+**`helion-node`'s binary target doesn't build on Windows either, not just
+`helion-runtime`** (#84, 2026-06-30): `runtime_client.rs` imports
+`tokio::net::UnixStream` unconditionally (no `cfg(unix)` gate), so
+`cargo build/check/test/clippy -p helion-node` fails on native Windows
+with `E0432` regardless of what else in the crate changed — confirmed
+this was already true before #84's changes (checked via `git stash`).
+If you need to verify Rust you're adding to this crate actually compiles
+on a Windows session, isolate it: temporarily add a `[lib]` target whose
+`src/lib.rs` only does `pub mod <your_module>;` (skip `server`/
+`runtime_client`), `cargo check/test -p helion-node --lib`, then delete
+the lib scaffold before committing — the crate itself stays bin-only.
+Don't add a permanent `[lib]` target just to route around this; it
+changes the crate's public shape for a one-session verification need.
+
 **No `wrapperspb.StringValue` equivalent in Rust**: `prost_types` doesn't
 ship a generic wrapper-message type (`prost_types::StringValue` isn't
 real as of prost 0.13). Define a small local `#[derive(prost::Message)]`

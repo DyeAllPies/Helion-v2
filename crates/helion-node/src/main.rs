@@ -2,11 +2,11 @@
 // coordinator dials (proto/node.proto), forwarding accepted jobs to the
 // helion-runtime Rust process over its Unix-domain-socket IPC protocol
 // (proto/runtime.proto). Replaces internal/nodeserver's server.go for
-// the slice of scope this Phase-4 first cut covers: plain batch-job
-// dispatch/cancel/metrics. See server.rs's module doc comment for what's
-// deliberately deferred (artifact staging, GPU allocation, long-running
-// service jobs, ReportResult/StreamLogs callbacks) — each is filed as
-// its own Phase-4 follow-up issue rather than half-implemented here.
+// the slice of scope landed so far: batch-job dispatch/cancel/metrics,
+// ReportResult/StreamLogs callbacks (#85), and artifact staging (#84).
+// See server.rs's module doc comment for what's still deliberately
+// deferred (GPU allocation, long-running service jobs) — each is filed
+// as its own Phase-4 follow-up issue rather than half-implemented here.
 //
 // Usage:
 //   helion-node --listen 0.0.0.0:9100 --runtime-socket /run/helion/runtime.sock --node-id node-1
@@ -14,10 +14,12 @@
 mod runtime_client;
 mod runtime_proto;
 mod server;
+mod staging;
 
 use anyhow::Result;
 use clap::Parser;
 use helion_proto::node_service_server::NodeServiceServer;
+use staging::Stager;
 
 #[derive(Parser)]
 #[command(name = "helion-node", about = "Helion Rust node agent")]
@@ -39,6 +41,24 @@ struct Args {
     /// passed a nil `*grpcclient.Client`).
     #[arg(long)]
     coordinator_addr: Option<String>,
+
+    /// Disables artifact staging for this node — jobs that declare
+    /// inputs/outputs will be rejected (mirrors `nodeserver.New` being
+    /// passed a nil `*staging.Stager`). The artifact store backend
+    /// itself is still configured via `HELION_ARTIFACTS_*` env vars
+    /// (see `helion_artifacts::Config`).
+    #[arg(long)]
+    no_staging: bool,
+
+    /// Root directory for per-job staging working directories. Empty
+    /// falls back to the OS temp dir's "helion-jobs" subdirectory.
+    #[arg(long, default_value = "")]
+    stage_work_root: String,
+
+    /// Keep per-job working directories after a run instead of removing
+    /// them — useful for debugging a failed job's staged inputs/outputs.
+    #[arg(long)]
+    keep_workdir: bool,
 }
 
 #[tokio::main]
@@ -54,6 +74,11 @@ async fn main() -> Result<()> {
     let mut server = server::Server::new(args.runtime_socket, args.node_id);
     if let Some(coordinator_addr) = &args.coordinator_addr {
         server = server.with_coordinator(coordinator_addr)?;
+    }
+    if !args.no_staging {
+        let store = helion_artifacts::open(&helion_artifacts::Config::from_env()).await?;
+        let stager = Stager::new(std::sync::Arc::from(store), args.stage_work_root, args.keep_workdir);
+        server = server.with_stager(stager);
     }
 
     tracing::info!(%addr, "helion-node listening");
