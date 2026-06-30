@@ -12,26 +12,33 @@
 //! [`workflow_router`]/
 //! [`WorkflowApiState`] (#89) covers workflow submit/get/list/cancel/retry
 //! (narrower than the Go original — see that module's doc comment for what's
-//! deferred). Job CRUD (#88) and the WebSocket surface remain follow-up work.
+//! deferred). [`job_router`]/[`JobApiState`] (#88) covers job
+//! submit/get/cancel/patch/list — see `job_handlers`'s module doc comment
+//! for what's narrower than the Go original. The WebSocket surface remains
+//! follow-up work.
 //! [`auth`]'s [`AuthenticatedPrincipal`] extractor and [`authz_check`] (#92)
-//! wire `helion-auth`/`helion-authz` into `workflow_handlers` — see that
-//! module's doc comment for what's still narrower than the Go original.
+//! wire `helion-auth`/`helion-authz` into `workflow_handlers`/`job_handlers`
+//! — see those modules' doc comments for what's still narrower than the Go
+//! original.
 //!
-//! `JobRecord` (helion-scheduler) has no `command`/`args`/`env`/
-//! `resources` fields yet — the same gap `helion_scheduler::scheduler`,
-//! `::usage`, and `::recovery`'s module doc comments already flag. Until
-//! a follow-up adds the full job-spec fields, [`GrpcNodeDispatcher`]
-//! sends a `DispatchRequest` carrying only `job_id`; the real command
-//! payload is a follow-up, not something this crate can backfill.
+//! `JobRecord` (helion-scheduler) has no `owner_principal` field yet (the
+//! same gap `helion_scheduler::scheduler`, `::usage`, and `::recovery`'s
+//! module doc comments already flag for other job-spec fields). Until a
+//! follow-up adds it, [`GrpcNodeDispatcher`] sends a `DispatchRequest`
+//! carrying only `job_id`, not the full command payload now available on
+//! `JobSpec`; wiring that through is a separate follow-up from this crate's
+//! REST surface.
 
 mod auth;
 mod cluster_handlers;
 mod coordinator_server;
+mod job_handlers;
 mod workflow_handlers;
 
 pub use auth::{authz_check, AuthState, AuthenticatedPrincipal};
 pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::CoordinatorServer;
+pub use job_handlers::{router as job_router, JobApiState};
 pub use workflow_handlers::{router as workflow_router, WorkflowApiState};
 
 use helion_proto::node_service_client::NodeServiceClient;
