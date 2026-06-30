@@ -6,8 +6,10 @@
 //!
 //! This crate is also where the rest of Phase 4 (`internal/api`'s
 //! REST/WebSocket handler surface) lands — see issue #83 and its filed
-//! follow-ups. [`cluster_router`]/[`ClusterApiState`] (#86's first slice)
-//! covers `/healthz`, `/readyz`, `/nodes`; [`workflow_router`]/
+//! follow-ups. [`cluster_router`]/[`ClusterApiState`] (#86's first slice,
+//! `/audit` added in #91) covers `/healthz`, `/readyz`, `/nodes`, `/audit`;
+//! `/metrics` is still deferred pending a Rust metrics-provider equivalent.
+//! [`workflow_router`]/
 //! [`WorkflowApiState`] (#89) covers workflow submit/get/list/cancel/retry
 //! (narrower than the Go original — see that module's doc comment for what's
 //! deferred). Job CRUD (#88) and the WebSocket surface remain follow-up work.
