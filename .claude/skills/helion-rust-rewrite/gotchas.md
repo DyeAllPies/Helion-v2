@@ -115,3 +115,22 @@ none of the fields `dispatch.go`/`usage.go`/`shares.go` needed) — that's
 only discoverable by reading the crate, not the issue body. Apply the same
 split playbook again rather than forcing the full scope through because
 "it's already a follow-up."
+
+**`axum::extract::ws::WebSocketUpgrade` rejects before your handler body
+runs if the request isn't a real WS upgrade — pre-upgrade checks (job
+existence, feature-flag gates) still work in production but can't be
+exercised with a plain `reqwest::get`** (#90, 2026-06). All function-
+parameter extractors run in declared order and short-circuit on the first
+rejection, but `WebSocketUpgrade` validates `Connection: Upgrade`/
+`Upgrade: websocket` headers regardless of where it sits in the parameter
+list — a plain GET (no upgrade headers) fails extraction with a 400
+*before* any in-body `if state.jobs.get(&id).is_err() { return 404 }`
+logic runs, even though that check is written ahead of `ws.on_upgrade(...)`
+in the handler. This only breaks when testing with a non-WS HTTP client;
+a real WebSocket client (handshake headers present) reaches the body
+fine and gets the correct 404/501. Test pre-upgrade rejections with a
+real WS client instead (`tokio-tungstenite::connect_async` as a dev-dep,
+not in this crate's runtime deps) and match on
+`tungstenite::Error::Http(response)` for the status code — `axum = "0.8"`
+also needs `features = ["ws"]` explicitly, it's not in the default
+feature set.
