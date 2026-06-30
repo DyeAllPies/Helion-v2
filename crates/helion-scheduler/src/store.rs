@@ -34,15 +34,21 @@
 //! scope, exactly like the Go `Transition`'s "persist-before-unlock"
 //! comment describes.
 //!
-//! ## Deferred: live event-bus publishing
+//! ## Live event-bus publishing (#111)
 //!
-//! `events.Bus`/`publishEvent` (job.go) has no Rust equivalent yet — this
-//! crate has no event-bus abstraction to plug into, and inventing one
-//! nobody asked for is out of scope. Every place the Go code calls
-//! `publishEvent` alongside `appendAuditAsync`, this port only does the
-//! audit write, via [`helion_persistence::Store::append_audit`]. The audit
-//! write is also synchronous, not fire-and-forget — there's no
-//! tokio/async runtime in this crate yet (see `lib.rs`), so there is no
+//! `events.Bus`/`publishEvent` (job.go) now has a Rust equivalent —
+//! [`helion_events::EventBus`] (#110). `JobStore` holds an optional bus
+//! (attached via [`JobStore::with_event_bus`]); every place the Go original
+//! calls `publishEvent` alongside `appendAuditAsync`, this port now does
+//! both: the synchronous audit write (still no goroutine-equivalent to
+//! detach onto — see below) and a non-blocking `EventBus::publish`, mirroring
+//! `Transition`'s `job.transition`/`job.completed`/`job.failed` emits and
+//! `RetryIfEligible`'s `job.retrying` emit. A bus-less `JobStore` (the
+//! common case in unit tests that don't care about live events) silently
+//! skips publishing, same as Go's `if s.eventBus != nil` guard.
+//!
+//! The audit write itself stays synchronous, not fire-and-forget — there's
+//! no tokio/async runtime in this crate (see `lib.rs`), so there is no
 //! goroutine-equivalent to detach onto; `auditWG`/`Close`'s drain logic is
 //! therefore moot here and not ported.
 
@@ -50,7 +56,9 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use helion_events::{topics, Event, EventBus};
 use helion_persistence::Store as PersistenceStore;
+use serde_json::json;
 
 use crate::record::JobRecord;
 use crate::retry::{self, RetryContext};
@@ -96,6 +104,7 @@ pub struct TransitionOptions {
 pub struct JobStore {
     jobs: RwLock<HashMap<String, JobRecord>>,
     persistence: PersistenceStore,
+    event_bus: Option<EventBus>,
 }
 
 impl JobStore {
@@ -106,6 +115,7 @@ impl JobStore {
         Ok(Self {
             jobs: RwLock::new(HashMap::new()),
             persistence: PersistenceStore::open(path)?,
+            event_bus: None,
         })
     }
 
@@ -115,6 +125,22 @@ impl JobStore {
         Self {
             jobs: RwLock::new(HashMap::new()),
             persistence,
+            event_bus: None,
+        }
+    }
+
+    /// Attaches an [`EventBus`] so transition/retry mutations also publish
+    /// real-time events, not just audit-log entries. Mirrors Go's
+    /// `JobStore.eventBus` field — optional, since plenty of callers
+    /// (most unit tests, offline tooling) have no live subscriber to serve.
+    pub fn with_event_bus(mut self, bus: EventBus) -> Self {
+        self.event_bus = Some(bus);
+        self
+    }
+
+    fn publish(&self, event: Event) {
+        if let Some(bus) = &self.event_bus {
+            bus.publish(event);
         }
     }
 
@@ -262,6 +288,44 @@ impl JobStore {
             detail.push_str(&format!(" error={err_msg}"));
         }
         self.append_audit("job.transition", id, &detail);
+
+        self.publish(Event::new(
+            topics::JOB_TRANSITION,
+            json!({
+                "job_id": id,
+                "from_status": format!("{from:?}"),
+                "to_status": format!("{to:?}"),
+                "node_id": snapshot.node_id,
+            }),
+        ));
+        match to {
+            JobStatus::Completed => {
+                let duration_ms = snapshot
+                    .finished_at_nanos
+                    .map(|finished| (finished - snapshot.created_at_nanos).max(0) / 1_000_000)
+                    .unwrap_or(0);
+                self.publish(Event::new(
+                    topics::JOB_COMPLETED,
+                    json!({
+                        "job_id": id,
+                        "node_id": snapshot.node_id,
+                        "duration_ms": duration_ms,
+                    }),
+                ));
+            }
+            JobStatus::Failed => {
+                self.publish(Event::new(
+                    topics::JOB_FAILED,
+                    json!({
+                        "job_id": id,
+                        "error": snapshot.error,
+                        "exit_code": snapshot.exit_code,
+                        "attempt": snapshot.attempt,
+                    }),
+                ));
+            }
+            _ => {}
+        }
 
         Ok(snapshot)
     }
@@ -428,6 +492,23 @@ impl JobStore {
                 "attempt={attempt} max={max_attempts} delay={delay:?} prev={status:?}"
             ),
         );
+
+        // Deviation from Go's `events.JobRetrying`, which formats
+        // `next_retry_at` as an RFC3339 string: this crate has no `time`
+        // dependency to format with (see module doc comment — nanos are
+        // the lossless on-disk representation everywhere else here too),
+        // so the payload carries raw Unix nanos instead. Subscribers that
+        // need a wall-clock string format client-side; the value is the
+        // same instant either way.
+        let next_retry_at_nanos = now_nanos() + delay.as_nanos() as i64;
+        self.publish(Event::new(
+            topics::JOB_RETRYING,
+            json!({
+                "job_id": id,
+                "attempt": attempt,
+                "next_retry_at_nanos": next_retry_at_nanos,
+            }),
+        ));
         true
     }
 
@@ -1213,6 +1294,95 @@ mod tests {
         let got = store.get("job-isolated").unwrap();
         assert_eq!(got.status(), JobStatus::Dispatching);
         assert_eq!(got.node_id.as_deref(), Some("node-9"));
+    }
+
+    // ── event bus publishing (#111) ─────────────────────────────────
+
+    #[tokio::test]
+    async fn transition_publishes_job_transition_and_job_completed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe(["job.*"]);
+        let store = JobStore::open(dir.path().join("db")).unwrap().with_event_bus(bus);
+        store.submit("job-evt").unwrap();
+
+        store
+            .transition(
+                "job-evt",
+                JobStatus::Dispatching,
+                TransitionOptions { node_id: Some("node-1".to_string()), ..Default::default() },
+            )
+            .unwrap();
+        let evt = sub.recv().await.expect("expected job.transition");
+        assert_eq!(evt.topic, "job.transition");
+        assert_eq!(evt.data["to_status"], "Dispatching");
+
+        store.transition("job-evt", JobStatus::Running, TransitionOptions::default()).unwrap();
+        let evt = sub.recv().await.expect("expected job.transition");
+        assert_eq!(evt.topic, "job.transition");
+
+        store.transition("job-evt", JobStatus::Completed, TransitionOptions::default()).unwrap();
+        let evt = sub.recv().await.expect("expected job.transition");
+        assert_eq!(evt.topic, "job.transition");
+        let completed = sub.recv().await.expect("expected job.completed");
+        assert_eq!(completed.topic, "job.completed");
+        assert_eq!(completed.data["job_id"], "job-evt");
+    }
+
+    #[tokio::test]
+    async fn transition_to_failed_publishes_job_failed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe(["job.failed"]);
+        let store = JobStore::open(dir.path().join("db")).unwrap().with_event_bus(bus);
+        store.submit("job-fail-evt").unwrap();
+        store.transition("job-fail-evt", JobStatus::Dispatching, TransitionOptions::default()).unwrap();
+
+        store
+            .transition(
+                "job-fail-evt",
+                JobStatus::Failed,
+                TransitionOptions { exit_code: 1, err_msg: Some("boom".to_string()), ..Default::default() },
+            )
+            .unwrap();
+
+        let evt = sub.recv().await.expect("expected job.failed");
+        assert_eq!(evt.topic, "job.failed");
+        assert_eq!(evt.data["error"], "boom");
+        assert_eq!(evt.data["exit_code"], 1);
+    }
+
+    #[tokio::test]
+    async fn retry_if_eligible_publishes_job_retrying() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe(["job.retrying"]);
+        let store = JobStore::open(dir.path().join("db")).unwrap().with_event_bus(bus);
+        let policy = RetryPolicy { max_attempts: 3, ..Default::default() };
+        let mut record = JobRecord::new("job-retry-evt");
+        record.retry_policy = Some(policy.into());
+        store.submit_record(record).unwrap();
+        store.transition("job-retry-evt", JobStatus::Dispatching, TransitionOptions::default()).unwrap();
+        store.transition("job-retry-evt", JobStatus::Failed, TransitionOptions::default()).unwrap();
+
+        assert!(store.retry_if_eligible("job-retry-evt", 0.0));
+
+        let evt = sub.recv().await.expect("expected job.retrying");
+        assert_eq!(evt.topic, "job.retrying");
+        assert_eq!(evt.data["attempt"], 2);
+    }
+
+    #[test]
+    fn no_event_bus_attached_does_not_panic() {
+        let (_dir, store) = open_temp();
+        store.submit("job-no-bus").unwrap();
+        // No `with_event_bus` call — every publish() call should be a
+        // silent no-op, same as Go's `if s.eventBus != nil` guard.
+        store
+            .transition("job-no-bus", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap();
+        store.transition("job-no-bus", JobStatus::Running, TransitionOptions::default()).unwrap();
+        store.transition("job-no-bus", JobStatus::Completed, TransitionOptions::default()).unwrap();
     }
 
     // ── restore / persistence round trip ────────────────────────────

@@ -6,6 +6,7 @@ description = "Coordinator-side gRPC client surface and REST API surface — Pha
 
 [dependencies]
 helion-proto       = { path = "../helion-proto" }
+helion-events      = { path = "../helion-events" }
 helion-scheduler   = { path = "../helion-scheduler" }
 helion-persistence = { path = "../helion-persistence" }
 helion-dag         = { path = "../helion-dag" }
