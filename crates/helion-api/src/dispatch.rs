@@ -21,11 +21,6 @@
 //!   `job.completed`/`job.failed` re-trigger** (#111): now wired — see
 //!   [`DispatchLoop::with_event_bus`]. `tracing` spans remain alongside the
 //!   publish calls, not as a substitute for them.
-//! - **Per-node usage refresh** (`ComputeNodeUsage`, issue #78):
-//!   `helion-scheduler`'s `usage.rs` doc comment already calls out that
-//!   `JobRecord` doesn't carry the per-job resource-request fields it
-//!   would sum from `non_terminal()` — `Scheduler::pick_for_job` runs
-//!   without a fresh per-tick usage refresh until #78 lands.
 //! - **Retry backoff window**: `JobStore::retry_if_eligible` computes a
 //!   delay but does not yet persist a `retry_after` timestamp onto
 //!   `JobRecord` for this loop to check before re-picking a retrying job
@@ -41,6 +36,7 @@ use helion_scheduler::recovery::NodeDispatcher;
 use helion_scheduler::scheduler::{Scheduler, SchedulerError};
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::{JobStore, TransitionOptions};
+use helion_scheduler::usage::compute_node_usage;
 use helion_scheduler::workflow_store::WorkflowStore;
 use serde_json::json;
 
@@ -177,6 +173,8 @@ impl DispatchLoop {
     /// One dispatch pass. Mirrors `dispatchPending` (minus the artifact
     /// resolution and event-publishing steps — see module doc comment).
     async fn dispatch_pending(&self) {
+        self.scheduler.set_node_usage(compute_node_usage(&self.jobs.non_terminal()));
+
         let eligible = self.build_eligible_set();
 
         for job in self.jobs.pending_by_priority() {
@@ -410,6 +408,55 @@ mod tests {
         let record = jobs.get("j1").unwrap();
         assert_eq!(record.status(), JobStatus::Dispatching);
         assert_eq!(record.node_id.as_deref(), Some("n1"));
+    }
+
+    #[tokio::test]
+    async fn node_usage_from_dispatched_jobs_is_refreshed_each_tick() {
+        // n1 has 1 GPU total, already claimed by a dispatched job — a
+        // second GPU job should see it as full and stay unschedulable.
+        // Exercises issue #78's `compute_node_usage` wiring end-to-end.
+        let jobs = new_store();
+
+        let mut already_dispatched = JobRecord::new("running");
+        already_dispatched.spec = Some(helion_scheduler::record::JobSpec {
+            resources: Some(helion_scheduler::record::ResourceRequestRecord { gpus: 1, ..Default::default() }),
+            ..Default::default()
+        });
+        jobs.submit_record(already_dispatched).unwrap();
+        jobs.transition(
+            "running",
+            JobStatus::Dispatching,
+            TransitionOptions { node_id: Some("n1".to_string()), ..Default::default() },
+        )
+        .unwrap();
+        jobs.transition("running", JobStatus::Running, TransitionOptions::default()).unwrap();
+
+        let mut pending = JobRecord::new("j1");
+        pending.spec = Some(helion_scheduler::record::JobSpec {
+            resources: Some(helion_scheduler::record::ResourceRequestRecord { gpus: 1, ..Default::default() }),
+            ..Default::default()
+        });
+        jobs.submit_record(pending).unwrap();
+
+        let mut n1 = node("n1", &[]);
+        n1.total_gpus = 1;
+        let source = Arc::new(FakeSource { nodes: vec![n1] });
+        let scheduler =
+            Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let loop_ = DispatchLoop::new(
+            jobs.clone(),
+            scheduler,
+            dispatcher.clone() as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        );
+
+        loop_.dispatch_pending().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(dispatcher.calls.lock().unwrap().is_empty());
+        let record = jobs.get("j1").unwrap();
+        assert_eq!(record.status(), JobStatus::Pending);
     }
 
     #[tokio::test]
