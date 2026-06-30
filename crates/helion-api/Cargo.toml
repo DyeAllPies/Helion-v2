@@ -13,6 +13,7 @@ helion-dag         = { path = "../helion-dag" }
 helion-auth        = { path = "../helion-auth" }
 helion-authz       = { path = "../helion-authz" }
 helion-audit       = { path = "../helion-audit" }
+helion-registry    = { path = "../helion-registry" }
 tonic   = "0.12"
 tokio   = { version = "1", features = ["rt-multi-thread"] }
 axum    = { version = "0.8", features = ["ws"] }

@@ -39,6 +39,11 @@
 //! not-yet-implemented stub — see `ws_handlers`'s module doc comment for
 //! `/ws/metrics`, deferred alongside the REST `/metrics` handler (#94).
 //!
+//! [`registry_router`]/[`RegistryApiState`] (#112) covers the dataset/model
+//! registry's 9 REST routes against `helion_registry::RegistryStore` (#96)
+//! — see `registry_handlers`'s module doc comment for what's narrower than
+//! the Go original (no rate limiter, no share-mutation endpoints).
+//!
 //! [`dispatch::DispatchLoop`] (#77) is the dispatch *loop* — polling
 //! `JobStore` for pending jobs, workflow-eligibility gating, node
 //! selection, and firing [`GrpcNodeDispatcher`] (or any other
@@ -50,6 +55,7 @@ mod auth;
 mod cluster_handlers;
 mod coordinator_server;
 mod job_handlers;
+mod registry_handlers;
 mod service_handlers;
 mod workflow_handlers;
 mod ws_handlers;
@@ -58,6 +64,7 @@ pub use auth::{authz_check, AuthState, AuthenticatedPrincipal};
 pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::CoordinatorServer;
 pub use job_handlers::{router as job_router, JobApiState};
+pub use registry_handlers::{router as registry_router, RegistryApiState};
 pub use service_handlers::{router as service_router, ServiceApiState};
 pub use workflow_handlers::{router as workflow_router, WorkflowApiState};
 pub use ws_handlers::{router as ws_router, WsApiState};

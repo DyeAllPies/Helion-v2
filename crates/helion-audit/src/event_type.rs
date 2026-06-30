@@ -34,6 +34,10 @@ pub enum EventType {
     ModelRegister,
     #[serde(rename = "model.dry_run")]
     ModelDryRun,
+    #[serde(rename = "dataset.deleted")]
+    DatasetDeleted,
+    #[serde(rename = "model.deleted")]
+    ModelDeleted,
     EnvDenylistReject,
     EnvDenylistOverride,
     SecretRevealed,
@@ -90,6 +94,8 @@ impl EventType {
             Self::DatasetDryRun => "dataset.dry_run",
             Self::ModelRegister => "model.registered",
             Self::ModelDryRun => "model.dry_run",
+            Self::DatasetDeleted => "dataset.deleted",
+            Self::ModelDeleted => "model.deleted",
             Self::EnvDenylistReject => "env_denylist_reject",
             Self::EnvDenylistOverride => "env_denylist_override",
             Self::SecretRevealed => "secret_revealed",
