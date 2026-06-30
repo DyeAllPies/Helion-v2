@@ -16,6 +16,7 @@ members = [
     "crates/helion-metrics",
     "crates/helion-registry",
     "crates/helion-artifacts",
+    "crates/helion-analytics",
 ]
 resolver = "2"
 
