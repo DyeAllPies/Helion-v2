@@ -28,17 +28,25 @@
 //! sends a `DispatchRequest` carrying only `job_id`, not the full command
 //! payload now available on `JobSpec`; wiring that through is a separate
 //! follow-up from this crate's REST surface.
+//!
+//! [`service_router`]/[`ServiceApiState`] (#109) covers the read-only
+//! `GET /api/services/{job_id}` lookup against the `ServiceRegistry` writes
+//! land in via `ReportServiceEvent` (#104/#107) — see `service_handlers`'s
+//! module doc comment for what's narrower than the Go original (no list
+//! route in this slice).
 
 mod auth;
 mod cluster_handlers;
 mod coordinator_server;
 mod job_handlers;
+mod service_handlers;
 mod workflow_handlers;
 
 pub use auth::{authz_check, AuthState, AuthenticatedPrincipal};
 pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::CoordinatorServer;
 pub use job_handlers::{router as job_router, JobApiState};
+pub use service_handlers::{router as service_router, ServiceApiState};
 pub use workflow_handlers::{router as workflow_router, WorkflowApiState};
 
 use helion_proto::node_service_client::NodeServiceClient;
