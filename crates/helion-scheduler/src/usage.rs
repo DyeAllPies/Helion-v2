@@ -1,19 +1,10 @@
-//! Coordinator-side in-use resource tracking — the pure half only.
-//!
-//! Ported from `internal/cluster/usage.go`. `ComputeNodeUsage` (aggregating
-//! per-node resource claims from non-terminal *jobs*) is **not** ported
-//! here: it walks each job's `Resources.{CpuMillicores,MemoryBytes,GPUs}`,
-//! and [`crate::record::JobRecord`] has no resource-request fields yet —
-//! those land with the full `coordinatorpb.Job` proto in Phase 4
-//! (`helion-api`), same gap `lib.rs`'s scope doc comment already calls out
-//! for `node_selector`/`Inputs`/`WorkflowID`. [`NodeUsage`] and
-//! [`apply_usage`] don't depend on that shape (they take an already-built
-//! usage map), so they port cleanly today; a Phase-4 follow-up wires a real
-//! `compute_node_usage` once `JobRecord` carries resource requests.
+//! Coordinator-side in-use resource tracking. Ported from
+//! `internal/cluster/usage.go`.
 
 use std::collections::HashMap;
 
 use crate::node_record::NodeRecord;
+use crate::record::JobRecord;
 
 /// Resources currently claimed on a node by jobs dispatched there but not
 /// yet terminal. Mirrors Go's `NodeUsage`.
@@ -49,6 +40,31 @@ pub fn apply_usage(nodes: &[NodeRecord], usage: Option<&HashMap<String, NodeUsag
             }
         })
         .collect()
+}
+
+/// Aggregates per-node resource claims from non-terminal jobs, keyed by
+/// `node_id`. Jobs with no `node_id` (not yet dispatched) are skipped —
+/// they haven't claimed capacity on any node yet. Intended to be called
+/// once per dispatch tick and fed into [`crate::scheduler::Scheduler::set_node_usage`],
+/// rather than recomputed per pick. Mirrors `ComputeNodeUsage`.
+pub fn compute_node_usage(jobs: &[JobRecord]) -> HashMap<String, NodeUsage> {
+    let mut usage: HashMap<String, NodeUsage> = HashMap::with_capacity(jobs.len());
+    for job in jobs {
+        let Some(node_id) = job.node_id.as_deref() else {
+            continue;
+        };
+        if node_id.is_empty() {
+            continue;
+        }
+        let resources = job.spec.as_ref().and_then(|s| s.resources.as_ref());
+        let entry = usage.entry(node_id.to_string()).or_default();
+        if let Some(resources) = resources {
+            entry.cpu_millicores += resources.cpu_millicores;
+            entry.memory_bytes += resources.memory_bytes;
+            entry.gpus += resources.gpus;
+        }
+    }
+    usage
 }
 
 /// Subtracts without underflow — usage can briefly exceed a node's
@@ -109,6 +125,43 @@ mod tests {
         assert_eq!(out[0].cpu_millicores, 0);
         assert_eq!(out[0].total_mem_bytes, 0);
         assert_eq!(out[0].total_gpus, 0);
+    }
+
+    #[test]
+    fn compute_node_usage_aggregates_per_node() {
+        use crate::record::{JobSpec, ResourceRequestRecord};
+
+        let mut j1 = JobRecord::new("j1");
+        j1.node_id = Some("n1".to_string());
+        j1.spec = Some(JobSpec {
+            resources: Some(ResourceRequestRecord { cpu_millicores: 500, memory_bytes: 1_000, gpus: 1, ..Default::default() }),
+            ..Default::default()
+        });
+
+        let mut j2 = JobRecord::new("j2");
+        j2.node_id = Some("n1".to_string());
+        j2.spec = Some(JobSpec {
+            resources: Some(ResourceRequestRecord { cpu_millicores: 250, memory_bytes: 2_000, gpus: 0, ..Default::default() }),
+            ..Default::default()
+        });
+
+        // Not yet dispatched — must be skipped.
+        let j3 = JobRecord::new("j3");
+
+        let usage = compute_node_usage(&[j1, j2, j3]);
+        let n1 = usage.get("n1").expect("n1 entry present");
+        assert_eq!(n1.cpu_millicores, 750);
+        assert_eq!(n1.memory_bytes, 3_000);
+        assert_eq!(n1.gpus, 1);
+        assert_eq!(usage.len(), 1);
+    }
+
+    #[test]
+    fn compute_node_usage_with_no_spec_contributes_zero() {
+        let mut j = JobRecord::new("j1");
+        j.node_id = Some("n1".to_string());
+        let usage = compute_node_usage(&[j]);
+        assert_eq!(usage.get("n1"), Some(&NodeUsage::default()));
     }
 
     #[test]

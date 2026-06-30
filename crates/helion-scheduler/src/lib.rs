@@ -33,9 +33,10 @@
 //! - [`priority`]: `effective_priority`'s age-boosted priority
 //!   calculation; `JobStore::pending_by_priority` lives on
 //!   [`store::JobStore`] itself. Ported from `priority.go` (#75).
-//! - [`usage`]: `NodeUsage`/`apply_usage`, the pure half of `usage.go` —
-//!   see that module's doc comment for why `ComputeNodeUsage` itself
-//!   isn't ported yet (#75).
+//! - [`usage`]: `NodeUsage`/`apply_usage`/`compute_node_usage`, all of
+//!   `usage.go` — `compute_node_usage` is called once per `helion-api`
+//!   dispatch tick and fed into [`scheduler::Scheduler::set_node_usage`]
+//!   (#75, #78).
 //! - [`registry`]: `NodeRegistry` — node registration, heartbeat
 //!   processing, stale-node pruning, and revocation. Ported from
 //!   `registry.go`/`registry_node.go`/`registry_register.go`/
@@ -77,8 +78,7 @@
 //!   priority ordering (`priority.rs`), and workflow eligibility
 //!   (`workflow_store.rs`) — were already ported (#75/#73). Still
 //!   deferred from the loop itself: artifact-reference resolution (next
-//!   bullet), event-bus publishing, and the per-tick `ComputeNodeUsage`
-//!   refresh (see [`usage`]'s doc comment, #78).
+//!   bullet) and event-bus publishing.
 //! - **`shares.go`** (`UpdateShares` on `JobStore`/`WorkflowStore`): needs
 //!   `internal/authz`'s `Share` type, which Phase 3 (#71) hasn't ported
 //!   yet.
