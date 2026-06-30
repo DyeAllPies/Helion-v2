@@ -64,6 +64,23 @@ real as of prost 0.13). Define a small local `#[derive(prost::Message)]`
 struct in the test file instead — same role the Go suite's
 `wrapperspb.StringValue` stand-in plays. Confirmed in `helion-persistence`/#68.
 
+**Spawning a `'static` background task off a `&self` tonic RPC handler**
+(#102, 2026-06-30): tonic's generated server wraps your service in an
+`Arc` internally, but trait methods still only get `&self` — there's no
+`Arc<Self>` available inside the method to clone into a `tokio::spawn`.
+Any field you need inside the spawned task has to be individually
+`Clone`-able and owned, not borrowed. This bit two fields porting
+service-job dispatch (the Dispatch RPC ACKs immediately and continues
+the job in the background): `gpu::Lease<'a>` borrowed `&'a GpuAllocator`
+(fine for the old synchronous-only path, broken once a lease needs to
+outlive the RPC) — fixed by having `Lease` own an `Arc<GpuAllocator>`
+instead, with `allocate` taking `self: &Arc<Self>`. Same issue for
+`Server`'s atomic counters, which a spawned task needs to decrement on
+completion — fixed by wrapping them `Arc<AtomicI32>` instead of bare
+`AtomicI32`. Check every field a background task touches for `Clone +
+'static` *before* writing the `tokio::spawn` call, not after the borrow
+checker rejects it.
+
 **When a phase issue is too big for one session** (#70, then recursed at
 #75 out of #72/#73): deliver the slice the issue body calls
 load-bearing, file separate follow-ups with explicit `Depends on:` lines
