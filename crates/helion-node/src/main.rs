@@ -1,13 +1,10 @@
 // helion-node — Rust node agent. Implements the gRPC NodeService the
 // coordinator dials (proto/node.proto), forwarding accepted jobs to the
 // helion-runtime Rust process over its Unix-domain-socket IPC protocol
-// (proto/runtime.proto). Replaces internal/nodeserver's server.go for
-// the slice of scope landed so far: batch-job dispatch/cancel/metrics,
-// ReportResult/StreamLogs callbacks (#85), and artifact staging (#84).
-// See server.rs's module doc comment for what's still deliberately
-// deferred (long-running service jobs) — filed as its own Phase-4
-// follow-up issue rather than half-implemented here. GPU device
-// allocation (gpu.rs) IS wired here (#101).
+// (proto/runtime.proto). Replaces internal/nodeserver's server.go:
+// batch-job dispatch/cancel/metrics, ReportResult/StreamLogs callbacks
+// (#85), artifact staging (#84), GPU device allocation (#101, gpu.rs),
+// and long-running service jobs (#102, server.rs + service_probe.rs).
 //
 // Usage:
 //   helion-node --listen 0.0.0.0:9100 --runtime-socket /run/helion/runtime.sock --node-id node-1 --total-gpus 4
@@ -16,6 +13,7 @@ mod gpu;
 mod runtime_client;
 mod runtime_proto;
 mod server;
+mod service_probe;
 mod staging;
 
 use anyhow::Result;
@@ -68,6 +66,14 @@ struct Args {
     /// (see internal/cluster/scheduler.go's filterByGPU contract).
     #[arg(long, default_value_t = 0)]
     total_gpus: u32,
+
+    /// This node's externally-reachable "host:port", forwarded on every
+    /// ServiceEvent so the coordinator's /api/services/{id} lookup can
+    /// build the upstream URL for a service job. Defaults to --listen
+    /// (mirrors cmd/helion-node calling SetAdvertiseAddress with its
+    /// resolved bind address after startup).
+    #[arg(long)]
+    advertise_address: Option<String>,
 }
 
 #[tokio::main]
@@ -80,7 +86,10 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let addr = args.listen.parse()?;
-    let mut server = server::Server::new(args.runtime_socket, args.node_id).with_total_gpus(args.total_gpus);
+    let advertise_address = args.advertise_address.clone().unwrap_or_else(|| args.listen.clone());
+    let mut server = server::Server::new(args.runtime_socket, args.node_id)
+        .with_total_gpus(args.total_gpus)
+        .with_advertise_address(advertise_address);
     if let Some(coordinator_addr) = &args.coordinator_addr {
         server = server.with_coordinator(coordinator_addr)?;
     }

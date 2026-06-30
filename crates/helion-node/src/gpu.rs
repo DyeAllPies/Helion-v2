@@ -14,9 +14,13 @@
 // `Drop` releases the claimed indices. This makes "every allocation path
 // releases on every exit" a type-system guarantee rather than a
 // convention each call site has to uphold by hand.
+//
+// `Lease` holds an `Arc<GpuAllocator>` (not a borrowed reference) so it
+// can be moved into a `'static` spawned task — needed for service jobs
+// (#102), whose GPU claim must outlive the Dispatch RPC that created it.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, thiserror::Error)]
 #[error("gpu: insufficient free devices (want {want}, free {free}/{total})")]
@@ -35,26 +39,29 @@ pub struct GpuAllocator {
 
 /// A claim on `n` device indices, held for the lifetime of the value.
 /// Releasing happens automatically on drop, so a job's GPU claim cannot
-/// outlive the scope that requested it.
-pub struct Lease<'a> {
-    allocator: &'a GpuAllocator,
+/// outlive the scope that requested it. Owns an `Arc<GpuAllocator>`
+/// rather than borrowing one so it can be moved into a `'static`
+/// spawned task (service jobs run in the background past Dispatch
+/// returning).
+pub struct Lease {
+    allocator: Arc<GpuAllocator>,
     job_id: String,
     indices: Vec<u32>,
 }
 
-impl std::fmt::Debug for Lease<'_> {
+impl std::fmt::Debug for Lease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Lease").field("job_id", &self.job_id).field("indices", &self.indices).finish()
     }
 }
 
-impl Lease<'_> {
+impl Lease {
     pub fn indices(&self) -> &[u32] {
         &self.indices
     }
 }
 
-impl Drop for Lease<'_> {
+impl Drop for Lease {
     fn drop(&mut self) {
         self.allocator.release(&self.job_id);
     }
@@ -77,7 +84,7 @@ impl GpuAllocator {
     /// partial allocation is recorded. Requesting 0 devices returns
     /// `None` — callers that never request GPUs can skip the allocator
     /// entirely.
-    pub fn allocate(&self, job_id: &str, n: u32) -> Result<Option<Lease<'_>>, InsufficientDevices> {
+    pub fn allocate(self: &Arc<Self>, job_id: &str, n: u32) -> Result<Option<Lease>, InsufficientDevices> {
         if n == 0 {
             return Ok(None);
         }
@@ -99,7 +106,7 @@ impl GpuAllocator {
         }
         drop(busy);
 
-        Ok(Some(Lease { allocator: self, job_id: job_id.to_string(), indices: picked }))
+        Ok(Some(Lease { allocator: self.clone(), job_id: job_id.to_string(), indices: picked }))
     }
 
     fn release(&self, job_id: &str) {
@@ -144,7 +151,7 @@ mod tests {
 
     #[test]
     fn zero_request_is_noop() {
-        let a = GpuAllocator::new(4);
+        let a = Arc::new(GpuAllocator::new(4));
         let lease = a.allocate("job-1", 0).unwrap();
         assert!(lease.is_none());
         assert_eq!(a.in_use(), 0);
@@ -152,14 +159,14 @@ mod tests {
 
     #[test]
     fn single_allocation_lowest_index_first() {
-        let a = GpuAllocator::new(4);
+        let a = Arc::new(GpuAllocator::new(4));
         let lease = a.allocate("job-1", 2).unwrap().unwrap();
         assert_eq!(lease.indices(), &[0, 1]);
     }
 
     #[test]
     fn release_frees_devices_on_drop() {
-        let a = GpuAllocator::new(4);
+        let a = Arc::new(GpuAllocator::new(4));
         let lease = a.allocate("job-1", 2).unwrap();
         assert_eq!(a.in_use(), 2);
         drop(lease);
@@ -168,7 +175,7 @@ mod tests {
 
     #[test]
     fn insufficient_returns_error_without_leaking() {
-        let a = GpuAllocator::new(2);
+        let a = Arc::new(GpuAllocator::new(2));
         let _greedy = a.allocate("greedy", 2).unwrap();
         let err = a.allocate("starving", 1).unwrap_err();
         assert!(err.to_string().contains("insufficient"));
@@ -177,7 +184,7 @@ mod tests {
 
     #[test]
     fn release_unknown_job_is_noop() {
-        let a = GpuAllocator::new(2);
+        let a = Arc::new(GpuAllocator::new(2));
         let _real = a.allocate("real", 1).unwrap();
         a.release("never-existed");
         assert_eq!(a.in_use(), 1);
@@ -185,7 +192,7 @@ mod tests {
 
     #[test]
     fn reuse_after_release() {
-        let a = GpuAllocator::new(2);
+        let a = Arc::new(GpuAllocator::new(2));
         let first = a.allocate("job-1", 2).unwrap().unwrap();
         let first_indices = first.indices().to_vec();
         drop(first);
@@ -195,7 +202,7 @@ mod tests {
 
     #[test]
     fn zero_total_request_fails() {
-        let a = GpuAllocator::new(0);
+        let a = Arc::new(GpuAllocator::new(0));
         assert!(a.allocate("job", 1).is_err());
     }
 
@@ -203,7 +210,7 @@ mod tests {
     fn concurrent_allocations_are_distinct() {
         use std::thread;
 
-        let a = GpuAllocator::new(16);
+        let a = Arc::new(GpuAllocator::new(16));
         // Leases must stay alive for the duration of the assertions below
         // — dropping one early would release its indices back to the free
         // pool and defeat the "no two concurrently-held leases overlap"
@@ -211,7 +218,7 @@ mod tests {
         let leases: Vec<Lease> = thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
                 .map(|i| {
-                    let a = &a;
+                    let a = a.clone();
                     scope.spawn(move || a.allocate(&format!("concurrent-{i}"), 2).unwrap().unwrap())
                 })
                 .collect();
