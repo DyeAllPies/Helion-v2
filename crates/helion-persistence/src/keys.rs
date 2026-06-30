@@ -10,6 +10,8 @@
 //! tokens/{jti}                  – JWT metadata for revocation; carries a TTL.
 //! auth/jwt_secret                – HS256 signing key, sealed or plaintext.
 //! auth/root_token                – Root token, sealed or plaintext.
+//! datasets/{name}/{version}     – Registered dataset metadata record.
+//! models/{name}/{version}       – Registered model metadata record.
 //! ```
 //!
 //! The separator is `/` so a byte-order prefix scan returns every key under a
@@ -22,6 +24,8 @@ pub const PREFIX_CERTS: &str = "certs/";
 pub const PREFIX_AUDIT: &str = "audit/";
 pub const PREFIX_TOKENS: &str = "tokens/";
 pub const PREFIX_AUTH: &str = "auth/";
+pub const PREFIX_DATASETS: &str = "datasets/";
+pub const PREFIX_MODELS: &str = "models/";
 
 /// Key for the JWT signing secret (plaintext form).
 pub fn jwt_secret_key() -> Vec<u8> {
@@ -75,4 +79,17 @@ pub fn audit_key(unix_nanos: i64, event_id: &str) -> Vec<u8> {
 /// Key for a JWT revocation record. `jti` is the token's `jti` claim.
 pub fn token_key(jti: &str) -> Vec<u8> {
     format!("{PREFIX_TOKENS}{jti}").into_bytes()
+}
+
+/// Key for a registered dataset entry. The `(name, version)` pair is
+/// nested directly into the key so a prefix scan on `datasets/{name}/`
+/// returns every version of that dataset for free.
+pub fn dataset_key(name: &str, version: &str) -> Vec<u8> {
+    format!("{PREFIX_DATASETS}{name}/{version}").into_bytes()
+}
+
+/// Key for a registered model entry — see [`dataset_key`] for the layout
+/// rationale.
+pub fn model_key(name: &str, version: &str) -> Vec<u8> {
+    format!("{PREFIX_MODELS}{name}/{version}").into_bytes()
 }

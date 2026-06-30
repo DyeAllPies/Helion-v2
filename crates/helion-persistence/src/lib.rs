@@ -10,8 +10,9 @@ mod store;
 
 pub use error::{Error, Result};
 pub use keys::{
-    audit_key, cert_key, job_key, jwt_secret_enc_key, jwt_secret_key, node_key, root_token_enc_key,
-    root_token_key, token_key, workflow_key, PREFIX_AUDIT, PREFIX_AUTH, PREFIX_CERTS, PREFIX_JOBS,
-    PREFIX_NODES, PREFIX_TOKENS, PREFIX_WORKFLOWS,
+    audit_key, cert_key, dataset_key, job_key, jwt_secret_enc_key, jwt_secret_key, model_key,
+    node_key, root_token_enc_key, root_token_key, token_key, workflow_key, PREFIX_AUDIT,
+    PREFIX_AUTH, PREFIX_CERTS, PREFIX_DATASETS, PREFIX_JOBS, PREFIX_MODELS, PREFIX_NODES,
+    PREFIX_TOKENS, PREFIX_WORKFLOWS,
 };
 pub use store::Store;
