@@ -1,29 +1,36 @@
 // src/server.rs — implements helion_proto's NodeService. Mirrors
 // internal/nodeserver/server.go's `Dispatch`/`Cancel`/`GetMetrics`, minus
 // the scope explicitly deferred to Phase-4 follow-ups (see this crate's
-// module doc comment in main.rs): artifact staging, GPU device
-// allocation, and long-running service jobs. A job that needs any of
-// those is rejected up front with a clear error rather than silently
-// dropping the behavior.
+// module doc comment in main.rs): GPU device allocation and long-running
+// service jobs. A job that needs either is rejected up front with a clear
+// error rather than silently dropping the behavior.
 //
 // ReportResult/StreamLogs (#85) ARE wired here: after a (non-rejected)
 // job finishes, `report_result_and_logs` mirrors `server.go`'s
 // `reportResult` + the stdout/stderr `StreamLogs` call, best-effort —
 // a callback failure is logged and does not change the DispatchAck.
+//
+// Artifact staging (#84) IS wired here too: a job carrying inputs/
+// outputs/working_dir is staged via `staging::Stager` (mirrors
+// `server.go`'s "Step 2"), same stager-less-node rejection as the Go
+// original. Service jobs and GPU jobs remain deferred since each needs
+// its own design pass (see #84's remaining scope).
 
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
 use helion_proto::coordinator_service_client::CoordinatorServiceClient;
 use helion_proto::node_service_server::NodeService;
 use helion_proto::{
-    Ack, CancelRequest as PbCancelRequest, DispatchAck, DispatchRequest, Empty, JobResult,
-    LogChunk, NodeMetrics,
+    Ack, ArtifactOutput, CancelRequest as PbCancelRequest, DispatchAck, DispatchRequest, Empty,
+    JobResult, LogChunk, NodeMetrics,
 };
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
 use crate::runtime_client::RuntimeClient;
 use crate::runtime_proto::{ResourceLimits as RtResourceLimits, RunRequest, RunResponse};
+use crate::staging::{ResolvedOutput, Stager};
 
 pub struct Server {
     runtime: RuntimeClient,
@@ -31,6 +38,7 @@ pub struct Server {
     running_jobs: AtomicI32,
     total_jobs: AtomicI32,
     coordinator: Option<CoordinatorServiceClient<Channel>>,
+    stager: Option<Arc<Stager>>,
 }
 
 impl Server {
@@ -41,7 +49,16 @@ impl Server {
             running_jobs: AtomicI32::new(0),
             total_jobs: AtomicI32::new(0),
             coordinator: None,
+            stager: None,
         }
+    }
+
+    /// Attaches a `Stager` used to handle jobs that carry artifact
+    /// inputs/outputs. A node started without one rejects such jobs
+    /// (mirrors `nodeserver.New`'s nil-stager handling in server.go).
+    pub fn with_stager(mut self, stager: Stager) -> Self {
+        self.stager = Some(Arc::new(stager));
+        self
     }
 
     /// Attaches a coordinator client used for the post-job ReportResult/
@@ -63,7 +80,7 @@ impl Server {
     /// Mirrors `server.go`'s `reportResult` + the unconditional
     /// `StreamLogs` call on the batch-dispatch tail. Best-effort: failures
     /// are logged, never surfaced to the Dispatch caller.
-    async fn report_result_and_logs(&self, job_id: &str, result: &RunResponse) {
+    async fn report_result_and_logs(&self, job_id: &str, result: &RunResponse, outputs: &[ResolvedOutput]) {
         let Some(mut client) = self.coordinator.clone() else {
             return;
         };
@@ -83,6 +100,16 @@ impl Server {
                 exit_code: result.exit_code,
                 error: err_msg,
                 runtime: "rust".to_string(),
+                outputs: outputs
+                    .iter()
+                    .map(|o| ArtifactOutput {
+                        name: o.name.clone(),
+                        uri: o.uri.0.clone(),
+                        size: o.size as i64,
+                        sha256: o.sha256.clone(),
+                        local_path: o.local_path.clone(),
+                    })
+                    .collect(),
                 ..Default::default()
             })
             .await
@@ -110,6 +137,29 @@ impl Server {
             }
         }
     }
+
+    /// Reports a job that never reached the runtime (e.g. staging
+    /// prepare/finalize failed) as a non-zero-exit failure. Mirrors
+    /// `server.go`'s `reportResult(..., false, -1, msg, ...)` calls.
+    async fn report_failure(&self, job_id: &str, msg: &str) {
+        let Some(mut client) = self.coordinator.clone() else {
+            return;
+        };
+        if let Err(e) = client
+            .report_result(JobResult {
+                job_id: job_id.to_string(),
+                node_id: self.node_id.clone(),
+                success: false,
+                exit_code: -1,
+                error: msg.to_string(),
+                runtime: "rust".to_string(),
+                ..Default::default()
+            })
+            .await
+        {
+            tracing::warn!(job_id, error = %e, "ReportResult failed");
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -128,12 +178,6 @@ impl NodeService for Server {
                 "node agent does not yet support GPU dispatch (Phase-4 follow-up)",
             )));
         }
-        if !req.inputs.is_empty() || !req.outputs.is_empty() {
-            return Ok(Response::new(reject(
-                &req.job_id,
-                "node agent does not yet support artifact-bound jobs (Phase-4 follow-up)",
-            )));
-        }
         if req.service.is_some() {
             return Ok(Response::new(reject(
                 &req.job_id,
@@ -145,31 +189,84 @@ impl NodeService for Server {
         self.total_jobs.fetch_add(1, Ordering::SeqCst);
         tracing::info!(job_id = %req.job_id, command = %req.command, "job dispatched");
 
+        // Step 2 — stage artifact inputs/outputs. Mirrors server.go: a job
+        // with no bindings skips the stager entirely; a stager-less node
+        // that receives bindings refuses the job rather than running it
+        // blind to its declared I/O.
+        let has_bindings = !req.inputs.is_empty() || !req.outputs.is_empty() || !req.working_dir.is_empty();
+        let prepared = if has_bindings {
+            let Some(stager) = &self.stager else {
+                self.running_jobs.fetch_sub(1, Ordering::SeqCst);
+                let msg = "node has no artifact stager; job declares inputs/outputs";
+                self.report_failure(&req.job_id, msg).await;
+                return Ok(Response::new(reject(&req.job_id, msg)));
+            };
+            match stager.prepare(&req.job_id, &req.working_dir, &req.inputs, &req.outputs).await {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    self.running_jobs.fetch_sub(1, Ordering::SeqCst);
+                    let msg = e.to_string();
+                    self.report_failure(&req.job_id, &msg).await;
+                    return Ok(Response::new(reject(&req.job_id, &msg)));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut env = req.env;
+        let working_dir = if let Some(p) = &prepared {
+            for (k, v) in &p.env_additions {
+                env.insert(k.clone(), v.clone());
+            }
+            p.working_dir.to_string_lossy().into_owned()
+        } else {
+            req.working_dir
+        };
+
         let run_req = RunRequest {
             job_id: req.job_id.clone(),
             command: req.command,
             args: req.args,
-            env: req.env,
+            env,
             timeout_seconds: req.timeout_seconds,
             limits: req.limits.map(|l| RtResourceLimits {
                 memory_bytes: l.memory_bytes,
                 cpu_quota_us: l.cpu_quota_us,
                 cpu_period_us: l.cpu_period_us,
             }),
-            working_dir: req.working_dir,
+            working_dir,
             is_service: false,
         };
 
         let result = self.runtime.run(run_req).await;
         self.running_jobs.fetch_sub(1, Ordering::SeqCst);
 
+        // Finalize runs on both success and failure so the working
+        // directory is always cleaned up; it only uploads outputs when
+        // the runtime call succeeded with a clean exit.
+        let mut outputs = Vec::new();
+        if let Some(p) = prepared {
+            let stager = self.stager.as_ref().expect("prepared implies stager");
+            let run_succeeded = matches!(&result, Ok(r) if r.error.is_empty());
+            match stager.finalize(p, run_succeeded).await {
+                Ok(resolved) => outputs = resolved,
+                Err(e) => {
+                    tracing::error!(job_id = %req.job_id, error = %e, "staging finalize");
+                    let msg = e.to_string();
+                    self.report_failure(&req.job_id, &msg).await;
+                    return Ok(Response::new(reject(&req.job_id, &msg)));
+                }
+            }
+        }
+
         match result {
             Ok(resp) if resp.error.is_empty() => {
-                self.report_result_and_logs(&req.job_id, &resp).await;
+                self.report_result_and_logs(&req.job_id, &resp, &outputs).await;
                 Ok(Response::new(DispatchAck { job_id: req.job_id, accepted: true, error: String::new() }))
             }
             Ok(resp) => {
-                self.report_result_and_logs(&req.job_id, &resp).await;
+                self.report_result_and_logs(&req.job_id, &resp, &outputs).await;
                 Ok(Response::new(reject(&req.job_id, &resp.error)))
             }
             Err(e) => Ok(Response::new(reject(&req.job_id, &format!("runtime dispatch failed: {e:#}")))),
@@ -243,6 +340,73 @@ mod tests {
             .into_inner();
         assert!(!ack.accepted);
         assert!(ack.error.contains("service"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_artifact_jobs_without_stager() {
+        let server = Server::new("/nonexistent.sock", "node-1");
+        let ack = server
+            .dispatch(Request::new(DispatchRequest {
+                job_id: "j1".into(),
+                inputs: vec![helion_proto::ArtifactBinding {
+                    name: "DATA".into(),
+                    uri: "file:///does/not/matter".into(),
+                    local_path: "in/data".into(),
+                    sha256: String::new(),
+                }],
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!ack.accepted);
+        assert!(ack.error.contains("no artifact stager"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_stages_inputs_and_outputs_with_stager() {
+        use crate::staging::Stager;
+        use helion_artifacts::{LocalStore, Store};
+
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(artifacts_dir.path().to_str().unwrap()).await.unwrap();
+
+        // Seed an input artifact the job will download.
+        let mut payload = std::io::Cursor::new(b"training-data".to_vec());
+        let input_uri = store
+            .put("seed/train.bin", &mut payload, Some(13))
+            .await
+            .unwrap();
+
+        let stager = Stager::new(
+            std::sync::Arc::new(store),
+            work_dir.path().to_path_buf(),
+            false,
+        );
+        let server = Server::new("/nonexistent.sock", "node-1").with_stager(stager);
+
+        let ack = server
+            .dispatch(Request::new(DispatchRequest {
+                job_id: "j1".into(),
+                command: "/bin/echo".into(),
+                inputs: vec![helion_proto::ArtifactBinding {
+                    name: "DATA".into(),
+                    uri: input_uri.0,
+                    local_path: "in/train.bin".into(),
+                    sha256: String::new(),
+                }],
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        // The runtime socket doesn't exist, so the run itself fails — but
+        // staging must have happened (and cleaned up) before that point,
+        // not silently rejected for "no stager".
+        assert!(!ack.error.contains("no artifact stager"));
+        assert!(ack.error.contains("runtime dispatch failed"));
     }
 
     #[tokio::test]
@@ -358,6 +522,7 @@ mod tests {
                     error: String::new(),
                     kill_reason: String::new(),
                 },
+                &[],
             )
             .await;
 
@@ -390,6 +555,7 @@ mod tests {
                     error: "exec failed".into(),
                     kill_reason: "OOMKilled".into(),
                 },
+                &[],
             )
             .await;
 

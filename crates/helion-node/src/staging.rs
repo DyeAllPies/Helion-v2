@@ -1,0 +1,602 @@
+//! Bridges the artifact store and the runtime. Ported from
+//! `internal/staging` (`staging.go`, `sweep.go`).
+//!
+//! A job's dispatch carries `ArtifactBinding`s that name, URI, and
+//! working-directory-relative path each input/output, but none of the
+//! actual bytes. The node agent needs to:
+//!
+//!  1. Mint a working directory (unless the dispatch specified one).
+//!  2. For each input, download the artifact from the store to
+//!     `<workdir>/<local_path>` and expose `HELION_INPUT_<NAME>` to the
+//!     job's env.
+//!  3. Invoke the runtime (left to the caller — `Stager` only prepares
+//!     and finalizes).
+//!  4. For each declared output, upload `<workdir>/<local_path>` back to
+//!     the store (only on success) and report the resulting URI.
+//!  5. Tear the working directory down, unless the operator asked to
+//!     keep it for debugging.
+//!
+//! Unlike the Go original's explicit `Cleanup()` (called via `defer`,
+//! safe to call more than once), workdir teardown here rides on
+//! `Prepared`'s `Drop` impl: a `Prepare` that fails partway drops its
+//! half-built `Prepared` and the directory goes with it, and a
+//! successful `Finalize` consumes `Prepared` by value so the same Drop
+//! fires exactly once after upload. No manual rollback closure needed.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use helion_artifacts::{ArtifactError, Store, Uri};
+use helion_proto::ArtifactBinding;
+use thiserror::Error;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+
+/// Caps a single input download so a malicious or misconfigured
+/// artifact cannot fill the node's disk. Applied per binding; total
+/// job budget is this x len(inputs).
+pub const MAX_INPUT_DOWNLOAD_BYTES: u64 = 2 << 30; // 2 GiB
+
+/// Caps a single output upload for the same reason.
+pub const MAX_OUTPUT_UPLOAD_BYTES: u64 = 2 << 30; // 2 GiB
+
+/// Age threshold [`Stager::sweep_stale_workdirs`] uses when the caller
+/// does not supply one. One hour comfortably covers any job that could
+/// still be in flight while reclaiming orphans from a crash hours ago.
+pub const DEFAULT_SWEEP_AGE: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Error)]
+pub enum StagingError {
+    #[error("staging: {0}")]
+    Other(String),
+    #[error("staging: io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("staging: store: {0}")]
+    Store(#[from] ArtifactError),
+}
+
+type Result<T> = std::result::Result<T, StagingError>;
+
+fn other(msg: impl Into<String>) -> StagingError {
+    StagingError::Other(msg.into())
+}
+
+/// Resolved upload, returned per successful output by [`Stager::finalize`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOutput {
+    pub name: String,
+    pub uri: Uri,
+    pub size: u64,
+    pub sha256: String,
+    pub local_path: String,
+}
+
+/// Prepares working directories, stages inputs, and finalizes outputs
+/// against an artifact [`Store`]. One `Stager` per node agent.
+pub struct Stager {
+    store: Arc<dyn Store>,
+    work_root: PathBuf,
+    keep: bool,
+}
+
+impl Stager {
+    /// Places per-job working directories under `work_root`. If
+    /// `work_root` is empty, falls back to the OS temp directory with a
+    /// `helion-jobs` suffix.
+    pub fn new(store: Arc<dyn Store>, work_root: impl Into<PathBuf>, keep_workdir: bool) -> Self {
+        let work_root = work_root.into();
+        let work_root = if work_root.as_os_str().is_empty() {
+            std::env::temp_dir().join("helion-jobs")
+        } else {
+            work_root
+        };
+        Self { store, work_root, keep: keep_workdir }
+    }
+
+    /// Creates the working directory (if `working_dir` is empty) and
+    /// stages every input. Returns a [`Prepared`] handle; dropping it
+    /// (explicitly, or via [`Stager::finalize`] consuming it) removes
+    /// the working directory unless `keep_workdir` was set.
+    ///
+    /// On any failure the partially-built `Prepared` is dropped before
+    /// returning, so no half-staged workdir survives a failed `prepare`.
+    pub async fn prepare(
+        &self,
+        job_id: &str,
+        working_dir: &str,
+        inputs: &[ArtifactBinding],
+        outputs: &[ArtifactBinding],
+    ) -> Result<Prepared> {
+        let workdir = self.mint_workdir(job_id, working_dir)?;
+
+        let mut prepared = Prepared {
+            working_dir: workdir,
+            env_additions: HashMap::with_capacity(inputs.len() + outputs.len()),
+            job_id: job_id.to_string(),
+            outputs: outputs.to_vec(),
+            keep: self.keep,
+        };
+
+        for input in inputs {
+            let dest = match safe_join(&prepared.working_dir, &input.local_path) {
+                Ok(d) => d,
+                Err(e) => return Err(other(format!("input {}: {e}", input.name))),
+            };
+            if let Err(e) = self.download(input, &dest).await {
+                return Err(other(format!("input {}: {e}", input.name)));
+            }
+            prepared
+                .env_additions
+                .insert(format!("HELION_INPUT_{}", input.name), path_to_string(&dest));
+        }
+
+        for output in outputs {
+            let dest = match safe_join(&prepared.working_dir, &output.local_path) {
+                Ok(d) => d,
+                Err(e) => return Err(other(format!("output {}: {e}", output.name))),
+            };
+            if let Some(parent) = dest.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| other(format!("output {}: mkdir: {e}", output.name)))?;
+            }
+            prepared
+                .env_additions
+                .insert(format!("HELION_OUTPUT_{}", output.name), path_to_string(&dest));
+        }
+
+        Ok(prepared)
+    }
+
+    /// Uploads every declared output (unless `run_succeeded` is false,
+    /// in which case it only cleans up) and returns the resolved URIs.
+    /// Always consumes `prepared`, tearing down its working directory.
+    pub async fn finalize(
+        &self,
+        prepared: Prepared,
+        run_succeeded: bool,
+    ) -> Result<Vec<ResolvedOutput>> {
+        if !run_succeeded {
+            return Ok(Vec::new());
+        }
+
+        let mut resolved = Vec::with_capacity(prepared.outputs.len());
+        for output in &prepared.outputs {
+            let src = safe_join(&prepared.working_dir, &output.local_path)
+                .map_err(|e| other(format!("output {}: {e}", output.name)))?;
+            let r = self
+                .upload(&prepared.job_id, output, &src)
+                .await
+                .map_err(|e| other(format!("output {}: {e}", output.name)))?;
+            resolved.push(r);
+        }
+        Ok(resolved)
+    }
+
+    /// Removes every direct child of `work_root` whose mtime is older
+    /// than `max_age` (falls back to [`DEFAULT_SWEEP_AGE`] if zero).
+    /// Returns the number of entries removed. Safe to call on an
+    /// empty/non-existent `work_root` (returns `Ok(0)`), and safe to
+    /// run concurrently with active `Stager`s on the same root — only
+    /// stale-mtime entries are touched.
+    pub fn sweep_stale_workdirs(&self, max_age: Duration) -> Result<usize> {
+        let max_age = if max_age.is_zero() { DEFAULT_SWEEP_AGE } else { max_age };
+        let entries = match std::fs::read_dir(&self.work_root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+
+        let cutoff = std::time::SystemTime::now() - max_age;
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else { continue };
+            let Ok(modified) = metadata.modified() else { continue };
+            if modified > cutoff {
+                continue;
+            }
+            if std::fs::remove_dir_all(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn mint_workdir(&self, job_id: &str, suffix: &str) -> Result<PathBuf> {
+        std::fs::create_dir_all(&self.work_root)
+            .map_err(|e| other(format!("create work root: {e}")))?;
+        let base = self.work_root.join(sanitise_job_dir_name(job_id, suffix));
+        match std::fs::create_dir(&base) {
+            Ok(()) => Ok(base),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(other(format!("workdir {} already exists", base.display())))
+            }
+            Err(e) => Err(other(format!("create workdir: {e}"))),
+        }
+    }
+
+    /// Pulls `binding.uri` into `dest`. Enforces
+    /// [`MAX_INPUT_DOWNLOAD_BYTES`]. When `binding.sha256` is non-empty,
+    /// routes through [`helion_artifacts::get_and_verify_to`] so staged
+    /// bytes are digest-checked via a tempfile-then-rename before
+    /// landing under `dest` — a mismatch never leaves partial bytes
+    /// visible. Memory use is O(64 KiB) regardless of artifact size.
+    async fn download(&self, binding: &ArtifactBinding, dest: &Path) -> Result<()> {
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let uri = Uri(binding.uri.clone());
+
+        if !binding.sha256.is_empty() {
+            let parent = dest.parent().ok_or_else(|| other("dest has no parent"))?;
+            let tmp_path = parent.join(format!(".helion-stage-{}.tmp", uuid_like()));
+            let mut tmp = File::create(&tmp_path).await?;
+            let verify_result = helion_artifacts::get_and_verify_to(
+                self.store.as_ref(),
+                &uri,
+                &binding.sha256,
+                Some(MAX_INPUT_DOWNLOAD_BYTES),
+                &mut tmp,
+            )
+            .await;
+            if let Err(e) = verify_result {
+                let _ = tmp.shutdown().await;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(e.into());
+            }
+            tmp.sync_all().await?;
+            tmp.shutdown().await?;
+            drop(tmp);
+            tokio::fs::rename(&tmp_path, dest).await?;
+            return Ok(());
+        }
+
+        // Unverified path: no digest committed, stream straight to dest.
+        let mut src = self.store.get(&uri).await?;
+        let mut out = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .await?;
+        let written = tokio::io::copy(
+            &mut tokio::io::AsyncReadExt::take(&mut src, MAX_INPUT_DOWNLOAD_BYTES + 1),
+            &mut out,
+        )
+        .await?;
+        if written > MAX_INPUT_DOWNLOAD_BYTES {
+            return Err(other(format!("input exceeds {MAX_INPUT_DOWNLOAD_BYTES}-byte cap")));
+        }
+        Ok(())
+    }
+
+    /// Reads `src`, pushes it into the store under a job-scoped key, and
+    /// reports back size + sha256. Refuses symlinks — an output path
+    /// that happens to point outside the workdir must not surreptitiously
+    /// end up in the artifact store.
+    async fn upload(
+        &self,
+        job_id: &str,
+        binding: &ArtifactBinding,
+        src: &Path,
+    ) -> Result<ResolvedOutput> {
+        let metadata = tokio::fs::symlink_metadata(src).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                other(format!("output file missing: {}", binding.local_path))
+            } else {
+                other(format!("lstat: {e}"))
+            }
+        })?;
+        if metadata.is_symlink() {
+            return Err(other(format!("output {:?} is a symlink", binding.local_path)));
+        }
+        if !metadata.is_file() {
+            return Err(other(format!("output {:?} is not a regular file", binding.local_path)));
+        }
+        if metadata.len() > MAX_OUTPUT_UPLOAD_BYTES {
+            return Err(other(format!(
+                "output {:?} exceeds {MAX_OUTPUT_UPLOAD_BYTES}-byte cap",
+                binding.local_path
+            )));
+        }
+
+        let mut file = File::open(src).await?;
+        let key = format!("jobs/{job_id}/{}", binding.local_path.replace('\\', "/"));
+        let uri = self.store.put(&key, &mut file, Some(metadata.len())).await?;
+        let stat = self.store.stat(&uri).await?;
+
+        Ok(ResolvedOutput {
+            name: binding.name.clone(),
+            uri,
+            size: stat.size,
+            sha256: stat.sha256,
+            local_path: binding.local_path.clone(),
+        })
+    }
+}
+
+/// Per-run bookkeeping a `Stager` hands back after `prepare` succeeds.
+/// Tears its working directory down on `Drop` (or earlier, via
+/// `Stager::finalize` which consumes it) unless the `Stager` was built
+/// with `keep_workdir`.
+#[derive(Debug)]
+pub struct Prepared {
+    pub working_dir: PathBuf,
+    /// `HELION_INPUT_<NAME>` / `HELION_OUTPUT_<NAME>` entries to merge
+    /// into the job's env.
+    pub env_additions: HashMap<String, String>,
+    job_id: String,
+    outputs: Vec<ArtifactBinding>,
+    keep: bool,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&self.working_dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %self.working_dir.display(), error = %e, "staging: remove workdir");
+            }
+        }
+    }
+}
+
+fn path_to_string(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// Composes a collision-resistant directory name from the job id (and
+/// optional caller-supplied suffix). Non-alphanumeric bytes collapse to
+/// `_` so no path traversal is possible.
+fn sanitise_job_dir_name(job_id: &str, suffix: &str) -> String {
+    fn clean(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => b as char,
+                _ => '_',
+            })
+            .collect()
+    }
+    let mut name = clean(job_id);
+    if !suffix.is_empty() {
+        name.push('-');
+        name.push_str(&clean(suffix));
+    }
+    if name.is_empty() {
+        name = "job".to_string();
+    }
+    name
+}
+
+/// Resolves `rel` against `root` and rejects any result that escapes
+/// `root` (absolute paths, drive letters, NUL bytes, `..` traversal).
+fn safe_join(root: &Path, rel: &str) -> std::result::Result<PathBuf, &'static str> {
+    if rel.is_empty() {
+        return Err("local_path is required");
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return Err("local_path must be relative");
+    }
+    if rel.len() >= 2 && rel.as_bytes()[1] == b':' {
+        return Err("local_path must be relative");
+    }
+    if rel.contains('\0') {
+        return Err("local_path must not contain NUL");
+    }
+    let mut full = root.to_path_buf();
+    for component in rel.replace('\\', "/").split('/') {
+        match component {
+            "" | "." => continue,
+            ".." => return Err("local_path escapes working directory"),
+            seg => full.push(seg),
+        }
+    }
+    Ok(full)
+}
+
+/// Cheap collision-resistant suffix for stage tempfiles — doesn't need
+/// real UUID semantics, just uniqueness within one process's lifetime.
+fn uuid_like() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos.wrapping_add(COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helion_artifacts::LocalStore;
+    use std::io::Cursor;
+
+    fn binding(name: &str, uri: &str, local_path: &str, sha256: &str) -> ArtifactBinding {
+        ArtifactBinding {
+            name: name.into(),
+            uri: uri.into(),
+            local_path: local_path.into(),
+            sha256: sha256.into(),
+        }
+    }
+
+    async fn fixture() -> (tempfile::TempDir, tempfile::TempDir, Stager) {
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(artifacts_dir.path().to_str().unwrap()).await.unwrap();
+        let stager = Stager::new(Arc::new(store), work_dir.path().to_path_buf(), false);
+        (artifacts_dir, work_dir, stager)
+    }
+
+    // --- ported from staging_test.go / sanitise_test.go -------------------
+
+    #[test]
+    fn sanitise_job_dir_name_collapses_unsafe_bytes() {
+        assert_eq!(sanitise_job_dir_name("job/../etc", ""), "job_.._etc");
+        assert_eq!(sanitise_job_dir_name("", ""), "job");
+        assert_eq!(sanitise_job_dir_name("abc", "suffix"), "abc-suffix");
+    }
+
+    #[test]
+    fn safe_join_rejects_absolute_and_traversal_paths() {
+        let root = Path::new("/work/job-1");
+        assert!(safe_join(root, "").is_err());
+        assert!(safe_join(root, "/etc/passwd").is_err());
+        assert!(safe_join(root, "../escape").is_err());
+        assert!(safe_join(root, "in/../../escape").is_err());
+        assert!(safe_join(root, "c:\\windows").is_err());
+        assert_eq!(safe_join(root, "in/train").unwrap(), root.join("in").join("train"));
+    }
+
+    #[tokio::test]
+    async fn prepare_downloads_input_and_exposes_env() {
+        let (_artifacts_dir, _work_dir, stager) = fixture().await;
+        let mut payload = Cursor::new(b"training-data".to_vec());
+        let uri = stager.store.put("seed/train.bin", &mut payload, Some(13)).await.unwrap();
+
+        let inputs = vec![binding("DATA", &uri.0, "in/train.bin", "")];
+        let prepared = stager.prepare("job-1", "", &inputs, &[]).await.unwrap();
+
+        let dest = prepared.working_dir.join("in").join("train.bin");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"training-data");
+        assert_eq!(prepared.env_additions.get("HELION_INPUT_DATA").unwrap(), &path_to_string(&dest));
+    }
+
+    #[tokio::test]
+    async fn prepare_verifies_input_checksum_and_rejects_mismatch() {
+        let (_artifacts_dir, _work_dir, stager) = fixture().await;
+        let mut payload = Cursor::new(b"training-data".to_vec());
+        let uri = stager.store.put("seed/train.bin", &mut payload, Some(13)).await.unwrap();
+
+        let inputs = vec![binding("DATA", &uri.0, "in/train.bin", "0000000000000000000000000000000000000000000000000000000000000000")];
+        let err = stager.prepare("job-2", "", &inputs, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("checksum") || err.to_string().contains("store"));
+    }
+
+    #[tokio::test]
+    async fn prepare_rejects_path_traversal_in_local_path() {
+        let (_artifacts_dir, _work_dir, stager) = fixture().await;
+        let inputs = vec![binding("DATA", "file:///x", "../escape", "")];
+        let err = stager.prepare("job-3", "", &inputs, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("escapes"));
+    }
+
+    #[tokio::test]
+    async fn prepare_failure_cleans_up_workdir() {
+        let (_artifacts_dir, work_dir, stager) = fixture().await;
+        let inputs = vec![binding("DATA", "file:///does/not/exist", "in/x", "")];
+        let result = stager.prepare("job-4", "", &inputs, &[]).await;
+        assert!(result.is_err());
+
+        let entries: Vec<_> = std::fs::read_dir(work_dir.path()).unwrap().collect();
+        assert!(entries.is_empty(), "expected no leftover workdir after a failed prepare");
+    }
+
+    #[tokio::test]
+    async fn finalize_uploads_outputs_only_on_success() {
+        let (_artifacts_dir, _work_dir, stager) = fixture().await;
+        let outputs = vec![binding("MODEL", "", "out/model.bin", "")];
+        let prepared = stager.prepare("job-5", "", &[], &outputs).await.unwrap();
+        std::fs::write(prepared.working_dir.join("out").join("model.bin"), b"weights").unwrap();
+
+        let resolved = stager.finalize(prepared, true).await.unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].name, "MODEL");
+        assert_eq!(resolved[0].size, 7);
+    }
+
+    #[tokio::test]
+    async fn finalize_skips_uploads_and_still_cleans_up_on_failure() {
+        let (_artifacts_dir, work_dir, stager) = fixture().await;
+        let outputs = vec![binding("MODEL", "", "out/model.bin", "")];
+        let prepared = stager.prepare("job-6", "", &[], &outputs).await.unwrap();
+        // Deliberately do NOT write the output file — run "failed".
+
+        let resolved = stager.finalize(prepared, false).await.unwrap();
+        assert!(resolved.is_empty());
+
+        let entries: Vec<_> = std::fs::read_dir(work_dir.path()).unwrap().collect();
+        assert!(entries.is_empty(), "expected workdir removed after finalize");
+    }
+
+    #[tokio::test]
+    async fn finalize_rejects_symlinked_output() {
+        #[cfg(unix)]
+        {
+            let (_artifacts_dir, _work_dir, stager) = fixture().await;
+            let outputs = vec![binding("MODEL", "", "out/model.bin", "")];
+            let prepared = stager.prepare("job-7", "", &[], &outputs).await.unwrap();
+            let target = prepared.working_dir.join("target.bin");
+            std::fs::write(&target, b"weights").unwrap();
+            std::os::unix::fs::symlink(&target, prepared.working_dir.join("out").join("model.bin")).unwrap();
+
+            let err = stager.finalize(prepared, true).await.unwrap_err();
+            assert!(err.to_string().contains("symlink"));
+        }
+    }
+
+    // --- sweep (ported from sweep_test.go) ---------------------------------
+
+    #[test]
+    fn sweep_removes_only_stale_entries() {
+        let work_dir = tempfile::tempdir().unwrap();
+        let stale = work_dir.path().join("stale-job");
+        let fresh = work_dir.path().join("fresh-job");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::create_dir(&fresh).unwrap();
+
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(7200);
+        filetime::set_file_mtime(&stale, filetime::FileTime::from_system_time(old_time)).unwrap();
+
+        let stager = Stager {
+            store: Arc::new(NoopStore),
+            work_root: work_dir.path().to_path_buf(),
+            keep: false,
+        };
+        let removed = stager.sweep_stale_workdirs(Duration::from_secs(3600)).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+    }
+
+    #[test]
+    fn sweep_is_noop_on_missing_root() {
+        let stager = Stager {
+            store: Arc::new(NoopStore),
+            work_root: PathBuf::from("/does/not/exist/helion-jobs-test"),
+            keep: false,
+        };
+        assert_eq!(stager.sweep_stale_workdirs(Duration::from_secs(3600)).unwrap(), 0);
+    }
+
+    // Minimal Store stub so sweep tests don't need a real backend.
+    struct NoopStore;
+
+    #[async_trait::async_trait]
+    impl Store for NoopStore {
+        async fn put(
+            &self,
+            _key: &str,
+            _reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            _size: Option<u64>,
+        ) -> helion_artifacts::Result<Uri> {
+            unimplemented!()
+        }
+        async fn get(
+            &self,
+            _uri: &Uri,
+        ) -> helion_artifacts::Result<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>> {
+            unimplemented!()
+        }
+        async fn stat(&self, _uri: &Uri) -> helion_artifacts::Result<helion_artifacts::Metadata> {
+            unimplemented!()
+        }
+        async fn delete(&self, _uri: &Uri) -> helion_artifacts::Result<()> {
+            unimplemented!()
+        }
+    }
+}
