@@ -16,14 +16,9 @@ use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::store::{
-    ArtifactError, CompletedPart, KeyUrier, Metadata, Multiparter, PartPutter, Result, Store, Uri,
-    MAX_MULTIPART_PARTS,
+    sanitize_key, ArtifactError, CompletedPart, KeyUrier, Metadata, Multiparter, PartPutter,
+    Result, Store, Uri, MAX_MULTIPART_PARTS,
 };
-
-/// Bounds the accepted key length. S3 permits up to 1024 bytes; local
-/// paths have tighter OS limits. 1024 matches the S3 ceiling and is well
-/// below any OS `PATH_MAX` we care about once joined to root.
-pub const MAX_KEY_LENGTH: usize = 1024;
 
 const MULTIPART_ROOT: &str = ".multipart";
 
@@ -408,39 +403,6 @@ async fn copy_checked(
     Ok(total)
 }
 
-/// Rejects keys that would let a caller write outside the store root
-/// (absolute paths, "..", empty segments), keys containing NUL/control
-/// bytes, backslashes, or Windows drive letters, plus oversize keys.
-/// Returns a cleaned, relative, forward-slash path safe to join onto root.
-fn sanitize_key(key: &str) -> Result<String> {
-    if key.is_empty() || key.len() > MAX_KEY_LENGTH {
-        return Err(ArtifactError::InvalidKey);
-    }
-    if key
-        .bytes()
-        .any(|b| b == 0 || b < 0x20 || b == 0x7f || b == b'\\')
-    {
-        return Err(ArtifactError::InvalidKey);
-    }
-    if key.starts_with('/') {
-        return Err(ArtifactError::InvalidKey);
-    }
-    if key.len() >= 2 && key.as_bytes()[1] == b':' {
-        return Err(ArtifactError::InvalidKey);
-    }
-    let mut segs = Vec::new();
-    for seg in key.split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => return Err(ArtifactError::InvalidKey),
-            s => segs.push(s),
-        }
-    }
-    if segs.is_empty() {
-        return Err(ArtifactError::InvalidKey);
-    }
-    Ok(segs.join("/"))
-}
 
 fn file_uri(path: &Path) -> Uri {
     let p = path

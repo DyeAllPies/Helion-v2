@@ -2,7 +2,7 @@
 name = "helion-artifacts"
 version = "0.1.0"
 edition = "2021"
-description = "Artifact-byte store abstraction for the Helion ML pipeline (replaces internal/artifacts); filesystem backend only, S3 deferred to a follow-up crate"
+description = "Artifact-byte store abstraction for the Helion ML pipeline (replaces internal/artifacts); filesystem and S3-compatible backends"
 
 [dependencies]
 async-trait = "0.1"
@@ -10,6 +10,11 @@ sha2 = "0.10"
 thiserror = "1"
 tokio = { version = "1", features = ["fs", "io-util", "rt", "time"] }
 rand = "0.8"
+aws-config = { version = "1", default-features = false, features = ["rt-tokio"] }
+aws-credential-types = "1"
+aws-sdk-s3 = "1"
+bytes = "1"
+tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
