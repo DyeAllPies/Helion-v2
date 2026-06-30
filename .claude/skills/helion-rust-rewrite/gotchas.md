@@ -30,6 +30,27 @@ trait bounds on the constructor you're registering with *before* choosing
 borrowed-vs-owned for the struct's fields, not after the first build
 error.
 
+**`aws-sdk-s3`'s streaming `PutObject` body needs a `Send + Sync + 'static`
+source — a borrowed `&mut dyn AsyncRead` can't supply one.** Confirmed in
+#98: `aws_smithy_types::body::SdkBody::from_body_1_x` (the path to wrap a
+`tokio_util::io::ReaderStream` + `http_body_util::StreamBody` into a
+`ByteStream` for true zero-buffer streaming) requires `T: http_body::Body
++ Send + Sync + 'static`. `&mut dyn AsyncRead` references aren't `Sync`
+(trait objects over `&mut` aren't, regardless of the underlying type) and
+aren't `'static` when borrowed from a caller's stack frame — both fail at
+the `from_body_1_x` call site, not at the `ReaderStream`/`StreamBody`
+construction, so the error surfaces several types removed from the actual
+cause. If the `Store::put`-style trait signature you're working with takes
+a borrowed reader (this crate's does, deliberately, to avoid forcing
+callers to box/own their input), don't chase the `Send`/`Sync` bound by
+wrapping in `Arc<Mutex<_>>` or an `unsafe impl Sync` — instead bound peak
+memory with manual chunked reads (`read` in a loop up to a fixed chunk
+size) and issue either a single bounded `PutObject` (payload fits in one
+chunk) or a server-side multipart upload (`create_multipart_upload` /
+`upload_part` / `complete_multipart_upload`, one part per chunk). See
+`crates/helion-artifacts/src/s3.rs`'s `read_chunk`/`AwsS3Client::put_object`
+for the pattern.
+
 **`helion-proto` generated code has no `helion::` submodule**, despite the
 proto's `package helion;` declaration — `tonic::include_proto!` expands at
 the crate root, so it's `helion_proto::DispatchRequest`, not
