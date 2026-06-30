@@ -15,7 +15,10 @@ use std::time::SystemTime;
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceEndpoint {
     pub job_id: String,
+    pub node_id: String,
     pub address: String,
+    pub port: u32,
+    pub health_path: String,
     pub ready: bool,
     pub updated_at: SystemTime,
 }
@@ -77,7 +80,10 @@ mod tests {
     fn endpoint(job_id: &str, ready: bool) -> ServiceEndpoint {
         ServiceEndpoint {
             job_id: job_id.to_string(),
-            address: "10.0.0.1:8080".to_string(),
+            node_id: "node-1".to_string(),
+            address: "10.0.0.1".to_string(),
+            port: 8080,
+            health_path: "/healthz".to_string(),
             ready,
             updated_at: SystemTime::now(),
         }

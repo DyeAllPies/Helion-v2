@@ -4,10 +4,11 @@
 //! finishes (issue #85; security-violation audit logging and
 //! workflow-completion notification followed in #87).
 //!
-//! `Register`/`Heartbeat`/`ReportServiceEvent` are a different phase's
-//! scope (node registration/cert issuance and the heartbeat loop aren't
-//! ported yet) and return `Status::unimplemented` here rather than being
-//! silently dropped.
+//! `Register`/`Heartbeat` are a different phase's scope (node registration/
+//! cert issuance and the heartbeat loop aren't ported yet) and return
+//! `Status::unimplemented` here rather than being silently dropped.
+//! `ReportServiceEvent` (issue #104) is ported — see that method's doc
+//! comment for what's still deferred within it.
 //!
 //! Also deferred, tracked by the Phase-4 follow-ups already filed:
 //! artifact-output attestation and `Runtime` stamping on `TransitionOptions`
@@ -25,6 +26,7 @@ use helion_proto::{
     Ack, HeartbeatAck, HeartbeatMessage, JobResult, LogChunk, RegisterRequest, RegisterResponse,
     ServiceEvent,
 };
+use helion_scheduler::service_registry::{ServiceEndpoint, ServiceRegistry};
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::{JobStore, JobStoreError, TransitionOptions};
 use helion_scheduler::workflow_store::WorkflowStore;
@@ -39,11 +41,15 @@ pub struct CoordinatorServer {
     /// `None` mirrors `s.onJobCompleted != nil` — workflow notification is
     /// optional for the same reason.
     workflows: Option<Arc<WorkflowStore>>,
+    /// `None` mirrors `s.services == nil` — `ReportServiceEvent` acks and
+    /// drops the payload (with a warning) when no registry is wired,
+    /// rather than failing the node's RPC.
+    services: Option<Arc<ServiceRegistry>>,
 }
 
 impl CoordinatorServer {
     pub fn new(jobs: Arc<JobStore>) -> Self {
-        Self { jobs, audit: None, workflows: None }
+        Self { jobs, audit: None, workflows: None, services: None }
     }
 
     pub fn with_audit(mut self, audit: Arc<AuditLogger>) -> Self {
@@ -53,6 +59,11 @@ impl CoordinatorServer {
 
     pub fn with_workflows(mut self, workflows: Arc<WorkflowStore>) -> Self {
         self.workflows = Some(workflows);
+        self
+    }
+
+    pub fn with_services(mut self, services: Arc<ServiceRegistry>) -> Self {
+        self.services = Some(services);
         self
     }
 }
@@ -195,13 +206,108 @@ impl CoordinatorService for CoordinatorServer {
         Ok(Response::new(Ack { ok: true }))
     }
 
+    /// Mirrors `Server.ReportServiceEvent`: updates the in-memory
+    /// `ServiceRegistry` (which will back `GET /api/services/{id}` once
+    /// that REST handler is ported), drives the `ServeReady` transition on
+    /// the first healthy probe, and audits the readiness flip.
+    ///
+    /// Deferred from the Go original: the analytics-mirror `eventBus`
+    /// publish (no `internal/events` equivalent exists in Rust yet — see
+    /// issue #100) and the owner-principal stamp on `ServiceEndpoint` (the
+    /// Rust `JobRecord` has no owner/ACL field yet to read it from).
     async fn report_service_event(
         &self,
-        _request: Request<ServiceEvent>,
+        request: Request<ServiceEvent>,
     ) -> Result<Response<Ack>, Status> {
-        Err(Status::unimplemented(
-            "service-event reporting is a separate rust-rewrite follow-up",
-        ))
+        let evt = request.into_inner();
+
+        if evt.job_id.is_empty() {
+            return Err(Status::invalid_argument("job_id required"));
+        }
+
+        let Some(services) = &self.services else {
+            tracing::warn!(
+                job_id = %evt.job_id,
+                node_id = %evt.node_id,
+                "ReportServiceEvent received but registry is not wired — dropping"
+            );
+            return Ok(Response::new(Ack { ok: true }));
+        };
+
+        // Reject cross-node poisoning attempts, same guard as report_result.
+        if let Ok(job) = self.jobs.get(&evt.job_id) {
+            if let Some(pinned) = &job.node_id {
+                if !evt.node_id.is_empty() && pinned != &evt.node_id {
+                    if let Some(audit) = &self.audit {
+                        if let Err(err) = audit.log_security_violation(
+                            &evt.node_id,
+                            &evt.job_id,
+                            "service_event_node_id_mismatch",
+                        ) {
+                            tracing::warn!(error = %err, "audit node mismatch failed");
+                        }
+                    }
+                    return Err(Status::permission_denied(format!(
+                        "service event for job {} was reported by the wrong node",
+                        evt.job_id
+                    )));
+                }
+            }
+        }
+
+        services.upsert(ServiceEndpoint {
+            job_id: evt.job_id.clone(),
+            node_id: evt.node_id.clone(),
+            address: evt.node_address.clone(),
+            port: evt.port,
+            health_path: evt.health_path.clone(),
+            ready: evt.ready,
+            updated_at: evt
+                .occurred_at
+                .as_ref()
+                .map(|ts| {
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::new(ts.seconds.max(0) as u64, ts.nanos.max(0) as u32)
+                })
+                .unwrap_or_else(std::time::SystemTime::now),
+        });
+
+        // The first healthy probe moves the job out of Running so a
+        // workflow containing this service can reach completion. Already-
+        // ServeReady (terminal) or not-yet-Running jobs simply reject the
+        // transition, which is expected and not logged as an error.
+        if evt.ready
+            && self
+                .jobs
+                .transition(
+                    &evt.job_id,
+                    JobStatus::ServeReady,
+                    TransitionOptions {
+                        node_id: (!evt.node_id.is_empty()).then(|| evt.node_id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .is_ok()
+        {
+            if let Some(workflows) = &self.workflows {
+                workflows.on_job_completed(&evt.job_id, JobStatus::ServeReady, &self.jobs);
+            }
+        }
+
+        if let Some(audit) = &self.audit {
+            if let Err(err) = audit.log_service_event(
+                &evt.node_id,
+                &evt.job_id,
+                evt.ready,
+                evt.port,
+                &evt.health_path,
+                evt.consecutive_failures,
+            ) {
+                tracing::warn!(error = %err, "audit service event failed");
+            }
+        }
+
+        Ok(Response::new(Ack { ok: true }))
     }
 }
 
@@ -422,6 +528,152 @@ mod tests {
             .unwrap();
 
         assert_eq!(workflows.eligible_jobs("wf-1", &jobs), vec!["wf-1/b".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn report_service_event_without_registry_acks_and_drops() {
+        let (_dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        let server = CoordinatorServer::new(jobs.clone());
+
+        let resp = server
+            .report_service_event(Request::new(ServiceEvent {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                ready: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(resp.ok);
+        // No registry wired, so the job is untouched.
+        assert_eq!(jobs.get("job-1").unwrap().status(), Status_::Dispatching);
+    }
+
+    #[tokio::test]
+    async fn report_service_event_rejects_blank_job_id() {
+        let (_dir, jobs) = open_store();
+        let server =
+            CoordinatorServer::new(jobs).with_services(Arc::new(ServiceRegistry::new()));
+
+        let err = server
+            .report_service_event(Request::new(ServiceEvent::default()))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn report_service_event_ready_upserts_registry_and_transitions_serve_ready() {
+        let (_dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        jobs.transition(
+            "job-1",
+            Status_::Running,
+            TransitionOptions { node_id: Some("node-1".to_string()), ..Default::default() },
+        )
+        .unwrap();
+        let services = Arc::new(ServiceRegistry::new());
+        let server = CoordinatorServer::new(jobs.clone()).with_services(services.clone());
+
+        let resp = server
+            .report_service_event(Request::new(ServiceEvent {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                node_address: "10.0.0.4".into(),
+                port: 8080,
+                health_path: "/healthz".into(),
+                ready: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(resp.ok);
+        let endpoint = services.get("job-1").unwrap();
+        assert!(endpoint.ready);
+        assert_eq!(endpoint.address, "10.0.0.4");
+        assert_eq!(endpoint.port, 8080);
+        assert_eq!(jobs.get("job-1").unwrap().status(), Status_::ServeReady);
+    }
+
+    #[tokio::test]
+    async fn report_service_event_unhealthy_upserts_without_transition() {
+        let (_dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        jobs.transition(
+            "job-1",
+            Status_::Running,
+            TransitionOptions { node_id: Some("node-1".to_string()), ..Default::default() },
+        )
+        .unwrap();
+        let services = Arc::new(ServiceRegistry::new());
+        let server = CoordinatorServer::new(jobs.clone()).with_services(services.clone());
+
+        server
+            .report_service_event(Request::new(ServiceEvent {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                ready: false,
+                consecutive_failures: 3,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        assert!(!services.get("job-1").unwrap().ready);
+        // Not-ready events don't drive any job-status transition.
+        assert_eq!(jobs.get("job-1").unwrap().status(), Status_::Running);
+    }
+
+    #[tokio::test]
+    async fn report_service_event_rejects_node_id_mismatch() {
+        let (_dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        let services = Arc::new(ServiceRegistry::new());
+        let server = CoordinatorServer::new(jobs.clone()).with_services(services.clone());
+
+        let err = server
+            .report_service_event(Request::new(ServiceEvent {
+                job_id: "job-1".into(),
+                node_id: "node-2".into(),
+                ready: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(services.get("job-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn report_service_event_logs_audit_event() {
+        let (dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        let audit = open_audit(dir.path());
+        let services = Arc::new(ServiceRegistry::new());
+        let server = CoordinatorServer::new(jobs)
+            .with_services(services)
+            .with_audit(audit.clone());
+
+        server
+            .report_service_event(Request::new(ServiceEvent {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                ready: false,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, helion_audit::EventType::ServiceUnhealthy);
     }
 
     /// `Request<Streaming<T>>` can't be constructed directly outside the
