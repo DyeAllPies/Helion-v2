@@ -1,0 +1,16 @@
+[package]
+name = "helion-artifacts"
+version = "0.1.0"
+edition = "2021"
+description = "Artifact-byte store abstraction for the Helion ML pipeline (replaces internal/artifacts); filesystem backend only, S3 deferred to a follow-up crate"
+
+[dependencies]
+async-trait = "0.1"
+sha2 = "0.10"
+thiserror = "1"
+tokio = { version = "1", features = ["fs", "io-util", "rt", "time"] }
+rand = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
