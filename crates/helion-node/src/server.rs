@@ -1,9 +1,7 @@
 // src/server.rs — implements helion_proto's NodeService. Mirrors
 // internal/nodeserver/server.go's `Dispatch`/`Cancel`/`GetMetrics`, minus
-// the scope explicitly deferred to Phase-4 follow-ups (see this crate's
-// module doc comment in main.rs): GPU device allocation and long-running
-// service jobs. A job that needs either is rejected up front with a clear
-// error rather than silently dropping the behavior.
+// long-running service jobs, which stay deferred to a Phase-4 follow-up
+// (#102) and are rejected up front with a clear error.
 //
 // ReportResult/StreamLogs (#85) ARE wired here: after a (non-rejected)
 // job finishes, `report_result_and_logs` mirrors `server.go`'s
@@ -13,8 +11,16 @@
 // Artifact staging (#84) IS wired here too: a job carrying inputs/
 // outputs/working_dir is staged via `staging::Stager` (mirrors
 // `server.go`'s "Step 2"), same stager-less-node rejection as the Go
-// original. Service jobs and GPU jobs remain deferred since each needs
-// its own design pass (see #84's remaining scope).
+// original.
+//
+// GPU device allocation (#101) IS wired here: mirrors rust_client.go's
+// CUDA_VISIBLE_DEVICES policy — a GPU job claims indices from `gpu::
+// GpuAllocator` before dispatch, a CPU job on a GPU-equipped node gets
+// CUDA_VISIBLE_DEVICES="" stamped (so it can't see devices it was never
+// granted), and a CPU-only node leaves the env untouched. Unlike the Go
+// reference's manual `defer Release`, the claim is a `gpu::Lease` whose
+// `Drop` releases it — the lease lives for exactly the runtime-dispatch
+// scope below.
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
@@ -28,6 +34,7 @@ use helion_proto::{
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
+use crate::gpu::{visible_devices_env, with_cuda_visible_devices, GpuAllocator};
 use crate::runtime_client::RuntimeClient;
 use crate::runtime_proto::{ResourceLimits as RtResourceLimits, RunRequest, RunResponse};
 use crate::staging::{ResolvedOutput, Stager};
@@ -39,6 +46,7 @@ pub struct Server {
     total_jobs: AtomicI32,
     coordinator: Option<CoordinatorServiceClient<Channel>>,
     stager: Option<Arc<Stager>>,
+    gpus: GpuAllocator,
 }
 
 impl Server {
@@ -50,7 +58,17 @@ impl Server {
             total_jobs: AtomicI32::new(0),
             coordinator: None,
             stager: None,
+            gpus: GpuAllocator::new(0),
         }
+    }
+
+    /// Sets the total whole GPUs available on this node. 0 (the default
+    /// from `new`) means CPU-only — any job requesting GPUs is rejected.
+    /// Must match the capacity the coordinator's scheduler believes this
+    /// node has (mirrors `rust_client.NewRustClientWithGPUs`).
+    pub fn with_total_gpus(mut self, total_gpus: u32) -> Self {
+        self.gpus = GpuAllocator::new(total_gpus);
+        self
     }
 
     /// Attaches a `Stager` used to handle jobs that carry artifact
@@ -172,12 +190,6 @@ impl NodeService for Server {
         if req.job_id.is_empty() {
             return Err(Status::invalid_argument("job_id required"));
         }
-        if req.gpus > 0 {
-            return Ok(Response::new(reject(
-                &req.job_id,
-                "node agent does not yet support GPU dispatch (Phase-4 follow-up)",
-            )));
-        }
         if req.service.is_some() {
             return Ok(Response::new(reject(
                 &req.job_id,
@@ -222,6 +234,37 @@ impl NodeService for Server {
             p.working_dir.to_string_lossy().into_owned()
         } else {
             req.working_dir
+        };
+
+        // CUDA_VISIBLE_DEVICES policy mirrors rust_client.go's Run exactly:
+        //   - GPU job: claim indices from the allocator, stamp the
+        //     comma-separated assignment. The lease is held until this
+        //     scope ends (after the runtime call below), then released.
+        //   - CPU job on a GPU-equipped node: stamp "" so the subprocess
+        //     can't see devices the allocator never handed it — without
+        //     this hide, a CPU job supplying its own CUDA_VISIBLE_DEVICES
+        //     could access pinned devices.
+        //   - CPU-only node: leave the env untouched.
+        let _gpu_lease = if req.gpus > 0 {
+            match self.gpus.allocate(&req.job_id, req.gpus) {
+                Ok(lease) => {
+                    if let Some(lease) = &lease {
+                        env = with_cuda_visible_devices(&env, &visible_devices_env(lease.indices()));
+                    }
+                    lease
+                }
+                Err(e) => {
+                    self.running_jobs.fetch_sub(1, Ordering::SeqCst);
+                    let msg = format!("gpu: {e}");
+                    self.report_failure(&req.job_id, &msg).await;
+                    return Ok(Response::new(reject(&req.job_id, &msg)));
+                }
+            }
+        } else if self.gpus.capacity() > 0 {
+            env = with_cuda_visible_devices(&env, "");
+            None
+        } else {
+            None
         };
 
         let run_req = RunRequest {
@@ -315,7 +358,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_rejects_gpu_jobs() {
+    async fn dispatch_rejects_gpu_jobs_on_cpu_only_node() {
         let server = Server::new("/nonexistent.sock", "node-1");
         let ack = server
             .dispatch(Request::new(DispatchRequest { job_id: "j1".into(), gpus: 1, ..Default::default() }))
@@ -323,7 +366,99 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(!ack.accepted);
-        assert!(ack.error.contains("GPU"));
+        assert!(ack.error.contains("gpu"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_gpu_jobs_exceeding_capacity() {
+        let server = Server::new("/nonexistent.sock", "node-1").with_total_gpus(2);
+        let ack = server
+            .dispatch(Request::new(DispatchRequest { job_id: "j1".into(), gpus: 3, ..Default::default() }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!ack.accepted);
+        assert!(ack.error.contains("gpu"));
+    }
+
+    /// Spins up a minimal fake helion-runtime over UDS that decodes the
+    /// `RunRequest` it receives and echoes a trivial success response,
+    /// so the GPU env-stamping that happens *before* the IPC call can be
+    /// observed end to end. Unix-only: matches runtime_client.rs's own
+    /// test gating, since `tokio::net::UnixListener` isn't available
+    /// elsewhere.
+    #[cfg(unix)]
+    async fn capture_run_request_env(
+        gpus: u32,
+        total_gpus: u32,
+    ) -> std::collections::HashMap<String, String> {
+        use crate::runtime_proto::{RunRequest as PbRunRequest, RunResponse as PbRunResponse};
+        use prost::Message;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let path = std::env::temp_dir()
+            .join(format!("helion-node-test-gpu-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hdr = [0u8; 8];
+            stream.read_exact(&mut hdr).await.unwrap();
+            let length = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+            let mut payload = vec![0u8; length as usize];
+            stream.read_exact(&mut payload).await.unwrap();
+            let req = PbRunRequest::decode(payload.as_slice()).unwrap();
+
+            let resp = PbRunResponse { job_id: req.job_id.clone(), exit_code: 0, ..Default::default() };
+            let body = resp.encode_to_vec();
+            let mut out_hdr = [0u8; 8];
+            out_hdr[0..4].copy_from_slice(&2u32.to_be_bytes()); // MSG_RUN_RESPONSE
+            out_hdr[4..8].copy_from_slice(&(body.len() as u32).to_be_bytes());
+            stream.write_all(&out_hdr).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+
+            req.env
+        });
+
+        let server = Server::new(path.to_string_lossy().into_owned(), "node-1").with_total_gpus(total_gpus);
+        let ack = server
+            .dispatch(Request::new(DispatchRequest {
+                job_id: "j1".into(),
+                command: "/bin/echo".into(),
+                gpus,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ack.accepted, "dispatch rejected: {}", ack.error);
+
+        let env = server_task.await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        env
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatch_stamps_cuda_visible_devices_for_gpu_job() {
+        let env = capture_run_request_env(2, 4).await;
+        assert_eq!(env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0,1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatch_hides_devices_for_cpu_job_on_gpu_node() {
+        let env = capture_run_request_env(0, 4).await;
+        assert_eq!(env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some(""));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatch_leaves_env_untouched_on_cpu_only_node() {
+        let env = capture_run_request_env(0, 0).await;
+        assert!(!env.contains_key("CUDA_VISIBLE_DEVICES"));
     }
 
     #[tokio::test]
