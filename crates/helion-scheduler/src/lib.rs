@@ -82,15 +82,16 @@
 //! - **`shares.go`** (`UpdateShares` on `JobStore`/`WorkflowStore`): needs
 //!   `internal/authz`'s `Share` type, which Phase 3 (#71) hasn't ported
 //!   yet.
-//! - **Workflow parameter substitution** (`workflow_params.go`),
-//!   **artifact-reference resolution** (`workflow_resolve.go`,
-//!   `job_update_inputs.go`'s `UpdateResolvedInputs`), and
-//!   **`BuildWorkflowLineage`** (`workflow_lineage.go`): all act on
-//!   job-spec fields (`Command`/`Inputs`/`Outputs`/`ResolvedOutputs`/etc.)
-//!   that `JobRecord` doesn't model yet — those land with the full
-//!   `coordinatorpb.Job` proto type in Phase 4 (`helion-api`). Lineage
-//!   additionally needs `helion-registry`'s `ModelStore` (Phase 5). See
-//!   [`workflow`]'s module doc comment.
+//! - **`job_update_inputs.go`'s `UpdateResolvedInputs`** (persisting a
+//!   job's own outputs once it completes, the write-side counterpart to
+//!   [`workflow_resolve`]'s read-side `resolve_job_inputs`): not covered
+//!   by #76, still a follow-up.
+//!
+//! **Landed in #76** (params substitution, artifact resolution, lineage
+//! join — previously deferred here pending `JobRecord`/`JobSpec` carrying
+//! `Command`/`Inputs`/`Outputs`/`ResolvedOutputs`, which Phase 4's
+//! #103/#106/#107 closed): see [`workflow_params`], [`workflow_resolve`],
+//! [`workflow_lineage`].
 
 pub mod certpin;
 pub mod job;
@@ -106,6 +107,9 @@ pub mod status;
 pub mod store;
 pub mod usage;
 pub mod workflow;
+pub mod workflow_lineage;
+pub mod workflow_params;
+pub mod workflow_resolve;
 pub mod workflow_store;
 
 pub use helion_dag as dag;

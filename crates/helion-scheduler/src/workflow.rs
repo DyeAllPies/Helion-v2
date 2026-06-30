@@ -17,19 +17,13 @@
 //! [`crate::record::JobRecord`] embeds) for the materialization fields —
 //! `Command`/`Args`/`Env`/`Inputs`/`Outputs`/`SecretKeys`/`Service`/
 //! `Resources`/`NodeSelector`. `Workflow` itself carries `Tags`/`Params`,
-//! which apply at the workflow level rather than per job (`Params`
-//! substitutes into each job's spec at `Start()` time — that substitution
-//! pass, plus dispatch-time artifact resolution and `BuildWorkflowLineage`,
-//! are still deferred: see [`crate::workflow`] follow-ups for tracking).
-//!
-//! ## Still deferred
-//! - **Workflow parameter substitution** (`workflow_params.go`) and
-//!   **artifact-reference resolution** (`workflow_resolve.go`): the fields
-//!   to act on now exist ([`crate::record::JobSpec`], `Workflow::params`),
-//!   but the substitution/resolution passes themselves aren't ported yet.
-//! - **`BuildWorkflowLineage`** (`workflow_lineage.go`): needs
-//!   `helion-registry`'s `ModelStore` (Phase 5) in addition to the spec
-//!   fields above.
+//! which apply at the workflow level rather than per job. `Params`
+//! substitution ([`crate::workflow_params`]), dispatch-time artifact
+//! resolution ([`crate::workflow_resolve`]), and the lineage join
+//! ([`crate::workflow_lineage`]) are ported as their own modules rather
+//! than methods on `Workflow`/`WorkflowJob` here — see those modules' doc
+//! comments (#76). This module still only holds the data model + errors,
+//! same as before.
 
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};

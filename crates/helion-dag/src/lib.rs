@@ -159,7 +159,15 @@ pub fn validate_dag(jobs: &[WorkflowJob]) -> Result<(), DagError> {
 
 /// Splits `"<upstream>.<output>"` at the **last** `.`. Returns `None` for
 /// malformed input so the caller can surface a shape error.
-fn split_dot_ref(reference: &str) -> Option<(&str, &str)> {
+///
+/// `pub` (not crate-private) so `helion-scheduler`'s `workflow_resolve` and
+/// `workflow_lineage` modules (#76) can share this exact rule instead of
+/// each reimplementing it — the Go reference duplicates this same split
+/// across `dispatch.go`/`workflow_resolve.go`/`workflow_lineage.go`
+/// (`splitDotRef`/`splitFromRef`/`firstFromRef`); the Rust port
+/// deliberately keeps one implementation instead of mirroring that
+/// duplication.
+pub fn split_dot_ref(reference: &str) -> Option<(&str, &str)> {
     let dot = reference.rfind('.')?;
     if dot == 0 || dot == reference.len() - 1 {
         return None;

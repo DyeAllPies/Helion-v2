@@ -230,12 +230,25 @@ pub struct ArtifactBindingRecord {
 /// A resolved output, populated once a job completes and its declared
 /// outputs are published — what downstream `from:` references resolve
 /// against. Mirrors `coordinatorpb.ArtifactOutput`.
+///
+/// `size`/`sha256` were added for #76 (`ResolveJobInputs`/
+/// `BuildWorkflowLineage`): the Go `ArtifactOutput` carries `Size` and
+/// `SHA256` alongside `Name`/`URI`/`LocalPath` so a downstream job's
+/// resolved input can carry the upstream's committed digest for the
+/// node's stager to verify against (`artifacts.GetAndVerify`), and so
+/// the lineage view can show output size/digest on edge tooltips.
+/// `LocalPath` is deliberately not ported — Go's lineage/resolve paths
+/// never read it (it's a node-local staging detail).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ArtifactOutputRecord {
     #[prost(string, tag = "1")]
     pub name: String,
     #[prost(string, tag = "2")]
     pub uri: String,
+    #[prost(int64, tag = "3")]
+    pub size: i64,
+    #[prost(string, optional, tag = "4")]
+    pub sha256: Option<String>,
 }
 
 /// Marks a job as a long-running service rather than a run-to-completion
@@ -554,6 +567,8 @@ mod tests {
             resolved_outputs: vec![ArtifactOutputRecord {
                 name: "model".to_string(),
                 uri: "s3://bucket/model.bin".to_string(),
+                size: 1024,
+                sha256: Some("deadbeef".to_string()),
             }],
             resources: Some(ResourceRequestRecord { cpu_millicores: 2000, memory_bytes: 4_000_000_000, slots: 1, gpus: 1 }),
             node_selector: std::collections::HashMap::new(),
@@ -576,6 +591,8 @@ mod tests {
         assert_eq!(decoded_spec.inputs[0].name, "dataset");
         assert_eq!(decoded_spec.outputs[0].local_path.as_deref(), Some("/out/model.bin"));
         assert_eq!(decoded_spec.resolved_outputs[0].uri, "s3://bucket/model.bin");
+        assert_eq!(decoded_spec.resolved_outputs[0].size, 1024);
+        assert_eq!(decoded_spec.resolved_outputs[0].sha256.as_deref(), Some("deadbeef"));
         assert_eq!(decoded_spec.resources.unwrap().gpus, 1);
         assert_eq!(decoded_spec.workflow_id.as_deref(), Some("wf-1"));
         assert_eq!(decoded_spec.timeout_seconds, 600);
