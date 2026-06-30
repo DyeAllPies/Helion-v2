@@ -1,0 +1,16 @@
+[package]
+name = "helion-events"
+version = "0.1.0"
+edition = "2021"
+description = "In-memory pub/sub event bus for real-time event distribution (replaces internal/events)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+time = { version = "0.3", features = ["formatting", "macros", "serde", "serde-well-known"] }
+tokio = { version = "1", features = ["sync", "rt", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
