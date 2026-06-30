@@ -1,6 +1,7 @@
 //! JWT issuance/validation/revocation and root-token lifecycle (replaces
 //! `internal/auth`). See [`token`] for the at-rest-encryption design.
 
+mod bootstrap;
 mod bundle;
 mod claims;
 mod error;
@@ -8,6 +9,7 @@ mod root;
 mod sealed;
 mod token;
 
+pub use bootstrap::{new_node_bundle_from_ca_file, write_ca_file};
 pub use bundle::Bundle;
 pub use claims::{Claims, TokenClaims};
 pub use error::{Error, Result};
