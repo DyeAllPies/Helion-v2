@@ -9,13 +9,26 @@ don't resolve it the way Bash does. Write extracted files to the session
 scratchpad (always an absolute Windows path) instead, or run `cygpath -w
 /tmp` and hand the agent the resulting `C:\Users\...` path.
 
-**Pre-1.0 crate APIs (PQC/crypto especially)**: don't guess signatures
-from a half-remembered example — read the vendored source under
+**Pre-1.0 crate APIs — any crate, not just PQC/crypto**: don't guess
+signatures from a half-remembered example — read the vendored source under
 `~/.cargo/registry/src/index.crates.io-*/<crate>-<version>/src/`
 (`Bash`/`Grep`, no docs.rs round trip needed). Confirmed in #80: `ml-dsa`'s
 `Generate` trait needs `features = ["rand_core"]` not on by default;
 `rcgen` 0.14's `CertificateParams::from_ca_cert_pem` is `pub(crate)`-only
-despite appearing in the crate's own doc examples.
+despite appearing in the crate's own doc examples. Confirmed again in #95
+on `prometheus` 0.14 (no crypto involved — this trap isn't PQC-specific):
+`prometheus::core::Collector: Sync + Send`, which `Registry::register`
+needs as `'static`. A first draft held `&'a dyn JobCounter`-style borrowed
+trait-object fields on the `Collector` impl, which compiles fine on its
+own but fails at the `register()` call site with an opaque "cannot be
+shared between threads safely" error pointing at `Send`, not `'static` —
+easy to chase as a thread-safety bug instead of recognizing it as a
+lifetime mismatch. Any type that's going to implement `Collector` (or
+similarly be handed to a `Box<dyn Trait>`-erasing constructor) needs
+`Arc<dyn Trait>` fields from the start, not `&'a dyn Trait` — check the
+trait bounds on the constructor you're registering with *before* choosing
+borrowed-vs-owned for the struct's fields, not after the first build
+error.
 
 **`helion-proto` generated code has no `helion::` submodule**, despite the
 proto's `package helion;` declaration — `tonic::include_proto!` expands at
