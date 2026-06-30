@@ -7,8 +7,10 @@ description = "Typestate job lifecycle, transition rules, retry policy, node/ser
 [dependencies]
 helion-authz = { path = "../helion-authz" }
 helion-dag = { path = "../helion-dag" }
+helion-events = { path = "../helion-events" }
 helion-persistence = { path = "../helion-persistence" }
 prost = "0.13"
+serde_json = "1"
 sha2 = "0.10"
 thiserror = "1"
 tracing = "0.1"
@@ -16,3 +18,4 @@ tracing = "0.1"
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

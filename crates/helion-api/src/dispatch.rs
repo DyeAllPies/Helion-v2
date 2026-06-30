@@ -11,17 +11,16 @@
 //!   jobs dispatch with `spec.inputs` exactly as recorded — `from:`
 //!   references are not rewritten to concrete upstream URIs here. That
 //!   rewrite lands with the follow-up tracking workflow parameter
-//!   substitution / artifact resolution (#76).
-//! - **Event-bus publishing** (`job.unschedulable`, `ml.resolve_failed`,
-//!   `artifact.downloaded`): no event-bus crate exists yet in this
-//!   rewrite (see `helion-scheduler`'s lib.rs doc comment on
-//!   `events.Bus`/`publishEvent`) — `tracing` spans stand in here, the
-//!   same substitution every other ported call site in this crate makes.
-//! - **Event-driven re-trigger** (`runEventTrigger` subscribing to
-//!   `job.completed`/`job.failed` for low-latency re-dispatch): also
-//!   blocked on the event bus. The ticker alone drives this loop, so a
-//!   newly-eligible downstream workflow job becomes dispatchable within
-//!   one `interval`, not immediately.
+//!   substitution / artifact resolution (#76). Because of this, the
+//!   `ml.resolve_failed` event (which only fires on a resolution failure)
+//!   and the per-`Input` `artifact.downloaded` emit in `sendToNode` (which
+//!   walks `job.Inputs` post-resolution) stay unwired here too — #111 wires
+//!   the `EventBus` itself but there's no resolver call site yet to
+//!   publish from. Both land alongside #76's resolver port.
+//! - **Live event-bus publishing for `job.unschedulable` + the
+//!   `job.completed`/`job.failed` re-trigger** (#111): now wired — see
+//!   [`DispatchLoop::with_event_bus`]. `tracing` spans remain alongside the
+//!   publish calls, not as a substitute for them.
 //! - **Per-node usage refresh** (`ComputeNodeUsage`, issue #78):
 //!   `helion-scheduler`'s `usage.rs` doc comment already calls out that
 //!   `JobRecord` doesn't carry the per-job resource-request fields it
@@ -36,15 +35,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use helion_events::{topics, Event, EventBus};
 use helion_scheduler::node_record::NodeRecord;
 use helion_scheduler::recovery::NodeDispatcher;
 use helion_scheduler::scheduler::{Scheduler, SchedulerError};
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::{JobStore, TransitionOptions};
 use helion_scheduler::workflow_store::WorkflowStore;
+use serde_json::json;
 
-/// Mirrors `events.UnschedulableReason*` — kept local since no event-bus
-/// crate exists to own these constants yet (see module doc comment).
+/// Mirrors `events.UnschedulableReason*` — kept local since
+/// `helion-events`'s `topics` module owns the topic string
+/// (`JOB_UNSCHEDULABLE`) but not these reason-value constants (they're
+/// dispatch-loop-specific triage states, not topic names).
 const REASON_NO_HEALTHY_NODE: &str = "no_healthy_node";
 const REASON_NO_MATCHING_LABEL: &str = "no_matching_label";
 const REASON_ALL_MATCHING_STALE: &str = "all_matching_unhealthy";
@@ -58,6 +61,7 @@ pub struct DispatchLoop {
     scheduler: Arc<Scheduler>,
     dispatcher: Arc<dyn NodeDispatcher + Send + Sync>,
     interval: Duration,
+    event_bus: Option<EventBus>,
 }
 
 impl DispatchLoop {
@@ -67,7 +71,7 @@ impl DispatchLoop {
         dispatcher: Arc<dyn NodeDispatcher + Send + Sync>,
         interval: Duration,
     ) -> Self {
-        Self { jobs, workflows: None, scheduler, dispatcher, interval }
+        Self { jobs, workflows: None, scheduler, dispatcher, interval, event_bus: None }
     }
 
     /// Attaches a `WorkflowStore`, enabling dependency-aware dispatch for
@@ -77,11 +81,41 @@ impl DispatchLoop {
         self
     }
 
+    /// Attaches an `EventBus`, enabling `job.unschedulable` publishing and
+    /// the event-driven re-trigger (immediate `dispatch_pending` pass on
+    /// `job.completed`/`job.failed`, mirroring Go's `runEventTrigger`).
+    /// Mirrors `SetEventBus`.
+    pub fn with_event_bus(mut self, bus: EventBus) -> Self {
+        self.event_bus = Some(bus);
+        self
+    }
+
+    fn publish_unschedulable(
+        &self,
+        job_id: &str,
+        selector: &std::collections::HashMap<String, String>,
+        reason: &str,
+    ) {
+        if let Some(bus) = &self.event_bus {
+            publish_unschedulable_event(bus, job_id, selector, reason);
+        }
+    }
+
     /// Runs until `shutdown` is set to `true`. Mirrors `Run`: dispatches
-    /// immediately on start, then on every tick.
+    /// immediately on start, then on every tick, plus an event-driven
+    /// extra pass on `job.completed`/`job.failed` when an `EventBus` is
+    /// attached (mirrors `Run` spawning `runEventTrigger`).
     pub async fn run(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let mut ticker = tokio::time::interval(self.interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        if let Some(bus) = self.event_bus.clone() {
+            let this = Arc::clone(&self);
+            let mut trigger_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                this.run_event_trigger(bus, &mut trigger_shutdown).await;
+            });
+        }
 
         self.dispatch_pending().await;
         loop {
@@ -93,6 +127,35 @@ impl DispatchLoop {
                 }
                 _ = ticker.tick() => {
                     self.dispatch_pending().await;
+                }
+            }
+        }
+    }
+
+    /// Subscribes to `job.completed`/`job.failed` and runs an extra
+    /// `dispatch_pending` pass on each, so a downstream workflow job
+    /// becomes eligible within the bus's delivery latency rather than the
+    /// ticker's `interval`. Mirrors `runEventTrigger`: purely an
+    /// optimisation, since the ticker in `run` still re-evaluates
+    /// everything — a dropped/delayed event only costs latency.
+    async fn run_event_trigger(
+        self: Arc<Self>,
+        bus: EventBus,
+        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut sub = bus.subscribe([topics::JOB_COMPLETED, topics::JOB_FAILED]);
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                }
+                event = sub.recv() => {
+                    match event {
+                        Some(_) => self.dispatch_pending().await,
+                        None => return,
+                    }
                 }
             }
         }
@@ -144,6 +207,7 @@ impl DispatchLoop {
                         {
                             tracing::warn!(job_id = %job.id, %err, "dispatch: persist unschedulable reason failed");
                         }
+                        self.publish_unschedulable(&job.id, selector, reason);
                     }
                     continue;
                 }
@@ -155,6 +219,7 @@ impl DispatchLoop {
                         {
                             tracing::warn!(job_id = %job.id, %err, "dispatch: persist unschedulable reason failed");
                         }
+                        self.publish_unschedulable(&job.id, selector, REASON_NO_HEALTHY_NODE);
                     }
                     return;
                 }
@@ -194,6 +259,36 @@ impl DispatchLoop {
             tracing::debug!(job_id, node_id, node_addr, "dispatch: rpc fired");
         }
     }
+}
+
+/// Publishes a `job.unschedulable` event. Mirrors `maybeEmitUnschedulable`'s
+/// payload shape (`events.JobUnschedulable`) but not its debounce policy:
+/// Go re-emits at most once per 30s per job via a `HashMap<job_id, Instant>`
+/// (`unschedulableLastEmit`) so a stuck job doesn't spam the bus at the
+/// dispatch ticker's ~10/sec default rate. This port instead gates on "the
+/// persisted `unschedulable_reason` actually changed" — the call sites
+/// above only reach this function inside that `if` already, since
+/// `set_unschedulable_reason` is itself a no-op (and skipped here) when the
+/// reason is unchanged. That's a stricter gate than a time window (no
+/// repeat emits at all for a job stuck on the same reason, instead of one
+/// every 30s) and needs no per-job timer state to maintain — accepted as
+/// the idiomatic shape rather than porting `unschedulableLastEmit` 1:1; if
+/// a future caller wants periodic re-emission (e.g. dashboard heartbeat)
+/// add it back as `tokio::time::interval`-driven, not a manual timestamp map.
+fn publish_unschedulable_event(
+    bus: &EventBus,
+    job_id: &str,
+    selector: &std::collections::HashMap<String, String>,
+    reason: &str,
+) {
+    bus.publish(Event::new(
+        topics::JOB_UNSCHEDULABLE,
+        json!({
+            "job_id": job_id,
+            "unsatisfied_selector": selector,
+            "reason": reason,
+        }),
+    ));
 }
 
 /// Sends `job` to `node` via `dispatcher`, transitioning to `Failed` on
@@ -420,6 +515,143 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert_eq!(jobs.get("j1").unwrap().status(), JobStatus::Failed);
+    }
+
+    // ── event bus publishing (#111) ─────────────────────────────────
+
+    #[tokio::test]
+    async fn unmatched_selector_publishes_job_unschedulable() {
+        let jobs = new_store();
+        let mut record = JobRecord::new("j1");
+        record.spec = Some(helion_scheduler::record::JobSpec {
+            node_selector: [("gpu".to_string(), "a100".to_string())].into(),
+            ..Default::default()
+        });
+        jobs.submit_record(record).unwrap();
+
+        let source = Arc::new(FakeSource { nodes: vec![node("n1", &[])] });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe(["job.unschedulable"]);
+        let loop_ = DispatchLoop::new(
+            jobs.clone(),
+            scheduler,
+            dispatcher as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        )
+        .with_event_bus(bus);
+
+        loop_.dispatch_pending().await;
+
+        let evt = sub.recv().await.expect("expected job.unschedulable");
+        assert_eq!(evt.topic, "job.unschedulable");
+        assert_eq!(evt.data["job_id"], "j1");
+        assert_eq!(evt.data["reason"], REASON_NO_MATCHING_LABEL);
+    }
+
+    #[tokio::test]
+    async fn unschedulable_event_does_not_repeat_for_unchanged_reason() {
+        // Mirrors the Go debounce's intent (no per-tick spam for a job
+        // stuck on the same reason) via this port's stricter "reason
+        // changed" gate — see `publish_unschedulable_event`'s doc comment.
+        let jobs = new_store();
+        let mut record = JobRecord::new("j1");
+        record.spec = Some(helion_scheduler::record::JobSpec {
+            node_selector: [("gpu".to_string(), "a100".to_string())].into(),
+            ..Default::default()
+        });
+        jobs.submit_record(record).unwrap();
+
+        let source = Arc::new(FakeSource { nodes: vec![node("n1", &[])] });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let bus = helion_events::EventBus::new(4);
+        let mut sub = bus.subscribe(["job.unschedulable"]);
+        let loop_ = DispatchLoop::new(
+            jobs.clone(),
+            scheduler,
+            dispatcher as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        )
+        .with_event_bus(bus);
+
+        loop_.dispatch_pending().await;
+        loop_.dispatch_pending().await;
+        loop_.dispatch_pending().await;
+
+        assert!(sub.recv().await.is_some(), "expected exactly one event");
+        // try_recv (not recv, which would hang) — no second event queued.
+        tokio::time::timeout(Duration::from_millis(50), sub.recv())
+            .await
+            .expect_err("expected no second job.unschedulable event");
+    }
+
+    #[tokio::test]
+    async fn event_driven_retrigger_dispatches_newly_eligible_job_promptly() {
+        // Workflow job "b" depends on "a"; "a" starts running so "b" is
+        // not yet eligible. Once "a" completes, a `job.completed` publish
+        // should trigger an extra dispatch_pending pass via run_event_trigger
+        // without waiting for the (long) ticker interval.
+        let dir = tempdir().unwrap();
+        let bus = helion_events::EventBus::new(0);
+        let jobs = Arc::new(JobStore::open(dir.path().join("jobs.redb")).unwrap().with_event_bus(bus.clone()));
+        let wf_store = Arc::new(
+            helion_scheduler::workflow_store::WorkflowStore::open(dir.path().join("wf.redb")).unwrap(),
+        );
+        let w = helion_scheduler::workflow::Workflow::new(
+            "wf1",
+            "pipeline",
+            "owner-1",
+            50,
+            vec![
+                helion_scheduler::workflow::WorkflowJob::new("a"),
+                helion_scheduler::workflow::WorkflowJob::new("b").depends_on(["a"]),
+            ],
+        );
+        wf_store.submit(w).unwrap();
+        wf_store.start("wf1", &jobs).unwrap();
+
+        let source = Arc::new(FakeSource { nodes: vec![node("n1", &[])] });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let loop_ = Arc::new(
+            DispatchLoop::new(
+                Arc::clone(&jobs),
+                scheduler,
+                dispatcher.clone() as Arc<dyn NodeDispatcher + Send + Sync>,
+                Duration::from_secs(3600), // long enough the ticker never fires in this test
+            )
+            .with_workflows(Arc::clone(&wf_store))
+            .with_event_bus(bus),
+        );
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(Arc::clone(&loop_).run(shutdown_rx));
+        // Let the startup dispatch_pending pass run and pick up "a".
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(jobs.get("wf1/a").unwrap().status(), JobStatus::Dispatching);
+        assert_eq!(jobs.get("wf1/b").unwrap().status(), JobStatus::Pending);
+
+        // Completing "a" publishes job.completed, which run_event_trigger
+        // should react to well within the 3600s ticker interval.
+        jobs.transition("wf1/a", JobStatus::Running, Default::default()).unwrap();
+        jobs.transition("wf1/a", JobStatus::Completed, Default::default()).unwrap();
+        wf_store.on_job_completed("wf1/a", JobStatus::Completed, &jobs);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if jobs.get("wf1/b").unwrap().status() == JobStatus::Dispatching {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expected wf1/b to be dispatched via the event-driven re-trigger");
+
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap();
     }
 
     #[test]

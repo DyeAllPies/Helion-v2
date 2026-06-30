@@ -13,18 +13,31 @@
 //! `WorkflowStore` owns it directly rather than going through a
 //! trait-for-one-impl.
 //!
-//! ## Deferred: live event-bus publishing
+//! ## Live event-bus publishing (#111)
 //!
-//! Same as `JobStore` — no event-bus abstraction exists in this crate yet.
-//! Every place the Go code does `eventBus.Publish(...)` alongside
-//! `persister.SaveWorkflow`, this port only does the persist + a
-//! synchronous audit write via [`helion_persistence::Store::append_audit`].
+//! Same shape as `JobStore` (see that module's doc comment): `WorkflowStore`
+//! holds an optional [`helion_events::EventBus`] (attached via
+//! [`WorkflowStore::with_event_bus`]); every place the Go code does
+//! `eventBus.Publish(...)` alongside `persister.SaveWorkflow`, this port now
+//! does the persist, the synchronous audit write, and a non-blocking
+//! `EventBus::publish` — mirroring `OnJobCompleted`'s
+//! `workflow.completed`/`workflow.failed` emits.
+//!
+//! Deviation from Go's `WorkflowCompletedWithCounts`/`WorkflowFailedWithCounts`:
+//! those also carry `started_at`/`finished_at` as RFC3339 strings and a
+//! derived `duration_ms`. This crate has no `time`-formatting dependency
+//! (see `store.rs`'s `job.retrying` doc note for the same tradeoff), so the
+//! payload carries the raw `*_at_nanos` fields `Workflow` already stores
+//! instead — same instant, subscriber formats client-side. `duration_ms` is
+//! still computed server-side since it's cheap arithmetic, not a format.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
 
 use helion_dag::DependencyCondition;
+use helion_events::{topics, Event, EventBus};
 use helion_persistence::Store as PersistenceStore;
+use serde_json::json;
 
 use crate::status::JobStatus;
 use crate::store::JobStore;
@@ -35,6 +48,7 @@ use crate::workflow::{now_nanos, Result, Workflow, WorkflowError, WorkflowStatus
 pub struct WorkflowStore {
     workflows: RwLock<HashMap<String, Workflow>>,
     persistence: PersistenceStore,
+    event_bus: Option<EventBus>,
 }
 
 impl WorkflowStore {
@@ -45,6 +59,7 @@ impl WorkflowStore {
         Ok(Self {
             workflows: RwLock::new(HashMap::new()),
             persistence: PersistenceStore::open(path)?,
+            event_bus: None,
         })
     }
 
@@ -54,6 +69,21 @@ impl WorkflowStore {
         Self {
             workflows: RwLock::new(HashMap::new()),
             persistence,
+            event_bus: None,
+        }
+    }
+
+    /// Attaches an [`EventBus`] so workflow-completion mutations also
+    /// publish real-time events, not just audit-log entries. Mirrors Go's
+    /// `WorkflowStore.eventBus` field.
+    pub fn with_event_bus(mut self, bus: EventBus) -> Self {
+        self.event_bus = Some(bus);
+        self
+    }
+
+    fn publish(&self, event: Event) {
+        if let Some(bus) = &self.event_bus {
+            bus.publish(event);
         }
     }
 
@@ -125,6 +155,26 @@ impl WorkflowStore {
 
             let mut record = crate::record::JobRecord::new(job_id);
             record.priority = priority;
+            // Stamp `workflow_id` so dependency-aware dispatch
+            // (`helion-api::dispatch`'s `dispatch_pending`) can recognise
+            // this job as workflow-gated rather than standalone-eligible.
+            // Pre-#111 this field was left unset on every materialized
+            // job, which `dispatch_pending` happened to tolerate by
+            // treating a `None` workflow_id as "no gating" — i.e. every
+            // workflow job dispatched immediately, ignoring `depends_on`
+            // entirely. Caught by #111's event-driven-retrigger test,
+            // which only exercises real gating; fixed here rather than
+            // worked around in the test, since it's the one piece of
+            // `WorkflowStore::start` this field was always meant to set
+            // (mirrors Go's `Start`, which always populates `JobSpec` from
+            // the `WorkflowJob` template — this Rust port just hadn't
+            // wired `WorkflowID` through yet, see `workflow.rs`'s
+            // "Deferred: workflow parameter substitution" doc note for the
+            // sibling gaps in this area).
+            record.spec = Some(crate::record::JobSpec {
+                workflow_id: Some(workflow_id.to_string()),
+                ..Default::default()
+            });
 
             if let Err(err) = jobs.submit_record(record) {
                 w.set_status(WorkflowStatus::Failed);
@@ -267,6 +317,20 @@ impl WorkflowStore {
             w.finished_at_nanos = Some(now_nanos());
             let final_status = w.status();
             let _ = self.save(w);
+
+            // Snapshot event-payload inputs before releasing the lock so
+            // we publish a consistent view, mirroring the Go original's
+            // "publish after unlock so subscribers never contend with us"
+            // comment in `OnJobCompleted`.
+            let owner_principal = w.owner_principal.clone();
+            let tags = w.tags.clone();
+            let started_at_nanos = w.started_at_nanos;
+            let finished_at_nanos = w.finished_at_nanos;
+            let failed_job_name = if any_failed {
+                find_failed_job_name(w, &job_name, job_status, jobs)
+            } else {
+                None
+            };
             drop(workflows);
 
             self.append_audit(
@@ -282,6 +346,26 @@ impl WorkflowStore {
                 failed = failed_count,
                 "workflow finished"
             );
+
+            let duration_ms = started_at_nanos
+                .zip(finished_at_nanos)
+                .map(|(started, finished)| (finished - started).max(0) / 1_000_000);
+            let topic = if any_failed { topics::WORKFLOW_FAILED } else { topics::WORKFLOW_COMPLETED };
+            let mut payload = json!({
+                "workflow_id": workflow_id,
+                "job_count": job_count,
+                "success_count": success_count,
+                "failed_count": failed_count,
+                "owner_principal": owner_principal,
+                "tags": tags,
+                "started_at_nanos": started_at_nanos,
+                "finished_at_nanos": finished_at_nanos,
+                "duration_ms": duration_ms,
+            });
+            if let Some(failed_job) = failed_job_name {
+                payload["failed_job"] = json!(failed_job);
+            }
+            self.publish(Event::new(topic, payload));
         }
     }
 
@@ -438,6 +522,26 @@ impl WorkflowStore {
         tracing::info!(total, "workflow store restored from persistence");
         Ok(())
     }
+}
+
+/// Mirrors the failed-job attribution logic inlined in Go's
+/// `OnJobCompleted`: use the job that triggered this call if it was the
+/// failing one, otherwise scan for the first non-successful job.
+fn find_failed_job_name(
+    w: &Workflow,
+    triggering_job_name: &str,
+    triggering_status: JobStatus,
+    jobs: &JobStore,
+) -> Option<String> {
+    if matches!(triggering_status, JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost) {
+        return Some(triggering_job_name.to_string());
+    }
+    w.jobs.iter().find_map(|wj| {
+        let job_id = wj.job_id.as_deref()?;
+        let j = jobs.get(job_id).ok()?;
+        matches!(j.status(), JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost)
+            .then(|| wj.name.clone())
+    })
 }
 
 /// Mirrors `isDependencySatisfied`.
@@ -888,6 +992,73 @@ mod tests {
         let (_dir, wf, _jobs) = open_temp();
         let err = wf.update_shares("nope", &[]).unwrap_err();
         assert!(matches!(err, WorkflowError::NotFound(_)));
+    }
+
+    // ── event bus publishing (#111) ─────────────────────────────────
+
+    #[tokio::test]
+    async fn on_job_completed_publishes_workflow_completed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe(["workflow.*"]);
+        let wf = WorkflowStore::open(dir.path().join("wf-db")).unwrap().with_event_bus(bus);
+        let jobs = JobStore::open(dir.path().join("job-db")).unwrap();
+
+        wf.submit(linear_workflow("wf-evt")).unwrap();
+        wf.start("wf-evt", &jobs).unwrap();
+
+        for id in ["wf-evt/a", "wf-evt/b"] {
+            jobs.transition(id, JobStatus::Dispatching, Default::default()).unwrap();
+            jobs.transition(id, JobStatus::Running, Default::default()).unwrap();
+            jobs.transition(id, JobStatus::Completed, Default::default()).unwrap();
+            wf.on_job_completed(id, JobStatus::Completed, &jobs);
+        }
+
+        let evt = sub.recv().await.expect("expected workflow.completed");
+        assert_eq!(evt.topic, "workflow.completed");
+        assert_eq!(evt.data["workflow_id"], "wf-evt");
+        assert_eq!(evt.data["job_count"], 2);
+        assert_eq!(evt.data["success_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn on_job_completed_publishes_workflow_failed_with_attribution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe(["workflow.*"]);
+        let wf = WorkflowStore::open(dir.path().join("wf-db")).unwrap().with_event_bus(bus);
+        let jobs = JobStore::open(dir.path().join("job-db")).unwrap();
+
+        wf.submit(linear_workflow("wf-evt-fail")).unwrap();
+        wf.start("wf-evt-fail", &jobs).unwrap();
+
+        jobs.transition("wf-evt-fail/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition(
+            "wf-evt-fail/a",
+            JobStatus::Failed,
+            crate::store::TransitionOptions { err_msg: Some("boom".into()), ..Default::default() },
+        )
+        .unwrap();
+        wf.on_job_completed("wf-evt-fail/a", JobStatus::Failed, &jobs);
+
+        let evt = sub.recv().await.expect("expected workflow.failed");
+        assert_eq!(evt.topic, "workflow.failed");
+        assert_eq!(evt.data["workflow_id"], "wf-evt-fail");
+        assert_eq!(evt.data["failed_job"], "a");
+    }
+
+    #[test]
+    fn no_event_bus_attached_does_not_panic() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-no-bus")).unwrap();
+        wf.start("wf-no-bus", &jobs).unwrap();
+        for id in ["wf-no-bus/a", "wf-no-bus/b"] {
+            jobs.transition(id, JobStatus::Dispatching, Default::default()).unwrap();
+            jobs.transition(id, JobStatus::Running, Default::default()).unwrap();
+            jobs.transition(id, JobStatus::Completed, Default::default()).unwrap();
+            wf.on_job_completed(id, JobStatus::Completed, &jobs);
+        }
+        assert_eq!(wf.get("wf-no-bus").unwrap().status(), WorkflowStatus::Completed);
     }
 
     // ── restore / persistence round trip ────────────────────────────
