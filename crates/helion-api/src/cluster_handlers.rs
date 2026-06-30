@@ -1,8 +1,7 @@
 //! Cluster observation REST handlers — first slice of #86 (the
 //! `internal/api` REST surface). Ports `internal/api/handlers_cluster.go`'s
-//! `/healthz`, `/readyz`, and `/nodes` routes; `/metrics` and `/audit` are
-//! left to a follow-up since they depend on subsystems (metrics provider,
-//! audit log) this rewrite hasn't ported yet.
+//! `/healthz`, `/readyz`, `/nodes`, and (#91) `/audit` routes. `/metrics` is
+//! still deferred — there's no Rust metrics-provider equivalent yet.
 //!
 //! Job/workflow CRUD (`handlers_jobs.go`, `handlers_workflows.go`) and the
 //! WebSocket surface are separate, larger follow-ups — see #86's own
@@ -11,21 +10,22 @@
 //! ## Authn (#92)
 //!
 //! `/healthz` and `/readyz` stay unauthenticated, matching the Go original
-//! (probes need to work before a caller has a token). `/nodes` requires a
-//! valid bearer token — `ResourceKind` has no `Node` variant in
-//! `helion-authz`, so unlike `workflow_handlers` there's no per-resource
-//! `authz_check` to add here, only the authentication gate `handleListNodes`
-//! sits behind via `authMiddleware`.
+//! (probes need to work before a caller has a token). `/nodes` and `/audit`
+//! require a valid bearer token — `ResourceKind` has no `Node`/`Audit`
+//! variant in `helion-authz`, so unlike `workflow_handlers` there's no
+//! per-resource `authz_check` to add here, only the authentication gate
+//! these handlers sit behind via `authMiddleware`.
 
 use std::sync::Arc;
 
-use axum::extract::{FromRef, State};
+use axum::extract::{FromRef, Query as QueryParams, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use axum::routing::get;
 use axum::Router;
+use helion_audit::{Event as AuditEvent, EventType, Logger as AuditLogger, Query as AuditQuery};
 use helion_scheduler::registry::NodeRegistry;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::auth::{AuthState, AuthenticatedPrincipal};
 
@@ -33,6 +33,9 @@ use crate::auth::{AuthState, AuthenticatedPrincipal};
 pub struct ClusterApiState {
     pub registry: Arc<NodeRegistry>,
     pub auth: AuthState,
+    /// `None` mirrors the Go original's `s.audit != nil` guard — `/audit`
+    /// 501s rather than panicking when no logger is wired.
+    pub audit: Option<Arc<AuditLogger>>,
 }
 
 impl FromRef<ClusterApiState> for AuthState {
@@ -46,6 +49,7 @@ pub fn router(state: ClusterApiState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/nodes", get(list_nodes))
+        .route("/audit", get(get_audit))
         .with_state(state)
 }
 
@@ -154,6 +158,93 @@ async fn list_nodes(
     Json(NodeListResponse { nodes, total })
 }
 
+#[derive(Debug, Deserialize)]
+struct AuditQueryParams {
+    page: Option<String>,
+    size: Option<String>,
+    #[serde(rename = "type")]
+    event_type: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AuditErrorResponse {
+    error: String,
+}
+
+fn audit_error(status: StatusCode, message: &str) -> (StatusCode, Json<AuditErrorResponse>) {
+    (status, Json(AuditErrorResponse { error: message.to_string() }))
+}
+
+#[derive(Serialize)]
+struct AuditListResponse {
+    events: Vec<AuditEvent>,
+    total: usize,
+    page: usize,
+    size: usize,
+}
+
+/// Mirrors `handleGetAudit`: queries the audit log with `Limit: size`, then
+/// paginates *within that already-limited batch*. For `page` > 1 this means
+/// the slice is almost always empty (`skip` quickly exceeds the batch's own
+/// length) — that's the Go original's behavior, not a Rust-side bug, kept
+/// for REST response parity rather than silently fixed in a handler port.
+async fn get_audit(
+    State(state): State<ClusterApiState>,
+    AuthenticatedPrincipal(_principal): AuthenticatedPrincipal,
+    QueryParams(params): QueryParams<AuditQueryParams>,
+) -> axum::response::Response {
+    let Some(audit) = &state.audit else {
+        return audit_error(StatusCode::NOT_IMPLEMENTED, "audit logging not configured").into_response();
+    };
+
+    let page: usize = match params.page.as_deref() {
+        None | Some("") => 1,
+        Some(s) => match s.parse::<usize>() {
+            Ok(p) if p >= 1 => p,
+            _ => return audit_error(StatusCode::BAD_REQUEST, "page must be a positive integer").into_response(),
+        },
+    };
+
+    let size: usize = match params.size.as_deref() {
+        None | Some("") => 50,
+        Some(s) => match s.parse::<usize>() {
+            Ok(sz) if (1..=100).contains(&sz) => sz,
+            _ => {
+                return audit_error(StatusCode::BAD_REQUEST, "size must be an integer between 1 and 100")
+                    .into_response()
+            }
+        },
+    };
+
+    let event_type = match params.event_type.as_deref() {
+        None | Some("") => None,
+        Some(s) => match serde_json::from_value::<EventType>(serde_json::Value::String(s.to_string())) {
+            Ok(t) => Some(t),
+            Err(_) => return audit_error(StatusCode::BAD_REQUEST, "unknown audit event type").into_response(),
+        },
+    };
+
+    let query = AuditQuery { event_type, limit: size, ..Default::default() };
+    let mut events = match audit.query_events(query) {
+        Ok(events) => events,
+        Err(err) => {
+            tracing::error!(error = %err, "query audit log failed");
+            return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+        }
+    };
+
+    let skip = (page - 1) * size;
+    if skip >= events.len() {
+        events.clear();
+    } else {
+        let end = (skip + size).min(events.len());
+        events = events[skip..end].to_vec();
+    }
+
+    let total = events.len();
+    Json(AuditListResponse { events, total, page, size }).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,7 +263,25 @@ mod tests {
         let store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
-        (auth_dir, ClusterApiState { registry, auth: AuthState { tokens } }, token)
+        (auth_dir, ClusterApiState { registry, auth: AuthState { tokens }, audit: None }, token)
+    }
+
+    /// Like [`auth_state`] but with an audit logger wired, for `/audit` tests.
+    fn auth_state_with_audit(
+        registry: Arc<NodeRegistry>,
+    ) -> (tempfile::TempDir, ClusterApiState, String, Arc<AuditLogger>) {
+        let auth_dir = tempdir().unwrap();
+        let store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
+        let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let audit_store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("audit")).unwrap());
+        let audit = Arc::new(AuditLogger::new(audit_store, None));
+        (
+            auth_dir,
+            ClusterApiState { registry, auth: AuthState { tokens }, audit: Some(audit.clone()) },
+            token,
+            audit,
+        )
     }
 
     fn auth_client(token: &str) -> reqwest::Client {
@@ -274,5 +383,119 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 0);
         assert!(body["nodes"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_returns_501_when_not_configured() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, token) = auth_state(registry);
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token).get(format!("http://{addr}/audit")).send().await.unwrap();
+        assert_eq!(resp.status(), 501);
+    }
+
+    #[tokio::test]
+    async fn audit_requires_a_bearer_token() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, _token, _audit) = auth_state_with_audit(registry);
+        let addr = spawn(state).await;
+
+        let resp = reqwest::get(format!("http://{addr}/audit")).await.unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn audit_returns_recent_events_newest_first() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, token, audit) = auth_state_with_audit(registry);
+        audit.log_job_submit("alice", "job-1", "echo hi").unwrap();
+        audit.log_job_submit("alice", "job-2", "echo hi").unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token).get(format!("http://{addr}/audit")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["page"], 1);
+        assert_eq!(body["size"], 50);
+        assert_eq!(body["events"][0]["details"]["job_id"], "job-2");
+        assert_eq!(body["events"][1]["details"]["job_id"], "job-1");
+    }
+
+    #[tokio::test]
+    async fn audit_filters_by_type() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, token, audit) = auth_state_with_audit(registry);
+        audit.log_job_submit("alice", "job-1", "echo hi").unwrap();
+        audit.log_auth_failure("bad token", "1.2.3.4").unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit?type=auth_failure"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["events"][0]["type"], "auth_failure");
+    }
+
+    #[tokio::test]
+    async fn audit_rejects_unknown_type() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, token, _audit) = auth_state_with_audit(registry);
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit?type=not_a_real_type"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn audit_rejects_invalid_page_and_size() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, token, _audit) = auth_state_with_audit(registry);
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token).get(format!("http://{addr}/audit?page=0")).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let resp = auth_client(&token).get(format!("http://{addr}/audit?size=101")).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn audit_page_two_is_empty_matching_go_pagination_quirk() {
+        // Mirrors handleGetAudit: the query is already Limit:size, so
+        // skipping (page-1)*size into that batch returns nothing for any
+        // page > 1 — preserved for REST response parity.
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, token, audit) = auth_state_with_audit(registry);
+        for i in 0..5 {
+            audit.log_job_submit("alice", &format!("job-{i}"), "cmd").unwrap();
+        }
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit?page=2&size=2"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 0);
+        assert!(body["events"].as_array().unwrap().is_empty());
     }
 }
