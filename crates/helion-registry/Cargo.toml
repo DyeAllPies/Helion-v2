@@ -1,0 +1,14 @@
+[package]
+name = "helion-registry"
+version = "0.1.0"
+edition = "2021"
+description = "Dataset/model metadata registry — pointers into the artifact store, not artifact bytes (replaces internal/registry)"
+
+[dependencies]
+helion-authz = { path = "../helion-authz" }
+helion-persistence = { path = "../helion-persistence" }
+prost = "0.13"
+thiserror = "1"
+
+[dev-dependencies]
+tempfile = "3"
