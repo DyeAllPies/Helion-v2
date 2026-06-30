@@ -13,6 +13,7 @@ members = [
     "crates/helion-node",
     "crates/helion-api",
     "crates/helion-audit",
+    "crates/helion-metrics",
 ]
 resolver = "2"
 
