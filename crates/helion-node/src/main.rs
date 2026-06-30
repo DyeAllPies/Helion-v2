@@ -5,12 +5,14 @@
 // the slice of scope landed so far: batch-job dispatch/cancel/metrics,
 // ReportResult/StreamLogs callbacks (#85), and artifact staging (#84).
 // See server.rs's module doc comment for what's still deliberately
-// deferred (GPU allocation, long-running service jobs) — each is filed
-// as its own Phase-4 follow-up issue rather than half-implemented here.
+// deferred (long-running service jobs) — filed as its own Phase-4
+// follow-up issue rather than half-implemented here. GPU device
+// allocation (gpu.rs) IS wired here (#101).
 //
 // Usage:
-//   helion-node --listen 0.0.0.0:9100 --runtime-socket /run/helion/runtime.sock --node-id node-1
+//   helion-node --listen 0.0.0.0:9100 --runtime-socket /run/helion/runtime.sock --node-id node-1 --total-gpus 4
 
+mod gpu;
 mod runtime_client;
 mod runtime_proto;
 mod server;
@@ -59,6 +61,13 @@ struct Args {
     /// them — useful for debugging a failed job's staged inputs/outputs.
     #[arg(long)]
     keep_workdir: bool,
+
+    /// Total whole GPUs available on this node. 0 (default) means
+    /// CPU-only — jobs requesting GPUs are rejected. Must match the
+    /// capacity the coordinator's scheduler believes this node has
+    /// (see internal/cluster/scheduler.go's filterByGPU contract).
+    #[arg(long, default_value_t = 0)]
+    total_gpus: u32,
 }
 
 #[tokio::main]
@@ -71,7 +80,7 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let addr = args.listen.parse()?;
-    let mut server = server::Server::new(args.runtime_socket, args.node_id);
+    let mut server = server::Server::new(args.runtime_socket, args.node_id).with_total_gpus(args.total_gpus);
     if let Some(coordinator_addr) = &args.coordinator_addr {
         server = server.with_coordinator(coordinator_addr)?;
     }
