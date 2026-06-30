@@ -42,6 +42,13 @@ here. Additionally:
 - Read the Go package(s) being replaced on `v2`, not `oxidation` —
   `oxidation` may already hold a partial Rust version of something
   adjacent.
+- Create the `rust-<N>-<short-slug>` branch (step 1 below) **before the
+  first Edit/Write call**, not just before the first commit — reading the
+  Rust target file to plan the change is fine on `oxidation`, but don't
+  let "just checking the API shape" turn into editing it there. A
+  2026-06 session caught itself mid-edit still on `oxidation` for #87;
+  recoverable (git let the branch carry the uncommitted diff), but it's
+  the exact ordering this note exists to prevent.
 
 ## Doing the work
 
