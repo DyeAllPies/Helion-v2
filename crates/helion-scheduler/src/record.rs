@@ -191,6 +191,106 @@ impl From<RetryPolicyRecord> for RetryPolicy {
     }
 }
 
+/// A node-resource ask: CPU/memory/GPU/slot counts. Mirrors
+/// `coordinatorpb.ResourceRequest`; kept distinct from [`crate::usage::NodeUsage`]
+/// (an *aggregate* of these across a node's non-terminal jobs) rather than
+/// reusing one type for both — the architecture-doc rule against forcing a
+/// 1:1 Go-type-to-Rust-type mapping applies here too.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ResourceRequestRecord {
+    #[prost(uint32, tag = "1")]
+    pub cpu_millicores: u32,
+    #[prost(uint64, tag = "2")]
+    pub memory_bytes: u64,
+    #[prost(uint32, tag = "3")]
+    pub slots: u32,
+    #[prost(uint32, tag = "4")]
+    pub gpus: u32,
+}
+
+/// An artifact reference attached to a job, either as an input to fetch
+/// before dispatch or an output to publish after completion. Mirrors
+/// `coordinatorpb.ArtifactBinding`. `from` carries an unresolved
+/// `<upstream-job>.<output-name>` reference (workflow context only) that
+/// dispatch-time resolution rewrites into a concrete `uri`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ArtifactBindingRecord {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, optional, tag = "2")]
+    pub uri: Option<String>,
+    #[prost(string, optional, tag = "3")]
+    pub from: Option<String>,
+    #[prost(string, optional, tag = "4")]
+    pub local_path: Option<String>,
+    #[prost(string, optional, tag = "5")]
+    pub sha256: Option<String>,
+}
+
+/// A resolved output, populated once a job completes and its declared
+/// outputs are published — what downstream `from:` references resolve
+/// against. Mirrors `coordinatorpb.ArtifactOutput`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ArtifactOutputRecord {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub uri: String,
+}
+
+/// Marks a job as a long-running service rather than a run-to-completion
+/// task, plus the readiness-probe parameters `helion-node`'s
+/// `service_probe` polls against. Mirrors `coordinatorpb.ServiceSpec`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ServiceSpecRecord {
+    #[prost(uint32, tag = "1")]
+    pub port: u32,
+    #[prost(string, tag = "2")]
+    pub health_path: String,
+    #[prost(uint32, tag = "3")]
+    pub health_initial_ms: u32,
+}
+
+/// The materialization-time spec of a job: what to run, with what
+/// resources, against which artifacts — as opposed to [`JobRecord`]'s
+/// lifecycle bookkeeping (status, timestamps, attempt count). Shared
+/// verbatim between [`JobRecord`] and [`crate::workflow::WorkflowJob`],
+/// since a workflow job template and a dispatched job need the identical
+/// shape; `workflow_id`/`resolved_outputs` simply stay unset on a template
+/// until `Workflow::start` materializes a concrete job from it. Closes the
+/// gap the module doc comments in `record.rs`/`workflow.rs` previously
+/// deferred to "Phase 4" / "a follow-up issue".
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct JobSpec {
+    #[prost(string, tag = "1")]
+    pub command: String,
+    #[prost(string, repeated, tag = "2")]
+    pub args: Vec<String>,
+    #[prost(map = "string, string", tag = "3")]
+    pub env: std::collections::HashMap<String, String>,
+    /// Names of secrets (resolved against `helion-secretstore`) to inject
+    /// alongside `env` at dispatch time — kept separate from `env` itself
+    /// so the plaintext values never round-trip through this record.
+    #[prost(string, repeated, tag = "4")]
+    pub secret_keys: Vec<String>,
+    #[prost(message, optional, tag = "5")]
+    pub service: Option<ServiceSpecRecord>,
+    #[prost(message, repeated, tag = "6")]
+    pub inputs: Vec<ArtifactBindingRecord>,
+    #[prost(message, repeated, tag = "7")]
+    pub outputs: Vec<ArtifactBindingRecord>,
+    #[prost(message, repeated, tag = "8")]
+    pub resolved_outputs: Vec<ArtifactOutputRecord>,
+    #[prost(message, optional, tag = "9")]
+    pub resources: Option<ResourceRequestRecord>,
+    #[prost(map = "string, string", tag = "10")]
+    pub node_selector: std::collections::HashMap<String, String>,
+    /// Set only on a job materialized from a workflow template; `None` for
+    /// a directly submitted job.
+    #[prost(string, optional, tag = "11")]
+    pub workflow_id: Option<String>,
+}
+
 /// The persisted/in-memory-index shape of a job: [`JobData`]'s fields plus
 /// the runtime-checked [`JobStatus`] tag and the retry bookkeeping
 /// (`attempt`, `retry_policy`) that `job.rs`'s typestate has no slot for
@@ -231,6 +331,12 @@ pub struct JobRecord {
     /// invariant this field alone (never `node_id`/`status`/etc.) carries.
     #[prost(message, repeated, tag = "13")]
     pub shares: Vec<ShareRecord>,
+    /// What to run and with what resources/artifacts. `None` for jobs
+    /// created before this field existed or in tests that don't need it —
+    /// callers that care should treat a missing spec as "no command,
+    /// default resources", not as an error.
+    #[prost(message, optional, tag = "14")]
+    pub spec: Option<JobSpec>,
 }
 
 impl JobRecord {
@@ -262,7 +368,15 @@ impl JobRecord {
             priority,
             unschedulable_reason: None,
             shares: Vec::new(),
+            spec: None,
         }
+    }
+
+    /// Attaches a [`JobSpec`], builder-style — mirrors the other
+    /// `with_*`/builder methods on [`crate::workflow::WorkflowJob`].
+    pub fn with_spec(mut self, spec: JobSpec) -> Self {
+        self.spec = Some(spec);
+        self
     }
 
     pub fn status(&self) -> JobStatus {
@@ -347,6 +461,61 @@ mod tests {
         let decoded = JobRecord::decode(bytes.as_slice()).expect("decode");
         assert_eq!(decoded.shares().len(), 1);
         assert_eq!(decoded.shares()[0].grantee, "group:ml-team");
+    }
+
+    #[test]
+    fn job_spec_round_trips_through_record() {
+        let mut env = std::collections::HashMap::new();
+        env.insert("FOO".to_string(), "bar".to_string());
+
+        let spec = JobSpec {
+            command: "train.py".to_string(),
+            args: vec!["--epochs".to_string(), "10".to_string()],
+            env,
+            secret_keys: vec!["wandb-api-key".to_string()],
+            service: Some(ServiceSpecRecord {
+                port: 8080,
+                health_path: "/healthz".to_string(),
+                health_initial_ms: 500,
+            }),
+            inputs: vec![ArtifactBindingRecord {
+                name: "dataset".to_string(),
+                uri: Some("s3://bucket/data".to_string()),
+                from: None,
+                local_path: None,
+                sha256: None,
+            }],
+            outputs: vec![ArtifactBindingRecord {
+                name: "model".to_string(),
+                uri: None,
+                from: None,
+                local_path: Some("/out/model.bin".to_string()),
+                sha256: None,
+            }],
+            resolved_outputs: vec![ArtifactOutputRecord {
+                name: "model".to_string(),
+                uri: "s3://bucket/model.bin".to_string(),
+            }],
+            resources: Some(ResourceRequestRecord { cpu_millicores: 2000, memory_bytes: 4_000_000_000, slots: 1, gpus: 1 }),
+            node_selector: std::collections::HashMap::new(),
+            workflow_id: Some("wf-1".to_string()),
+        };
+
+        let r = JobRecord::new("job-spec").with_spec(spec);
+        let bytes = r.encode_to_vec();
+        let decoded = JobRecord::decode(bytes.as_slice()).expect("decode");
+
+        let decoded_spec = decoded.spec.expect("spec present");
+        assert_eq!(decoded_spec.command, "train.py");
+        assert_eq!(decoded_spec.args, vec!["--epochs", "10"]);
+        assert_eq!(decoded_spec.env.get("FOO"), Some(&"bar".to_string()));
+        assert_eq!(decoded_spec.secret_keys, vec!["wandb-api-key"]);
+        assert_eq!(decoded_spec.service.unwrap().port, 8080);
+        assert_eq!(decoded_spec.inputs[0].name, "dataset");
+        assert_eq!(decoded_spec.outputs[0].local_path.as_deref(), Some("/out/model.bin"));
+        assert_eq!(decoded_spec.resolved_outputs[0].uri, "s3://bucket/model.bin");
+        assert_eq!(decoded_spec.resources.unwrap().gpus, 1);
+        assert_eq!(decoded_spec.workflow_id.as_deref(), Some("wf-1"));
     }
 
     #[test]
