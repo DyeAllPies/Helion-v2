@@ -33,6 +33,12 @@
 //! module doc comment for what's narrower than the Go original (no list
 //! route in this slice).
 //!
+//! [`ws_router`]/[`WsApiState`] (#90) covers the WebSocket surface:
+//! `/ws/events` (live fan-out off the [`helion_events::EventBus`] #110/#111
+//! wired into `dispatch`/the scheduler) and the `/ws/jobs/{id}/logs`
+//! not-yet-implemented stub — see `ws_handlers`'s module doc comment for
+//! `/ws/metrics`, deferred alongside the REST `/metrics` handler (#94).
+//!
 //! [`dispatch::DispatchLoop`] (#77) is the dispatch *loop* — polling
 //! `JobStore` for pending jobs, workflow-eligibility gating, node
 //! selection, and firing [`GrpcNodeDispatcher`] (or any other
@@ -46,6 +52,7 @@ mod coordinator_server;
 mod job_handlers;
 mod service_handlers;
 mod workflow_handlers;
+mod ws_handlers;
 
 pub use auth::{authz_check, AuthState, AuthenticatedPrincipal};
 pub use cluster_handlers::{router as cluster_router, ClusterApiState};
@@ -53,6 +60,7 @@ pub use coordinator_server::CoordinatorServer;
 pub use job_handlers::{router as job_router, JobApiState};
 pub use service_handlers::{router as service_router, ServiceApiState};
 pub use workflow_handlers::{router as workflow_router, WorkflowApiState};
+pub use ws_handlers::{router as ws_router, WsApiState};
 
 use helion_proto::node_service_client::NodeServiceClient;
 use helion_proto::{
