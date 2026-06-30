@@ -21,13 +21,13 @@
 //! — see those modules' doc comments for what's still narrower than the Go
 //! original.
 //!
-//! `JobRecord` (helion-scheduler) has no `owner_principal` field yet (the
-//! same gap `helion_scheduler::scheduler`, `::usage`, and `::recovery`'s
-//! module doc comments already flag for other job-spec fields). Until a
-//! follow-up adds it, [`GrpcNodeDispatcher`] sends a `DispatchRequest`
-//! carrying only `job_id`, not the full command payload now available on
-//! `JobSpec`; wiring that through is a separate follow-up from this crate's
-//! REST surface.
+//! `JobRecord::owner_principal` (helion-scheduler, #107) is now stamped at
+//! submit time and read by `job_handlers`' authz checks. The remaining gap
+//! `helion_scheduler::scheduler`, `::usage`, and `::recovery`'s module doc
+//! comments flag (other job-spec fields) still applies: [`GrpcNodeDispatcher`]
+//! sends a `DispatchRequest` carrying only `job_id`, not the full command
+//! payload now available on `JobSpec`; wiring that through is a separate
+//! follow-up from this crate's REST surface.
 
 mod auth;
 mod cluster_handlers;

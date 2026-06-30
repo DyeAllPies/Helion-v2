@@ -365,6 +365,13 @@ pub struct JobRecord {
     /// default resources", not as an error.
     #[prost(message, optional, tag = "14")]
     pub spec: Option<JobSpec>,
+    /// Fully-qualified feature-35 principal ID of whoever submitted this
+    /// job (feature 36) — mirrors `coordinatorpb.Job.OwnerPrincipal`.
+    /// Empty for jobs created before this field existed; `helion_authz`
+    /// resolves an empty owner the same way the Go original resolves a
+    /// legacy/empty `OwnerPrincipal`: admin-only access.
+    #[prost(string, tag = "15")]
+    pub owner_principal: String,
 }
 
 impl JobRecord {
@@ -397,6 +404,7 @@ impl JobRecord {
             unschedulable_reason: None,
             shares: Vec::new(),
             spec: None,
+            owner_principal: String::new(),
         }
     }
 
@@ -404,6 +412,13 @@ impl JobRecord {
     /// `with_*`/builder methods on [`crate::workflow::WorkflowJob`].
     pub fn with_spec(mut self, spec: JobSpec) -> Self {
         self.spec = Some(spec);
+        self
+    }
+
+    /// Stamps the submitting principal, builder-style — mirrors `Submit`
+    /// setting `OwnerPrincipal` from the authenticated caller.
+    pub fn with_owner(mut self, owner_principal: impl Into<String>) -> Self {
+        self.owner_principal = owner_principal.into();
         self
     }
 
@@ -489,6 +504,22 @@ mod tests {
         let decoded = JobRecord::decode(bytes.as_slice()).expect("decode");
         assert_eq!(decoded.shares().len(), 1);
         assert_eq!(decoded.shares()[0].grantee, "group:ml-team");
+    }
+
+    #[test]
+    fn owner_principal_round_trips_through_record() {
+        let r = JobRecord::new("job-owned").with_owner("user:alice");
+        assert_eq!(r.owner_principal, "user:alice");
+
+        let bytes = r.encode_to_vec();
+        let decoded = JobRecord::decode(bytes.as_slice()).expect("decode");
+        assert_eq!(decoded.owner_principal, "user:alice");
+    }
+
+    #[test]
+    fn owner_principal_defaults_to_empty() {
+        let r = JobRecord::new("job-no-owner");
+        assert_eq!(r.owner_principal, "");
     }
 
     #[test]

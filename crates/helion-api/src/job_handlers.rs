@@ -89,7 +89,7 @@ impl FromRef<JobApiState> for AuthState {
 }
 
 fn job_resource(job: &JobRecord) -> Resource {
-    Resource::job(job.id.clone(), job.owner_principal(), job.workflow_id())
+    Resource::job(job.id.clone(), job.owner_principal.clone(), job.workflow_id())
         .with_shares(job.shares())
 }
 
@@ -305,20 +305,10 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> axum::respo
 // ── JobRecord helper accessors (no equivalent on JobRecord itself) ────────
 
 trait JobRecordExt {
-    fn owner_principal(&self) -> String;
     fn workflow_id(&self) -> String;
 }
 
 impl JobRecordExt for JobRecord {
-    fn owner_principal(&self) -> String {
-        // No `owner_principal` field exists on `JobRecord` yet (same gap as
-        // `JobSpec`'s missing fields) — every job is treated as owned by
-        // nobody-in-particular, which `helion_authz::allow` resolves the
-        // same way the Go original resolves a legacy/empty `OwnerPrincipal`:
-        // admin-only. A follow-up adding the field should replace this.
-        String::new()
-    }
-
     fn workflow_id(&self) -> String {
         self.spec.as_ref().and_then(|s| s.workflow_id.clone()).unwrap_or_default()
     }
@@ -627,7 +617,7 @@ fn job_to_response(job: &JobRecord) -> JobResponse {
         node_selector: spec.node_selector,
         service: spec.service.map(service_to_response),
         resources: spec.resources.map(resource_to_response),
-        owner_principal: job.owner_principal(),
+        owner_principal: job.owner_principal.clone(),
         workflow_id: job.workflow_id(),
         timeout_seconds: spec.timeout_seconds,
         working_dir: spec.working_dir,
@@ -769,12 +759,9 @@ async fn submit_job(
         priority,
         retry_policy,
     )
-    .with_spec(spec);
+    .with_spec(spec)
+    .with_owner(principal.id());
 
-    // No `owner_principal` field on `JobRecord` yet (see `JobRecordExt`
-    // doc comment) — `job_resource` always reports an empty owner, so
-    // this check is effectively admin-only until that field lands. Kept
-    // for parity with `workflow_handlers.rs`'s authz-before-persist shape.
     if let Err(resp) = authz_check(&principal, Action::Write, &job_resource(&record)) {
         return resp;
     }
@@ -1326,10 +1313,27 @@ mod tests {
             .await
             .unwrap();
 
-        // Job has no owner_principal stamped (see JobRecordExt doc), so a
-        // non-admin caller sees nothing — admin-only until that field exists.
+        // Job is owned by admin "alice"; bob is neither the owner nor a
+        // sharee, so the list filters it out for him.
         let resp = auth_client(&user_token).get(format!("http://{addr}/jobs")).send().await.unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn submit_stamps_owner_principal_from_caller() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-owned"))
+            .send()
+            .await
+            .unwrap();
+
+        let resp = auth_client(&token).get(format!("http://{addr}/jobs/job-owned")).send().await.unwrap();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["owner_principal"], "user:alice");
     }
 }

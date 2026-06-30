@@ -21,6 +21,10 @@ pub struct ServiceEndpoint {
     pub health_path: String,
     pub ready: bool,
     pub updated_at: SystemTime,
+    /// Inherited from the job's `JobRecord::owner_principal` (feature 36)
+    /// so `GET /api/services/{job_id}`'s authz can check the endpoint's
+    /// owner against the job's owner.
+    pub owner_principal: String,
 }
 
 /// Holds the current readiness map. Safe for concurrent use.
@@ -86,6 +90,7 @@ mod tests {
             health_path: "/healthz".to_string(),
             ready,
             updated_at: SystemTime::now(),
+            owner_principal: String::new(),
         }
     }
 
