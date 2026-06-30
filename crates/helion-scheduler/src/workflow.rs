@@ -13,26 +13,30 @@
 //! structs rather than depending on a not-yet-generated `coordinatorpb`
 //! crate.
 //!
-//! ## Deferred to follow-up issues
-//! - **Job-spec materialization fields** (`Command`/`Args`/`Env`/`Inputs`/
-//!   `Outputs`/`ResolvedOutputs`/`SecretKeys`/`Service`, etc., on
-//!   `coordinatorpb.Job`/`WorkflowJob`): [`crate::record::JobRecord`] (this
-//!   crate's persisted job shape) doesn't model these yet — they land with
-//!   the full job-spec proto types in Phase 4 (`helion-api`). `WorkflowJob`
-//!   here only carries the fields the DAG/lifecycle machinery actually
-//!   needs (name, dependencies, condition, a priority override, and the
-//!   materialized `job_id`). Workflow parameter substitution
-//!   (`workflow_params.go`) and artifact-reference resolution
-//!   (`workflow_resolve.go`) have no field to act on yet and are deferred
-//!   alongside those fields rather than ported against placeholders.
-//! - **`BuildWorkflowLineage`** (`workflow_lineage.go`): needs both the
-//!   job-spec fields above and `helion-registry`'s `ModelStore` (Phase 5,
-//!   not yet ported). Tracked as a follow-up depending on this issue plus
-//!   Phase 4 and Phase 5.
+//! `WorkflowJob` carries a [`crate::record::JobSpec`] (the same type
+//! [`crate::record::JobRecord`] embeds) for the materialization fields —
+//! `Command`/`Args`/`Env`/`Inputs`/`Outputs`/`SecretKeys`/`Service`/
+//! `Resources`/`NodeSelector`. `Workflow` itself carries `Tags`/`Params`,
+//! which apply at the workflow level rather than per job (`Params`
+//! substitutes into each job's spec at `Start()` time — that substitution
+//! pass, plus dispatch-time artifact resolution and `BuildWorkflowLineage`,
+//! are still deferred: see [`crate::workflow`] follow-ups for tracking).
+//!
+//! ## Still deferred
+//! - **Workflow parameter substitution** (`workflow_params.go`) and
+//!   **artifact-reference resolution** (`workflow_resolve.go`): the fields
+//!   to act on now exist ([`crate::record::JobSpec`], `Workflow::params`),
+//!   but the substitution/resolution passes themselves aren't ported yet.
+//! - **`BuildWorkflowLineage`** (`workflow_lineage.go`): needs
+//!   `helion-registry`'s `ModelStore` (Phase 5) in addition to the spec
+//!   fields above.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use helion_dag::DependencyCondition;
+
+use crate::record::JobSpec;
 
 /// Errors mirroring the Go sentinel errors in `workflow.go`/`workflow_retry.go`.
 #[derive(Debug, thiserror::Error)]
@@ -152,6 +156,12 @@ pub struct WorkflowJob {
     /// Empty before that — mirrors Go's `WorkflowJob.JobID` zero value.
     #[prost(string, optional, tag = "5")]
     pub job_id: Option<String>,
+    /// What this job runs and with what resources/artifacts — `None` until
+    /// the template author sets one via [`Self::with_spec`]. Materialized
+    /// jobs ([`crate::record::JobRecord::spec`]) copy this in at `Start()`
+    /// time alongside the workflow-level `Params` substitution.
+    #[prost(message, optional, tag = "6")]
+    pub spec: Option<JobSpec>,
 }
 
 impl WorkflowJob {
@@ -162,7 +172,13 @@ impl WorkflowJob {
             condition: condition_to_i32(DependencyCondition::OnSuccess),
             priority: None,
             job_id: None,
+            spec: None,
         }
+    }
+
+    pub fn with_spec(mut self, spec: JobSpec) -> Self {
+        self.spec = Some(spec);
+        self
     }
 
     pub fn depends_on(mut self, deps: impl IntoIterator<Item = impl Into<String>>) -> Self {
@@ -222,6 +238,17 @@ pub struct Workflow {
     /// policy. Mutated only via [`crate::workflow_store::WorkflowStore::update_shares`].
     #[prost(message, repeated, tag = "11")]
     pub shares: Vec<crate::record::ShareRecord>,
+    /// Free-form labels (≤16 pairs, key/value ≤128 bytes each, per the Go
+    /// reference's `feature 40`) — not enforced here, callers validate at
+    /// the API boundary the same way Go's `Submit` does.
+    #[prost(map = "string, string", tag = "12")]
+    pub tags: HashMap<String, String>,
+    /// Substituted into each job's `JobSpec::command`/`args`/`env` via
+    /// `{{key}}` templating at `Start()` time (`feature 1`). The
+    /// substitution pass itself is still a follow-up — see the module doc
+    /// comment.
+    #[prost(map = "string, string", tag = "13")]
+    pub params: HashMap<String, String>,
 }
 
 impl Workflow {
@@ -249,7 +276,21 @@ impl Workflow {
             started_at_nanos: None,
             finished_at_nanos: None,
             shares: Vec::new(),
+            tags: HashMap::new(),
+            params: HashMap::new(),
         }
+    }
+
+    /// Sets `tags`, builder-style.
+    pub fn with_tags(mut self, tags: HashMap<String, String>) -> Self {
+        self.tags = tags;
+        self
+    }
+
+    /// Sets `params`, builder-style.
+    pub fn with_params(mut self, params: HashMap<String, String>) -> Self {
+        self.params = params;
+        self
     }
 
     pub fn status(&self) -> WorkflowStatus {
@@ -341,5 +382,41 @@ mod tests {
         assert_eq!(decoded.depends_on, vec!["preprocess".to_string()]);
         assert_eq!(decoded.condition_value(), DependencyCondition::OnFailure);
         assert_eq!(decoded.priority, Some(90));
+    }
+
+    #[test]
+    fn workflow_job_spec_round_trips_through_encode_decode() {
+        use prost::Message;
+
+        let spec = crate::record::JobSpec {
+            command: "preprocess.py".to_string(),
+            args: vec!["--input".to_string(), "{{dataset}}".to_string()],
+            ..Default::default()
+        };
+        let wj = WorkflowJob::new("preprocess").with_spec(spec);
+        let bytes = wj.encode_to_vec();
+        let decoded = WorkflowJob::decode(bytes.as_slice()).expect("decode");
+        let decoded_spec = decoded.spec.expect("spec present");
+        assert_eq!(decoded_spec.command, "preprocess.py");
+        assert_eq!(decoded_spec.args, vec!["--input", "{{dataset}}"]);
+    }
+
+    #[test]
+    fn workflow_tags_and_params_round_trip() {
+        use prost::Message;
+
+        let mut tags = HashMap::new();
+        tags.insert("team".to_string(), "ml".to_string());
+        let mut params = HashMap::new();
+        params.insert("dataset".to_string(), "s3://bucket/data".to_string());
+
+        let w = Workflow::new("wf-tags", "name", "owner", 50, vec![WorkflowJob::new("a")])
+            .with_tags(tags)
+            .with_params(params);
+        let bytes = w.encode_to_vec();
+        let decoded = Workflow::decode(bytes.as_slice()).expect("decode");
+
+        assert_eq!(decoded.tags.get("team"), Some(&"ml".to_string()));
+        assert_eq!(decoded.params.get("dataset"), Some(&"s3://bucket/data".to_string()));
     }
 }
