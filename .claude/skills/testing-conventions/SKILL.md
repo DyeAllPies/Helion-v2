@@ -225,6 +225,40 @@ concept; if absent, decide between extending the proto+Rust executor or
 doing the work above the runtime. If deferred, the nodeserver should
 fail-closed when dispatching the affected job to a Rust-runtime node.
 
+## Rust build-artifact hygiene
+
+`cargo build`/`test`/`clippy` write to `target/debug/` and never clean up
+after themselves — `incremental/` and `deps/` grow without bound across
+issues/crates and are pure rebuild cache, not anything that needs to
+survive between sessions. A 2026-06 session found `target/` at 44GB
+(`deps/` 29GB + `incremental/` 15GB) from routine per-issue rust-rewrite
+testing, never cleaned — none of it was ever committed (`.git` stayed
+~27MB throughout), so it's a local-disk problem, not a git-history one.
+
+Run `cargo clean` at the end of every rust-rewrite issue's session (after
+the final `cargo clippy -D warnings && cargo test` pass, before merging),
+not just when disk pressure is already noticeable — the cost is a slower
+next build, which is cheap next to tens of GB of stale incremental
+artifacts.
+
+Same problem hits `dashboard/.angular/cache/` (gitignored, Angular CLI's
+incremental build cache) from routine `ng test`/`ng lint`/`ng serve`
+runs — the same 2026-06 session found it at 19GB, bigger than the Rust
+`target/` had been. Run `npx ng cache clean` (from `dashboard/`)
+periodically, e.g. at the end of a session that touched the dashboard,
+same reasoning as `cargo clean` above.
+
+**Docker is suspected of the same pattern but unverified — Docker wasn't
+running during the 2026-06 disk audit, so `docker system df` couldn't be
+checked.** E2E/`make test-rust-docker` runs (`docker compose build`,
+`docker build`, image pulls) accumulate dangling images/layers/build-cache
+the same way `target/`and `.angular/` did, with no automatic cleanup
+either. Next session that has Docker available: run `docker system df` to
+see actual usage, and if it's grown large, `docker system prune` (add
+`--volumes` only if you've confirmed no E2E state needs to survive). If it
+turns out to be a real problem, file a P3 issue for periodic
+`docker system prune` rather than relying on memory to catch it again.
+
 ## Maintaining this skill
 
 If a verification step here turns out wrong, stale, or missing something

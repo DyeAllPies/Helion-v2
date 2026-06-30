@@ -55,6 +55,14 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
   docs and edited four skill files directly on `dev` because nothing in
   this section called out non-issue work as needing the same treatment —
   caught only when reviewing `git status` before wrap-up.
+- **Create the branch before the first Edit/Write call, not just before
+  the first commit.** Reading a target file on `main`/`dev`/`oxidation` to
+  plan a change is fine; don't let "just checking the current shape"
+  drift into actually editing it there. A 2026-06 `oxidation` session
+  caught itself mid-edit still on the integration branch for #87 —
+  recoverable (git let the branch carry the uncommitted diff), but it's
+  the exact ordering this note exists to prevent for any track, not just
+  the rewrite.
 - Commit every fix before moving to the next one. Don't batch unrelated
   fixes into one commit, and don't leave uncommitted work lying around.
 - Once several pieces of work are done, unify them on a shared `dev` branch

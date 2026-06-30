@@ -163,6 +163,34 @@ deferred but not correctly *stuck* — it turns one unpickup-able issue into
 several that a future session (or a different contributor) can actually
 start on without re-deriving the design.
 
+### When the issue turns out too big *after* you've already started
+
+The above covers sizing an issue up before picking it up. The reactive
+case is different: you start an issue believing it's one sitting's work,
+and partway through discover it isn't — a field the issue's own
+description assumed exists turns out missing, a dependency it assumed was
+done turns out partial, or the surface area is just bigger once you're
+actually in the code than the issue body implied (the rust-rewrite track
+hit this recursively on #70 → #72/#73 → #75: a follow-up's own scope was
+wrong because it was written from a stale file list, only discoverable by
+reading the actual code, not the issue text).
+
+Don't force the full original scope through because stopping feels like
+admitting the issue was mis-sized, and don't quietly ship a narrower
+slice without saying so either. Instead:
+
+1. Deliver whatever slice is load-bearing — the part that's actually
+   useful/correct on its own, not a half-finished partial state.
+2. File separate follow-up issues for the rest, each with an explicit
+   `Depends on:` line, and board them (`gh project item-add` — see
+   `helion-conventions`' "Issue tracking").
+3. Close the original against its narrowed deliverable, stating in the
+   close comment which follow-ups carry the remaining scope and whether
+   they block anything else.
+4. If a follow-up's own scope turns out wrong once you're inside *it*
+   too, apply this same playbook again rather than forcing it through
+   because "it's already a follow-up" — this can recurse more than once.
+
 ## Doing the work
 
 - Branch per issue (or per logical group of tightly related issues):

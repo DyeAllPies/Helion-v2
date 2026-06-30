@@ -42,13 +42,11 @@ here. Additionally:
 - Read the Go package(s) being replaced on `v2`, not `oxidation` —
   `oxidation` may already hold a partial Rust version of something
   adjacent.
-- Create the `rust-<N>-<short-slug>` branch (step 1 below) **before the
-  first Edit/Write call**, not just before the first commit — reading the
-  Rust target file to plan the change is fine on `oxidation`, but don't
-  let "just checking the API shape" turn into editing it there. A
-  2026-06 session caught itself mid-edit still on `oxidation` for #87;
-  recoverable (git let the branch carry the uncommitted diff), but it's
-  the exact ordering this note exists to prevent.
+- Create the `rust-<N>-<short-slug>` branch (step 1 below) before the
+  first Edit/Write call — see `helion-conventions`' git hygiene section
+  (this is where the rule lives now; it applies to every track, not just
+  `oxidation`, after a 2026-06 session caught itself mid-edit there
+  for #87).
 
 ## Doing the work
 
@@ -91,6 +89,9 @@ here. Additionally:
    test-rust-docker` once, locally → CI via Phase 6 (#65) → `oxidation` →
    `main` (`ship-oxidation`). Snyk's exact placement in that order isn't
    nailed down — confirm against #65 rather than assuming.
+8. **`cargo clean`** once clippy/test are green, per `testing-conventions`'
+   "Rust build-artifact hygiene" — `target/debug` grows unbounded across
+   issues otherwise (a 2026-06 session found it at 44GB).
 
 ## When an issue is too big for one session
 
@@ -123,3 +124,16 @@ Update this file (and `gotchas.md`) in-session when something here turns
 out wrong or missing — don't just work around the gap. Keep rewrite-specific
 lessons here/`gotchas.md`; general repo conventions stay in
 `helion-conventions`; Go-backlog lessons stay in `resolve-issue`.
+
+**Before writing a new lesson into this file, check whether it's actually
+rewrite-specific.** This skill is deliberately a thin sibling of
+`resolve-issue` — pickup mechanics, branch hygiene, and wrap-up are meant
+to live once in the shared skills (`helion-conventions`,
+`testing-conventions`, `resolve-issue`) and be pointed to from here, not
+restated. A 2026-06 review caught the branch-before-first-edit warning
+duplicated almost verbatim in both this file and `resolve-issue`'s
+equivalent, because each track had independently written it in after
+hitting the same mistake. If a lesson you're about to add would be true
+for Go-issue work too, move it to the shared skill it belongs in and
+leave a one-line pointer here instead — don't let this file regrow the
+duplication that review just removed.
