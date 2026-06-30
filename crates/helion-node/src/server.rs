@@ -1,7 +1,17 @@
 // src/server.rs — implements helion_proto's NodeService. Mirrors
-// internal/nodeserver/server.go's `Dispatch`/`Cancel`/`GetMetrics`, minus
-// long-running service jobs, which stay deferred to a Phase-4 follow-up
-// (#102) and are rejected up front with a clear error.
+// internal/nodeserver/server.go's `Dispatch`/`Cancel`/`GetMetrics`.
+//
+// Long-running service jobs (#102, feature 17) ARE wired here: mirrors
+// `server.go`'s `runAndReportService`/`probeService` split — the
+// Dispatch RPC ACKs immediately for a job carrying a `ServiceSpec`
+// (`rt.Run` never returns on its own for a service, and the
+// coordinator's dial is timeout-bounded), while the subprocess and its
+// health-prober (service_probe.rs) continue in a detached `tokio::spawn`
+// task. Unlike the Go reference's two independent goroutines (one of
+// which runs on a never-cancelled `context.Background()` and so outlives
+// the job indefinitely), the spawned task here owns both halves and
+// signals the prober to stop via a oneshot channel once the run
+// completes — no orphaned probe loop.
 //
 // ReportResult/StreamLogs (#85) ARE wired here: after a (non-rejected)
 // job finishes, `report_result_and_logs` mirrors `server.go`'s
@@ -34,19 +44,21 @@ use helion_proto::{
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
-use crate::gpu::{visible_devices_env, with_cuda_visible_devices, GpuAllocator};
+use crate::gpu::{visible_devices_env, with_cuda_visible_devices, GpuAllocator, Lease};
 use crate::runtime_client::RuntimeClient;
 use crate::runtime_proto::{ResourceLimits as RtResourceLimits, RunRequest, RunResponse};
-use crate::staging::{ResolvedOutput, Stager};
+use crate::service_probe::probe_service;
+use crate::staging::{Prepared, ResolvedOutput, Stager};
 
 pub struct Server {
     runtime: RuntimeClient,
     node_id: String,
-    running_jobs: AtomicI32,
-    total_jobs: AtomicI32,
+    address: String,
+    running_jobs: Arc<AtomicI32>,
+    total_jobs: Arc<AtomicI32>,
     coordinator: Option<CoordinatorServiceClient<Channel>>,
     stager: Option<Arc<Stager>>,
-    gpus: GpuAllocator,
+    gpus: Arc<GpuAllocator>,
 }
 
 impl Server {
@@ -54,11 +66,12 @@ impl Server {
         Self {
             runtime: RuntimeClient::new(runtime_socket),
             node_id: node_id.into(),
-            running_jobs: AtomicI32::new(0),
-            total_jobs: AtomicI32::new(0),
+            address: String::new(),
+            running_jobs: Arc::new(AtomicI32::new(0)),
+            total_jobs: Arc::new(AtomicI32::new(0)),
             coordinator: None,
             stager: None,
-            gpus: GpuAllocator::new(0),
+            gpus: Arc::new(GpuAllocator::new(0)),
         }
     }
 
@@ -67,7 +80,16 @@ impl Server {
     /// Must match the capacity the coordinator's scheduler believes this
     /// node has (mirrors `rust_client.NewRustClientWithGPUs`).
     pub fn with_total_gpus(mut self, total_gpus: u32) -> Self {
-        self.gpus = GpuAllocator::new(total_gpus);
+        self.gpus = Arc::new(GpuAllocator::new(total_gpus));
+        self
+    }
+
+    /// Attaches the node's externally-reachable "host:port" address,
+    /// forwarded on every `ServiceEvent` so the coordinator's
+    /// `/api/services/{id}` lookup can build the upstream URL. Mirrors
+    /// `server.go`'s `SetAdvertiseAddress`.
+    pub fn with_advertise_address(mut self, address: impl Into<String>) -> Self {
+        self.address = address.into();
         self
     }
 
@@ -97,85 +119,165 @@ impl Server {
 
     /// Mirrors `server.go`'s `reportResult` + the unconditional
     /// `StreamLogs` call on the batch-dispatch tail. Best-effort: failures
-    /// are logged, never surfaced to the Dispatch caller.
+    /// are logged, never surfaced to the Dispatch caller. Thin wrapper
+    /// over the free function so the (detached, `'static`) service-job
+    /// background task can call the same logic without borrowing `&self`.
     async fn report_result_and_logs(&self, job_id: &str, result: &RunResponse, outputs: &[ResolvedOutput]) {
-        let Some(mut client) = self.coordinator.clone() else {
-            return;
-        };
-
-        let err_msg = if !result.kill_reason.is_empty() {
-            result.kill_reason.clone()
-        } else {
-            result.error.clone()
-        };
-        let success = result.exit_code == 0 && result.kill_reason.is_empty();
-
-        if let Err(e) = client
-            .report_result(JobResult {
-                job_id: job_id.to_string(),
-                node_id: self.node_id.clone(),
-                success,
-                exit_code: result.exit_code,
-                error: err_msg,
-                runtime: "rust".to_string(),
-                outputs: outputs
-                    .iter()
-                    .map(|o| ArtifactOutput {
-                        name: o.name.clone(),
-                        uri: o.uri.0.clone(),
-                        size: o.size as i64,
-                        sha256: o.sha256.clone(),
-                        local_path: o.local_path.clone(),
-                    })
-                    .collect(),
-                ..Default::default()
-            })
-            .await
-        {
-            tracing::warn!(job_id, error = %e, "ReportResult failed");
-        }
-
-        if !result.stdout.is_empty() || !result.stderr.is_empty() {
-            let chunks: Vec<LogChunk> = [(&result.stdout, 1u64), (&result.stderr, 2u64)]
-                .into_iter()
-                .filter(|(data, _)| !data.is_empty())
-                .map(|(data, seq)| LogChunk {
-                    job_id: job_id.to_string(),
-                    node_id: self.node_id.clone(),
-                    data: data.clone(),
-                    seq,
-                    sent_at: None,
-                })
-                .collect();
-            if let Err(e) = client
-                .stream_logs(tokio_stream::iter(chunks))
-                .await
-            {
-                tracing::warn!(job_id, error = %e, "StreamLogs failed");
-            }
-        }
+        report_result_and_logs_with(&self.coordinator, &self.node_id, job_id, result, outputs).await
     }
 
     /// Reports a job that never reached the runtime (e.g. staging
     /// prepare/finalize failed) as a non-zero-exit failure. Mirrors
-    /// `server.go`'s `reportResult(..., false, -1, msg, ...)` calls.
+    /// `server.go`'s `reportResult(..., false, -1, msg, ...)` calls. Thin
+    /// wrapper, same reason as `report_result_and_logs`.
     async fn report_failure(&self, job_id: &str, msg: &str) {
-        let Some(mut client) = self.coordinator.clone() else {
+        report_failure_with(&self.coordinator, &self.node_id, job_id, msg).await
+    }
+}
+
+async fn report_result_and_logs_with(
+    coordinator: &Option<CoordinatorServiceClient<Channel>>,
+    node_id: &str,
+    job_id: &str,
+    result: &RunResponse,
+    outputs: &[ResolvedOutput],
+) {
+    let Some(mut client) = coordinator.clone() else {
+        return;
+    };
+
+    let err_msg = if !result.kill_reason.is_empty() {
+        result.kill_reason.clone()
+    } else {
+        result.error.clone()
+    };
+    let success = result.exit_code == 0 && result.kill_reason.is_empty();
+
+    if let Err(e) = client
+        .report_result(JobResult {
+            job_id: job_id.to_string(),
+            node_id: node_id.to_string(),
+            success,
+            exit_code: result.exit_code,
+            error: err_msg,
+            runtime: "rust".to_string(),
+            outputs: outputs
+                .iter()
+                .map(|o| ArtifactOutput {
+                    name: o.name.clone(),
+                    uri: o.uri.0.clone(),
+                    size: o.size as i64,
+                    sha256: o.sha256.clone(),
+                    local_path: o.local_path.clone(),
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .await
+    {
+        tracing::warn!(job_id, error = %e, "ReportResult failed");
+    }
+
+    if !result.stdout.is_empty() || !result.stderr.is_empty() {
+        let chunks: Vec<LogChunk> = [(&result.stdout, 1u64), (&result.stderr, 2u64)]
+            .into_iter()
+            .filter(|(data, _)| !data.is_empty())
+            .map(|(data, seq)| LogChunk {
+                job_id: job_id.to_string(),
+                node_id: node_id.to_string(),
+                data: data.clone(),
+                seq,
+                sent_at: None,
+            })
+            .collect();
+        if let Err(e) = client.stream_logs(tokio_stream::iter(chunks)).await {
+            tracing::warn!(job_id, error = %e, "StreamLogs failed");
+        }
+    }
+}
+
+async fn report_failure_with(
+    coordinator: &Option<CoordinatorServiceClient<Channel>>,
+    node_id: &str,
+    job_id: &str,
+    msg: &str,
+) {
+    let Some(mut client) = coordinator.clone() else {
+        return;
+    };
+    if let Err(e) = client
+        .report_result(JobResult {
+            job_id: job_id.to_string(),
+            node_id: node_id.to_string(),
+            success: false,
+            exit_code: -1,
+            error: msg.to_string(),
+            runtime: "rust".to_string(),
+            ..Default::default()
+        })
+        .await
+    {
+        tracing::warn!(job_id, error = %e, "ReportResult failed");
+    }
+}
+
+/// The service-job background runner spawned by `dispatch` when a
+/// request carries a `ServiceSpec`. Mirrors `server.go`'s
+/// `runAndReportService`: runtime.run -> stager.finalize -> report,
+/// same tail as the synchronous batch-dispatch path. Fires `done` once
+/// the subprocess exits so `probe_service`'s loop (spawned alongside
+/// this task by `dispatch`) stops rather than probing a dead service
+/// forever.
+#[allow(clippy::too_many_arguments)]
+async fn run_and_report_service(
+    runtime: RuntimeClient,
+    coordinator: Option<CoordinatorServiceClient<Channel>>,
+    node_id: String,
+    stager: Option<Arc<Stager>>,
+    running_jobs: Arc<AtomicI32>,
+    job_id: String,
+    run_req: RunRequest,
+    prepared: Option<Prepared>,
+    _gpu_lease: Option<Lease>,
+    done: tokio::sync::oneshot::Sender<()>,
+) {
+    let result = runtime.run(run_req).await;
+    running_jobs.fetch_sub(1, Ordering::SeqCst);
+    let _ = done.send(());
+
+    // Finalize runs on both success and failure so the working directory
+    // is always cleaned up; it only uploads outputs when the runtime
+    // call succeeded with a clean exit.
+    let mut outputs = Vec::new();
+    if let Some(p) = prepared {
+        let Some(stager) = &stager else {
+            tracing::error!(job_id = %job_id, "staging finalize (service): stager missing for prepared job");
             return;
         };
-        if let Err(e) = client
-            .report_result(JobResult {
-                job_id: job_id.to_string(),
-                node_id: self.node_id.clone(),
-                success: false,
-                exit_code: -1,
-                error: msg.to_string(),
-                runtime: "rust".to_string(),
-                ..Default::default()
-            })
-            .await
-        {
-            tracing::warn!(job_id, error = %e, "ReportResult failed");
+        let run_succeeded = matches!(&result, Ok(r) if r.error.is_empty());
+        match stager.finalize(p, run_succeeded).await {
+            Ok(resolved) => outputs = resolved,
+            Err(e) => {
+                tracing::error!(job_id = %job_id, error = %e, "staging finalize (service)");
+                report_failure_with(&coordinator, &node_id, &job_id, &e.to_string()).await;
+                return;
+            }
+        }
+    }
+
+    match result {
+        Ok(resp) => {
+            tracing::info!(
+                job_id = %job_id,
+                exit_code = resp.exit_code,
+                kill_reason = %resp.kill_reason,
+                "service job finished"
+            );
+            report_result_and_logs_with(&coordinator, &node_id, &job_id, &resp, &outputs).await;
+        }
+        Err(e) => {
+            tracing::error!(job_id = %job_id, error = %format!("{e:#}"), "runtime error (service)");
+            report_failure_with(&coordinator, &node_id, &job_id, &format!("runtime dispatch failed: {e:#}")).await;
         }
     }
 }
@@ -189,12 +291,6 @@ impl NodeService for Server {
         let req = request.into_inner();
         if req.job_id.is_empty() {
             return Err(Status::invalid_argument("job_id required"));
-        }
-        if req.service.is_some() {
-            return Ok(Response::new(reject(
-                &req.job_id,
-                "node agent does not yet support long-running service jobs (Phase-4 follow-up)",
-            )));
         }
 
         self.running_jobs.fetch_add(1, Ordering::SeqCst);
@@ -279,8 +375,41 @@ impl NodeService for Server {
                 cpu_period_us: l.cpu_period_us,
             }),
             working_dir,
-            is_service: false,
+            is_service: req.service.is_some(),
         };
+
+        // Feature 17 — service jobs must not block the Dispatch RPC: the
+        // runtime's run call never returns on its own (is_service keeps
+        // the subprocess running until Cancel), and the coordinator's
+        // dial is timeout-bounded. Spawn the runtime call + prober +
+        // reporting in the background and ACK immediately; Cancel
+        // remains the only graceful stop path. Batch jobs below keep the
+        // old synchronous semantics.
+        if let Some(spec) = req.service {
+            let job_id = req.job_id.clone();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(probe_service(
+                self.coordinator.clone(),
+                job_id.clone(),
+                self.node_id.clone(),
+                self.address.clone(),
+                spec,
+                done_rx,
+            ));
+            tokio::spawn(run_and_report_service(
+                self.runtime.clone(),
+                self.coordinator.clone(),
+                self.node_id.clone(),
+                self.stager.clone(),
+                self.running_jobs.clone(),
+                job_id,
+                run_req,
+                prepared,
+                _gpu_lease,
+                done_tx,
+            ));
+            return Ok(Response::new(DispatchAck { job_id: req.job_id, accepted: true, error: String::new() }));
+        }
 
         let result = self.runtime.run(run_req).await;
         self.running_jobs.fetch_sub(1, Ordering::SeqCst);
@@ -461,9 +590,14 @@ mod tests {
         assert!(!env.contains_key("CUDA_VISIBLE_DEVICES"));
     }
 
+    /// Service jobs (#102) must not block Dispatch: the runtime call
+    /// never returns on its own for is_service=true, so the RPC has to
+    /// ACK immediately and run the subprocess + prober in the
+    /// background, mirroring server.go's runAndReportService split.
     #[tokio::test]
-    async fn dispatch_rejects_service_jobs() {
+    async fn dispatch_accepts_service_jobs_immediately() {
         let server = Server::new("/nonexistent.sock", "node-1");
+        let start = std::time::Instant::now();
         let ack = server
             .dispatch(Request::new(DispatchRequest {
                 job_id: "j1".into(),
@@ -473,8 +607,33 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert!(!ack.accepted);
-        assert!(ack.error.contains("service"));
+        // The runtime socket doesn't exist, so a synchronous run would
+        // fail fast too — the real signal that Dispatch didn't block is
+        // `accepted` being true (a sync path would reject on connect
+        // failure) rather than elapsed time alone.
+        assert!(ack.accepted, "service dispatch should ACK immediately: {}", ack.error);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn dispatch_decrements_running_jobs_when_service_job_finishes() {
+        let server = Server::new("/nonexistent.sock", "node-1");
+        let ack = server
+            .dispatch(Request::new(DispatchRequest {
+                job_id: "j1".into(),
+                service: Some(ServiceSpec { port: 0, health_path: String::new(), health_initial_ms: 0 }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ack.accepted);
+        assert_eq!(server.running_jobs.load(Ordering::SeqCst), 1);
+
+        // The background task connects to a nonexistent runtime socket,
+        // which fails fast; give it a moment to run and decrement.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(server.running_jobs.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -4,10 +4,13 @@
 // connection, [4-byte be msg_type][4-byte be len][payload].
 //
 // GPU device allocation (rust_client.go's CUDA_VISIBLE_DEVICES stamping)
-// and artifact staging are deliberately not ported here — see this
-// session's Phase-4 follow-up issues. A job that requests GPUs or
-// declares artifact bindings is rejected by the Dispatch handler before
-// it reaches this client.
+// and artifact staging are handled by the Dispatch handler (server.rs)
+// before a request reaches this client, not here.
+//
+// `Clone` is derived so a service job's background dispatch task
+// (server.rs's `run_and_report_service`, #102) can hold its own client
+// instance independent of the one used for synchronous/batch dispatch —
+// cheap, since cloning just copies the socket path string.
 
 use crate::runtime_proto::{CancelRequest, CancelResponse, RunRequest, RunResponse};
 use anyhow::{bail, Result};
@@ -21,6 +24,7 @@ const MSG_CANCEL_REQUEST: u32 = 3;
 const MSG_CANCEL_RESPONSE: u32 = 4;
 const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct RuntimeClient {
     socket_path: String,
 }

@@ -12,6 +12,8 @@ path = "src/main.rs"
 helion-proto     = { path = "../helion-proto" }
 helion-artifacts = { path = "../helion-artifacts" }
 prost   = "0.13"
+prost-types = "0.13"
+reqwest = { version = "0.12", default-features = false }
 tonic   = "0.12"
 tokio   = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
