@@ -11,6 +11,7 @@ helion-persistence = { path = "../helion-persistence" }
 helion-dag         = { path = "../helion-dag" }
 helion-auth        = { path = "../helion-auth" }
 helion-authz       = { path = "../helion-authz" }
+helion-audit       = { path = "../helion-audit" }
 tonic   = "0.12"
 tokio   = { version = "1", features = ["rt-multi-thread"] }
 axum    = "0.8"

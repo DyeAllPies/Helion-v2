@@ -1,7 +1,8 @@
 //! Coordinator-side `CoordinatorService` gRPC server. Mirrors the
 //! `ReportResult`/`StreamLogs` half of `internal/grpcserver/handlers.go` —
 //! the node->coordinator callbacks a node agent makes after a job
-//! finishes (issue #85).
+//! finishes (issue #85; security-violation audit logging and
+//! workflow-completion notification followed in #87).
 //!
 //! `Register`/`Heartbeat`/`ReportServiceEvent` are a different phase's
 //! scope (node registration/cert issuance and the heartbeat loop aren't
@@ -10,15 +11,15 @@
 //!
 //! Also deferred, tracked by the Phase-4 follow-ups already filed:
 //! artifact-output attestation and `Runtime` stamping on `TransitionOptions`
-//! (#84 — staging isn't ported, so nodes can't report outputs yet),
-//! security-violation auditing for Seccomp/OOMKilled errors, and durable
-//! log storage / dashboard websocket fan-out for `StreamLogs` (#86 — no
-//! `internal/api` REST/WebSocket surface exists in Rust yet to fan out to).
-//! `StreamLogs` here drains and acks the stream so a node's call doesn't
-//! fail, without yet persisting chunks anywhere.
+//! (#84 — staging isn't ported, so nodes can't report outputs yet), and
+//! durable log storage / dashboard websocket fan-out for `StreamLogs` (#86 —
+//! no `internal/api` REST/WebSocket surface exists in Rust yet to fan out
+//! to). `StreamLogs` here drains and acks the stream so a node's call
+//! doesn't fail, without yet persisting chunks anywhere.
 
 use std::sync::Arc;
 
+use helion_audit::Logger as AuditLogger;
 use helion_proto::coordinator_service_server::CoordinatorService;
 use helion_proto::{
     Ack, HeartbeatAck, HeartbeatMessage, JobResult, LogChunk, RegisterRequest, RegisterResponse,
@@ -26,15 +27,33 @@ use helion_proto::{
 };
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::{JobStore, JobStoreError, TransitionOptions};
+use helion_scheduler::workflow_store::WorkflowStore;
 use tonic::{Request, Response, Status, Streaming};
 
 pub struct CoordinatorServer {
     jobs: Arc<JobStore>,
+    /// `None` mirrors the Go original's `s.audit != nil` guard — audit
+    /// wiring is optional so tests without a full coordinator setup don't
+    /// need a `Logger`.
+    audit: Option<Arc<AuditLogger>>,
+    /// `None` mirrors `s.onJobCompleted != nil` — workflow notification is
+    /// optional for the same reason.
+    workflows: Option<Arc<WorkflowStore>>,
 }
 
 impl CoordinatorServer {
     pub fn new(jobs: Arc<JobStore>) -> Self {
-        Self { jobs }
+        Self { jobs, audit: None, workflows: None }
+    }
+
+    pub fn with_audit(mut self, audit: Arc<AuditLogger>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    pub fn with_workflows(mut self, workflows: Arc<WorkflowStore>) -> Self {
+        self.workflows = Some(workflows);
+        self
     }
 }
 
@@ -70,8 +89,9 @@ impl CoordinatorService for CoordinatorServer {
 
     /// Mirrors `Server.ReportResult`: pins the reporting node, runs the
     /// dispatching->running waypoint transition the state machine requires
-    /// before landing on a terminal status, then completed/failed, then
-    /// gives the job a chance to retry before acking.
+    /// before landing on a terminal status, then completed/failed, audits
+    /// security violations, gives the job a chance to retry, and (if not
+    /// retried) notifies the workflow system before acking.
     async fn report_result(&self, request: Request<JobResult>) -> Result<Response<Ack>, Status> {
         let result = request.into_inner();
 
@@ -86,6 +106,15 @@ impl CoordinatorService for CoordinatorServer {
         // poison another node's job — reject either way.
         if let Some(pinned) = &job.node_id {
             if !result.node_id.is_empty() && pinned != &result.node_id {
+                if let Some(audit) = &self.audit {
+                    // Security-violation channel so this surfaces on the
+                    // same SIEM/alert path as Seccomp / OOMKilled.
+                    if let Err(err) =
+                        audit.log_security_violation(&result.node_id, &result.job_id, "node_id_mismatch")
+                    {
+                        tracing::warn!(error = %err, "audit node_id mismatch failed");
+                    }
+                }
                 return Err(Status::permission_denied(format!(
                     "job {} was dispatched to a different node",
                     result.job_id
@@ -118,11 +147,29 @@ impl CoordinatorService for CoordinatorServer {
             .transition(&result.job_id, target, opts)
             .map_err(store_err_to_status)?;
 
+        // Audit security violations (Seccomp, OOMKilled) reported by the node.
+        if let Some(audit) = &self.audit {
+            if matches!(result.error.as_str(), "Seccomp" | "OOMKilled") {
+                if let Err(err) =
+                    audit.log_security_violation(&result.node_id, &result.job_id, &result.error)
+                {
+                    tracing::warn!(error = %err, "audit security violation failed");
+                }
+            }
+        }
+
         // Give the job a chance to go back to Pending before this result
         // is treated as final — a retried job should not be reported as
         // permanently failed.
-        self.jobs
-            .retry_if_eligible(&result.job_id, rand::random());
+        if self.jobs.retry_if_eligible(&result.job_id, rand::random()) {
+            return Ok(Response::new(Ack { ok: true }));
+        }
+
+        // Notify the workflow system of job completion so it can evaluate
+        // downstream dependency eligibility and cascade failures.
+        if let Some(workflows) = &self.workflows {
+            workflows.on_job_completed(&result.job_id, target, &self.jobs);
+        }
 
         Ok(Response::new(Ack { ok: true }))
     }
@@ -262,6 +309,119 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    fn open_audit(dir: &std::path::Path) -> Arc<AuditLogger> {
+        let store = Arc::new(helion_persistence::Store::open(dir.join("audit-db")).expect("open"));
+        Arc::new(AuditLogger::new(store, None))
+    }
+
+    #[tokio::test]
+    async fn report_result_node_id_mismatch_logs_security_violation() {
+        let (dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        let audit = open_audit(dir.path());
+        let server = CoordinatorServer::new(jobs).with_audit(audit.clone());
+
+        server
+            .report_result(Request::new(JobResult {
+                job_id: "job-1".into(),
+                node_id: "node-2".into(),
+                success: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, helion_audit::EventType::SecurityViolation);
+    }
+
+    #[tokio::test]
+    async fn report_result_seccomp_error_logs_security_violation() {
+        let (dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        let audit = open_audit(dir.path());
+        let server = CoordinatorServer::new(jobs).with_audit(audit.clone());
+
+        server
+            .report_result(Request::new(JobResult {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                success: false,
+                error: "Seccomp".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, helion_audit::EventType::SecurityViolation);
+    }
+
+    #[tokio::test]
+    async fn report_result_non_security_error_does_not_audit() {
+        let (dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        let audit = open_audit(dir.path());
+        let server = CoordinatorServer::new(jobs).with_audit(audit.clone());
+
+        server
+            .report_result(Request::new(JobResult {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                success: false,
+                error: "boom".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        assert!(audit.query_events(helion_audit::Query::default()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn report_result_completion_notifies_workflow_and_unblocks_downstream() {
+        use helion_scheduler::workflow::{Workflow, WorkflowJob};
+        use helion_scheduler::workflow_store::WorkflowStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jobs = Arc::new(JobStore::open(dir.path().join("job-db")).expect("open"));
+        let workflows =
+            Arc::new(WorkflowStore::open(dir.path().join("wf-db")).expect("open wf store"));
+
+        let wf = Workflow::new(
+            "wf-1",
+            "pipeline",
+            "owner-1",
+            50,
+            vec![WorkflowJob::new("a"), WorkflowJob::new("b").depends_on(["a"])],
+        );
+        workflows.submit(wf).unwrap();
+        workflows.start("wf-1", &jobs).unwrap();
+
+        jobs.transition(
+            "wf-1/a",
+            JobStatus::Dispatching,
+            TransitionOptions { node_id: Some("node-1".to_string()), ..Default::default() },
+        )
+        .unwrap();
+
+        let server = CoordinatorServer::new(jobs.clone()).with_workflows(workflows.clone());
+
+        server
+            .report_result(Request::new(JobResult {
+                job_id: "wf-1/a".into(),
+                node_id: "node-1".into(),
+                success: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(workflows.eligible_jobs("wf-1", &jobs), vec!["wf-1/b".to_string()]);
     }
 
     /// `Request<Streaming<T>>` can't be constructed directly outside the
