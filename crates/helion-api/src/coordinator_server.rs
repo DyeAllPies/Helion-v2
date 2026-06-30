@@ -213,8 +213,7 @@ impl CoordinatorService for CoordinatorServer {
     ///
     /// Deferred from the Go original: the analytics-mirror `eventBus`
     /// publish (no `internal/events` equivalent exists in Rust yet — see
-    /// issue #100) and the owner-principal stamp on `ServiceEndpoint` (the
-    /// Rust `JobRecord` has no owner/ACL field yet to read it from).
+    /// issue #100).
     async fn report_service_event(
         &self,
         request: Request<ServiceEvent>,
@@ -235,6 +234,9 @@ impl CoordinatorService for CoordinatorServer {
         };
 
         // Reject cross-node poisoning attempts, same guard as report_result.
+        // Also captures the job's owner_principal (feature 36) so the
+        // service-registry record inherits it.
+        let mut owner_principal = String::new();
         if let Ok(job) = self.jobs.get(&evt.job_id) {
             if let Some(pinned) = &job.node_id {
                 if !evt.node_id.is_empty() && pinned != &evt.node_id {
@@ -253,6 +255,7 @@ impl CoordinatorService for CoordinatorServer {
                     )));
                 }
             }
+            owner_principal = job.owner_principal.clone();
         }
 
         services.upsert(ServiceEndpoint {
@@ -270,6 +273,7 @@ impl CoordinatorService for CoordinatorServer {
                         + std::time::Duration::new(ts.seconds.max(0) as u64, ts.nanos.max(0) as u32)
                 })
                 .unwrap_or_else(std::time::SystemTime::now),
+            owner_principal,
         });
 
         // The first healthy probe moves the job out of Running so a
