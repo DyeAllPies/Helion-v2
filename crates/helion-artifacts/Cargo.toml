@@ -13,7 +13,6 @@ rand = "0.8"
 aws-config = { version = "1", default-features = false, features = ["rt-tokio"] }
 aws-credential-types = "1"
 aws-sdk-s3 = "1"
-bytes = "1"
 tracing = "0.1"
 
 [dev-dependencies]

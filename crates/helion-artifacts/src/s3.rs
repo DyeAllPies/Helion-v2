@@ -18,7 +18,6 @@ use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -56,7 +55,12 @@ struct ObjectInfo {
 /// fake) can share `S3Store`'s logic. Mirrors `s3Client` in `s3.go`.
 #[async_trait]
 trait S3Client: Send + Sync {
-    async fn put_object(&self, bucket: &str, key: &str, body: Bytes) -> Result<()>;
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<()>;
     async fn get_object(&self, bucket: &str, key: &str)
         -> Result<Pin<Box<dyn AsyncRead + Send>>>;
     async fn stat_object(&self, bucket: &str, key: &str) -> Result<ObjectInfo>;
@@ -87,25 +91,165 @@ trait S3Client: Send + Sync {
         -> Result<()>;
 }
 
+/// Size of each chunk read into memory by [`AwsS3Client::put_object`]'s
+/// streaming upload. 8 MiB comfortably clears S3's 5 MiB minimum part size
+/// (every part but the last must meet it) while keeping peak memory use
+/// for an upload bounded and small relative to typical ML artifact sizes.
+const PUT_STREAM_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Reads up to `chunk_size` bytes from `body`, looping on short reads.
+/// Returns fewer than `chunk_size` bytes only at EOF.
+async fn read_chunk(body: &mut (dyn AsyncRead + Send + Unpin), chunk_size: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; chunk_size];
+    let mut len = 0usize;
+    while len < buf.len() {
+        let n = body.read(&mut buf[len..]).await?;
+        if n == 0 {
+            break;
+        }
+        len += n;
+    }
+    buf.truncate(len);
+    Ok(buf)
+}
+
 /// `aws-sdk-s3`-backed [`S3Client`] — what [`S3Store::new`] builds in
 /// production.
 struct AwsS3Client {
     client: aws_sdk_s3::Client,
 }
 
+impl AwsS3Client {
+    /// Uploads `first` as part 1, then keeps reading `body` in
+    /// [`PUT_STREAM_CHUNK_SIZE`] chunks and uploading each as the next
+    /// part until EOF. Returns the completed-part list for the caller to
+    /// pass to `CompleteMultipartUpload`.
+    async fn upload_parts(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        first: Vec<u8>,
+        body: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<Vec<aws_sdk_s3::types::CompletedPart>> {
+        let mut parts = Vec::new();
+        let mut part_number = 1i32;
+        let mut chunk = first;
+        loop {
+            let out = self
+                .client
+                .upload_part()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(upload_id)
+                .part_number(part_number)
+                .body(aws_sdk_s3::primitives::ByteStream::from(chunk))
+                .send()
+                .await
+                .map_err(|e| {
+                    ArtifactError::Other(format!("artifacts: s3 multipart upload_part: {e}"))
+                })?;
+            let etag = out
+                .e_tag()
+                .ok_or_else(|| {
+                    ArtifactError::Other("artifacts: s3 multipart upload_part: no etag".into())
+                })?
+                .to_string();
+            parts.push(
+                aws_sdk_s3::types::CompletedPart::builder()
+                    .part_number(part_number)
+                    .e_tag(etag)
+                    .build(),
+            );
+
+            let next = read_chunk(body, PUT_STREAM_CHUNK_SIZE).await?;
+            if next.is_empty() {
+                break;
+            }
+            chunk = next;
+            part_number += 1;
+        }
+        Ok(parts)
+    }
+}
+
 #[async_trait]
 impl S3Client for AwsS3Client {
-    async fn put_object(&self, bucket: &str, key: &str, body: Bytes) -> Result<()> {
-        self.client
-            .put_object()
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<()> {
+        // Read at most one chunk into memory at a time rather than
+        // buffering the whole payload up front — `helion-artifacts` exists
+        // specifically to move multi-GB ML artifacts, so holding the full
+        // payload in memory risks exhausting the uploading process. A
+        // payload that fits in a single chunk goes through a plain (still
+        // bounded) PutObject; anything larger streams part-by-part via a
+        // server-side multipart upload, never holding more than one
+        // chunk's worth of bytes at a time. Mirrors `s3.go`'s
+        // `io.TeeReader`-into-`PutObject` streaming, adapted to the SDK's
+        // lack of a non-`'static` streaming body type.
+        let first = read_chunk(body, PUT_STREAM_CHUNK_SIZE).await?;
+        if first.len() < PUT_STREAM_CHUNK_SIZE {
+            self.client
+                .put_object()
+                .bucket(bucket)
+                .key(key)
+                .content_type("application/octet-stream")
+                .body(aws_sdk_s3::primitives::ByteStream::from(first))
+                .send()
+                .await
+                .map_err(|e| ArtifactError::Other(format!("artifacts: s3 put: {e}")))?;
+            return Ok(());
+        }
+
+        let upload_id = self
+            .client
+            .create_multipart_upload()
             .bucket(bucket)
             .key(key)
             .content_type("application/octet-stream")
-            .body(aws_sdk_s3::primitives::ByteStream::from(body))
             .send()
             .await
-            .map_err(|e| ArtifactError::Other(format!("artifacts: s3 put: {e}")))?;
-        Ok(())
+            .map_err(|e| ArtifactError::Other(format!("artifacts: s3 multipart init: {e}")))?
+            .upload_id()
+            .ok_or_else(|| {
+                ArtifactError::Other("artifacts: s3 multipart init: no upload id".into())
+            })?
+            .to_string();
+
+        match self.upload_parts(bucket, key, &upload_id, first, body).await {
+            Ok(parts) => {
+                let completed = aws_sdk_s3::types::CompletedMultipartUpload::builder()
+                    .set_parts(Some(parts))
+                    .build();
+                self.client
+                    .complete_multipart_upload()
+                    .bucket(bucket)
+                    .key(key)
+                    .upload_id(&upload_id)
+                    .multipart_upload(completed)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        ArtifactError::Other(format!("artifacts: s3 multipart complete: {e}"))
+                    })?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self
+                    .client
+                    .abort_multipart_upload()
+                    .bucket(bucket)
+                    .key(key)
+                    .upload_id(&upload_id)
+                    .send()
+                    .await;
+                Err(e)
+            }
+        }
     }
 
     async fn get_object(
@@ -382,17 +526,7 @@ impl Store for S3Store {
         _size: Option<u64>,
     ) -> Result<Uri> {
         let rel = sanitize_key(key)?;
-        // aws-sdk-s3's PutObject body is a ByteStream; buffering the full
-        // payload (rather than the Go original's streaming TeeReader) is
-        // the trade-off for getting a stable, testable S3Client trait
-        // without hand-rolling chunked-transfer streaming on top of the
-        // SDK's signing. Large uploads should use the multipart path
-        // below, which streams part-by-part via presigned PUTs.
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await?;
-        self.client
-            .put_object(&self.bucket, &rel, Bytes::from(buf))
-            .await?;
+        self.client.put_object(&self.bucket, &rel, reader).await?;
         Ok(self.s3_uri(&rel))
     }
 
@@ -504,6 +638,33 @@ fn hex_lower(bytes: &[u8]) -> String {
     s
 }
 
+/// Wraps a `Vec<u8>` reader so each [`AsyncRead::poll_read`] only ever
+/// returns a few bytes at a time, regardless of the caller's buffer size —
+/// exercises [`read_chunk`]'s short-read loop the way a real socket would.
+#[cfg(test)]
+struct TrickleReader {
+    data: std::io::Cursor<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl AsyncRead for TrickleReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut small = [0u8; 3];
+        let mut limited = tokio::io::ReadBuf::new(&mut small);
+        match std::pin::Pin::new(&mut self.data).poll_read(cx, &mut limited) {
+            std::task::Poll::Ready(Ok(())) => {
+                buf.put_slice(limited.filled());
+                std::task::Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,11 +702,18 @@ mod tests {
 
     #[async_trait]
     impl S3Client for FakeS3 {
-        async fn put_object(&self, bucket: &str, key: &str, body: Bytes) -> Result<()> {
+        async fn put_object(
+            &self,
+            bucket: &str,
+            key: &str,
+            body: &mut (dyn AsyncRead + Send + Unpin),
+        ) -> Result<()> {
+            let mut buf = Vec::new();
+            body.read_to_end(&mut buf).await?;
             self.objects
                 .lock()
                 .unwrap()
-                .insert(Self::obj_key(bucket, key), body.to_vec());
+                .insert(Self::obj_key(bucket, key), buf);
             Ok(())
         }
 
@@ -838,5 +1006,37 @@ mod tests {
             .put("../escape", &mut std::io::Cursor::new(Vec::<u8>::new()), Some(0))
             .await;
         assert!(matches!(result, Err(ArtifactError::InvalidKey)));
+    }
+
+    #[tokio::test]
+    async fn read_chunk_returns_full_chunk_when_available() {
+        let mut reader = std::io::Cursor::new(vec![7u8; 10]);
+        let chunk = read_chunk(&mut reader, 4).await.unwrap();
+        assert_eq!(chunk.len(), 4);
+        assert_eq!(chunk, vec![7u8; 4]);
+    }
+
+    #[tokio::test]
+    async fn read_chunk_returns_short_chunk_at_eof() {
+        let mut reader = std::io::Cursor::new(vec![1, 2, 3]);
+        let chunk = read_chunk(&mut reader, 10).await.unwrap();
+        assert_eq!(chunk, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn read_chunk_returns_empty_at_eof() {
+        let mut reader = std::io::Cursor::new(Vec::<u8>::new());
+        let chunk = read_chunk(&mut reader, 10).await.unwrap();
+        assert!(chunk.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_chunk_loops_over_short_reads_to_fill_the_chunk() {
+        let payload: Vec<u8> = (0u8..20).collect();
+        let mut reader = TrickleReader {
+            data: std::io::Cursor::new(payload.clone()),
+        };
+        let chunk = read_chunk(&mut reader, payload.len()).await.unwrap();
+        assert_eq!(chunk, payload);
     }
 }
