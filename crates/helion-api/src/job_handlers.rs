@@ -1,0 +1,1122 @@
+//! Job CRUD REST handlers — ports `internal/api/handlers_jobs.go`'s
+//! submit/get/cancel/patch/list routes, the largest slice of #86 split
+//! out as issue #88.
+//!
+//! ## Narrower than the Go original
+//!
+//! [`helion_scheduler::record::JobSpec`] has no `timeout_seconds`,
+//! `working_dir`, or cgroup `ResourceLimits` (`memory_bytes`/`cpu_quota_us`/
+//! `cpu_period_us`) fields — those never landed in the Rust job-spec port
+//! (#103 added `command`/`args`/`env`/`secret_keys`/`service`/`inputs`/
+//! `outputs`/`resources`/`node_selector` only). This handler's
+//! `SubmitRequest` is correspondingly narrower: it accepts and validates
+//! everything `JobSpec` can hold, and silently has no field for the rest,
+//! same approach `workflow_handlers.rs` already took for `Workflow`/
+//! `WorkflowJob`. A follow-up extending `JobSpec` should extend this
+//! handler's request/response shape and validation to match.
+//!
+//! Also not ported: the `?dry_run=` preflight (feature 24), the
+//! env-var dynamic-loader denylist (feature 25, needs a per-node exception
+//! config this crate has no store for), and the key-level secret-ACL
+//! policy check (`checkSecretSetPolicy`, issue #27 — key-level ACL
+//! tracking is still an open backlog item). `secret_keys` declaration
+//! shape validation and GET-time redaction (feature 26) *are* ported, since
+//! both are pure functions with no external policy dependency.
+//!
+//! No audit-log persistence for submit/cancel/patch (mirrors
+//! `workflow_handlers.rs`: optional `audit` field, `tracing::warn!` only
+//! when absent) — unlike `cluster_handlers.rs`'s `/audit` GET route, this
+//! module doesn't (yet) write `job.submit`/`job.priority_edit` audit
+//! events; see that struct's `audit` field doc for the wiring this needs
+//! once it's worth the work to make every Job-mutating route pass an
+//! `Arc<AuditLogger>` through.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{FromRef, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Json};
+use axum::routing::{get, post};
+use axum::Router;
+use helion_authz::{Action, Resource};
+use helion_scheduler::record::{
+    ArtifactBindingRecord, JobRecord, JobSpec, ResourceRequestRecord, ServiceSpecRecord,
+};
+use helion_scheduler::retry::{Backoff, RetryPolicy};
+use helion_scheduler::status::JobStatus;
+use helion_scheduler::store::{JobStore, JobStoreError};
+use serde::{Deserialize, Serialize};
+
+use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+
+/// Mirrors `maxArgsLen`/`maxEnvLen`/`maxGPUs`/`maxArtifactBindings`/
+/// `maxArtifactNameLen`/`maxArtifactLocalPath`/`maxArtifactURILen`/
+/// `maxNodeSelectorEntries`/`maxNodeSelectorKeyLen`/`maxNodeSelectorValLen`/
+/// `maxHealthPathLen`/`maxServiceHealthInitialMs`/`maxSecretKeys`/
+/// `maxNonAdminPriority`/`forbiddenCommandChars`.
+const MAX_ARGS_LEN: usize = 512;
+const MAX_ENV_LEN: usize = 128;
+const MAX_GPUS: u32 = 16;
+const MAX_ARTIFACT_BINDINGS: usize = 64;
+const MAX_ARTIFACT_NAME_LEN: usize = 64;
+const MAX_ARTIFACT_LOCAL_PATH: usize = 512;
+const MAX_ARTIFACT_URI_LEN: usize = 2048;
+const MAX_NODE_SELECTOR_ENTRIES: usize = 32;
+const MAX_NODE_SELECTOR_KEY_LEN: usize = 63;
+const MAX_NODE_SELECTOR_VAL_LEN: usize = 253;
+const MAX_HEALTH_PATH_LEN: usize = 256;
+const MAX_SERVICE_HEALTH_INITIAL_MS: u32 = 30 * 60 * 1000;
+const MAX_SECRET_KEYS: usize = 32;
+const MAX_NON_ADMIN_PRIORITY: u32 = 70;
+const FORBIDDEN_COMMAND_CHARS: &[char] = &['/', '\\', '`', '$', '|', '&', ';', '<', '>', '\0'];
+const REDACTION_PLACEHOLDER: &str = "[REDACTED]";
+
+#[derive(Clone)]
+pub struct JobApiState {
+    pub jobs: Arc<JobStore>,
+    pub auth: AuthState,
+}
+
+impl FromRef<JobApiState> for AuthState {
+    fn from_ref(state: &JobApiState) -> AuthState {
+        state.auth.clone()
+    }
+}
+
+fn job_resource(job: &JobRecord) -> Resource {
+    Resource::job(job.id.clone(), job.owner_principal(), job.workflow_id())
+        .with_shares(job.shares())
+}
+
+pub fn router(state: JobApiState) -> Router {
+    Router::new()
+        .route("/jobs", post(submit_job).get(list_jobs))
+        .route("/jobs/{id}", get(get_job).patch(patch_job))
+        .route("/jobs/{id}/cancel", post(cancel_job))
+        .with_state(state)
+}
+
+// ── Request / response types ────────────────────────────────────────────
+
+#[derive(Deserialize, Default)]
+struct ArtifactBindingRequest {
+    name: String,
+    #[serde(default)]
+    uri: String,
+    #[serde(default)]
+    local_path: String,
+}
+
+#[derive(Deserialize, Default)]
+struct ServiceSpecRequest {
+    port: u32,
+    #[serde(default)]
+    health_path: String,
+    #[serde(default)]
+    health_initial_ms: u32,
+}
+
+#[derive(Deserialize, Default)]
+struct ResourceRequest {
+    #[serde(default)]
+    cpu_millicores: u32,
+    #[serde(default)]
+    memory_bytes: u64,
+    #[serde(default)]
+    slots: u32,
+    #[serde(default)]
+    gpus: u32,
+}
+
+#[derive(Deserialize, Default)]
+struct RetryPolicyRequest {
+    #[serde(default)]
+    max_attempts: u32,
+    #[serde(default)]
+    backoff: String,
+    #[serde(default)]
+    initial_delay_ms: u64,
+    #[serde(default)]
+    max_delay_ms: u64,
+    #[serde(default)]
+    jitter: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct SubmitRequest {
+    id: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    #[serde(default)]
+    secret_keys: Vec<String>,
+    #[serde(default)]
+    inputs: Vec<ArtifactBindingRequest>,
+    #[serde(default)]
+    outputs: Vec<ArtifactBindingRequest>,
+    #[serde(default)]
+    node_selector: HashMap<String, String>,
+    #[serde(default)]
+    service: Option<ServiceSpecRequest>,
+    #[serde(default)]
+    resources: Option<ResourceRequest>,
+    #[serde(default)]
+    priority: Option<u32>,
+    #[serde(default)]
+    retry_policy: Option<RetryPolicyRequest>,
+}
+
+#[derive(Serialize)]
+struct ArtifactBindingResponse {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ServiceSpecResponse {
+    port: u32,
+    health_path: String,
+    health_initial_ms: u32,
+}
+
+#[derive(Serialize)]
+struct ResourceResponse {
+    cpu_millicores: u32,
+    memory_bytes: u64,
+    slots: u32,
+    gpus: u32,
+}
+
+#[derive(Serialize)]
+struct JobResponse {
+    id: String,
+    command: String,
+    args: Vec<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    env: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    secret_keys: Vec<String>,
+    status: String,
+    priority: u32,
+    attempt: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_id: Option<String>,
+    created_at_nanos: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatched_at_nanos: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_at_nanos: Option<i64>,
+    exit_code: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inputs: Vec<ArtifactBindingResponse>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    outputs: Vec<ArtifactBindingResponse>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    node_selector: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<ServiceSpecResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resources: Option<ResourceResponse>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    owner_principal: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    workflow_id: String,
+}
+
+#[derive(Serialize)]
+struct JobListResponse {
+    jobs: Vec<JobResponse>,
+    total: usize,
+    page: usize,
+    size: usize,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
+    (status, Json(ErrorResponse { error: message.into() })).into_response()
+}
+
+// ── JobRecord helper accessors (no equivalent on JobRecord itself) ────────
+
+trait JobRecordExt {
+    fn owner_principal(&self) -> String;
+    fn workflow_id(&self) -> String;
+}
+
+impl JobRecordExt for JobRecord {
+    fn owner_principal(&self) -> String {
+        // No `owner_principal` field exists on `JobRecord` yet (same gap as
+        // `JobSpec`'s missing fields) — every job is treated as owned by
+        // nobody-in-particular, which `helion_authz::allow` resolves the
+        // same way the Go original resolves a legacy/empty `OwnerPrincipal`:
+        // admin-only. A follow-up adding the field should replace this.
+        String::new()
+    }
+
+    fn workflow_id(&self) -> String {
+        self.spec.as_ref().and_then(|s| s.workflow_id.clone()).unwrap_or_default()
+    }
+}
+
+// ── Validation (mirrors handlers_jobs.go's validateSubmitRequest family) ──
+
+fn validate_artifact_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_LEN {
+        return false;
+    }
+    name.chars().enumerate().all(|(i, c)| match c {
+        'A'..='Z' => true,
+        '_' => true,
+        '0'..='9' if i > 0 => true,
+        _ => false,
+    })
+}
+
+fn validate_local_path(p: &str) -> Result<(), String> {
+    if p.is_empty() {
+        return Err("local_path is required".into());
+    }
+    if p.len() > MAX_ARTIFACT_LOCAL_PATH {
+        return Err(format!("local_path must not exceed {MAX_ARTIFACT_LOCAL_PATH} bytes"));
+    }
+    if p.contains('\0') {
+        return Err("local_path must not contain NUL".into());
+    }
+    if p.contains('\\') {
+        return Err("local_path must use forward slashes".into());
+    }
+    if p.starts_with('/') {
+        return Err("local_path must be relative".into());
+    }
+    if p.split('/').any(|seg| seg.is_empty() || seg == ".." || seg == ".") {
+        return Err("local_path must not contain empty, '.', or '..' segments".into());
+    }
+    Ok(())
+}
+
+fn is_allowed_artifact_scheme(uri: &str) -> bool {
+    uri.starts_with("file://") || uri.starts_with("s3://")
+}
+
+/// Mirrors `validateArtifactBindings` (the plain-submit path — no `From`
+/// support, since that's only meaningful inside a workflow DAG).
+fn validate_artifact_bindings(
+    kind: &str,
+    bindings: &[ArtifactBindingRequest],
+    require_uri: bool,
+) -> Result<(), String> {
+    if bindings.len() > MAX_ARTIFACT_BINDINGS {
+        return Err(format!("{kind} must not exceed {MAX_ARTIFACT_BINDINGS} entries"));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(bindings.len());
+    for (i, b) in bindings.iter().enumerate() {
+        if !validate_artifact_name(&b.name) {
+            return Err(format!("{kind}[{i}].name must match [A-Z_][A-Z0-9_]*"));
+        }
+        if !seen.insert(b.name.clone()) {
+            return Err(format!("{kind}: duplicate name \"{}\"", b.name));
+        }
+        if let Err(msg) = validate_local_path(&b.local_path) {
+            return Err(format!("{kind}[{i}].{msg}"));
+        }
+        if b.uri.len() > MAX_ARTIFACT_URI_LEN {
+            return Err(format!("{kind}[{i}].uri must not exceed {MAX_ARTIFACT_URI_LEN} bytes"));
+        }
+        if b.uri.bytes().any(|c| c == 0 || c < 0x20 || c == 0x7f) {
+            return Err(format!("{kind}[{i}].uri must not contain NUL or control bytes"));
+        }
+        if require_uri && b.uri.is_empty() {
+            return Err(format!("{kind}[{i}].uri is required"));
+        }
+        if !require_uri && !b.uri.is_empty() {
+            return Err(format!("{kind}[{i}].uri must be empty on submit (assigned by runtime)"));
+        }
+        if require_uri && !is_allowed_artifact_scheme(&b.uri) {
+            return Err(format!("{kind}[{i}].uri scheme must be file:// or s3://"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_node_selector(sel: &HashMap<String, String>) -> Result<(), String> {
+    if sel.len() > MAX_NODE_SELECTOR_ENTRIES {
+        return Err(format!("node_selector must not exceed {MAX_NODE_SELECTOR_ENTRIES} entries"));
+    }
+    for (k, v) in sel {
+        if k.is_empty() || k.len() > MAX_NODE_SELECTOR_KEY_LEN {
+            return Err(format!("node_selector keys must be 1-{MAX_NODE_SELECTOR_KEY_LEN} bytes"));
+        }
+        if k.contains('=') || k.contains('\0') {
+            return Err("node_selector keys must not contain '=' or NUL".into());
+        }
+        if v.len() > MAX_NODE_SELECTOR_VAL_LEN {
+            return Err(format!("node_selector values must not exceed {MAX_NODE_SELECTOR_VAL_LEN} bytes"));
+        }
+        if v.contains('\0') {
+            return Err("node_selector values must not contain NUL".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_service_spec(s: &ServiceSpecRequest) -> Result<(), String> {
+    if s.port < 1024 {
+        return Err("service.port must be \u{2265} 1024 (privileged ports are not bindable by the node agent)".into());
+    }
+    if s.port > 65535 {
+        return Err("service.port must be in [1, 65535]".into());
+    }
+    if s.health_path.is_empty() {
+        return Err("service.health_path is required when service is set".into());
+    }
+    if !s.health_path.starts_with('/') {
+        return Err("service.health_path must start with '/'".into());
+    }
+    if s.health_path.len() > MAX_HEALTH_PATH_LEN {
+        return Err(format!("service.health_path must not exceed {MAX_HEALTH_PATH_LEN} bytes"));
+    }
+    if s.health_path.chars().any(|c| c.is_whitespace() || c == '\0') {
+        return Err("service.health_path must not contain whitespace or NUL".into());
+    }
+    if s.health_initial_ms > MAX_SERVICE_HEALTH_INITIAL_MS {
+        return Err(format!("service.health_initial_ms must not exceed {MAX_SERVICE_HEALTH_INITIAL_MS} (30 min)"));
+    }
+    Ok(())
+}
+
+/// Mirrors `validateSecretKeys`: every declared key must be a real `env`
+/// key, no duplicates, no empties, capped count.
+fn validate_secret_keys(env: &HashMap<String, String>, secret_keys: &[String]) -> Result<(), String> {
+    if secret_keys.is_empty() {
+        return Ok(());
+    }
+    if secret_keys.len() > MAX_SECRET_KEYS {
+        return Err(format!("secret_keys must not exceed {MAX_SECRET_KEYS} entries"));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(secret_keys.len());
+    for k in secret_keys {
+        if k.is_empty() {
+            return Err("secret_keys entries must not be empty".into());
+        }
+        if !seen.insert(k.clone()) {
+            return Err(format!("secret_keys: duplicate key \"{k}\""));
+        }
+        if !env.contains_key(k) {
+            return Err(format!(
+                "secret_keys: key \"{k}\" is not present in env \u{2014} flag is meaningless and likely a typo"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_submit_request(req: &SubmitRequest) -> Result<(), String> {
+    if req.command.contains(FORBIDDEN_COMMAND_CHARS) {
+        return Err("command must not contain path separators or shell metacharacters".into());
+    }
+    if req.args.len() > MAX_ARGS_LEN {
+        return Err(format!("args must not exceed {MAX_ARGS_LEN} entries"));
+    }
+    if req.env.len() > MAX_ENV_LEN {
+        return Err(format!("env must not exceed {MAX_ENV_LEN} entries"));
+    }
+    for (k, v) in &req.env {
+        if k.is_empty() {
+            return Err("env keys must not be empty".into());
+        }
+        if k.contains('=') || k.contains('\0') {
+            return Err("env keys must not contain '=' or NUL".into());
+        }
+        if v.contains('\0') {
+            return Err("env values must not contain NUL".into());
+        }
+    }
+    if let Some(r) = &req.resources {
+        if r.gpus > MAX_GPUS {
+            return Err(format!("resources.gpus must not exceed {MAX_GPUS}"));
+        }
+    }
+    validate_artifact_bindings("inputs", &req.inputs, true)?;
+    validate_artifact_bindings("outputs", &req.outputs, false)?;
+    validate_node_selector(&req.node_selector)?;
+    if let Some(s) = &req.service {
+        validate_service_spec(s)?;
+    }
+    validate_secret_keys(&req.env, &req.secret_keys)?;
+    Ok(())
+}
+
+// ── Conversions ──────────────────────────────────────────────────────────
+
+fn convert_bindings(bindings: Vec<ArtifactBindingRequest>) -> Vec<ArtifactBindingRecord> {
+    bindings
+        .into_iter()
+        .map(|b| ArtifactBindingRecord {
+            name: b.name,
+            uri: if b.uri.is_empty() { None } else { Some(b.uri) },
+            from: None,
+            local_path: if b.local_path.is_empty() { None } else { Some(b.local_path) },
+            sha256: None,
+        })
+        .collect()
+}
+
+fn parse_backoff(s: &str) -> Result<Backoff, String> {
+    match s.to_lowercase().as_str() {
+        "none" => Ok(Backoff::None),
+        "linear" => Ok(Backoff::Linear),
+        "" | "exponential" => Ok(Backoff::Exponential),
+        _ => Err("retry_policy.backoff must be none, linear, or exponential".into()),
+    }
+}
+
+/// Mirrors `redactSecretEnv`: returns a copy with every `secret_keys`
+/// member's value replaced by [`REDACTION_PLACEHOLDER`].
+fn redact_secret_env(env: &HashMap<String, String>, secret_keys: &[String]) -> HashMap<String, String> {
+    if secret_keys.is_empty() {
+        return env.clone();
+    }
+    let set: std::collections::HashSet<&str> = secret_keys.iter().map(String::as_str).collect();
+    env.iter()
+        .map(|(k, v)| {
+            if set.contains(k.as_str()) {
+                (k.clone(), REDACTION_PLACEHOLDER.to_string())
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
+}
+
+fn job_status_str(s: JobStatus) -> &'static str {
+    use JobStatus::*;
+    match s {
+        Unknown => "unknown",
+        Pending => "pending",
+        Dispatching => "dispatching",
+        Running => "running",
+        Completed => "completed",
+        Failed => "failed",
+        Timeout => "timeout",
+        Lost => "lost",
+        Retrying => "retrying",
+        Scheduled => "scheduled",
+        Cancelled => "cancelled",
+        Skipped => "skipped",
+        ServeReady => "serve_ready",
+    }
+}
+
+fn job_to_response(job: &JobRecord) -> JobResponse {
+    let spec = job.spec.clone().unwrap_or_default();
+    JobResponse {
+        id: job.id.clone(),
+        command: spec.command,
+        args: spec.args,
+        env: redact_secret_env(&spec.env, &spec.secret_keys),
+        secret_keys: spec.secret_keys,
+        status: job_status_str(job.status()).to_string(),
+        priority: job.priority,
+        attempt: job.attempt,
+        node_id: job.node_id.clone(),
+        created_at_nanos: job.created_at_nanos,
+        dispatched_at_nanos: job.dispatched_at_nanos,
+        finished_at_nanos: job.finished_at_nanos,
+        exit_code: job.exit_code,
+        error: job.error.clone(),
+        inputs: spec.inputs.into_iter().map(binding_to_response).collect(),
+        outputs: spec.outputs.into_iter().map(binding_to_response).collect(),
+        node_selector: spec.node_selector,
+        service: spec.service.map(service_to_response),
+        resources: spec.resources.map(resource_to_response),
+        owner_principal: job.owner_principal(),
+        workflow_id: job.workflow_id(),
+    }
+}
+
+fn binding_to_response(b: ArtifactBindingRecord) -> ArtifactBindingResponse {
+    ArtifactBindingResponse { name: b.name, uri: b.uri, local_path: b.local_path }
+}
+
+fn service_to_response(s: ServiceSpecRecord) -> ServiceSpecResponse {
+    ServiceSpecResponse { port: s.port, health_path: s.health_path, health_initial_ms: s.health_initial_ms }
+}
+
+fn resource_to_response(r: ResourceRequestRecord) -> ResourceResponse {
+    ResourceResponse { cpu_millicores: r.cpu_millicores, memory_bytes: r.memory_bytes, slots: r.slots, gpus: r.gpus }
+}
+
+fn job_store_error_response(err: JobStoreError) -> axum::response::Response {
+    match err {
+        JobStoreError::NotFound(_) => error_response(StatusCode::NOT_FOUND, "job not found"),
+        JobStoreError::AlreadyExists(_) => {
+            error_response(StatusCode::CONFLICT, "job with this id already exists")
+        }
+        JobStoreError::AlreadyTerminal(..) => error_response(StatusCode::CONFLICT, err.to_string()),
+        JobStoreError::NotMutable => error_response(StatusCode::CONFLICT, err.to_string()),
+        JobStoreError::InvalidTransition { .. } => {
+            tracing::error!(error = %err, "unexpected job transition error");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+        JobStoreError::Persistence(_) => {
+            tracing::error!(error = %err, "job persistence error");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
+// ── Handlers ─────────────────────────────────────────────────────────────
+
+async fn submit_job(
+    State(state): State<JobApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Json(req): Json<SubmitRequest>,
+) -> axum::response::Response {
+    if req.id.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "id is required");
+    }
+    if req.command.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "command is required");
+    }
+    if let Err(msg) = validate_submit_request(&req) {
+        return error_response(StatusCode::BAD_REQUEST, msg);
+    }
+
+    let max_priority = if principal.is_admin() { 100 } else { MAX_NON_ADMIN_PRIORITY };
+    let priority = match req.priority {
+        Some(p) if p > max_priority => {
+            return error_response(StatusCode::BAD_REQUEST, format!("priority must be between 0 and {max_priority}"))
+        }
+        Some(p) => p,
+        None => 50,
+    };
+
+    let retry_policy = match &req.retry_policy {
+        Some(rp) => {
+            if rp.max_attempts > 100 {
+                return error_response(StatusCode::BAD_REQUEST, "retry_policy.max_attempts must not exceed 100");
+            }
+            let backoff = match parse_backoff(&rp.backoff) {
+                Ok(b) => b,
+                Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+            };
+            if rp.max_attempts > 1 {
+                Some(RetryPolicy {
+                    max_attempts: rp.max_attempts,
+                    backoff,
+                    initial_delay_ms: rp.initial_delay_ms,
+                    max_delay_ms: rp.max_delay_ms,
+                    jitter: rp.jitter.unwrap_or(true),
+                })
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
+    let spec = JobSpec {
+        command: req.command,
+        args: req.args,
+        env: req.env,
+        secret_keys: req.secret_keys,
+        service: req.service.map(|s| ServiceSpecRecord {
+            port: s.port,
+            health_path: s.health_path,
+            health_initial_ms: s.health_initial_ms,
+        }),
+        inputs: convert_bindings(req.inputs),
+        outputs: convert_bindings(req.outputs),
+        resolved_outputs: Vec::new(),
+        resources: req.resources.map(|r| ResourceRequestRecord {
+            cpu_millicores: r.cpu_millicores,
+            memory_bytes: r.memory_bytes,
+            slots: r.slots,
+            gpus: r.gpus,
+        }),
+        node_selector: req.node_selector,
+        workflow_id: None,
+    };
+
+    let record = JobRecord::from_data(
+        helion_scheduler::job::JobData::new(req.id.clone()),
+        JobStatus::Pending,
+        1,
+        priority,
+        retry_policy,
+    )
+    .with_spec(spec);
+
+    // No `owner_principal` field on `JobRecord` yet (see `JobRecordExt`
+    // doc comment) — `job_resource` always reports an empty owner, so
+    // this check is effectively admin-only until that field lands. Kept
+    // for parity with `workflow_handlers.rs`'s authz-before-persist shape.
+    if let Err(resp) = authz_check(&principal, Action::Write, &job_resource(&record)) {
+        return resp;
+    }
+
+    if let Err(err) = state.jobs.submit_record(record) {
+        return job_store_error_response(err);
+    }
+
+    let job = state.jobs.get(&req.id).expect("just submitted");
+    (StatusCode::CREATED, Json(job_to_response(&job))).into_response()
+}
+
+async fn get_job(
+    State(state): State<JobApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    let job = match state.jobs.get(&id) {
+        Ok(job) => job,
+        Err(err) => return job_store_error_response(err),
+    };
+    if let Err(resp) = authz_check(&principal, Action::Read, &job_resource(&job)) {
+        return resp;
+    }
+    Json(job_to_response(&job)).into_response()
+}
+
+async fn cancel_job(
+    State(state): State<JobApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    let job = match state.jobs.get(&id) {
+        Ok(job) => job,
+        Err(err) => return job_store_error_response(err),
+    };
+    if let Err(resp) = authz_check(&principal, Action::Cancel, &job_resource(&job)) {
+        return resp;
+    }
+
+    match state.jobs.cancel_job(&id, "cancelled via API") {
+        Ok(_) => Json(serde_json::json!({
+            "id": id,
+            "status": "cancelled",
+            "message": "job cancelled successfully",
+        }))
+        .into_response(),
+        Err(err) => job_store_error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchJobRequest {
+    priority: Option<u32>,
+}
+
+async fn patch_job(
+    State(state): State<JobApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Path(id): Path<String>,
+    Json(req): Json<PatchJobRequest>,
+) -> axum::response::Response {
+    let job = match state.jobs.get(&id) {
+        Ok(job) => job,
+        Err(err) => return job_store_error_response(err),
+    };
+    // Mirrors the Go original: priority edits are gated by `ActionCancel`,
+    // not a distinct edit action.
+    if let Err(resp) = authz_check(&principal, Action::Cancel, &job_resource(&job)) {
+        return resp;
+    }
+
+    let Some(priority) = req.priority else {
+        return error_response(StatusCode::BAD_REQUEST, "priority is required");
+    };
+    if priority > 100 {
+        return error_response(StatusCode::BAD_REQUEST, "priority must be between 0 and 100");
+    }
+
+    match state.jobs.update_priority(&id, priority) {
+        Ok(()) => Json(serde_json::json!({
+            "id": id,
+            "priority": priority,
+            "message": "priority updated successfully",
+        }))
+        .into_response(),
+        Err(err) => job_store_error_response(err),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ListQuery {
+    page: Option<usize>,
+    size: Option<usize>,
+    status: Option<String>,
+}
+
+fn parse_status_filter(s: &str) -> Result<Option<JobStatus>, String> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    use JobStatus::*;
+    let status = match s.to_uppercase().as_str() {
+        "UNKNOWN" => Unknown,
+        "PENDING" => Pending,
+        "DISPATCHING" => Dispatching,
+        "RUNNING" => Running,
+        "COMPLETED" => Completed,
+        "FAILED" => Failed,
+        "TIMEOUT" => Timeout,
+        "LOST" => Lost,
+        "RETRYING" => Retrying,
+        "SCHEDULED" => Scheduled,
+        "CANCELLED" => Cancelled,
+        "SKIPPED" => Skipped,
+        _ => return Err("invalid status filter".into()),
+    };
+    Ok(Some(status))
+}
+
+async fn list_jobs(
+    State(state): State<JobApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(q): Query<ListQuery>,
+) -> axum::response::Response {
+    const MAX_PAGE: usize = 10_000;
+
+    let page = match q.page {
+        Some(0) => return error_response(StatusCode::BAD_REQUEST, "page must be a positive integer"),
+        Some(p) if p > MAX_PAGE => {
+            return error_response(StatusCode::BAD_REQUEST, format!("page must not exceed {MAX_PAGE}"))
+        }
+        Some(p) => p,
+        None => 1,
+    };
+    let size = match q.size {
+        Some(s) if !(1..=100).contains(&s) => {
+            return error_response(StatusCode::BAD_REQUEST, "size must be an integer between 1 and 100")
+        }
+        Some(s) => s,
+        None => 20,
+    };
+    let status_filter = match q.status.as_deref().map(parse_status_filter) {
+        Some(Ok(s)) => s,
+        Some(Err(msg)) => return error_response(StatusCode::BAD_REQUEST, msg),
+        None => None,
+    };
+
+    let mut all = state.jobs.list();
+    if let Some(status) = status_filter {
+        all.retain(|j| j.status() == status);
+    }
+
+    // Per-row filter, not `authz_check` — a denial here is expected
+    // behaviour, not a security event worth logging, mirroring
+    // `handleListJobs`'s comment that per-row denials do NOT audit.
+    let permitted: Vec<&JobRecord> =
+        all.iter().filter(|j| helion_authz::allow(&principal, Action::Read, &job_resource(j)).is_ok()).collect();
+
+    let total = permitted.len();
+    let start = ((page - 1) * size).min(total);
+    let end = (start + size).min(total);
+
+    let jobs: Vec<JobResponse> = permitted[start..end].iter().map(|j| job_to_response(j)).collect();
+
+    Json(JobListResponse { jobs, total, page, size }).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header;
+    use std::net::SocketAddr;
+    use tempfile::tempdir;
+
+    fn open_state() -> (tempfile::TempDir, JobApiState, Arc<helion_auth::TokenManager>) {
+        let dir = tempdir().unwrap();
+        let jobs = Arc::new(JobStore::open(dir.path().join("jobs")).unwrap());
+        let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
+        let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
+        let state = JobApiState { jobs, auth: AuthState { tokens: Arc::clone(&tokens) } };
+        (dir, state, tokens)
+    }
+
+    async fn spawn(state: JobApiState) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        addr
+    }
+
+    fn auth_client(token: &str) -> reqwest::Client {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().expect("valid header value"));
+        reqwest::Client::builder().default_headers(headers).build().unwrap()
+    }
+
+    fn submit_body(id: &str) -> serde_json::Value {
+        serde_json::json!({ "id": id, "command": "echo" })
+    }
+
+    #[tokio::test]
+    async fn submit_and_get_round_trips() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["id"], "job-1");
+        assert_eq!(body["command"], "echo");
+        assert_eq!(body["status"], "pending");
+
+        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["id"], "job-1");
+    }
+
+    #[tokio::test]
+    async fn submit_without_bearer_token_is_401() {
+        let (_dir, state, _tokens) = open_state();
+        let addr = spawn(state).await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_empty_command() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({ "id": "job-1", "command": "" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_forbidden_command_chars() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({ "id": "job-1", "command": "/bin/sh" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_duplicate_id() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        let resp = client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        assert_eq!(resp.status(), 409);
+    }
+
+    #[tokio::test]
+    async fn submit_caps_non_admin_priority() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({ "id": "job-1", "command": "echo", "priority": 90 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_secret_key_not_in_env() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({ "id": "job-1", "command": "echo", "secret_keys": ["TOKEN"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn get_redacts_secret_env_values() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        client
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({
+                "id": "job-1", "command": "echo",
+                "env": {"TOKEN": "secretvalue", "PLAIN": "ok"},
+                "secret_keys": ["TOKEN"],
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["env"]["TOKEN"], "[REDACTED]");
+        assert_eq!(body["env"]["PLAIN"], "ok");
+    }
+
+    #[tokio::test]
+    async fn get_unknown_job_is_404() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token).get(format!("http://{addr}/jobs/missing")).send().await.unwrap();
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn cancel_transitions_to_cancelled() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+
+        let resp = client.post(format!("http://{addr}/jobs/job-1/cancel")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn cancel_unknown_job_is_404() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token).post(format!("http://{addr}/jobs/missing/cancel")).send().await.unwrap();
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn cancel_already_terminal_is_409() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        client.post(format!("http://{addr}/jobs/job-1/cancel")).send().await.unwrap();
+        let resp = client.post(format!("http://{addr}/jobs/job-1/cancel")).send().await.unwrap();
+        assert_eq!(resp.status(), 409);
+    }
+
+    #[tokio::test]
+    async fn patch_updates_priority() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+
+        let resp = client
+            .patch(format!("http://{addr}/jobs/job-1"))
+            .json(&serde_json::json!({"priority": 80}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["priority"], 80);
+    }
+
+    #[tokio::test]
+    async fn patch_requires_priority_field() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+
+        let resp =
+            client.patch(format!("http://{addr}/jobs/job-1")).json(&serde_json::json!({})).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn list_paginates_and_filters_by_status() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        for i in 0..3 {
+            client.post(format!("http://{addr}/jobs")).json(&submit_body(&format!("job-{i}"))).send().await.unwrap();
+        }
+        client.post(format!("http://{addr}/jobs/job-0/cancel")).send().await.unwrap();
+
+        let resp = client.get(format!("http://{addr}/jobs?status=pending")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 2);
+
+        let resp = client.get(format!("http://{addr}/jobs?page=1&size=1")).send().await.unwrap();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 3);
+        assert_eq!(body["jobs"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_rejects_invalid_status() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token).get(format!("http://{addr}/jobs?status=bogus")).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn list_only_returns_jobs_the_caller_can_read() {
+        let (_dir, state, tokens) = open_state();
+        let admin_token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let user_token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        auth_client(&admin_token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
+
+        // Job has no owner_principal stamped (see JobRecordExt doc), so a
+        // non-admin caller sees nothing — admin-only until that field exists.
+        let resp = auth_client(&user_token).get(format!("http://{addr}/jobs")).send().await.unwrap();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 0);
+    }
+}
