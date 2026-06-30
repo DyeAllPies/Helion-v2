@@ -60,9 +60,16 @@ here. Additionally:
    ownership/enums/typestate instead of interface-and-struct. Deviate only
    when the Go interface does real polymorphic work worth preserving, and
    say why in the close comment.
-3. **Verify new dependency APIs from source before coding against them**
-   — both external pre-1.0 crates and this repo's own tonic/prost output.
-   See `gotchas.md` for the two confirmed traps here.
+3. **Check `gotchas.md` first for the crate/API you're about to use.** If
+   it's already covered there (ml-dsa, rcgen, prometheus, helion-proto's
+   generated-module shape, etc.), trust that entry — don't re-derive it
+   from source. Only fall back to reading vendored source
+   (`~/.cargo/registry/src/index.crates.io-*/<crate>-<version>/src/`) for
+   external pre-1.0 crates and this repo's own tonic/prost output when
+   gotchas.md doesn't already answer it. If you do end up re-deriving
+   something from source that turns out to match an existing gotchas.md
+   entry, that's a signal the entry needs a clearer crate/symbol name in
+   its first line — fix it so the next session's check actually matches.
 4. **Implement with Go-ported tests as the parity baseline**, then add
    Rust-idiomatic tests on top (property tests fit well for DAG validity,
    typestate transitions). See `gotchas.md` if you need a
