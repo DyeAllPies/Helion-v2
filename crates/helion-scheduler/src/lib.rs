@@ -68,18 +68,17 @@
 //!   is no async runtime in this crate to detach onto, so
 //!   `auditWG`/`Close`'s drain logic has no equivalent here.
 //! - **The dispatch *loop*** (`dispatch.go`'s `DispatchLoop`/
-//!   `dispatchPending`: polling `JobStore` for pending jobs, applying
-//!   workflow-eligibility and artifact-resolution gates, and firing the
-//!   dispatch RPC): needs `JobRecord` to carry `node_selector`,
-//!   `Resources`, `WorkflowID`, and `Inputs`, none of which exist on it
-//!   yet — those land with the full `coordinatorpb.Job` proto in Phase 4
-//!   (`helion-api`), same gap `workflow.rs`'s doc comment already calls
-//!   out. The *pieces* the loop assembles — node selection
-//!   (`scheduler.rs`), priority ordering (`priority.rs`), usage-aware
-//!   capacity (`usage.rs`), and the redispatch half of crash recovery
-//!   (`recovery.rs`) — are all ported (#75); only the orchestrating loop
-//!   itself, and the gRPC `node_dispatcher.go` it would call through, are
-//!   deferred to Phase 4.
+//!   `dispatchPending`) is now ported, but lives in `helion-api` rather
+//!   than this crate — see that crate's `dispatch` module doc comment
+//!   (#77). It needed `JobRecord`/`JobSpec` to carry `node_selector`,
+//!   `resources`, `workflow_id`, and `inputs`, which landed via the full
+//!   `coordinatorpb.Job`-equivalent proto in Phase 4 (#103/#106/#107);
+//!   the *pieces* the loop assembles — node selection (`scheduler.rs`),
+//!   priority ordering (`priority.rs`), and workflow eligibility
+//!   (`workflow_store.rs`) — were already ported (#75/#73). Still
+//!   deferred from the loop itself: artifact-reference resolution (next
+//!   bullet), event-bus publishing, and the per-tick `ComputeNodeUsage`
+//!   refresh (see [`usage`]'s doc comment, #78).
 //! - **`shares.go`** (`UpdateShares` on `JobStore`/`WorkflowStore`): needs
 //!   `internal/authz`'s `Share` type, which Phase 3 (#71) hasn't ported
 //!   yet.
