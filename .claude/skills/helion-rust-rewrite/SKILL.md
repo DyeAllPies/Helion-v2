@@ -39,6 +39,13 @@ here. Additionally:
 - Confirm `v2` exists (`git log v2 -1`) — it's the frozen parity baseline,
   cut at Phase 0. If it's missing and you're not doing Phase 0, stop and
   flag it rather than inventing a substitute.
+- If working in a git worktree, confirm its current branch tip actually
+  matches `oxidation`'s tip (`git log -1`), not just that `oxidation`
+  exists — a 2026-06 session found its worktree several commits behind on
+  a stale ref where `crates/` didn't even exist yet, which surfaced as a
+  confusing "file not found" rather than an obvious wrong-checkout error.
+  `git reset --hard oxidation` in the worktree before branching if it's
+  stale.
 - Read the Go package(s) being replaced on `v2`, not `oxidation` —
   `oxidation` may already hold a partial Rust version of something
   adjacent.
