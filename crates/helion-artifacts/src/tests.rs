@@ -1,6 +1,7 @@
 //! Parity tests ported from `local_test.go` / `contract_test.go` /
-//! `verify_test.go` / `verify_stream_test.go` (S3 cases excluded — the S3
-//! backend is not yet ported, see `config.rs`'s doc comment).
+//! `verify_test.go` / `verify_stream_test.go` (S3 cases excluded here —
+//! they live in `s3.rs`'s own `tests` module, against an in-memory fake
+//! rather than `LocalStore`).
 
 use std::io::Cursor;
 

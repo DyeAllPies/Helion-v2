@@ -213,3 +213,45 @@ fn hex_lower(bytes: &[u8]) -> String {
     }
     s
 }
+
+/// Bounds the accepted key length. S3 permits up to 1024 bytes; local
+/// paths have tighter OS limits, but both backends share this ceiling
+/// for consistency (matches `MaxKeyLength` in `local.go`/`s3.go`).
+pub const MAX_KEY_LENGTH: usize = 1024;
+
+/// Rejects keys that would let a caller write outside a backend's root
+/// (absolute paths, "..", empty segments), keys containing NUL/control
+/// bytes, backslashes, or Windows drive letters, plus oversize keys.
+/// Returns a cleaned, relative, forward-slash path. Shared by every
+/// backend (`local.rs`, `s3.rs`) so they agree on what's a valid key —
+/// ported from `sanitizeKey` in `local.go`, used by both `local.go` and
+/// `s3.go` in the Go original.
+pub(crate) fn sanitize_key(key: &str) -> Result<String> {
+    if key.is_empty() || key.len() > MAX_KEY_LENGTH {
+        return Err(ArtifactError::InvalidKey);
+    }
+    if key
+        .bytes()
+        .any(|b| b == 0 || b < 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err(ArtifactError::InvalidKey);
+    }
+    if key.starts_with('/') {
+        return Err(ArtifactError::InvalidKey);
+    }
+    if key.len() >= 2 && key.as_bytes()[1] == b':' {
+        return Err(ArtifactError::InvalidKey);
+    }
+    let mut segs = Vec::new();
+    for seg in key.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return Err(ArtifactError::InvalidKey),
+            s => segs.push(s),
+        }
+    }
+    if segs.is_empty() {
+        return Err(ArtifactError::InvalidKey);
+    }
+    Ok(segs.join("/"))
+}

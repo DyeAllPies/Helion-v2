@@ -17,12 +17,12 @@
 //! [`config`] is the env-var-driven `Store` factory and the
 //! [`config::verify_store`] startup probe.
 //!
-//! Out of scope: the S3 backend (`s3.go`) — not yet ported, tracked as a
-//! rust-rewrite follow-up issue. [`config::open`] fails loud on
-//! `backend = "s3"` rather than silently downgrading to local.
+//! [`s3`] is the S3-compatible-object-storage-backed [`S3Store`] (AWS S3,
+//! MinIO, R2, ...), selected via `HELION_ARTIFACTS_BACKEND=s3`.
 
 pub mod config;
 pub mod local;
+pub mod s3;
 pub mod store;
 
 #[cfg(test)]
@@ -30,6 +30,7 @@ mod tests;
 
 pub use config::{open, verify_store, Config};
 pub use local::LocalStore;
+pub use s3::{S3Config, S3Store};
 pub use store::{
     get_and_verify, get_and_verify_to, ArtifactError, CompletedPart, KeyUrier, Metadata,
     Multiparter, PartPutter, Presigner, Result, Store, Uri, MAX_MULTIPART_PARTS,

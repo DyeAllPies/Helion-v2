@@ -1,17 +1,12 @@
 //! Env-var-driven `Store` factory. Ported from `config.go`. Matches the
 //! project convention of configuring subsystems via `HELION_*` environment
 //! variables rather than YAML.
-//!
-//! The S3 backend (`s3.go`) is not yet ported — see the rust-rewrite
-//! follow-up issue tracked alongside this crate. [`open`] returns
-//! [`ArtifactError::Other`] for `backend = "s3"` rather than silently
-//! falling back to local, matching the Go behaviour of failing loud on an
-//! unknown/unsupported backend.
 
 use std::io::Cursor;
 use std::time::SystemTime;
 
 use crate::local::LocalStore;
+use crate::s3::{S3Config, S3Store};
 use crate::store::{ArtifactError, Result, Store};
 
 /// Coordinator-startup artifact-store settings. Fields map 1:1 to env vars
@@ -21,6 +16,12 @@ use crate::store::{ArtifactError, Result, Store};
 pub struct Config {
     pub backend: String,
     pub local_path: String,
+    pub s3_endpoint: String,
+    pub s3_bucket: String,
+    pub s3_region: String,
+    pub s3_access_key: String,
+    pub s3_secret_key: String,
+    pub s3_use_ssl: bool,
 }
 
 impl Config {
@@ -32,6 +33,14 @@ impl Config {
                 .unwrap_or_else(|_| "local".to_string()),
             local_path: std::env::var("HELION_ARTIFACTS_PATH")
                 .unwrap_or_else(|_| "./artifacts".to_string()),
+            s3_endpoint: std::env::var("HELION_ARTIFACTS_S3_ENDPOINT").unwrap_or_default(),
+            s3_bucket: std::env::var("HELION_ARTIFACTS_S3_BUCKET").unwrap_or_default(),
+            s3_region: std::env::var("HELION_ARTIFACTS_S3_REGION").unwrap_or_default(),
+            s3_access_key: std::env::var("HELION_ARTIFACTS_S3_ACCESS_KEY").unwrap_or_default(),
+            s3_secret_key: std::env::var("HELION_ARTIFACTS_S3_SECRET_KEY").unwrap_or_default(),
+            s3_use_ssl: std::env::var("HELION_ARTIFACTS_S3_USE_SSL")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
         }
     }
 }
@@ -42,8 +51,16 @@ impl Config {
 pub async fn open(c: &Config) -> Result<Box<dyn Store>> {
     match c.backend.as_str() {
         "" | "local" => Ok(Box::new(LocalStore::new(&c.local_path).await?)),
-        "s3" => Err(ArtifactError::Other(
-            "s3 backend not yet ported to Rust (see rust-rewrite follow-up issue)".into(),
+        "s3" => Ok(Box::new(
+            S3Store::new(S3Config {
+                endpoint: c.s3_endpoint.clone(),
+                bucket: c.s3_bucket.clone(),
+                region: c.s3_region.clone(),
+                access_key: c.s3_access_key.clone(),
+                secret_key: c.s3_secret_key.clone(),
+                use_ssl: c.s3_use_ssl,
+            })
+            .await?,
         )),
         other => Err(ArtifactError::Other(format!("unknown backend {other:?}"))),
     }
