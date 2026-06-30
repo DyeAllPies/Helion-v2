@@ -1,0 +1,15 @@
+[package]
+name = "helion-analytics"
+version = "0.1.0"
+edition = "2021"
+description = "Analytics PostgreSQL schema migrations + retention cron (replaces internal/analytics migrations.go/retention.go)"
+
+[dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+tracing = "0.1"
+thiserror = "1"
+async-trait = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
