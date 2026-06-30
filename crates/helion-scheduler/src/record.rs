@@ -289,6 +289,34 @@ pub struct JobSpec {
     /// a directly submitted job.
     #[prost(string, optional, tag = "11")]
     pub workflow_id: Option<String>,
+    /// Seconds the runtime allows the job to run before killing it; `0`
+    /// means no timeout. Mirrors Go's `Job.TimeoutSeconds`.
+    #[prost(uint32, tag = "12")]
+    pub timeout_seconds: u32,
+    /// Working directory the runtime `chdir`s into before exec; empty
+    /// means the runtime's default. Mirrors Go's `Job.WorkingDir`.
+    #[prost(string, tag = "13")]
+    pub working_dir: String,
+    /// cgroup resource limits enforced by the runtime — distinct from
+    /// `resources` (the scheduling *request* used for bin-packing).
+    /// Mirrors Go's `Job.Limits` (`cpb.ResourceLimits`).
+    #[prost(message, optional, tag = "14")]
+    pub limits: Option<ResourceLimitsRecord>,
+}
+
+/// cgroup-v2 resource limits enforced on the job's process by the node
+/// runtime. Mirrors Go's `coordinatorpb.ResourceLimits`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ResourceLimitsRecord {
+    /// Memory ceiling in bytes; `0` means unset (no limit enforced).
+    #[prost(uint64, tag = "1")]
+    pub memory_bytes: u64,
+    /// CPU quota in microseconds per period; `0` means unset.
+    #[prost(uint64, tag = "2")]
+    pub cpu_quota_us: u64,
+    /// CPU accounting period in microseconds; `0` means unset.
+    #[prost(uint64, tag = "3")]
+    pub cpu_period_us: u64,
 }
 
 /// The persisted/in-memory-index shape of a job: [`JobData`]'s fields plus
@@ -499,6 +527,9 @@ mod tests {
             resources: Some(ResourceRequestRecord { cpu_millicores: 2000, memory_bytes: 4_000_000_000, slots: 1, gpus: 1 }),
             node_selector: std::collections::HashMap::new(),
             workflow_id: Some("wf-1".to_string()),
+            timeout_seconds: 600,
+            working_dir: "/work/train".to_string(),
+            limits: Some(ResourceLimitsRecord { memory_bytes: 8_000_000_000, cpu_quota_us: 50_000, cpu_period_us: 100_000 }),
         };
 
         let r = JobRecord::new("job-spec").with_spec(spec);
@@ -516,6 +547,12 @@ mod tests {
         assert_eq!(decoded_spec.resolved_outputs[0].uri, "s3://bucket/model.bin");
         assert_eq!(decoded_spec.resources.unwrap().gpus, 1);
         assert_eq!(decoded_spec.workflow_id.as_deref(), Some("wf-1"));
+        assert_eq!(decoded_spec.timeout_seconds, 600);
+        assert_eq!(decoded_spec.working_dir, "/work/train");
+        let limits = decoded_spec.limits.unwrap();
+        assert_eq!(limits.memory_bytes, 8_000_000_000);
+        assert_eq!(limits.cpu_quota_us, 50_000);
+        assert_eq!(limits.cpu_period_us, 100_000);
     }
 
     #[test]
