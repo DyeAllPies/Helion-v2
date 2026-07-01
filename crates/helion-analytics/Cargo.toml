@@ -5,8 +5,9 @@ edition = "2021"
 description = "Analytics PostgreSQL schema migrations + retention cron (replaces internal/analytics migrations.go/retention.go)"
 
 [dependencies]
-helion-events = { path = "../helion-events" }
-helion-audit  = { path = "../helion-audit" }
+helion-events   = { path = "../helion-events" }
+helion-audit    = { path = "../helion-audit" }
+helion-logstore = { path = "../helion-logstore" }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "time", "json"] }
 tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 tracing = "0.1"
