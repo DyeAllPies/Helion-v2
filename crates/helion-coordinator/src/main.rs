@@ -177,7 +177,17 @@ async fn main() -> Result<()> {
     // ── gRPC server (mTLS): CoordinatorService (node -> coordinator) ────
     let identity = Identity::from_pem(bundle.cert_pem.as_bytes(), bundle.key_pem.as_bytes());
     let ca_cert = Certificate::from_pem(bundle.ca.cert_pem().as_bytes());
-    let tls_config = ServerTlsConfig::new().identity(identity).client_ca_root(ca_cert);
+    // client_auth_optional: a joining node's bootstrap channel presents no
+    // client cert at all (see helion-node::bootstrap) since its throwaway
+    // self-signed cert can't chain to this coordinator's CA. Trust for that
+    // initial Register call comes from app-level pin-on-first-seen
+    // (NodeRegistry::register), not the TLS layer. Once registered, the node
+    // reconnects using its coordinator-issued cert, which does chain to
+    // `ca_cert` and is verified normally.
+    let tls_config = ServerTlsConfig::new()
+        .identity(identity)
+        .client_ca_root(ca_cert)
+        .client_auth_optional(true);
 
     let coordinator_server = CoordinatorServer::new(jobs.clone())
         .with_audit(audit.clone())

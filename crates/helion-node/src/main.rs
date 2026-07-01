@@ -117,12 +117,20 @@ async fn wait_for_node_bundle(ca_path: &str) -> Result<Bundle> {
     ))
 }
 
-/// Builds the mTLS-configured coordinator channel: trusts the coordinator's
-/// CA (read via `bundle.ca`) and presents `bundle`'s self-signed client
-/// identity. `domain_name` must match a SAN on the coordinator's cert —
-/// `helion_auth::Bundle::new_coordinator_bundle` always issues it for
-/// "helion-coordinator" (see `helion-pqcrypto::CA::issue_node_cert`).
-fn mtls_channel(endpoint: String, bundle: &Bundle) -> Result<Channel> {
+/// Builds an mTLS-configured coordinator channel trusting `ca_cert`, and
+/// presenting `identity` when given. `domain_name` must match a SAN on the
+/// coordinator's cert — `helion_auth::Bundle::new_coordinator_bundle` always
+/// issues it for "helion-coordinator" (see
+/// `helion-pqcrypto::CA::issue_node_cert`).
+///
+/// `identity: None` is the bootstrap case: the coordinator's gRPC listener
+/// requires `client_auth_optional` (see #140) precisely because a joining
+/// node has no cert the coordinator's CA recognizes yet, so the initial
+/// `Register` call presents no client cert at all rather than an
+/// unverifiable self-signed one. Once `Register` returns a
+/// coordinator-issued cert, the channel is rebuilt with `identity: Some(..)`
+/// for `Heartbeat` and callbacks, which then authenticates normally.
+fn mtls_channel(endpoint: &str, ca_cert: Certificate, identity: Option<Identity>) -> Result<Channel> {
     // Cargo unifies rustls's `ring`/`aws-lc-rs` features across this
     // binary's dependency graph (aws-sdk-s3 pulls aws-lc-rs), so rustls
     // refuses to auto-select a process-level CryptoProvider and panics on
@@ -135,18 +143,46 @@ fn mtls_channel(endpoint: String, bundle: &Bundle) -> Result<Channel> {
     INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    let identity = Identity::from_pem(bundle.cert_pem.as_bytes(), bundle.key_pem.as_bytes());
-    let ca_cert = Certificate::from_pem(bundle.ca.cert_pem().as_bytes());
-    let tls = ClientTlsConfig::new().domain_name("helion-coordinator").ca_certificate(ca_cert).identity(identity);
-    Ok(Channel::from_shared(endpoint)?.tls_config(tls)?.connect_lazy())
+    let mut tls = ClientTlsConfig::new().domain_name("helion-coordinator").ca_certificate(ca_cert);
+    if let Some(identity) = identity {
+        tls = tls.identity(identity);
+    }
+    Ok(Channel::from_shared(endpoint.to_string())?.tls_config(tls)?.connect_lazy())
 }
 
-fn normalize_endpoint(addr: &str) -> String {
+/// Splits `RegisterResponse.signed_certificate` (cert PEM + key PEM,
+/// concatenated — see `helion_scheduler::registry::RegisterOutcome`'s doc
+/// comment) back into its two PEM blocks by block type.
+fn split_signed_certificate(bytes: &[u8]) -> Result<(String, String)> {
+    let text = std::str::from_utf8(bytes).context("signed_certificate is not valid UTF-8")?;
+    const KEY_MARKER: &str = "-----BEGIN PRIVATE KEY-----";
+    let split_at = text
+        .find(KEY_MARKER)
+        .context("signed_certificate missing private key PEM block")?;
+    Ok((text[..split_at].to_string(), text[split_at..].to_string()))
+}
+
+/// tonic's `Connector` only performs the TLS handshake for `https://` URIs
+/// (`.tls_config()` alone is not enough — see
+/// `tonic::transport::channel::service::connector::Connector::call`'s
+/// `is_https` check), so `tls` must be true whenever this endpoint will be
+/// used with `mtls_channel`, or the channel silently connects in plaintext
+/// and the coordinator's TLS-only gRPC listener drops it as a broken pipe.
+fn normalize_endpoint(addr: &str, tls: bool) -> String {
     if addr.starts_with("http://") || addr.starts_with("https://") {
         addr.to_string()
+    } else if tls {
+        format!("https://{addr}")
     } else {
         format!("http://{addr}")
     }
+}
+
+/// Endpoint + trust root needed to rebuild the coordinator channel with a
+/// real (coordinator-issued) client identity after `Register` succeeds.
+struct ReconnectCtx {
+    endpoint: String,
+    ca_cert_pem: String,
 }
 
 /// Registers with the coordinator, then spawns a background heartbeat
@@ -155,13 +191,20 @@ fn normalize_endpoint(addr: &str) -> String {
 /// stream error the loop reconnects after a 5s backoff, matching the Go
 /// original; it never exits on its own (only dropping the returned
 /// `JoinHandle` — which nothing here does — would stop it).
+///
+/// `reconnect`, when set, rebuilds the coordinator channel with the
+/// cert/key `Register` just issued (see #140) so `Heartbeat` and later
+/// callbacks authenticate as a real cluster member instead of reusing the
+/// unauthenticated bootstrap channel. Returns the client subsequent
+/// callers (e.g. `Server::with_coordinator_client`) should use.
 async fn register_and_start_heartbeat(
     mut client: CoordinatorServiceClient<Channel>,
     node_id: String,
     advertise_address: String,
     running_jobs: std::sync::Arc<std::sync::atomic::AtomicI32>,
     total_gpus: u32,
-) -> Result<()> {
+    reconnect: Option<ReconnectCtx>,
+) -> Result<CoordinatorServiceClient<Channel>> {
     let capacity = capacity::detect();
     let register_resp = client
         .register(RegisterRequest {
@@ -179,9 +222,24 @@ async fn register_and_start_heartbeat(
         "registered with coordinator"
     );
 
+    let mut client = client;
+    if let Some(ctx) = reconnect {
+        if !register_resp.signed_certificate.is_empty() {
+            let (cert_pem, key_pem) = split_signed_certificate(&register_resp.signed_certificate)?;
+            let identity = Identity::from_pem(cert_pem.as_bytes(), key_pem.as_bytes());
+            let ca_cert = Certificate::from_pem(ctx.ca_cert_pem.as_bytes());
+            let channel = mtls_channel(&ctx.endpoint, ca_cert, Some(identity))?;
+            client = CoordinatorServiceClient::new(channel);
+            tracing::info!("reconnected to coordinator with issued certificate");
+        } else {
+            tracing::warn!("coordinator issued no signed_certificate — staying on bootstrap channel");
+        }
+    }
+
     let heartbeat_interval =
         Duration::from_secs(register_resp.heartbeat_interval_seconds.max(1) as u64);
 
+    let returned_client = client.clone();
     tokio::spawn(async move {
         let mut seq: u64 = 0;
         loop {
@@ -243,7 +301,7 @@ async fn register_and_start_heartbeat(
         }
     });
 
-    Ok(())
+    Ok(returned_client)
 }
 
 #[tokio::main]
@@ -262,21 +320,29 @@ async fn main() -> Result<()> {
         .with_total_gpus(args.total_gpus)
         .with_advertise_address(advertise_address.clone());
     if let Some(coordinator_addr) = &args.coordinator_addr {
-        let endpoint = normalize_endpoint(coordinator_addr);
-        let channel = match &args.ca_cert {
+        let endpoint = normalize_endpoint(coordinator_addr, args.ca_cert.is_some());
+        let (channel, reconnect) = match &args.ca_cert {
             Some(ca_path) => {
                 let bundle = wait_for_node_bundle(ca_path).await?;
-                mtls_channel(endpoint, &bundle)?
+                let ca_cert_pem = bundle.ca.cert_pem().to_string();
+                let ca_cert = Certificate::from_pem(ca_cert_pem.as_bytes());
+                // Bootstrap channel: no client identity (see #140 — the
+                // coordinator can't verify this node's throwaway self-signed
+                // cert against its own CA, so it presents none at all and
+                // relies on client_auth_optional + app-level pinning).
+                let channel = mtls_channel(&endpoint, ca_cert, None)?;
+                (channel, Some(ReconnectCtx { endpoint: endpoint.clone(), ca_cert_pem }))
             }
-            None => Channel::from_shared(endpoint)?.connect_lazy(),
+            None => (Channel::from_shared(endpoint)?.connect_lazy(), None),
         };
         let client = CoordinatorServiceClient::new(channel);
-        register_and_start_heartbeat(
-            client.clone(),
+        let client = register_and_start_heartbeat(
+            client,
             node_id,
             advertise_address,
             server.running_jobs_handle(),
             args.total_gpus,
+            reconnect,
         )
         .await?;
         server = server.with_coordinator_client(client);
