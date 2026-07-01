@@ -12,6 +12,26 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 use crate::error::{Error, Result};
 use crate::mldsa::MlDsaKeyPair;
 
+/// Installs rustls's `ring` `CryptoProvider` as the process default, once.
+///
+/// This crate depends on rustls with only the `ring` feature enabled, but
+/// other workspace members (sqlx, aws-sdk-s3, hyper-rustls...) pull in
+/// rustls with `aws-lc-rs` instead — Cargo unifies features across the
+/// dependency graph, so a `helion-coordinator`/`helion-node` binary link
+/// ends up with *both* providers compiled in. rustls 0.23 then refuses to
+/// auto-select one and panics ("Could not automatically determine the
+/// process-level CryptoProvider") the first time any `ServerConfig`/
+/// `ClientConfig` builder runs. Discovered via #121's first-ever
+/// `test-rust-docker.sh` run — `cargo test`'s single-process-per-binary
+/// model means whichever provider some other test/binary installed first
+/// would otherwise win by accident. Install explicitly instead.
+fn ensure_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// Default root CA lifetime (2 years), mirroring `HELION_CA_CERT_TTL_DAYS`'s Go default.
 pub const DEFAULT_CA_TTL_DAYS: i64 = 730;
 /// Default node certificate lifetime, mirroring `HELION_NODE_CERT_TTL_HOURS`'s Go default.
@@ -229,6 +249,7 @@ impl CA {
     /// Returns a rustls `ServerConfig` for the coordinator, presenting `cert_pem`/`key_pem`
     /// and requiring (and verifying) a client certificate signed by this CA.
     pub fn server_tls_config(&self, cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConfig> {
+        ensure_crypto_provider();
         let cert_chain = parse_cert_chain(cert_pem)?;
         let key = parse_private_key(key_pem)?;
 
@@ -245,6 +266,7 @@ impl CA {
     /// Returns a rustls `ClientConfig` for a node agent, presenting `cert_pem`/`key_pem`
     /// and verifying the coordinator's server certificate against this CA.
     pub fn node_tls_config(&self, cert_pem: &str, key_pem: &str) -> Result<rustls::ClientConfig> {
+        ensure_crypto_provider();
         let cert_chain = parse_cert_chain(cert_pem)?;
         let key = parse_private_key(key_pem)?;
 
