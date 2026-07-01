@@ -43,7 +43,9 @@
 //! [`registry_router`]/[`RegistryApiState`] (#112) covers the dataset/model
 //! registry's 9 REST routes against `helion_registry::RegistryStore` (#96)
 //! — see `registry_handlers`'s module doc comment for what's narrower than
-//! the Go original (no rate limiter, no share-mutation endpoints).
+//! the Go original (no share-mutation endpoints). `registryQueryAllow`'s
+//! per-subject rate limiter is now ported via `rate_limit::RateLimiter`
+//! (#118), shared with `analytics_handlers`.
 //!
 //! [`env_denylist`] (#108) is the feature-25 dynamic-loader env-var
 //! denylist plus per-node `HELION_ENV_DENYLIST_EXCEPTIONS` overrides,
@@ -64,6 +66,7 @@ mod cluster_handlers;
 mod coordinator_server;
 mod env_denylist;
 mod job_handlers;
+mod rate_limit;
 mod registry_handlers;
 mod service_handlers;
 mod workflow_handlers;

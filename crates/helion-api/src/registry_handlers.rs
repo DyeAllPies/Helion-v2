@@ -6,9 +6,7 @@
 //!
 //! ## Narrower than the Go original
 //!
-//! No `registryQueryAllow` per-subject rate limiter (no Rust port of that
-//! limiter exists yet anywhere in `helion-api`, same gap `job_handlers`/
-//! `workflow_handlers` already carry). No share-mutation endpoints
+//! No share-mutation endpoints
 //! (`UpdateDatasetShares`/`UpdateModelShares` — feature 38's grant API isn't
 //! ported, only its *read* gating via `Resource::with_shares`). No
 //! `ListBySourceJob` REST route (Go doesn't expose one either — it's an
@@ -35,6 +33,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::rate_limit::RateLimiter;
+
+/// Mirrors Go's `registryQueryRate`/`registryQueryBurst` (2 rps, burst 30).
+/// `pub` + `#[allow(dead_code)]`: only the test constructor below wires
+/// these today — the binary that assembles `RegistryApiState` for real is
+/// Phase 6 wiring, not yet in this crate.
+#[allow(dead_code)]
+pub const REGISTRY_QUERY_RATE: f64 = 2.0;
+#[allow(dead_code)]
+pub const REGISTRY_QUERY_BURST: f64 = 30.0;
 
 #[derive(Clone)]
 pub struct RegistryApiState {
@@ -44,6 +52,22 @@ pub struct RegistryApiState {
     pub audit: Option<Arc<AuditLogger>>,
     /// `None` mirrors `s.eventBus != nil`.
     pub events: Option<Arc<EventBus>>,
+    /// Per-subject token bucket, mirrors `registryQueryAllow` (#118).
+    pub rate_limiter: Arc<RateLimiter>,
+}
+
+impl RegistryApiState {
+    /// Runs the `registryQueryAllow` preflight for `principal`. Returns a
+    /// 429 response if the caller's bucket is empty — same "reject before
+    /// any further work" ordering as Go's `registryPreflight`.
+    #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
+    fn rate_check(&self, principal: &helion_authz::Principal) -> Result<(), axum::response::Response> {
+        if self.rate_limiter.allow(&principal.id()) {
+            Ok(())
+        } else {
+            Err(error_response(StatusCode::TOO_MANY_REQUESTS, "registry rate limit exceeded"))
+        }
+    }
 }
 
 impl FromRef<RegistryApiState> for AuthState {
@@ -270,6 +294,9 @@ async fn register_dataset(
     Query(q): Query<SubmitQuery>,
     Json(req): Json<DatasetRegisterRequest>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let dry_run = match parse_dry_run(&q) {
         Ok(d) => d,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
@@ -342,6 +369,9 @@ async fn get_dataset(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path((name, version)): Path<(String, String)>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let d = match state.registry.get_dataset(&name, &version) {
         Ok(d) => d,
         Err(err) => return registry_error_response(err, "dataset not found"),
@@ -358,6 +388,9 @@ async fn list_datasets(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(q): Query<PageQuery>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (page, size) = parse_page_size(&q);
     const FETCH_SIZE: usize = 10_000;
     let (all, mut total) = match state.registry.list_datasets(1, FETCH_SIZE) {
@@ -389,6 +422,9 @@ async fn delete_dataset(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path((name, version)): Path<(String, String)>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let existing = match state.registry.get_dataset(&name, &version) {
         Ok(d) => d,
         Err(err) => return registry_error_response(err, "dataset not found"),
@@ -423,6 +459,9 @@ async fn register_model(
     Query(q): Query<SubmitQuery>,
     Json(req): Json<ModelRegisterRequest>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let dry_run = match parse_dry_run(&q) {
         Ok(d) => d,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
@@ -504,6 +543,9 @@ async fn get_model(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path((name, version)): Path<(String, String)>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let m = match state.registry.get_model(&name, &version) {
         Ok(m) => m,
         Err(err) => return registry_error_response(err, "model not found"),
@@ -520,6 +562,9 @@ async fn latest_model(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path(name): Path<String>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let m = match state.registry.latest_model(&name) {
         Ok(m) => m,
         Err(err) => return registry_error_response(err, "model not found"),
@@ -536,6 +581,9 @@ async fn list_models(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(q): Query<PageQuery>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (page, size) = parse_page_size(&q);
     const FETCH_SIZE: usize = 10_000;
     let (all, mut total) = match state.registry.list_models(1, FETCH_SIZE) {
@@ -567,6 +615,9 @@ async fn delete_model(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path((name, version)): Path<(String, String)>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let existing = match state.registry.get_model(&name, &version) {
         Ok(m) => m,
         Err(err) => return registry_error_response(err, "model not found"),
@@ -609,6 +660,7 @@ mod tests {
             auth: AuthState { tokens: Arc::clone(&tokens) },
             audit: None,
             events: None,
+            rate_limiter: Arc::new(RateLimiter::new(REGISTRY_QUERY_RATE, REGISTRY_QUERY_BURST)),
         };
         (dir, state, tokens)
     }
@@ -851,5 +903,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 401);
+    }
+
+    /// Pins the per-subject `registryQueryAllow` limiter (#118), mirroring
+    /// the Go `TestRegistry_RateLimit_ExcessReturns429` shape: burst is 30,
+    /// so 100 GETs against the list endpoint must trip at least one 429.
+    /// Without this test, a refactor that dropped the preflight check (or
+    /// reordered it after handler logic) would leave every other registry
+    /// test green since none of them exhaust the burst.
+    #[tokio::test]
+    async fn rate_limit_excess_returns_429() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let mut seen_429 = false;
+        for _ in 0..100 {
+            let resp = client.get(format!("http://{addr}/api/datasets")).send().await.unwrap();
+            if resp.status() == 429 {
+                seen_429 = true;
+                break;
+            }
+        }
+        assert!(seen_429, "expected at least one 429 after exhausting registryQueryAllow burst");
     }
 }
