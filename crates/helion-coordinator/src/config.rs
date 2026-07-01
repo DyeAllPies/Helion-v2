@@ -21,6 +21,10 @@ pub struct Config {
     pub token_file: String,
     pub node_pins: Vec<(String, String)>,
     pub analytics: Option<AnalyticsConfig>,
+    /// Path to export the coordinator's CA cert PEM to, so out-of-cluster
+    /// node agents can trust it (mirrors Go's `HELION_CA_FILE`). Empty
+    /// (the default) skips the export.
+    pub ca_file: String,
 }
 
 pub struct AnalyticsConfig {
@@ -101,6 +105,7 @@ impl Config {
         let rotate_token = env_bool("HELION_ROTATE_TOKEN", true)?;
         let token_file = env_or("HELION_TOKEN_FILE", "/var/lib/helion/root-token");
         let node_pins = parse_node_pins(&env::var("HELION_NODE_PINS").unwrap_or_default())?;
+        let ca_file = env_or("HELION_CA_FILE", "");
 
         let analytics = match env::var("HELION_ANALYTICS_DSN") {
             Ok(dsn) if !dsn.is_empty() => Some(AnalyticsConfig {
@@ -121,6 +126,7 @@ impl Config {
             token_file,
             node_pins,
             analytics,
+            ca_file,
         })
     }
 }

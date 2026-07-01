@@ -106,6 +106,12 @@ impl Server {
     /// `grpcclient.New`'s eager-but-cheap dial; `connect_lazy` defers the
     /// actual connection to first use so a coordinator that isn't up yet
     /// doesn't block node-agent startup).
+    ///
+    /// Plaintext-only: `main.rs` builds its real (mTLS) client itself and
+    /// injects it via `with_coordinator_client` instead. Kept as a
+    /// test-only helper for the loopback-gRPC tests below, which don't
+    /// need TLS.
+    #[cfg(test)]
     pub fn with_coordinator(mut self, addr: &str) -> anyhow::Result<Self> {
         let endpoint = if addr.starts_with("http://") || addr.starts_with("https://") {
             addr.to_string()
@@ -115,6 +121,22 @@ impl Server {
         let channel = Channel::from_shared(endpoint)?.connect_lazy();
         self.coordinator = Some(CoordinatorServiceClient::new(channel));
         Ok(self)
+    }
+
+    /// Attaches an already-built coordinator client — used by `main.rs` to
+    /// inject the mTLS-configured client it registered/heartbeats with, so
+    /// the post-job callback path (`ReportResult`/`StreamLogs`/
+    /// `ReportServiceEvent`) reuses the same authenticated channel instead
+    /// of dialing a second, unauthenticated one.
+    pub fn with_coordinator_client(mut self, client: CoordinatorServiceClient<Channel>) -> Self {
+        self.coordinator = Some(client);
+        self
+    }
+
+    /// Exposes the running-jobs counter so the heartbeat loop can report
+    /// live load without borrowing `&self` across the loop's lifetime.
+    pub fn running_jobs_handle(&self) -> Arc<AtomicI32> {
+        self.running_jobs.clone()
     }
 
     /// Mirrors `server.go`'s `reportResult` + the unconditional
