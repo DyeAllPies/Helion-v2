@@ -25,6 +25,16 @@ pub struct Config {
     /// node agents can trust it (mirrors Go's `HELION_CA_FILE`). Empty
     /// (the default) skips the export.
     pub ca_file: String,
+    /// WebAuthn ceremony config, gated on `HELION_WEBAUTHN_RP_ORIGIN` —
+    /// `None` skips mounting the `/admin/webauthn/*` routes entirely,
+    /// same "unset means disabled" shape as `analytics`.
+    pub webauthn: Option<WebauthnConfig>,
+}
+
+pub struct WebauthnConfig {
+    pub rp_id: String,
+    pub rp_origin: String,
+    pub rp_name: String,
 }
 
 pub struct AnalyticsConfig {
@@ -117,6 +127,15 @@ impl Config {
             _ => None,
         };
 
+        let webauthn = match env::var("HELION_WEBAUTHN_RP_ORIGIN") {
+            Ok(rp_origin) if !rp_origin.is_empty() => Some(WebauthnConfig {
+                rp_id: env_or("HELION_WEBAUTHN_RP_ID", "localhost"),
+                rp_origin,
+                rp_name: env_or("HELION_WEBAUTHN_RP_NAME", "Helion"),
+            }),
+            _ => None,
+        };
+
         Ok(Config {
             db_path,
             grpc_addr,
@@ -127,6 +146,7 @@ impl Config {
             node_pins,
             analytics,
             ca_file,
+            webauthn,
         })
     }
 }

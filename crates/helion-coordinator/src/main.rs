@@ -35,19 +35,21 @@
 //! node dispatch (`GrpcNodeDispatcher` + `DispatchLoop`), crash recovery on
 //! startup, cert-pin preconfiguration (`HELION_NODE_PINS`), the HTTP API
 //! surface that's actually been ported so far (cluster/job/workflow/
-//! service/registry/websocket routers), root-token rotation + file export,
-//! the node-prune loop, and the optional analytics pipeline
+//! service/registry/websocket/webauthn routers), root-token rotation +
+//! file export, the node-prune loop, and the optional analytics pipeline
 //! (migrations + `Sink` + REST routes), all gated exactly as the Go
-//! original gates them.
+//! original gates them. WebAuthn/FIDO2 admin routes (#125) are gated on
+//! `HELION_WEBAUTHN_RP_ORIGIN` and use an in-memory (`MemStore`) credential
+//! store — a persistent `RedbStore`-backed wiring is a follow-up (see
+//! `helion_api::webauthn_handlers`'s doc comment).
 //!
 //! Deferred — no Rust port exists yet for any of these, so wiring them here
 //! would mean inventing new library code inside a binary crate, which this
 //! issue's scope is "assemble what exists," not "port more libraries":
-//! - WebAuthn/FIDO2, operator groups + resource sharing admin CRUD,
-//!   per-key secret-ACL policy rules, webhook registration/delivery,
-//!   operator-cert revocation (CRL), and the artifact-upload REST surface
-//!   (`helion-artifacts` exists as a crate but no `helion-api` router
-//!   consumes it yet).
+//! - Operator groups + resource sharing admin CRUD, per-key secret-ACL
+//!   policy rules, webhook registration/delivery, operator-cert revocation
+//!   (CRL), and the artifact-upload REST surface (`helion-artifacts` exists
+//!   as a crate but no `helion-api` router consumes it yet).
 //! - The standalone Prometheus scrape endpoint (`helion-metrics::
 //!   build_registry`/`ClusterCollector`) — `cluster_handlers::get_metrics`'s
 //!   JSON `/metrics` route (already mounted below) covers the same data via
@@ -67,9 +69,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
-    cluster_router, job_router, registry_router, service_router, workflow_router, ws_router,
-    ClusterApiState, CoordinatorServer, DispatchLoop, GrpcNodeDispatcher, JobApiState,
-    RegistryApiState, ServiceApiState, WorkflowApiState, WsApiState,
+    build_webauthn, cluster_router, job_router, registry_router, service_router, webauthn_router,
+    workflow_router, ws_router, ClusterApiState, CoordinatorServer, DispatchLoop,
+    GrpcNodeDispatcher, JobApiState, RegistryApiState, ServiceApiState, WebAuthnApiState,
+    WorkflowApiState, WsApiState,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -227,13 +230,33 @@ async fn main() -> Result<()> {
     let ws_state =
         WsApiState { jobs: jobs.clone(), auth: auth_state.clone(), event_bus: Some(event_bus.clone()), registry: Some(registry.clone()) };
 
-    let app = axum::Router::new()
+    let mut app = axum::Router::new()
         .merge(cluster_router(cluster_state))
         .merge(job_router(job_state))
         .merge(workflow_router(workflow_state))
         .merge(service_router(service_state))
         .merge(registry_router(registry_api_state))
         .merge(ws_router(ws_state));
+
+    // WebAuthn/FIDO2 admin routes (#125) — gated on `HELION_WEBAUTHN_RP_ORIGIN`.
+    // Credential storage is `MemStore` (in-memory) for now: `RedbStore`
+    // borrows its `helion_persistence::Store` by reference, which doesn't
+    // fit this binary's `'static` `Arc<dyn CredentialStore>` state shape
+    // without a self-owning wrapper — a real persistence backend is a
+    // follow-up, not required for the REST surface itself to exist.
+    if let Some(wa_cfg) = &cfg.webauthn {
+        let webauthn = build_webauthn(&wa_cfg.rp_id, &wa_cfg.rp_origin, &wa_cfg.rp_name)
+            .context("build WebAuthn ceremony instance")?;
+        let webauthn_state = WebAuthnApiState::new(
+            webauthn,
+            Arc::new(helion_webauthn::MemStore::new()),
+            token_manager.clone(),
+            auth_state.clone(),
+            Some(audit.clone()),
+        );
+        app = app.merge(webauthn_router(webauthn_state));
+        tracing::info!(rp_id = %wa_cfg.rp_id, "WebAuthn admin routes mounted");
+    }
 
     let http_addr = cfg.http_addr.clone();
     let http_task = tokio::spawn(async move {

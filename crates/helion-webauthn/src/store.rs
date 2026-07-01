@@ -40,6 +40,21 @@ pub trait CredentialStore {
     /// a non-increasing count — the caller is expected to have already
     /// rejected the assertion itself.
     fn update_sign_count(&self, credential_id: &[u8], sign_count: u32) -> Result<()>;
+
+    /// Overwrites the stored public-key blob and sign count after a
+    /// successful assertion. Unlike [`CredentialStore::update_sign_count`]
+    /// this performs no replay check — the caller (a ceremony library's
+    /// `finish_authentication`) has already verified the assertion, and
+    /// the ceremony library's own credential state (serialized into
+    /// `public_key`) is the new source of truth, including for
+    /// authenticators whose internal bookkeeping doesn't map cleanly onto
+    /// a monotonic counter (e.g. backup-eligible passkeys).
+    fn update_credential_data(&self, credential_id: &[u8], public_key: Vec<u8>, sign_count: u32) -> Result<()>;
+
+    /// Records a successful use: bumps `last_used_at` to now. Separate
+    /// from [`CredentialStore::update_credential_data`] since the latter
+    /// only fires when the ceremony library reports a state change.
+    fn touch_last_used(&self, credential_id: &[u8]) -> Result<()>;
 }
 
 /// Map-backed `CredentialStore` guarded by an `RwLock`. Safe for
@@ -116,6 +131,23 @@ impl CredentialStore for MemStore {
         let rec = data.get_mut(&key).ok_or(Error::CredentialNotFound)?;
         verify_not_replay(rec.credential.sign_count, sign_count)?;
         rec.credential.sign_count = sign_count;
+        Ok(())
+    }
+
+    fn update_credential_data(&self, credential_id: &[u8], public_key: Vec<u8>, sign_count: u32) -> Result<()> {
+        let key = encode_credential_id(credential_id);
+        let mut data = self.data.write().expect("MemStore lock poisoned");
+        let rec = data.get_mut(&key).ok_or(Error::CredentialNotFound)?;
+        rec.credential.public_key = public_key;
+        rec.credential.sign_count = sign_count;
+        Ok(())
+    }
+
+    fn touch_last_used(&self, credential_id: &[u8]) -> Result<()> {
+        let key = encode_credential_id(credential_id);
+        let mut data = self.data.write().expect("MemStore lock poisoned");
+        let rec = data.get_mut(&key).ok_or(Error::CredentialNotFound)?;
+        rec.last_used_at = Some(time::OffsetDateTime::now_utc());
         Ok(())
     }
 }
@@ -278,6 +310,47 @@ mod tests {
     fn list_empty_store_is_ok_empty() {
         for_each_store(|s| {
             assert_eq!(s.list().unwrap().len(), 0);
+        });
+    }
+
+    #[test]
+    fn update_credential_data_overwrites_blob_and_count_without_replay_check() {
+        for_each_store(|s| {
+            s.create(make_record(&[0x01], "alice", 10)).unwrap();
+            // No replay check: a lower count than currently stored is
+            // accepted, unlike `update_sign_count` — the ceremony library
+            // that calls this has already verified the assertion.
+            s.update_credential_data(&[0x01], vec![0xAB, 0xCD], 3).unwrap();
+            let got = s.get(&[0x01]).unwrap();
+            assert_eq!(got.credential.public_key, vec![0xAB, 0xCD]);
+            assert_eq!(got.credential.sign_count, 3);
+        });
+    }
+
+    #[test]
+    fn update_credential_data_missing_credential_errors() {
+        for_each_store(|s| {
+            assert!(matches!(
+                s.update_credential_data(&[0xff], vec![], 0),
+                Err(Error::CredentialNotFound)
+            ));
+        });
+    }
+
+    #[test]
+    fn touch_last_used_sets_timestamp() {
+        for_each_store(|s| {
+            s.create(make_record(&[0x01], "alice", 0)).unwrap();
+            assert!(s.get(&[0x01]).unwrap().last_used_at.is_none());
+            s.touch_last_used(&[0x01]).unwrap();
+            assert!(s.get(&[0x01]).unwrap().last_used_at.is_some());
+        });
+    }
+
+    #[test]
+    fn touch_last_used_missing_credential_errors() {
+        for_each_store(|s| {
+            assert!(matches!(s.touch_last_used(&[0xff]), Err(Error::CredentialNotFound)));
         });
     }
 }
