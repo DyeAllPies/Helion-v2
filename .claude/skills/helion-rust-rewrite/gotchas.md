@@ -135,6 +135,17 @@ not in this crate's runtime deps) and match on
 also needs `features = ["ws"]` explicitly, it's not in the default
 feature set.
 
+**`tokio`'s `"full"` feature does not include `"test-util"`** (#116,
+2026-06-30): `#[tokio::test(start_paused = true)]` (needed to assert a
+periodic-ticker push — e.g. a WS handler with a `tokio::time::interval` —
+fires without the test actually sleeping wall-clock seconds) fails with
+`no method named start_paused found for struct Builder` even when
+`[dev-dependencies] tokio = { features = ["full"] }` is already set.
+`"full"` deliberately excludes `test-util` (it's dev/test-only surface,
+not something a "give me everything" production feature should pull in).
+Add `"test-util"` explicitly alongside `"full"` in the crate's
+dev-dependency line.
+
 **`sqlx::Transaction` passed as `&mut Transaction<'_, Postgres>` into a
 helper function needs a double deref (`&mut **tx`), not `&mut *tx`, to
 satisfy `Executor`** (#100, 2026-06). `Transaction<DB>` implements
