@@ -1,7 +1,7 @@
 //! Cluster observation REST handlers — first slice of #86 (the
 //! `internal/api` REST surface). Ports `internal/api/handlers_cluster.go`'s
-//! `/healthz`, `/readyz`, `/nodes`, and (#91) `/audit` routes. `/metrics` is
-//! still deferred — there's no Rust metrics-provider equivalent yet.
+//! `/healthz`, `/readyz`, `/nodes`, (#91) `/audit`, and (#94) `/metrics`
+//! routes.
 //!
 //! Job/workflow CRUD (`handlers_jobs.go`, `handlers_workflows.go`) and the
 //! WebSocket surface are separate, larger follow-ups — see #86's own
@@ -24,7 +24,10 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::get;
 use axum::Router;
 use helion_audit::{Event as AuditEvent, EventType, Logger as AuditLogger, Query as AuditQuery};
+use helion_metrics::{ClusterMetrics, JobCounter, JobStatusKind, NodeCounter, Provider as MetricsProvider};
 use helion_scheduler::registry::NodeRegistry;
+use helion_scheduler::status::JobStatus;
+use helion_scheduler::store::JobStore;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{AuthState, AuthenticatedPrincipal};
@@ -36,6 +39,42 @@ pub struct ClusterApiState {
     /// `None` mirrors the Go original's `s.audit != nil` guard — `/audit`
     /// 501s rather than panicking when no logger is wired.
     pub audit: Option<Arc<AuditLogger>>,
+    /// `None` mirrors the Go original's `s.metrics != nil` guard — `/metrics`
+    /// 501s rather than panicking when no job store is wired.
+    pub jobs: Option<Arc<JobStore>>,
+}
+
+/// Adapts [`JobStore`] to [`JobCounter`] so `helion-metrics::Provider` (which
+/// knows nothing about the scheduler crate) can read job counts.
+struct JobStoreCounter<'a>(&'a JobStore);
+
+impl JobCounter for JobStoreCounter<'_> {
+    fn count_by_status(&self, status: JobStatusKind) -> usize {
+        let status = match status {
+            JobStatusKind::Running => JobStatus::Running,
+            JobStatusKind::Pending => JobStatus::Pending,
+            JobStatusKind::Completed => JobStatus::Completed,
+            JobStatusKind::Failed => JobStatus::Failed,
+        };
+        self.0.jobs_by_status(status).len()
+    }
+
+    fn count_total(&self) -> usize {
+        self.0.count_total()
+    }
+}
+
+/// Adapts [`NodeRegistry`] to [`NodeCounter`]. See [`JobStoreCounter`].
+struct NodeRegistryCounter<'a>(&'a NodeRegistry);
+
+impl NodeCounter for NodeRegistryCounter<'_> {
+    fn count_total(&self) -> usize {
+        self.0.len()
+    }
+
+    fn count_healthy(&self) -> usize {
+        self.0.count_healthy()
+    }
 }
 
 impl FromRef<ClusterApiState> for AuthState {
@@ -50,6 +89,7 @@ pub fn router(state: ClusterApiState) -> Router {
         .route("/readyz", get(readyz))
         .route("/nodes", get(list_nodes))
         .route("/audit", get(get_audit))
+        .route("/metrics", get(get_metrics))
         .with_state(state)
 }
 
@@ -245,6 +285,32 @@ async fn get_audit(
     Json(AuditListResponse { events, total, page, size }).into_response()
 }
 
+/// Mirrors `handleGetMetrics`: 501 when no job store is wired (the Go
+/// original's `s.metrics != nil` guard), otherwise computes cluster metrics
+/// on the fly via `helion-metrics::Provider`. The Go original also has a
+/// Prometheus-scrape fallback (`server.go`'s `s.promHandler` branch) — this
+/// port only covers the JSON path, matching this crate's scope elsewhere
+/// (no Prometheus exporter wired yet).
+async fn get_metrics(
+    State(state): State<ClusterApiState>,
+    AuthenticatedPrincipal(_principal): AuthenticatedPrincipal,
+) -> axum::response::Response {
+    let Some(jobs) = &state.jobs else {
+        return audit_error(StatusCode::NOT_IMPLEMENTED, "metrics provider not configured").into_response();
+    };
+
+    let jobs_counter = JobStoreCounter(jobs);
+    let nodes_counter = NodeRegistryCounter(&state.registry);
+    let provider = MetricsProvider::new(&jobs_counter, &nodes_counter);
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    let metrics: ClusterMetrics = provider.cluster_metrics(now_nanos);
+
+    Json(metrics).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,7 +329,7 @@ mod tests {
         let store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
-        (auth_dir, ClusterApiState { registry, auth: AuthState { tokens }, audit: None }, token)
+        (auth_dir, ClusterApiState { registry, auth: AuthState { tokens }, audit: None, jobs: None }, token)
     }
 
     /// Like [`auth_state`] but with an audit logger wired, for `/audit` tests.
@@ -278,9 +344,26 @@ mod tests {
         let audit = Arc::new(AuditLogger::new(audit_store, None));
         (
             auth_dir,
-            ClusterApiState { registry, auth: AuthState { tokens }, audit: Some(audit.clone()) },
+            ClusterApiState { registry, auth: AuthState { tokens }, audit: Some(audit.clone()), jobs: None },
             token,
             audit,
+        )
+    }
+
+    /// Like [`auth_state`] but with a job store wired, for `/metrics` tests.
+    fn auth_state_with_jobs(
+        registry: Arc<NodeRegistry>,
+    ) -> (tempfile::TempDir, ClusterApiState, String, Arc<JobStore>) {
+        let auth_dir = tempdir().unwrap();
+        let store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
+        let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let jobs = Arc::new(JobStore::open(auth_dir.path().join("jobs")).unwrap());
+        (
+            auth_dir,
+            ClusterApiState { registry, auth: AuthState { tokens }, audit: None, jobs: Some(jobs.clone()) },
+            token,
+            jobs,
         )
     }
 
@@ -497,5 +580,57 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 0);
         assert!(body["events"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn metrics_returns_501_when_not_configured() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, token) = auth_state(registry);
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token).get(format!("http://{addr}/metrics")).send().await.unwrap();
+        assert_eq!(resp.status(), 501);
+    }
+
+    #[tokio::test]
+    async fn metrics_requires_a_bearer_token() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, _token, _jobs) = auth_state_with_jobs(registry);
+        let addr = spawn(state).await;
+
+        let resp = reqwest::get(format!("http://{addr}/metrics")).await.unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn metrics_reports_job_and_node_counts() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        registry.register("node-1", "127.0.0.1:9000", HashMap::new(), None).unwrap();
+        registry
+            .handle_heartbeat(
+                "node-1",
+                0,
+                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, total_gpus: 0 },
+            )
+            .unwrap();
+        let (_auth_dir, state, token, jobs) = auth_state_with_jobs(registry);
+        jobs.submit("job-1").unwrap();
+        jobs.submit("job-2").unwrap();
+        jobs.transition("job-2", helion_scheduler::status::JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("job-2", helion_scheduler::status::JobStatus::Running, Default::default()).unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token).get(format!("http://{addr}/metrics")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["nodes"]["total"], 1);
+        assert_eq!(body["nodes"]["healthy"], 1);
+        assert_eq!(body["jobs"]["total"], 2);
+        assert_eq!(body["jobs"]["running"], 1);
+        assert_eq!(body["jobs"]["pending"], 1);
+        assert!(body["timestamp_unix_nanos"].as_i64().unwrap() > 0);
     }
 }
