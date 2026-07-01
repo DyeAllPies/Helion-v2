@@ -43,9 +43,6 @@
 //! Deferred — no Rust port exists yet for any of these, so wiring them here
 //! would mean inventing new library code inside a binary crate, which this
 //! issue's scope is "assemble what exists," not "port more libraries":
-//! - Node `Register`/`Heartbeat` gRPC (returns `Status::unimplemented` in
-//!   `helion-api::CoordinatorServer` today — a separate rust-rewrite
-//!   follow-up per that module's doc comment).
 //! - WebAuthn/FIDO2, operator groups + resource sharing admin CRUD,
 //!   per-key secret-ACL policy rules, webhook registration/delivery,
 //!   operator-cert revocation (CRL), and the artifact-upload REST surface
@@ -130,6 +127,9 @@ async fn main() -> Result<()> {
     // Wires ML-DSA out-of-band verification + coordinator-signed cert
     // issuance into Register — see `NodeRegistry::set_ca`'s doc comment.
     registry.set_ca(bundle.ca.clone());
+    // Export the CA cert so out-of-cluster node agents (HELION_CA_CERT on
+    // the node side) can trust it. No-op when HELION_CA_FILE is unset.
+    helion_auth::write_ca_file(bundle.ca.cert_pem().as_bytes(), &cfg.ca_file).context("write CA file")?;
 
     // ── Auth: token manager + root-token rotation ───────────────────────
     let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);
