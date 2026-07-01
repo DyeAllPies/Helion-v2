@@ -144,6 +144,18 @@ same ~10 minutes again). This also means Docker must actually be running
 (not just installed) before you commit to this path — confirm with
 `docker info` first.
 
+**Launch this Docker-Linux build with the harness's `run_in_background`,
+never a shell `&`** (#141, 2026-07-01): backgrounding the `docker run`
+with a bare `&` orphans a container the harness doesn't track — if the
+command then gets retried (with `run_in_background: true` this time, as
+the corrected path), the earlier orphan is still running and both
+containers bind-mount the same repo directory to `/app`, racing writes
+to the same `target/`. Confirm with `docker ps` before assuming only one
+build is in flight; if an orphan turns up, ask before `docker stop`-ing
+it rather than doing it unprompted — stopping a container the user didn't
+ask you to stop is a risky-action call, not a routine cleanup step, even
+when you caused the orphan yourself.
+
 **Setting a directory's mtime for a "stale entry" test fails on Windows**
 (#84): `std::fs::File::open(dir).unwrap().set_modified(t)` works on Unix
 but returns `PermissionDenied` opening a directory as a file on Windows.
