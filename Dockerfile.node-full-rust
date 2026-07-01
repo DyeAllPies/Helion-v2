@@ -1,0 +1,39 @@
+# Dockerfile.node-full-rust
+#
+# Fully-Rust node image: crates/helion-node + crates/helion-runtime, no Go
+# process anywhere. Distinct from Dockerfile.node-rust, which pairs the Go
+# node agent with the Rust runtime — this one exercises the Rust node
+# agent's own gRPC/mTLS/heartbeat path. Used by docker-compose.rust-e2e.yml.
+
+FROM rust:1-bookworm AS builder
+RUN apt-get update -y && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY proto/ ./proto/
+COPY crates/ ./crates/
+RUN cargo build --release -p helion-node -p helion-runtime
+
+FROM debian:bookworm-slim
+RUN apt-get update -y && apt-get install -y --no-install-recommends ca-certificates netcat-openbsd \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+RUN groupadd -r helion && useradd -r -g helion helion
+
+COPY --from=builder /build/target/release/helion-node /usr/local/bin/helion-node
+COPY --from=builder /build/target/release/helion-runtime /usr/local/bin/helion-runtime
+COPY scripts/entrypoint-node-full-rust.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+RUN mkdir -p /run/helion /app/state && chown helion:helion /run/helion /app/state
+
+USER helion
+EXPOSE 8080 9100
+
+ENV HELION_RUNTIME_SOCKET=/run/helion/runtime.sock
+ENV RUST_LOG=info
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+  CMD nc -z localhost 9100 || exit 1
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

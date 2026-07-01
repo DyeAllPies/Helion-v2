@@ -107,6 +107,7 @@ async fn main() -> Result<()> {
     );
 
     let db_root = std::path::Path::new(&cfg.db_path);
+    std::fs::create_dir_all(db_root).with_context(|| format!("create db root {}", db_root.display()))?;
 
     // ── Persistence -> Registry + JobStore + WorkflowStore ─────────────
     let jobs = Arc::new(JobStore::open(db_root.join("jobs")).context("open job store")?);

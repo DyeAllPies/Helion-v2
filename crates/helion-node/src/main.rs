@@ -123,6 +123,18 @@ async fn wait_for_node_bundle(ca_path: &str) -> Result<Bundle> {
 /// `helion_auth::Bundle::new_coordinator_bundle` always issues it for
 /// "helion-coordinator" (see `helion-pqcrypto::CA::issue_node_cert`).
 fn mtls_channel(endpoint: String, bundle: &Bundle) -> Result<Channel> {
+    // Cargo unifies rustls's `ring`/`aws-lc-rs` features across this
+    // binary's dependency graph (aws-sdk-s3 pulls aws-lc-rs), so rustls
+    // refuses to auto-select a process-level CryptoProvider and panics on
+    // the first ClientConfig build — same root cause as helion-pqcrypto's
+    // `ensure_crypto_provider` (see its doc comment), but tonic's
+    // `Endpoint::tls_config` builds its rustls ClientConfig eagerly rather
+    // than lazily, so this must run before that call, not just before
+    // `connect_lazy()`.
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
     let identity = Identity::from_pem(bundle.cert_pem.as_bytes(), bundle.key_pem.as_bytes());
     let ca_cert = Certificate::from_pem(bundle.ca.cert_pem().as_bytes());
     let tls = ClientTlsConfig::new().domain_name("helion-coordinator").ca_certificate(ca_cert).identity(identity);
