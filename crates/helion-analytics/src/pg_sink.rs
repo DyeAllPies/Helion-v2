@@ -1,0 +1,737 @@
+//! [`PgSink`]: the real [`crate::sink::SinkDb`] implementation — one
+//! Postgres transaction per flush, inserting the raw event batch and
+//! upserting the feature-28 summary tables. Replaces the per-event-type
+//! upsert functions in `internal/analytics/sink.go` /
+//! `sink_unified.go`.
+//!
+//! Every upsert here keeps the Go original's exact SQL text and NULL/
+//! empty-string handling per column — this is a serialization-parity
+//! surface (dashboard queries and the retention cron depend on the
+//! existing column semantics), not a place for "cleaner" defaults.
+
+use helion_events::{topics, Event as BusEvent};
+use serde_json::{json, Value};
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use crate::extract::{extract_bool, extract_i32, extract_i64, extract_str, sanitise_ip, truncate};
+use crate::sink::SinkDb;
+
+/// The canonical string for the hash-actor PII mode (feature 28). Any
+/// other [`PiiConfig::mode`] value — including the default empty
+/// string — leaves actor/operator_cn/remote_ip columns in plaintext.
+pub const PII_MODE_HASH_ACTOR: &str = "hash_actor";
+
+/// Feature 28 PII-hashing policy. When `mode == PII_MODE_HASH_ACTOR`,
+/// [`PgSink`] writes `sha256(salt || raw)` into the `actor` columns of
+/// feature-28 tables instead of the raw value. An empty `salt` still
+/// hashes (bound-same-actor for trend graphs) but is trivially
+/// brute-forceable against a short subject list — callers should warn
+/// on that combination at startup, same as the Go original's boot log.
+#[derive(Debug, Clone, Default)]
+pub struct PiiConfig {
+    pub mode: String,
+    pub salt: String,
+}
+
+impl PiiConfig {
+    fn hash_actor_if_enabled(&self, raw: &str) -> String {
+        if raw.is_empty() || self.mode != PII_MODE_HASH_ACTOR {
+            return raw.to_string();
+        }
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(self.salt.as_bytes());
+        hasher.update(raw.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+}
+
+/// Writes analytics event batches to PostgreSQL.
+pub struct PgSink {
+    pool: PgPool,
+    pii: PiiConfig,
+}
+
+impl PgSink {
+    pub fn new(pool: PgPool, pii: PiiConfig) -> Self {
+        Self { pool, pii }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+#[async_trait::async_trait]
+impl SinkDb for PgSink {
+    async fn flush_batch(&self, batch: &[BusEvent]) -> Result<(), sqlx::Error> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        insert_events(&mut tx, batch).await?;
+        for evt in batch {
+            self.upsert_summary(&mut tx, evt).await?;
+        }
+        tx.commit().await
+    }
+}
+
+fn event_uuid(id: &str) -> uuid::Uuid {
+    id.parse().unwrap_or_else(|_| uuid::Uuid::new_v4())
+}
+
+fn opt(s: String) -> Option<String> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn opt_i32(n: i32) -> Option<i32> {
+    if n == 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+fn opt_i64(n: i64) -> Option<i64> {
+    if n == 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// Batch-inserts rows into the `events` table via a single multi-row
+/// `INSERT ... ON CONFLICT (id) DO NOTHING`.
+async fn insert_events(tx: &mut Transaction<'_, Postgres>, batch: &[BusEvent]) -> Result<(), sqlx::Error> {
+    let mut qb = QueryBuilder::<Postgres>::new(
+        "INSERT INTO events (id, event_type, timestamp, data, job_id, node_id, workflow_id) ",
+    );
+    qb.push_values(batch, |mut b, evt| {
+        b.push_bind(event_uuid(&evt.id))
+            .push_bind(evt.topic.clone())
+            .push_bind(evt.timestamp)
+            .push_bind(evt.data.clone())
+            .push_bind(extract_str(&evt.data, "job_id"))
+            .push_bind(extract_str(&evt.data, "node_id"))
+            .push_bind(extract_str(&evt.data, "workflow_id"));
+    });
+    qb.push(" ON CONFLICT (id) DO NOTHING");
+    qb.build().execute(&mut **tx).await?;
+    Ok(())
+}
+
+impl PgSink {
+    async fn upsert_summary(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        match evt.topic.as_str() {
+            topics::JOB_SUBMITTED => self.upsert_job_submitted(tx, evt).await,
+            topics::JOB_TRANSITION => self.upsert_job_transition(tx, evt).await,
+            topics::JOB_COMPLETED => self.upsert_job_completed(tx, evt).await,
+            topics::JOB_FAILED => self.upsert_job_failed(tx, evt).await,
+            topics::JOB_RETRYING => self.upsert_job_retrying(tx, evt).await,
+            topics::NODE_REGISTERED => self.upsert_node_registered(tx, evt).await,
+            topics::NODE_STALE => self.upsert_node_stale(tx, evt).await,
+            topics::NODE_REVOKED => self.upsert_node_revoked(tx, evt).await,
+
+            topics::WORKFLOW_COMPLETED => self.upsert_workflow_outcome(tx, evt, "completed").await,
+            topics::WORKFLOW_FAILED => self.upsert_workflow_outcome(tx, evt, "failed").await,
+            topics::JOB_UNSCHEDULABLE => self.upsert_unschedulable(tx, evt).await,
+            topics::ML_RESOLVE_FAILED => Ok(()), // raw event is enough for the Pipelines view today
+            topics::DATASET_REGISTERED => self.upsert_registry_mutation(tx, evt, "dataset", "registered").await,
+            topics::DATASET_DELETED => self.upsert_registry_mutation(tx, evt, "dataset", "deleted").await,
+            topics::MODEL_REGISTERED => self.upsert_registry_mutation(tx, evt, "model", "registered").await,
+            topics::MODEL_DELETED => self.upsert_registry_mutation(tx, evt, "model", "deleted").await,
+
+            topics::SUBMISSION_RECORDED => self.upsert_submission_history(tx, evt).await,
+            topics::AUTH_OK => self.upsert_auth_event(tx, evt, "login").await,
+            topics::AUTH_FAIL => self.upsert_auth_event(tx, evt, "auth_fail").await,
+            topics::AUTH_RATE_LIMIT => self.upsert_auth_event(tx, evt, "rate_limit").await,
+            topics::AUTH_TOKEN_MINT => self.upsert_auth_event(tx, evt, "token_mint").await,
+            topics::ARTIFACT_UPLOADED => self.upsert_artifact_transfer(tx, evt, "upload").await,
+            topics::ARTIFACT_DOWNLOADED => self.upsert_artifact_transfer(tx, evt, "download").await,
+            topics::SERVICE_PROBE_TRANSITION => self.upsert_service_probe_event(tx, evt).await,
+            topics::JOB_LOG => self.upsert_job_log(tx, evt).await,
+
+            _ => Ok(()),
+        }
+    }
+
+    // ── job summary ──────────────────────────────────────────────────
+
+    async fn upsert_job_submitted(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let job_id = extract_str(&evt.data, "job_id");
+        if job_id.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO job_summary (job_id, command, priority, submitted_at, final_status)
+            VALUES ($1, $2, $3, $4, 'pending')
+            ON CONFLICT (job_id) DO UPDATE SET
+                command      = COALESCE(EXCLUDED.command, job_summary.command),
+                priority     = COALESCE(EXCLUDED.priority, job_summary.priority),
+                submitted_at = COALESCE(EXCLUDED.submitted_at, job_summary.submitted_at)
+            "#,
+        )
+        .bind(job_id)
+        .bind(extract_str(&evt.data, "command"))
+        .bind(extract_i32(&evt.data, "priority"))
+        .bind(evt.timestamp)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_job_transition(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let job_id = extract_str(&evt.data, "job_id");
+        if job_id.is_empty() {
+            return Ok(());
+        }
+        let to_status = extract_str(&evt.data, "to_status");
+        let node_id = opt(extract_str(&evt.data, "node_id"));
+
+        if to_status == "running" {
+            sqlx::query(
+                r#"
+                INSERT INTO job_summary (job_id, final_status, node_id, started_at)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (job_id) DO UPDATE SET
+                    final_status = EXCLUDED.final_status,
+                    node_id      = COALESCE(EXCLUDED.node_id, job_summary.node_id),
+                    started_at   = COALESCE(job_summary.started_at, EXCLUDED.started_at)
+                "#,
+            )
+            .bind(job_id)
+            .bind(to_status)
+            .bind(node_id)
+            .bind(evt.timestamp)
+            .execute(&mut **tx)
+            .await?;
+            return Ok(());
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO job_summary (job_id, final_status, node_id)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (job_id) DO UPDATE SET
+                final_status = EXCLUDED.final_status,
+                node_id      = COALESCE(EXCLUDED.node_id, job_summary.node_id)
+            "#,
+        )
+        .bind(job_id)
+        .bind(to_status)
+        .bind(node_id)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_job_completed(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let job_id = extract_str(&evt.data, "job_id");
+        if job_id.is_empty() {
+            return Ok(());
+        }
+        let node_id = extract_str(&evt.data, "node_id");
+
+        sqlx::query(
+            r#"
+            INSERT INTO job_summary (job_id, final_status, node_id, completed_at, duration_ms)
+            VALUES ($1, 'completed', $2, $3, $4)
+            ON CONFLICT (job_id) DO UPDATE SET
+                final_status = 'completed',
+                node_id      = COALESCE(EXCLUDED.node_id, job_summary.node_id),
+                completed_at = EXCLUDED.completed_at,
+                duration_ms  = EXCLUDED.duration_ms
+            "#,
+        )
+        .bind(&job_id)
+        .bind(opt(node_id.clone()))
+        .bind(evt.timestamp)
+        .bind(extract_i64(&evt.data, "duration_ms"))
+        .execute(&mut **tx)
+        .await?;
+
+        if !node_id.is_empty() {
+            sqlx::query(
+                r#"
+                INSERT INTO node_summary (node_id, first_seen, last_seen, jobs_completed)
+                VALUES ($1, $2, $2, 1)
+                ON CONFLICT (node_id) DO UPDATE SET
+                    last_seen      = EXCLUDED.last_seen,
+                    jobs_completed = node_summary.jobs_completed + 1
+                "#,
+            )
+            .bind(node_id)
+            .bind(evt.timestamp)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn upsert_job_failed(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let job_id = extract_str(&evt.data, "job_id");
+        if job_id.is_empty() {
+            return Ok(());
+        }
+        let node_id = extract_str(&evt.data, "node_id");
+
+        sqlx::query(
+            r#"
+            INSERT INTO job_summary (job_id, final_status, completed_at, last_error, last_exit_code, attempts)
+            VALUES ($1, 'failed', $2, $3, $4, $5)
+            ON CONFLICT (job_id) DO UPDATE SET
+                final_status   = 'failed',
+                completed_at   = EXCLUDED.completed_at,
+                last_error     = EXCLUDED.last_error,
+                last_exit_code = EXCLUDED.last_exit_code,
+                attempts       = EXCLUDED.attempts
+            "#,
+        )
+        .bind(&job_id)
+        .bind(evt.timestamp)
+        .bind(extract_str(&evt.data, "error"))
+        .bind(extract_i32(&evt.data, "exit_code"))
+        .bind(extract_i32(&evt.data, "attempt"))
+        .execute(&mut **tx)
+        .await?;
+
+        if !node_id.is_empty() {
+            sqlx::query(
+                r#"
+                INSERT INTO node_summary (node_id, first_seen, last_seen, jobs_failed)
+                VALUES ($1, $2, $2, 1)
+                ON CONFLICT (node_id) DO UPDATE SET
+                    last_seen   = EXCLUDED.last_seen,
+                    jobs_failed = node_summary.jobs_failed + 1
+                "#,
+            )
+            .bind(node_id)
+            .bind(evt.timestamp)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn upsert_job_retrying(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let job_id = extract_str(&evt.data, "job_id");
+        if job_id.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO job_summary (job_id, final_status, attempts)
+            VALUES ($1, 'retrying', $2)
+            ON CONFLICT (job_id) DO UPDATE SET
+                final_status = 'retrying',
+                attempts     = EXCLUDED.attempts
+            "#,
+        )
+        .bind(job_id)
+        .bind(extract_i32(&evt.data, "attempt"))
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    // ── node summary ─────────────────────────────────────────────────
+
+    async fn upsert_node_registered(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let node_id = extract_str(&evt.data, "node_id");
+        if node_id.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO node_summary (node_id, address, first_seen, last_seen)
+            VALUES ($1, $2, $3, $3)
+            ON CONFLICT (node_id) DO UPDATE SET
+                address   = COALESCE(EXCLUDED.address, node_summary.address),
+                last_seen = EXCLUDED.last_seen
+            "#,
+        )
+        .bind(node_id)
+        .bind(extract_str(&evt.data, "address"))
+        .bind(evt.timestamp)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_node_stale(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let node_id = extract_str(&evt.data, "node_id");
+        if node_id.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO node_summary (node_id, first_seen, last_seen, times_stale)
+            VALUES ($1, $2, $2, 1)
+            ON CONFLICT (node_id) DO UPDATE SET
+                last_seen   = EXCLUDED.last_seen,
+                times_stale = node_summary.times_stale + 1
+            "#,
+        )
+        .bind(node_id)
+        .bind(evt.timestamp)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_node_revoked(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let node_id = extract_str(&evt.data, "node_id");
+        if node_id.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO node_summary (node_id, first_seen, last_seen, times_revoked)
+            VALUES ($1, $2, $2, 1)
+            ON CONFLICT (node_id) DO UPDATE SET
+                last_seen     = EXCLUDED.last_seen,
+                times_revoked = node_summary.times_revoked + 1
+            "#,
+        )
+        .bind(node_id)
+        .bind(evt.timestamp)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    // ── workflow outcomes (feature 40) ──────────────────────────────
+
+    async fn upsert_workflow_outcome(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+        outcome: &str,
+    ) -> Result<(), sqlx::Error> {
+        let workflow_id = extract_str(&evt.data, "workflow_id");
+        if workflow_id.is_empty() {
+            return Ok(());
+        }
+        let job_count = extract_i32(&evt.data, "job_count");
+        let success_count = extract_i32(&evt.data, "success_count");
+        let failed_count = extract_i32(&evt.data, "failed_count");
+        let owner_principal = opt(extract_str(&evt.data, "owner_principal"));
+        let failed_job = opt(extract_str(&evt.data, "failed_job"));
+
+        let tags = evt.data.get("tags").cloned().filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
+
+        let started_at_raw = extract_str(&evt.data, "started_at");
+        let started_at: Option<OffsetDateTime> =
+            if started_at_raw.is_empty() { None } else { OffsetDateTime::parse(&started_at_raw, &Rfc3339).ok() };
+
+        let duration_ms = opt_i64(extract_i64(&evt.data, "duration_ms"));
+
+        sqlx::query(
+            r#"
+            INSERT INTO workflow_outcomes (
+                workflow_id, status, completed_at,
+                job_count, success_count, failed_count,
+                failed_job, owner_principal, tags,
+                started_at, duration_ms
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            ON CONFLICT (workflow_id) DO UPDATE SET
+                status          = EXCLUDED.status,
+                completed_at    = EXCLUDED.completed_at,
+                job_count       = EXCLUDED.job_count,
+                success_count   = EXCLUDED.success_count,
+                failed_count    = EXCLUDED.failed_count,
+                failed_job      = EXCLUDED.failed_job,
+                owner_principal = EXCLUDED.owner_principal,
+                tags            = EXCLUDED.tags,
+                started_at      = EXCLUDED.started_at,
+                duration_ms     = EXCLUDED.duration_ms
+            "#,
+        )
+        .bind(workflow_id)
+        .bind(outcome)
+        .bind(evt.timestamp)
+        .bind(job_count)
+        .bind(success_count)
+        .bind(failed_count)
+        .bind(failed_job)
+        .bind(owner_principal)
+        .bind(tags)
+        .bind(started_at)
+        .bind(duration_ms)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_unschedulable(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let job_id = extract_str(&evt.data, "job_id");
+        if job_id.is_empty() {
+            return Ok(());
+        }
+        let reason = extract_str(&evt.data, "reason");
+        let selector = evt
+            .data
+            .get("unsatisfied_selector")
+            .filter(|v| !v.is_null())
+            .or_else(|| evt.data.get("selector").filter(|v| !v.is_null()))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        sqlx::query(
+            r#"
+            INSERT INTO unschedulable_events (occurred_at, job_id, selector, reason)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (job_id, occurred_at) DO NOTHING
+            "#,
+        )
+        .bind(evt.timestamp)
+        .bind(job_id)
+        .bind(selector)
+        .bind(reason)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_registry_mutation(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+        kind: &str,
+        action: &str,
+    ) -> Result<(), sqlx::Error> {
+        let name = extract_str(&evt.data, "name");
+        let version = extract_str(&evt.data, "version");
+        if name.is_empty() || version.is_empty() {
+            return Ok(());
+        }
+        let uri = opt(extract_str(&evt.data, "uri"));
+        let actor = opt(self.pii.hash_actor_if_enabled(&extract_str(&evt.data, "actor")));
+        let size_bytes = opt_i64(extract_i64(&evt.data, "size_bytes"));
+
+        sqlx::query(
+            r#"
+            INSERT INTO registry_mutations (occurred_at, kind, action, name, version, uri, actor, size_bytes)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (kind, name, version, action, occurred_at) DO NOTHING
+            "#,
+        )
+        .bind(evt.timestamp)
+        .bind(kind)
+        .bind(action)
+        .bind(name)
+        .bind(version)
+        .bind(uri)
+        .bind(actor)
+        .bind(size_bytes)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_submission_history(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let resource_id = extract_str(&evt.data, "resource_id");
+        let kind = extract_str(&evt.data, "kind");
+        if resource_id.is_empty() || kind.is_empty() {
+            return Ok(());
+        }
+        let actor = self.pii.hash_actor_if_enabled(&extract_str(&evt.data, "actor"));
+        let operator_cn = opt(self.pii.hash_actor_if_enabled(&extract_str(&evt.data, "operator_cn")));
+        let mut source = extract_str(&evt.data, "source");
+        if source.is_empty() {
+            source = topics::submission_source::UNKNOWN.to_string();
+        }
+        let dry_run = extract_bool(&evt.data, "dry_run");
+        let accepted = extract_bool(&evt.data, "accepted");
+        let reject_reason = opt(extract_str(&evt.data, "reject_reason"));
+        let user_agent = opt(truncate(&extract_str(&evt.data, "user_agent"), 256));
+
+        sqlx::query(
+            r#"
+            INSERT INTO submission_history
+                (id, submitted_at, actor, operator_cn, source, kind, resource_id,
+                 dry_run, accepted, reject_reason, user_agent)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            ON CONFLICT (id) DO NOTHING
+            "#,
+        )
+        .bind(event_uuid(&evt.id))
+        .bind(evt.timestamp)
+        .bind(actor)
+        .bind(operator_cn)
+        .bind(source)
+        .bind(kind)
+        .bind(resource_id)
+        .bind(dry_run)
+        .bind(accepted)
+        .bind(reject_reason)
+        .bind(user_agent)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_auth_event(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+        event_type: &str,
+    ) -> Result<(), sqlx::Error> {
+        let actor = opt(self.pii.hash_actor_if_enabled(&extract_str(&evt.data, "actor")));
+        let remote_ip = opt(sanitise_ip(&extract_str(&evt.data, "remote_ip")));
+        let user_agent = opt(truncate(&extract_str(&evt.data, "user_agent"), 256));
+        let reason = opt(extract_str(&evt.data, "reason"));
+
+        sqlx::query(
+            r#"
+            INSERT INTO auth_events (occurred_at, event_type, actor, remote_ip, user_agent, reason)
+            VALUES ($1, $2, $3, $4::inet, $5, $6)
+            "#,
+        )
+        .bind(evt.timestamp)
+        .bind(event_type)
+        .bind(actor)
+        .bind(remote_ip)
+        .bind(user_agent)
+        .bind(reason)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_artifact_transfer(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+        direction: &str,
+    ) -> Result<(), sqlx::Error> {
+        let uri = extract_str(&evt.data, "uri");
+        if uri.is_empty() {
+            return Ok(());
+        }
+        let job_id = opt(extract_str(&evt.data, "job_id"));
+        let bytes = extract_i64(&evt.data, "bytes");
+        let duration_ms = opt_i32(extract_i32(&evt.data, "duration_ms"));
+
+        // sha256_ok may be absent (upload) or present (download with
+        // verify); NULL distinguishes "not checked" from "checked and
+        // failed".
+        let sha256_ok: Option<bool> = evt.data.get("sha256_ok").and_then(Value::as_bool);
+
+        sqlx::query(
+            r#"
+            INSERT INTO artifact_transfers
+                (occurred_at, direction, job_id, uri, bytes, sha256_ok, duration_ms)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (occurred_at, job_id, direction, uri) DO NOTHING
+            "#,
+        )
+        .bind(evt.timestamp)
+        .bind(direction)
+        .bind(job_id)
+        .bind(uri)
+        .bind(bytes)
+        .bind(sha256_ok)
+        .bind(duration_ms)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_service_probe_event(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let job_id = extract_str(&evt.data, "job_id");
+        let new_state = extract_str(&evt.data, "new_state");
+        if job_id.is_empty() || new_state.is_empty() {
+            return Ok(());
+        }
+        let consecutive_fails = opt_i32(extract_i32(&evt.data, "consecutive_fails"));
+
+        sqlx::query(
+            r#"
+            INSERT INTO service_probe_events (occurred_at, job_id, new_state, consecutive_fails)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (job_id, occurred_at) DO NOTHING
+            "#,
+        )
+        .bind(evt.timestamp)
+        .bind(job_id)
+        .bind(new_state)
+        .bind(consecutive_fails)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_job_log(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+        let job_id = extract_str(&evt.data, "job_id");
+        if job_id.is_empty() {
+            return Ok(());
+        }
+        let seq = extract_i64(&evt.data, "seq");
+        let data = extract_str(&evt.data, "data");
+
+        sqlx::query(
+            r#"
+            INSERT INTO job_log_entries (occurred_at, job_id, seq, data)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (job_id, seq) DO NOTHING
+            "#,
+        )
+        .bind(evt.timestamp)
+        .bind(job_id)
+        .bind(seq)
+        .bind(data)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_actor_disabled_by_default() {
+        let pii = PiiConfig::default();
+        assert_eq!(pii.hash_actor_if_enabled("alice"), "alice");
+    }
+
+    #[test]
+    fn hash_actor_hashes_when_enabled() {
+        let pii = PiiConfig { mode: PII_MODE_HASH_ACTOR.to_string(), salt: "pepper".to_string() };
+        let hashed = pii.hash_actor_if_enabled("alice");
+        assert_ne!(hashed, "alice");
+        assert_eq!(hashed.len(), 64); // sha256 hex
+        // deterministic for the same salt+actor
+        assert_eq!(hashed, pii.hash_actor_if_enabled("alice"));
+    }
+
+    #[test]
+    fn hash_actor_empty_stays_empty() {
+        let pii = PiiConfig { mode: PII_MODE_HASH_ACTOR.to_string(), salt: "s".to_string() };
+        assert_eq!(pii.hash_actor_if_enabled(""), "");
+    }
+
+    #[test]
+    fn event_uuid_falls_back_on_invalid_id() {
+        let u1 = event_uuid("not-a-uuid");
+        let u2 = event_uuid("not-a-uuid");
+        assert_ne!(u1, u2, "invalid ids should each get a fresh uuid, not collide");
+    }
+
+    #[test]
+    fn event_uuid_parses_valid_id() {
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(event_uuid(&id.to_string()), id);
+    }
+}
