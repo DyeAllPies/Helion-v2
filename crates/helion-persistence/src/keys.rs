@@ -12,6 +12,7 @@
 //! auth/root_token                – Root token, sealed or plaintext.
 //! datasets/{name}/{version}     – Registered dataset metadata record.
 //! models/{name}/{version}       – Registered model metadata record.
+//! logs/{jobID}/{seq}            – Job log chunk (stdout/stderr), append-only.
 //! ```
 //!
 //! The separator is `/` so a byte-order prefix scan returns every key under a
@@ -26,6 +27,7 @@ pub const PREFIX_TOKENS: &str = "tokens/";
 pub const PREFIX_AUTH: &str = "auth/";
 pub const PREFIX_DATASETS: &str = "datasets/";
 pub const PREFIX_MODELS: &str = "models/";
+pub const PREFIX_LOGS: &str = "logs/";
 
 /// Key for the JWT signing secret (plaintext form).
 pub fn jwt_secret_key() -> Vec<u8> {
@@ -92,4 +94,17 @@ pub fn dataset_key(name: &str, version: &str) -> Vec<u8> {
 /// rationale.
 pub fn model_key(name: &str, version: &str) -> Vec<u8> {
     format!("{PREFIX_MODELS}{name}/{version}").into_bytes()
+}
+
+/// Key for a single job log chunk. Zero-padded `seq` (`{:020}`) keeps
+/// lexicographic byte order equal to numeric sequence order, mirroring
+/// [`audit_key`]'s timestamp padding.
+pub fn log_key(job_id: &str, seq: u64) -> Vec<u8> {
+    format!("{PREFIX_LOGS}{job_id}/{seq:020}").into_bytes()
+}
+
+/// Key prefix for every log chunk belonging to `job_id`; a prefix scan
+/// on this returns the job's chunks in sequence order.
+pub fn log_prefix(job_id: &str) -> Vec<u8> {
+    format!("{PREFIX_LOGS}{job_id}/").into_bytes()
 }

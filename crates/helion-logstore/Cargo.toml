@@ -1,0 +1,18 @@
+[package]
+name = "helion-logstore"
+version = "0.1.0"
+edition = "2021"
+description = "Job log storage, PG reconciliation, secret scrubbing (replaces internal/logstore)"
+
+[dependencies]
+helion-persistence = { path = "../helion-persistence" }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+tracing = "0.1"
+thiserror = "1"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
