@@ -290,7 +290,14 @@ command line, applied before `docker` even sees argv. `MSYS_NO_PATHCONV=1`
 fixes this case too; when a containerized binary reports a "file not
 found" for a path that's clearly correct, check `echo` of the exact
 argument under Git Bash before assuming the binary or its file I/O is at
-fault.
+fault. Also hits `docker exec` the same way (#121, 2026-07-01):
+`docker exec <container> cat /app/state/root-token` silently became `cat
+'C:/Program Files/Git/app/state/root-token'` and failed with "No such
+file or directory" against the *host* filesystem, not the container's —
+`MSYS_NO_PATHCONV=1 docker exec ...` fixed it. Default to prefixing every
+`docker` invocation (not just `run`) with `MSYS_NO_PATHCONV=1` on Windows
+whenever an argument has a leading `/` meant for the container's
+filesystem.
 
 **Ad-hoc `docker run -v <name>:/path` against a Compose-managed named
 volume needs the Compose project-name prefix, or it silently creates a
