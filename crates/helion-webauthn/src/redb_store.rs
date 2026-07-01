@@ -16,6 +16,8 @@
 //! `update_sign_count` write both keys as sequential calls. This is
 //! consistent with every other `Store` consumer in this codebase.
 
+use std::path::Path;
+
 use helion_persistence::Store as PersistenceStore;
 use prost::Message;
 
@@ -65,17 +67,35 @@ fn decode_all(raws: Vec<RawJson>) -> Result<Vec<CredentialRecord>> {
 /// no in-memory cache — mirrors Go's `BadgerStore`'s own no-cache design,
 /// and appropriate since WebAuthn credential lookups are not on any
 /// frequent hot path.
-pub struct RedbStore<'a> {
-    db: &'a PersistenceStore,
+///
+/// Owns its `Store` rather than borrowing it (unlike an earlier version
+/// of this type) — mirrors `helion_registry::RegistryStore`,
+/// `helion_scheduler::JobStore`, etc., which all own the `Store` they're
+/// backed by. A borrowing `RedbStore<'a>` couldn't be held in a
+/// `'static Arc<dyn CredentialStore>` (a coordinator binary's state
+/// shape) without a self-owning wrapper.
+pub struct RedbStore {
+    db: PersistenceStore,
 }
 
-impl<'a> RedbStore<'a> {
-    pub fn new(db: &'a PersistenceStore) -> Self {
+impl RedbStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self { db: PersistenceStore::open(path)? })
+    }
+
+    pub fn with_persistence(db: PersistenceStore) -> Self {
         Self { db }
+    }
+
+    /// Closes the underlying `Store`. Test-only: production callers hold
+    /// this for the coordinator's lifetime and never call it.
+    #[cfg(test)]
+    fn close(&self) -> Result<()> {
+        self.db.close().map_err(Error::from)
     }
 }
 
-impl CredentialStore for RedbStore<'_> {
+impl CredentialStore for RedbStore {
     fn create(&self, rec: CredentialRecord) -> Result<()> {
         if rec.credential.id.is_empty() {
             return Err(Error::InvalidRecord("empty credential ID".to_string()));
@@ -189,15 +209,13 @@ mod tests {
         let path = dir.path().join("webauthn.redb");
 
         {
-            let db = PersistenceStore::open(path.clone()).expect("open");
-            let store = RedbStore::new(&db);
+            let store = RedbStore::open(path.clone()).expect("open");
             store.create(make_record(&[0x01], "alice", 0)).unwrap();
             store.create(make_record(&[0x02], "bob", 0)).unwrap();
         }
 
         {
-            let db = PersistenceStore::open(path).expect("reopen");
-            let store = RedbStore::new(&db);
+            let store = RedbStore::open(path).expect("reopen");
             let list = store.list().unwrap();
             assert_eq!(list.len(), 2);
         }
@@ -206,10 +224,9 @@ mod tests {
     #[test]
     fn list_read_error_branch_after_close() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = PersistenceStore::open(dir.path().join("webauthn.redb")).expect("open");
-        let store = RedbStore::new(&db);
+        let store = RedbStore::open(dir.path().join("webauthn.redb")).expect("open");
         store.create(make_record(&[0x01], "alice", 0)).unwrap();
-        let _ = db.close();
+        store.close().unwrap();
         assert!(store.list().is_err());
     }
 }

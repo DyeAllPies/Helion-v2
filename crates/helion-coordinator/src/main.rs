@@ -39,9 +39,8 @@
 //! file export, the node-prune loop, and the optional analytics pipeline
 //! (migrations + `Sink` + REST routes), all gated exactly as the Go
 //! original gates them. WebAuthn/FIDO2 admin routes (#125) are gated on
-//! `HELION_WEBAUTHN_RP_ORIGIN` and use an in-memory (`MemStore`) credential
-//! store — a persistent `RedbStore`-backed wiring is a follow-up (see
-//! `helion_api::webauthn_handlers`'s doc comment).
+//! `HELION_WEBAUTHN_RP_ORIGIN` and use a `RedbStore`-backed credential
+//! store, persisted under `db_root.join("webauthn")` (#138).
 //!
 //! Deferred — no Rust port exists yet for any of these, so wiring them here
 //! would mean inventing new library code inside a binary crate, which this
@@ -250,17 +249,18 @@ async fn main() -> Result<()> {
         .merge(ws_router(ws_state));
 
     // WebAuthn/FIDO2 admin routes (#125) — gated on `HELION_WEBAUTHN_RP_ORIGIN`.
-    // Credential storage is `MemStore` (in-memory) for now: `RedbStore`
-    // borrows its `helion_persistence::Store` by reference, which doesn't
-    // fit this binary's `'static` `Arc<dyn CredentialStore>` state shape
-    // without a self-owning wrapper — a real persistence backend is a
-    // follow-up, not required for the REST surface itself to exist.
+    // Credential storage is `RedbStore`, persisted alongside the other
+    // per-domain stores under `db_root` (#138 — `RedbStore` now owns its
+    // `Store` rather than borrowing it, so it fits this binary's
+    // `'static` `Arc<dyn CredentialStore>` state shape).
     if let Some(wa_cfg) = &cfg.webauthn {
         let webauthn = build_webauthn(&wa_cfg.rp_id, &wa_cfg.rp_origin, &wa_cfg.rp_name)
             .context("build WebAuthn ceremony instance")?;
+        let webauthn_store = helion_webauthn::RedbStore::open(db_root.join("webauthn"))
+            .context("open webauthn credential store")?;
         let webauthn_state = WebAuthnApiState::new(
             webauthn,
-            Arc::new(helion_webauthn::MemStore::new()),
+            Arc::new(webauthn_store),
             token_manager.clone(),
             auth_state.clone(),
             Some(audit.clone()),
