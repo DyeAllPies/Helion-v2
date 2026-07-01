@@ -3,6 +3,37 @@
 Specific traps hit in past sessions. Check here if you're about to do one
 of the things below; otherwise skip this file.
 
+**rustls `ServerConfig`/`ClientConfig::builder()` panics with "Could not
+automatically determine the process-level CryptoProvider"** (#121,
+2026-07, first real `test-rust-docker.sh` run): a crate can request
+`rustls = { features = ["ring"] }` and still end up in a binary that also
+links `aws-lc-rs` — Cargo unifies rustls's provider features across the
+whole workspace, and something like `aws-sdk-s3`/`sqlx`'s rustls feature
+defaults to `aws-lc-rs`. With both providers compiled in, rustls refuses
+to auto-pick and panics the first time any `ServerConfig`/`ClientConfig`
+builder actually runs — this hits the *real* coordinator/node binaries at
+TLS-config build time, not just `cargo test`. Fix at the call site (not
+Cargo.toml): explicitly `rustls::crypto::ring::default_provider()
+.install_default()` once, behind a `std::sync::Once`, before building any
+rustls config (see `crates/helion-pqcrypto/src/ca.rs`'s
+`ensure_crypto_provider`). Don't assume disabling default-features
+elsewhere fixes it — feature unification means one crate anywhere in the
+graph enabling `aws-lc-rs` is enough.
+
+**`scripts/test-rust-docker.sh` / CI's `test-rust` job, Debian's
+`protobuf-compiler` apt package** (#121, 2026-07): doesn't pull in
+`/usr/include/google/protobuf/*.proto` (the well-known types —
+`timestamp.proto` etc.) — those ship in the separate `libprotobuf-dev`
+package. Without it, any crate whose `.proto` imports a well-known type
+fails `tonic_build`/`prost_build` with "Import ... was not found", even
+though the same `.proto` compiles fine on a dev machine with a
+full protoc release-zip install (which bundles `include/google/protobuf`
+next to the binary). Install both packages together. Also: `rust:1-*`
+Docker images ship no `clippy` component by default (unlike CI's
+`dtolnay/rust-toolchain@stable` step, which requests it explicitly) —
+`rustup component add clippy` before the first `cargo clippy` call in any
+Dockerfile/script that talks to the image's toolchain directly.
+
 **Extracting `/tmp` files for a subagent on Windows** (#72, 2026-06): Git
 Bash's `/tmp` is a Git-for-Windows mount, not `C:\tmp`, and `Read`/`Glob`
 don't resolve it the way Bash does. Write extracted files to the session
