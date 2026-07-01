@@ -241,3 +241,29 @@ connection. The compiler error (`the trait bound &mut Transaction<'_,
 Postgres>: Executor<'_> is not satisfied`) doesn't say "add another
 deref"; it lists unrelated `Executor` impls (`&mut PgConnection`, `&mut
 PgListener`, `&Pool`) which makes the fix non-obvious on first read.
+
+**Any crate that transitively depends on `webauthn-rs-core` breaks native
+Windows builds, even with `default-features = false`** (#125, 2026-07):
+`webauthn-rs-core` unconditionally depends on `webauthn-attestation-ca`,
+which depends on the `openssl` crate (not `rustls`) regardless of
+`webauthn-rs`'s own feature flags -- `cargo tree -p <crate> -i
+openssl-sys` confirms the chain. `openssl-sys`'s build script fails on
+Windows without a manually-installed OpenSSL + `OPENSSL_DIR` env var, so
+`cargo build/check/clippy/test` for any crate pulling in `webauthn-rs`
+(directly or transitively) needs the same Docker-Linux-build workaround
+`helion-node`/`helion-coordinator` already need for their Unix-only
+`tokio::net::UnixStream` imports (see the entries above) -- this isn't
+specific to WebAuthn's own code, so don't waste time trying to feature-
+flag it away.
+
+**`docker run -v <path>:/app -w /app` from Git Bash on Windows mangles
+`/app`** (#125, 2026-07): Git Bash's automatic Unix-path-to-Windows-path
+conversion rewrites the container-side `/app` argument (in both `-v`
+and `-w`) into a host path like `C:/Program Files/Git/app` before Docker
+ever sees it, producing "the working directory '...' is invalid, it
+needs to be an absolute path" -- even though the command looks correct.
+Prefix the whole `docker run` invocation with `MSYS_NO_PATHCONV=1` to
+disable that conversion; also pass the host-side mount path in
+Windows-drive form (`pwd -W`, e.g. `C:/Users/.../helion-v2`, not the
+Git-Bash `/c/Users/...` form) since Docker Desktop on Windows expects
+that form for the host side of a bind mount.
