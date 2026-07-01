@@ -146,6 +146,27 @@ not something a "give me everything" production feature should pull in).
 Add `"test-util"` explicitly alongside `"full"` in the crate's
 dev-dependency line.
 
+**Extracting a certificate's serial number from presented DER bytes needs
+`x509-parser`, not the `rcgen`/`rustls-pki-types` types already in
+`helion-pqcrypto`** (#134, 2026-07): `CA::issue_node_cert` returns the
+serial it generated (`IssuedCert.serial: u64`), but a caller that only has
+a *presented* cert (e.g. Register-RPC DER bytes from a node, mirroring
+Go's `VerifyNodeCertMLDSA(derBytes []byte)`) has no way to recover that
+serial from `rcgen::CertificateParams` or `rustls_pki_types::CertificateDer`
+— neither exposes parsed TBS fields. Pulled in `x509-parser` (already a
+transitive dep in `Cargo.lock` via `rcgen`, just not a direct one) and used
+`X509Certificate::from_der(..).raw_serial()` to get the DER INTEGER's raw
+bytes. Two traps: (1) `tbs_certificate.serial` is `num_bigint::BigUint`
+only when asn1-rs's `bigint` feature is enabled (not guaranteed on) — use
+`raw_serial()` (`&[u8]`) instead and reconstruct the `u64` manually; (2)
+DER INTEGERs prepend a `0x00` pad byte when the raw value's high bit is
+set (to keep it non-negative) — since `fresh_serial()` here is nanosecond
+timestamps that easily set the high bit, strip a `raw.len() > 8 && raw[0]
+== 0` leading byte before right-aligning into an 8-byte buffer, or the u64
+reconstruction is silently wrong (extra byte overflows the 8-byte buffer
+instead of parsing). See `crates/helion-pqcrypto/src/ca.rs`'s
+`parse_cert_serial`/`verify_node_cert_mldsa_der`.
+
 **`sqlx::Transaction` passed as `&mut Transaction<'_, Postgres>` into a
 helper function needs a double deref (`&mut **tx`), not `&mut *tx`, to
 satisfy `Executor`** (#100, 2026-06). `Transaction<DB>` implements
