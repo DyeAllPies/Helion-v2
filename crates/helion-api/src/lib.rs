@@ -44,6 +44,12 @@
 //! — see `registry_handlers`'s module doc comment for what's narrower than
 //! the Go original (no rate limiter, no share-mutation endpoints).
 //!
+//! [`env_denylist`] (#108) is the feature-25 dynamic-loader env-var
+//! denylist plus per-node `HELION_ENV_DENYLIST_EXCEPTIONS` overrides,
+//! wired into `job_handlers::submit_job` between the authz check and the
+//! dry-run short-circuit; `JobApiState::audit`/`env_denylist_exceptions`
+//! also give `submit_job` its first `Arc<AuditLogger>` wiring.
+//!
 //! [`dispatch::DispatchLoop`] (#77) is the dispatch *loop* — polling
 //! `JobStore` for pending jobs, workflow-eligibility gating, node
 //! selection, and firing [`GrpcNodeDispatcher`] (or any other
@@ -54,6 +60,7 @@
 mod auth;
 mod cluster_handlers;
 mod coordinator_server;
+mod env_denylist;
 mod job_handlers;
 mod registry_handlers;
 mod service_handlers;
@@ -63,6 +70,7 @@ mod ws_handlers;
 pub use auth::{authz_check, AuthState, AuthenticatedPrincipal};
 pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::CoordinatorServer;
+pub use env_denylist::{parse_env_denylist_exceptions, EnvDenylistException};
 pub use job_handlers::{router as job_router, JobApiState};
 pub use registry_handlers::{router as registry_router, RegistryApiState};
 pub use service_handlers::{router as service_router, ServiceApiState};
