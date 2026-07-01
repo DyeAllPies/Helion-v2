@@ -26,6 +26,17 @@ don't load it by default).
 - Check each issue's `Depends on:` line against the plan doc's phase table
   — don't start a Phase N+1 crate until its Phase N dependency is merged
   to `oxidation`.
+- **CI-flip and cutover issues (#122, #65, #123) are always last, not just
+  another item in the list.** Per the plan doc's Phase 6 row, `.github/
+  workflows/ci.yml` only flips to Rust-only once the coordinator is 100%
+  Rust-backed across *every* REST router the Playwright E2E suite
+  exercises — not just once the last "core" issue (e.g. #121) closes. A
+  2026-07-01 session picked up #122 immediately after #121 closed, while
+  #127/#128/#129/#130 (and other #120-deferral issues) were still open;
+  caught before any commit landed. Before picking up a CI-flip/cutover
+  issue, confirm every other open rust-rewrite issue is closed first — if
+  any remain, work one of those instead regardless of how close CI-flip
+  looks.
 - If the plan doc calls for a crate that has no issue yet, file one
   (`rust-rewrite` label, `Depends on:` line, Go package(s) it replaces),
   then board it per `helion-conventions`' "Issue tracking" (separate `gh
