@@ -37,7 +37,6 @@ pub(crate) fn for_each_store(f: impl Fn(&dyn CredentialStore)) {
     f(&mem);
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let db = helion_persistence::Store::open(dir.path().join("webauthn.redb")).expect("open store");
-    let redb = RedbStore::new(&db);
+    let redb = RedbStore::open(dir.path().join("webauthn.redb")).expect("open store");
     f(&redb);
 }
