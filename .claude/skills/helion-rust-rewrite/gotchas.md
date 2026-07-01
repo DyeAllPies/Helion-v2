@@ -280,3 +280,63 @@ disable that conversion; also pass the host-side mount path in
 Windows-drive form (`pwd -W`, e.g. `C:/Users/.../helion-v2`, not the
 Git-Bash `/c/Users/...` form) since Docker Desktop on Windows expects
 that form for the host side of a bind mount.
+The same mangling hits **any** leading-`/` argument passed through to the
+containerized process, not just `-v`/`-w` (#140, 2026-07-01): a plain
+`docker run ... image --ca-cert /app/state/ca.pem` had `/app/state/ca.pem`
+silently rewritten to `C:/Program Files/Git/app/state/ca.pem` even though
+that flag never touches Docker's own path handling at all — it's Git
+Bash's shell-level rewrite firing on every `/`-leading token in the
+command line, applied before `docker` even sees argv. `MSYS_NO_PATHCONV=1`
+fixes this case too; when a containerized binary reports a "file not
+found" for a path that's clearly correct, check `echo` of the exact
+argument under Git Bash before assuming the binary or its file I/O is at
+fault.
+
+**Ad-hoc `docker run -v <name>:/path` against a Compose-managed named
+volume needs the Compose project-name prefix, or it silently creates a
+second, empty volume with the same short name** (#140, 2026-07-01): a
+top-level `volumes: { rust-e2e-state: {} }` in a compose file with `name:
+helion-v2-rust-e2e` is actually created as
+`helion-v2-rust-e2e_rust-e2e-state` — running `docker run -v
+rust-e2e-state:/app/state ...` for a manual debug/inspection container
+doesn't attach to that volume, it auto-creates a brand-new empty one
+matching the short name (Docker never errors on this; it's valid
+behavior for "volume doesn't exist yet"). This produced a confusing
+"file not found" for a file that demonstrably existed (confirmed via
+`docker exec` into the real container) — the tell is `docker volume ls`
+showing two similarly-named volumes. Always copy the exact prefixed name
+from `docker volume ls` (or `docker compose config --volumes`) before an
+ad-hoc `docker run` that needs a compose stack's persisted data.
+
+**`tonic::transport::Channel::tls_config(...)` does not actually enable
+TLS unless the endpoint URI scheme is `https://`** (#140, 2026-07-01):
+`tonic`'s client `Connector::call` only invokes the TLS connector when
+`uri.scheme_str() == Some("https")` — calling `.tls_config(cfg)` builds
+and stores the rustls `ClientConfig`, but an `http://` endpoint silently
+skips the handshake entirely and the channel carries plaintext HTTP/2. Against
+a coordinator whose gRPC listener is TLS-only, this doesn't error at
+`tls_config()` or `connect_lazy()` time — it fails on the first real RPC
+with `hyper::Error(Io, BrokenPipe)` / "connection closed because of a
+broken pipe", which looks identical to a TLS *handshake* failure (wrong
+CA, rejected client cert, etc.) and sent one session chasing the wrong
+root cause (#140 was originally scoped as a client-cert-chain problem;
+the actual first-order bug was this scheme mismatch — `helion-node`'s
+`normalize_endpoint` always prepended `http://` even with `--ca-cert`
+set). Any endpoint string headed into a `ClientTlsConfig`-configured
+channel must be built as `https://` explicitly — don't rely on
+`tls_config()` alone, and don't assume a "broken pipe" transport error
+during mTLS bring-up is necessarily about certificates.
+
+**A Dockerfile-referenced shell script checked out on Windows can pick up
+CRLF line endings and crashloop the container with `exec: no such file or
+directory`** (#140, 2026-07-01): `scripts/entrypoint-node-full-rust.sh`'s
+shebang line became `#!/bin/sh\r`, which the container's `/bin/sh`
+doesn't recognize as `/bin/sh` at all — the resulting error names the
+*script itself* as missing, not "bad interpreter", which reads like a
+`COPY`/path bug in the Dockerfile rather than a line-ending problem.
+`file <script>` (reports "with CRLF line terminators") confirms it in
+seconds; fix by normalizing the file and adding `*.sh text eol=lf` to a
+repo-root `.gitattributes` so Windows' `core.autocrlf` can't reintroduce
+it on a future checkout. Check any `*.sh` a Dockerfile `COPY`s/`ENTRYPOINT`s
+first with `file` when a Windows-session Docker build crashloops on an
+"exec"/"not found" error for a file that visibly exists in the image.
