@@ -248,16 +248,32 @@ runs — the same 2026-06 session found it at 19GB, bigger than the Rust
 periodically, e.g. at the end of a session that touched the dashboard,
 same reasoning as `cargo clean` above.
 
-**Docker is suspected of the same pattern but unverified — Docker wasn't
-running during the 2026-06 disk audit, so `docker system df` couldn't be
-checked.** E2E/`make test-rust-docker` runs (`docker compose build`,
-`docker build`, image pulls) accumulate dangling images/layers/build-cache
-the same way `target/`and `.angular/` did, with no automatic cleanup
-either. Next session that has Docker available: run `docker system df` to
-see actual usage, and if it's grown large, `docker system prune` (add
-`--volumes` only if you've confirmed no E2E state needs to survive). If it
-turns out to be a real problem, file a P3 issue for periodic
-`docker system prune` rather than relying on memory to catch it again.
+**Confirmed 2026-07-01**: Docker does accumulate the same way, but the
+Helion-attributable share is small — `docker system df` after an
+E2E/`make test-rust-docker`-heavy session showed ~19GB in images, but only
+~450MB of that was Helion's own ephemeral `helion-v2-rust-e2e-*` test
+images (rebuilt fresh every E2E run, safe to remove) plus ~526MB of build
+cache. **The rest was other projects' images already on the same
+machine** (`bioavanced-v2-*`, `neo4j`, `mongo`, `redis`, `influxdb`, etc.)
+— those are not this workflow's mess to clean up and a machine-wide
+`docker system prune`/`image prune -a` would delete them too. `rust:1-
+bookworm` (the gotchas.md Docker-Linux-build base image) is also worth
+keeping — it's reused every session that needs the Windows-session
+substitute build, and re-pulling it is slow.
+
+At the end of any session that ran `docker build`/`docker compose build`/
+`make test-rust-docker`:
+1. `docker images` — check for `helion-v2-*` or other Helion-named tags
+   left over from a manual E2E run (`docker rmi` those by name; they
+   rebuild automatically on the next E2E run).
+2. `docker builder prune -f` — build cache, safe and Helion-agnostic to
+   clear (only removes cache, not images other projects reference).
+3. Leave `docker image prune -a` / `docker system prune` / `docker volume
+   prune` alone unless you've confirmed by name which images/volumes are
+   safe to remove — these commands are machine-wide, not scoped to this
+   repo, and will prompt for confirmation (Claude Code's auto-mode
+   classifier blocks them outright as irreversible local destruction) if
+   run without naming specific targets.
 
 ## Maintaining this skill
 
