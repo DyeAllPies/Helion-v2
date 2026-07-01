@@ -7,8 +7,8 @@
 //! This crate is also where the rest of Phase 4 (`internal/api`'s
 //! REST/WebSocket handler surface) lands — see issue #83 and its filed
 //! follow-ups. [`cluster_router`]/[`ClusterApiState`] (#86's first slice,
-//! `/audit` added in #91) covers `/healthz`, `/readyz`, `/nodes`, `/audit`;
-//! `/metrics` is still deferred pending a Rust metrics-provider equivalent.
+//! `/audit` added in #91, `/metrics` added in #94) covers `/healthz`,
+//! `/readyz`, `/nodes`, `/audit`, `/metrics`.
 //! [`workflow_router`]/
 //! [`WorkflowApiState`] (#89) covers workflow submit/get/list/cancel/retry
 //! (narrower than the Go original — see that module's doc comment for what's
@@ -37,7 +37,8 @@
 //! `/ws/events` (live fan-out off the [`helion_events::EventBus`] #110/#111
 //! wired into `dispatch`/the scheduler) and the `/ws/jobs/{id}/logs`
 //! not-yet-implemented stub — see `ws_handlers`'s module doc comment for
-//! `/ws/metrics`, deferred alongside the REST `/metrics` handler (#94).
+//! `/ws/metrics`, still deferred (REST `/metrics` landed in #94; the
+//! WebSocket variant is a separate follow-up).
 //!
 //! [`registry_router`]/[`RegistryApiState`] (#112) covers the dataset/model
 //! registry's 9 REST routes against `helion_registry::RegistryStore` (#96)
