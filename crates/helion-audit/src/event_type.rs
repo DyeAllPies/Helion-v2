@@ -71,6 +71,10 @@ pub enum EventType {
     ServiceReady,
     #[serde(rename = "service.unhealthy")]
     ServiceUnhealthy,
+    #[serde(rename = "analytics.query")]
+    AnalyticsQuery,
+    #[serde(rename = "analytics.federation_export")]
+    AnalyticsFederationExport,
 }
 
 impl EventType {
@@ -127,6 +131,8 @@ impl EventType {
             Self::SecretPolicyDeny => "secret_policy_deny",
             Self::ServiceReady => "service.ready",
             Self::ServiceUnhealthy => "service.unhealthy",
+            Self::AnalyticsQuery => "analytics.query",
+            Self::AnalyticsFederationExport => "analytics.federation_export",
         }
     }
 }

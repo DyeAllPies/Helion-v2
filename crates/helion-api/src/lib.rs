@@ -58,6 +58,7 @@
 //! (artifact resolution, event-bus publishing, per-tick usage refresh,
 //! retry backoff windows).
 
+mod analytics_handlers;
 mod auth;
 mod cluster_handlers;
 mod coordinator_server;
@@ -68,6 +69,7 @@ mod service_handlers;
 mod workflow_handlers;
 mod ws_handlers;
 
+pub use analytics_handlers::{router as analytics_router, AnalyticsApiState};
 pub use auth::{authz_check, AuthState, AuthenticatedPrincipal};
 pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::CoordinatorServer;
