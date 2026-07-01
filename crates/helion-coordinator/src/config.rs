@@ -28,6 +28,14 @@ pub struct Config {
     /// `None` skips mounting the `/admin/webauthn/*` routes entirely,
     /// same "unset means disabled" shape as `analytics`.
     pub webauthn: Option<WebauthnConfig>,
+    /// `HELION_AUTH_WEBAUTHN_REQUIRED` (feature 34) — enforcement posture
+    /// for the WebAuthn-tier gate in `webauthn_handlers::webauthn_tier_check`.
+    /// Independent of `webauthn` above: an operator can set the tier to
+    /// `on`/`warn` before ever configuring `HELION_WEBAUTHN_RP_ORIGIN`,
+    /// same as Go — the gate then always rejects/audits since no route
+    /// can ever present `auth_method == "webauthn"`. Defaults to
+    /// `Tier::Off`, matching Go's zero value.
+    pub webauthn_tier: helion_webauthn::Tier,
     /// Artifact-store backend config (`helion_artifacts::Config`, #126).
     /// Unlike `webauthn`/`analytics`, this is never `None` — mirrors Go's
     /// `SetArtifactStore` always being called at startup with whatever
@@ -142,6 +150,14 @@ impl Config {
             _ => None,
         };
 
+        let webauthn_tier: helion_webauthn::Tier = env::var("HELION_AUTH_WEBAUTHN_REQUIRED")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse())
+            .transpose()
+            .map_err(|err| anyhow::anyhow!("HELION_AUTH_WEBAUTHN_REQUIRED: {err}"))?
+            .unwrap_or_default();
+
         let artifacts = helion_artifacts::Config::from_env();
 
         Ok(Config {
@@ -154,6 +170,7 @@ impl Config {
             node_pins,
             analytics,
             ca_file,
+            webauthn_tier,
             webauthn,
             artifacts,
         })
