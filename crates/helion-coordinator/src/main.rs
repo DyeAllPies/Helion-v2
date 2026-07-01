@@ -35,20 +35,25 @@
 //! node dispatch (`GrpcNodeDispatcher` + `DispatchLoop`), crash recovery on
 //! startup, cert-pin preconfiguration (`HELION_NODE_PINS`), the HTTP API
 //! surface that's actually been ported so far (cluster/job/workflow/
-//! service/registry/websocket/webauthn routers), root-token rotation +
-//! file export, the node-prune loop, and the optional analytics pipeline
-//! (migrations + `Sink` + REST routes), all gated exactly as the Go
-//! original gates them. WebAuthn/FIDO2 admin routes (#125) are gated on
+//! service/registry/artifact/websocket/webauthn routers), root-token
+//! rotation + file export, the node-prune loop, and the optional analytics
+//! pipeline (migrations + `Sink` + REST routes), all gated exactly as the
+//! Go original gates them. WebAuthn/FIDO2 admin routes (#125) are gated on
 //! `HELION_WEBAUTHN_RP_ORIGIN` and use a `RedbStore`-backed credential
-//! store, persisted under `db_root.join("webauthn")` (#138).
+//! store, persisted under `db_root.join("webauthn")` (#138). The dataset
+//! upload REST surface (#126) is always mounted — mirrors Go's
+//! `SetArtifactStore` always being called, not opt-in — backed by
+//! whichever `helion_artifacts` backend `HELION_ARTIFACTS_BACKEND`
+//! resolves to (`local` by default, `s3` for presigned-URL/multipart
+//! flows), with proxy-upload session tokens persisted under
+//! `db_root.join("upload-tokens")`.
 //!
 //! Deferred — no Rust port exists yet for any of these, so wiring them here
 //! would mean inventing new library code inside a binary crate, which this
 //! issue's scope is "assemble what exists," not "port more libraries":
 //! - Operator groups + resource sharing admin CRUD, per-key secret-ACL
-//!   policy rules, webhook registration/delivery, operator-cert revocation
-//!   (CRL), and the artifact-upload REST surface (`helion-artifacts` exists
-//!   as a crate but no `helion-api` router consumes it yet).
+//!   policy rules, webhook registration/delivery, and operator-cert
+//!   revocation (CRL).
 //! - The standalone Prometheus scrape endpoint (`helion-metrics::
 //!   build_registry`/`ClusterCollector`) — `cluster_handlers::get_metrics`'s
 //!   JSON `/metrics` route (already mounted below) covers the same data via
@@ -68,10 +73,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
-    build_webauthn, cluster_router, job_router, registry_router, service_router, webauthn_router,
-    workflow_router, ws_router, ClusterApiState, CoordinatorServer, DispatchLoop,
-    GrpcNodeDispatcher, JobApiState, RegistryApiState, ServiceApiState, WebAuthnApiState,
-    WorkflowApiState, WsApiState,
+    artifact_router, build_webauthn, cluster_router, job_router, registry_router, service_router,
+    webauthn_router, workflow_router, ws_router, ArtifactApiState, ArtifactBackend, ClusterApiState,
+    CoordinatorServer, DispatchLoop, GrpcNodeDispatcher, JobApiState, RegistryApiState,
+    ServiceApiState, WebAuthnApiState, WorkflowApiState, WsApiState,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -156,6 +161,40 @@ async fn main() -> Result<()> {
     let registry_store =
         Arc::new(helion_registry::RegistryStore::open(db_root.join("registry")).context("open registry store")?);
 
+    // ── Artifact store (dataset upload REST surface, #126) ──────────────
+    // Mirrors Go's `SetArtifactStore`: always wired, backend chosen by
+    // `HELION_ARTIFACTS_BACKEND` (defaults to `local`). Built directly from
+    // the concrete `LocalStore`/`S3Store` type (rather than
+    // `helion_artifacts::config::open`'s `Box<dyn Store>`) so
+    // `ArtifactBackend` can call backend-specific capability methods
+    // (`S3Store::presign_upload_part`, `LocalStore`'s `Multiparter`/
+    // `PartPutter` impls) without downcasting — see `artifact_handlers`'s
+    // module doc comment.
+    let artifact_backend = match cfg.artifacts.backend.as_str() {
+        "" | "local" => {
+            let store = helion_artifacts::LocalStore::new(&cfg.artifacts.local_path)
+                .await
+                .context("open local artifact store")?;
+            ArtifactBackend::Local(Arc::new(store))
+        }
+        "s3" => {
+            let store = helion_artifacts::S3Store::new(helion_artifacts::S3Config {
+                endpoint: cfg.artifacts.s3_endpoint.clone(),
+                bucket: cfg.artifacts.s3_bucket.clone(),
+                region: cfg.artifacts.s3_region.clone(),
+                access_key: cfg.artifacts.s3_access_key.clone(),
+                secret_key: cfg.artifacts.s3_secret_key.clone(),
+                use_ssl: cfg.artifacts.s3_use_ssl,
+            })
+            .await
+            .context("open s3 artifact store")?;
+            ArtifactBackend::S3(Arc::new(store))
+        }
+        other => anyhow::bail!("unknown HELION_ARTIFACTS_BACKEND {other:?}"),
+    };
+    let upload_tokens_store =
+        Arc::new(Store::open(db_root.join("upload-tokens")).context("open upload token store")?);
+
     // ── Event bus ─────────────────────────────────────────────────────
     let event_bus = EventBus::new(256);
 
@@ -239,6 +278,11 @@ async fn main() -> Result<()> {
     };
     let ws_state =
         WsApiState { jobs: jobs.clone(), auth: auth_state.clone(), event_bus: Some(event_bus.clone()), registry: Some(registry.clone()) };
+    let artifact_state = ArtifactApiState {
+        backend: artifact_backend,
+        upload_tokens: Some(upload_tokens_store),
+        auth: auth_state.clone(),
+    };
 
     let mut app = axum::Router::new()
         .merge(cluster_router(cluster_state))
@@ -246,6 +290,7 @@ async fn main() -> Result<()> {
         .merge(workflow_router(workflow_state))
         .merge(service_router(service_state))
         .merge(registry_router(registry_api_state))
+        .merge(artifact_router(artifact_state))
         .merge(ws_router(ws_state));
 
     // WebAuthn/FIDO2 admin routes (#125) — gated on `HELION_WEBAUTHN_RP_ORIGIN`.

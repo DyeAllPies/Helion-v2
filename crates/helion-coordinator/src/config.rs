@@ -7,11 +7,10 @@ use std::env;
 use std::time::Duration;
 
 /// Coordinator startup configuration, read once from the process
-/// environment. Fields not yet wired by this binary (WebAuthn, groups,
-/// secret policy, webhooks, artifacts, operator-cert revocation — none of
-/// these have a Rust port yet) are intentionally absent here rather than
-/// stubbed; see this crate's `main.rs` module doc comment for the full
-/// deferred list.
+/// environment. Fields not yet wired by this binary (groups, secret
+/// policy, webhooks, operator-cert revocation — none of these have a Rust
+/// port yet) are intentionally absent here rather than stubbed; see this
+/// crate's `main.rs` module doc comment for the full deferred list.
 pub struct Config {
     pub db_path: String,
     pub grpc_addr: String,
@@ -29,6 +28,13 @@ pub struct Config {
     /// `None` skips mounting the `/admin/webauthn/*` routes entirely,
     /// same "unset means disabled" shape as `analytics`.
     pub webauthn: Option<WebauthnConfig>,
+    /// Artifact-store backend config (`helion_artifacts::Config`, #126).
+    /// Unlike `webauthn`/`analytics`, this is never `None` — mirrors Go's
+    /// `SetArtifactStore` always being called at startup with whatever
+    /// `HELION_ARTIFACTS_BACKEND` resolves to (defaulting to `local`),
+    /// not an opt-in env var. The dataset-upload routes are always
+    /// mounted; what varies is which backend answers them.
+    pub artifacts: helion_artifacts::Config,
 }
 
 pub struct WebauthnConfig {
@@ -136,6 +142,8 @@ impl Config {
             _ => None,
         };
 
+        let artifacts = helion_artifacts::Config::from_env();
+
         Ok(Config {
             db_path,
             grpc_addr,
@@ -147,6 +155,7 @@ impl Config {
             analytics,
             ca_file,
             webauthn,
+            artifacts,
         })
     }
 }
