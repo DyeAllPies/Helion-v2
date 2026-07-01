@@ -145,6 +145,37 @@ impl CredentialStore for RedbStore<'_> {
         self.db.put(okey.as_bytes(), &updated)?;
         Ok(())
     }
+
+    fn update_credential_data(&self, credential_id: &[u8], public_key: Vec<u8>, sign_count: u32) -> Result<()> {
+        let ckey = credential_key(credential_id);
+        let raw = self.db.get::<RawJson>(ckey.as_bytes()).map_err(|e| match e {
+            helion_persistence::Error::NotFound => Error::CredentialNotFound,
+            other => Error::Persistence(other),
+        })?;
+        let mut rec: CredentialRecord = serde_json::from_slice(&raw.body)?;
+        rec.credential.public_key = public_key;
+        rec.credential.sign_count = sign_count;
+        let updated = encode_record(&rec)?;
+        let okey = by_operator_key(&rec.user_handle, credential_id);
+        self.db.put(ckey.as_bytes(), &updated)?;
+        self.db.put(okey.as_bytes(), &updated)?;
+        Ok(())
+    }
+
+    fn touch_last_used(&self, credential_id: &[u8]) -> Result<()> {
+        let ckey = credential_key(credential_id);
+        let raw = self.db.get::<RawJson>(ckey.as_bytes()).map_err(|e| match e {
+            helion_persistence::Error::NotFound => Error::CredentialNotFound,
+            other => Error::Persistence(other),
+        })?;
+        let mut rec: CredentialRecord = serde_json::from_slice(&raw.body)?;
+        rec.last_used_at = Some(time::OffsetDateTime::now_utc());
+        let updated = encode_record(&rec)?;
+        let okey = by_operator_key(&rec.user_handle, credential_id);
+        self.db.put(ckey.as_bytes(), &updated)?;
+        self.db.put(okey.as_bytes(), &updated)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

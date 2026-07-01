@@ -69,6 +69,7 @@ mod job_handlers;
 mod rate_limit;
 mod registry_handlers;
 mod service_handlers;
+mod webauthn_handlers;
 mod workflow_handlers;
 mod ws_handlers;
 
@@ -81,6 +82,7 @@ pub use job_handlers::{router as job_router, JobApiState};
 pub use rate_limit::RateLimiter;
 pub use registry_handlers::{router as registry_router, RegistryApiState};
 pub use service_handlers::{router as service_router, ServiceApiState};
+pub use webauthn_handlers::{build_webauthn, router as webauthn_router, WebAuthnApiState};
 pub use workflow_handlers::{router as workflow_router, WorkflowApiState};
 pub use ws_handlers::{router as ws_router, WsApiState};
 

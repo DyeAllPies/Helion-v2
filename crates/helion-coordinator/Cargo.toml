@@ -21,6 +21,7 @@ helion-registry     = { path = "../helion-registry" }
 helion-events       = { path = "../helion-events" }
 helion-analytics    = { path = "../helion-analytics" }
 helion-api          = { path = "../helion-api" }
+helion-webauthn     = { path = "../helion-webauthn" }
 
 tokio    = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 tonic    = { version = "0.12", features = ["tls"] }
