@@ -1,0 +1,85 @@
+# docker-compose.rust-e2e.yml
+#
+# Standalone (not an overlay) full-Rust cluster: Rust coordinator +
+# two Rust nodes, no Go process anywhere. This is a scoped smoke-test
+# harness for #121, not a drop-in replacement for docker-compose.e2e.yml's
+# Playwright suite — the Rust coordinator doesn't yet serve REST over TLS,
+# doesn't require client certs, and doesn't mount an artifacts/webhooks/
+# operator-groups/secret-ACL/CRL router (see #126-#131), so the existing
+# dashboard E2E specs that exercise those routes can't pass against it yet.
+# Use this to verify the core loop: nodes register, heartbeat, and run a
+# job dispatched by the Rust coordinator, entirely in Rust.
+#
+# Usage:
+#   docker compose -f docker-compose.rust-e2e.yml up -d --build
+#   curl -H "Authorization: Bearer $(docker exec helion-rust-coordinator cat /app/state/root-token)" \
+#     http://127.0.0.1:18080/nodes
+#   docker compose -f docker-compose.rust-e2e.yml down -v
+
+name: helion-v2-rust-e2e
+
+volumes:
+  rust-e2e-state: {}
+
+networks:
+  helion-rust-net: {}
+
+services:
+  coordinator:
+    build:
+      context: .
+      dockerfile: Dockerfile.coordinator-rust
+    container_name: helion-rust-coordinator
+    networks:
+      - helion-rust-net
+    ports:
+      - "127.0.0.1:19090:9090"
+      - "127.0.0.1:18080:8080"
+    environment:
+      - HELION_DB_PATH=/app/state/db
+      - HELION_ROTATE_TOKEN=false
+      - HELION_TOKEN_FILE=/app/state/root-token
+      - HELION_CA_FILE=/app/state/ca.pem
+      - RUST_LOG=info
+    volumes:
+      - rust-e2e-state:/app/state
+
+  node1:
+    build:
+      context: .
+      dockerfile: Dockerfile.node-full-rust
+    container_name: helion-rust-node-1
+    networks:
+      - helion-rust-net
+    environment:
+      - PORT=9100
+      - HELION_NODE_ID=rust-e2e-node-1
+      - HELION_COORDINATOR=coordinator:9090
+      - HELION_ADVERTISE_ADDRESS=node1:9100
+      - HELION_CA_CERT=/app/state/ca.pem
+      - HELION_NO_STAGING=true
+      - RUST_LOG=info
+    volumes:
+      - rust-e2e-state:/app/state
+    depends_on:
+      - coordinator
+
+  node2:
+    build:
+      context: .
+      dockerfile: Dockerfile.node-full-rust
+    container_name: helion-rust-node-2
+    networks:
+      - helion-rust-net
+    environment:
+      - PORT=9100
+      - HELION_NODE_ID=rust-e2e-node-2
+      - HELION_COORDINATOR=coordinator:9090
+      - HELION_ADVERTISE_ADDRESS=node2:9100
+      - HELION_CA_CERT=/app/state/ca.pem
+      - HELION_NO_STAGING=true
+      - RUST_LOG=info
+    volumes:
+      - rust-e2e-state:/app/state
+    depends_on:
+      - coordinator
