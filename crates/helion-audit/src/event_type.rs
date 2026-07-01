@@ -75,6 +75,16 @@ pub enum EventType {
     AnalyticsQuery,
     #[serde(rename = "analytics.federation_export")]
     AnalyticsFederationExport,
+    #[serde(rename = "datasets.upload_url_issued")]
+    DatasetUploadUrlIssued,
+    #[serde(rename = "datasets.upload_proxy_put")]
+    DatasetUploadProxyPut,
+    #[serde(rename = "datasets.multipart_init")]
+    DatasetMultipartInit,
+    #[serde(rename = "datasets.multipart_complete")]
+    DatasetMultipartComplete,
+    #[serde(rename = "datasets.multipart_abort")]
+    DatasetMultipartAbort,
 }
 
 impl EventType {
@@ -133,6 +143,11 @@ impl EventType {
             Self::ServiceUnhealthy => "service.unhealthy",
             Self::AnalyticsQuery => "analytics.query",
             Self::AnalyticsFederationExport => "analytics.federation_export",
+            Self::DatasetUploadUrlIssued => "datasets.upload_url_issued",
+            Self::DatasetUploadProxyPut => "datasets.upload_proxy_put",
+            Self::DatasetMultipartInit => "datasets.multipart_init",
+            Self::DatasetMultipartComplete => "datasets.multipart_complete",
+            Self::DatasetMultipartAbort => "datasets.multipart_abort",
         }
     }
 }
