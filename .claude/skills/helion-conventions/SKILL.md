@@ -78,6 +78,16 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
   before doing it, every time, even if you did it earlier in the same
   session. Pushing `dev` or `oxidation` is cheap and doesn't trigger CI at
   all (CI only fires on push/PR to `main`), so iterate freely on either.
+- **Don't reach for `git stash` to "peek at" a clean baseline while you
+  have uncommitted work you care about** (e.g. checking whether a lint
+  warning predates your change). `git stash pop` recovers it, but it's an
+  unforced risk for a question `git diff`/`git worktree` answers without
+  ever touching the working tree — a 2026-07 `oxidation` session stashed
+  its own in-progress edits mid-session to check a clippy baseline,
+  recoverable but needless. `#84`'s "checked via `git stash`" gotcha
+  (`helion-rust-rewrite/gotchas.md`) was safe only because that session
+  had nothing uncommitted at the time — confirm that before repeating the
+  pattern, or just use `git diff`/a worktree instead.
 
 ## What NOT to do
 
