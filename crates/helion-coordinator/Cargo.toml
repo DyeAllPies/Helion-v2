@@ -1,0 +1,35 @@
+[package]
+name = "helion-coordinator"
+version = "0.1.0"
+edition = "2021"
+description = "Helion coordinator binary — wires persistence, scheduler, auth, gRPC/REST API, and the optional analytics pipeline into one process (replaces cmd/helion-coordinator)"
+
+[[bin]]
+name = "helion-coordinator"
+path = "src/main.rs"
+
+[dependencies]
+helion-proto        = { path = "../helion-proto" }
+helion-persistence  = { path = "../helion-persistence" }
+helion-scheduler    = { path = "../helion-scheduler" }
+helion-auth         = { path = "../helion-auth" }
+helion-authz        = { path = "../helion-authz" }
+helion-pqcrypto     = { path = "../helion-pqcrypto" }
+helion-audit        = { path = "../helion-audit" }
+helion-metrics      = { path = "../helion-metrics" }
+helion-registry     = { path = "../helion-registry" }
+helion-events       = { path = "../helion-events" }
+helion-analytics    = { path = "../helion-analytics" }
+helion-api          = { path = "../helion-api" }
+
+tokio    = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
+tonic    = { version = "0.12", features = ["tls"] }
+axum     = { version = "0.8", features = ["ws"] }
+sqlx     = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+anyhow   = "1"
+thiserror = "1"
+tracing  = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"

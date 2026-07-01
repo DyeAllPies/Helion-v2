@@ -1,0 +1,361 @@
+//! helion-coordinator — coordinator process entry point. Replaces
+//! `cmd/helion-coordinator/main.go` (frozen on the `v2` Go reference).
+//!
+//! Wires together:
+//!   helion-persistence (`redb`, one file per subsystem — see below) ->
+//!     helion-scheduler's `JobStore`/`WorkflowStore`/`NodeRegistry`
+//!   mTLS gRPC server (tonic + helion-auth's `Bundle`/helion-pqcrypto CA)
+//!     serving `CoordinatorService` (node -> coordinator callbacks) and
+//!     dispatching to nodes via `helion-api::GrpcNodeDispatcher`
+//!   HTTP API server (axum, mounting helion-api's already-ported REST
+//!     routers)
+//!   Background tasks: node-prune loop, job dispatch loop
+//!   Root token rotation on startup
+//!   Optional analytics pipeline, gated on `HELION_ANALYTICS_DSN`
+//!   Graceful shutdown on SIGINT/SIGTERM
+//!
+//! ## One `redb` file per subsystem, not Go's single-BadgerDB-plus-prefix
+//!
+//! The Go coordinator keeps one BadgerDB and partitions it by key prefix
+//! (jobs, nodes, workflows, audit, registry, ...). `helion_persistence::Store`
+//! wraps one `redb::Database` per instance and is not `Clone` — every Rust
+//! crate that owns a `Store` (`JobStore`, `NodeRegistry`, `WorkflowStore`,
+//! `RegistryStore`, `AuditLogger`'s `Store`, `TokenManager`'s `Store`)
+//! already defaults to `::open(its_own_path)` in its own tests, so this
+//! binary follows the same shape: one subdirectory per subsystem under
+//! `HELION_DB_PATH`. This is a deliberate deviation from the Go layout, not
+//! an oversight — see `docs/architecture/rust-rewrite.md`'s "no 1:1 mapping"
+//! commitment.
+//!
+//! ## Scope: what's wired vs. deferred
+//!
+//! Wired: persistence/registry/job/workflow bring-up + restore, mTLS gRPC
+//! (`CoordinatorServer`'s `ReportResult`/`StreamLogs`/`ReportServiceEvent`),
+//! node dispatch (`GrpcNodeDispatcher` + `DispatchLoop`), crash recovery on
+//! startup, cert-pin preconfiguration (`HELION_NODE_PINS`), the HTTP API
+//! surface that's actually been ported so far (cluster/job/workflow/
+//! service/registry/websocket routers), root-token rotation + file export,
+//! the node-prune loop, and the optional analytics pipeline
+//! (migrations + `Sink` + REST routes), all gated exactly as the Go
+//! original gates them.
+//!
+//! Deferred — no Rust port exists yet for any of these, so wiring them here
+//! would mean inventing new library code inside a binary crate, which this
+//! issue's scope is "assemble what exists," not "port more libraries":
+//! - Node `Register`/`Heartbeat` gRPC (returns `Status::unimplemented` in
+//!   `helion-api::CoordinatorServer` today — a separate rust-rewrite
+//!   follow-up per that module's doc comment).
+//! - WebAuthn/FIDO2, operator groups + resource sharing admin CRUD,
+//!   per-key secret-ACL policy rules, webhook registration/delivery,
+//!   operator-cert revocation (CRL), and the artifact-upload REST surface
+//!   (`helion-artifacts` exists as a crate but no `helion-api` router
+//!   consumes it yet).
+//! - The standalone Prometheus scrape endpoint (`helion-metrics::
+//!   build_registry`/`ClusterCollector`) — `cluster_handlers::get_metrics`'s
+//!   JSON `/metrics` route (already mounted below) covers the same data via
+//!   a different exposition format; a `/metrics/prometheus`-style route is
+//!   a follow-up, not required for parity with what's already ported.
+//! - `helion-secretstore` envelope encryption at rest
+//!   (`HELION_SECRETSTORE_KEK`) — not in this issue's required env-var
+//!   surface list.
+//! - `analytics backfill` subcommand and the Badger-log/Postgres
+//!   reconciler loop — utility/maintenance paths, not core process wiring.
+
+mod config;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use config::Config;
+use helion_api::{
+    cluster_router, job_router, registry_router, service_router, workflow_router, ws_router,
+    ClusterApiState, CoordinatorServer, DispatchLoop, GrpcNodeDispatcher, JobApiState,
+    RegistryApiState, ServiceApiState, WorkflowApiState, WsApiState,
+};
+use helion_audit::Logger as AuditLogger;
+use helion_auth::{Bundle, TokenManager};
+use helion_events::EventBus;
+use helion_persistence::Store;
+use helion_scheduler::certpin::CertPinner;
+use helion_scheduler::recovery;
+use helion_scheduler::registry::NodeRegistry;
+use helion_scheduler::scheduler::{RoundRobinPolicy, Scheduler};
+use helion_scheduler::service_registry::ServiceRegistry;
+use helion_scheduler::store::JobStore;
+use helion_scheduler::workflow_store::WorkflowStore;
+use tonic::transport::{Certificate, Identity, Server as GrpcServer, ServerTlsConfig};
+
+const AUDIT_RETENTION: Duration = Duration::from_secs(90 * 24 * 3600);
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let cfg = Config::from_env()?;
+    tracing::info!(
+        grpc_addr = %cfg.grpc_addr,
+        http_addr = %cfg.http_addr,
+        db_path = %cfg.db_path,
+        heartbeat_interval = ?cfg.heartbeat_interval,
+        "helion-coordinator starting"
+    );
+
+    let db_root = std::path::Path::new(&cfg.db_path);
+
+    // ── Persistence -> Registry + JobStore + WorkflowStore ─────────────
+    let jobs = Arc::new(JobStore::open(db_root.join("jobs")).context("open job store")?);
+    let registry =
+        Arc::new(NodeRegistry::open(db_root.join("nodes"), cfg.heartbeat_interval).context("open node registry")?);
+    let workflows = Arc::new(WorkflowStore::open(db_root.join("workflows")).context("open workflow store")?);
+    let services = Arc::new(ServiceRegistry::new());
+
+    if !cfg.node_pins.is_empty() {
+        tracing::info!(count = cfg.node_pins.len(), "cert pinner: using pre-configured pins");
+    }
+    registry.set_cert_pinner(CertPinner::with_pins(cfg.node_pins.iter().cloned().collect()));
+
+    // Restore persisted state before serving any traffic.
+    jobs.restore().context("restore job store")?;
+    registry.restore().context("restore node registry")?;
+    workflows.restore().context("restore workflow store")?;
+
+    // ── mTLS bundle (CA + coordinator cert) ─────────────────────────────
+    let bundle = Bundle::new_coordinator_bundle().context("create mTLS bundle")?;
+
+    // ── Auth: token manager + root-token rotation ───────────────────────
+    let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);
+    let token_manager = Arc::new(TokenManager::new(auth_store, None).context("create token manager")?);
+
+    let root_token = if cfg.rotate_token {
+        token_manager.rotate_root_token().context("rotate root token")?
+    } else {
+        match token_manager.get_root_token() {
+            Ok(tok) => tok,
+            Err(_) => token_manager.rotate_root_token().context("issue initial root token")?,
+        }
+    };
+    helion_auth::write_root_token(&root_token, &cfg.token_file).context("write root token")?;
+
+    // ── Audit log ─────────────────────────────────────────────────────
+    let audit_store = Arc::new(Store::open(db_root.join("audit")).context("open audit store")?);
+    let audit = Arc::new(AuditLogger::new(audit_store, Some(AUDIT_RETENTION)));
+
+    // ── Registry store (dataset/model metadata) ─────────────────────────
+    let registry_store =
+        Arc::new(helion_registry::RegistryStore::open(db_root.join("registry")).context("open registry store")?);
+
+    // ── Event bus ─────────────────────────────────────────────────────
+    let event_bus = EventBus::new(256);
+
+    // ── Crash recovery: redispatch or mark-lost every non-terminal job ──
+    {
+        let policy = Box::new(RoundRobinPolicy::new());
+        let scheduler = Scheduler::new(registry.clone(), policy);
+        let dispatcher = GrpcNodeDispatcher::new(tokio::runtime::Handle::current());
+        let outcome = tokio::task::spawn_blocking({
+            let jobs = jobs.clone();
+            move || recovery::recover_non_terminal_jobs(&jobs, &scheduler, &dispatcher, "coordinator restart")
+        })
+        .await
+        .context("crash recovery task panicked")?;
+        tracing::info!(dispatched = outcome.dispatched, lost = outcome.lost, "crash recovery complete");
+    }
+
+    // ── gRPC server (mTLS): CoordinatorService (node -> coordinator) ────
+    let identity = Identity::from_pem(bundle.cert_pem.as_bytes(), bundle.key_pem.as_bytes());
+    let ca_cert = Certificate::from_pem(bundle.ca.cert_pem().as_bytes());
+    let tls_config = ServerTlsConfig::new().identity(identity).client_ca_root(ca_cert);
+
+    let coordinator_server = CoordinatorServer::new(jobs.clone())
+        .with_audit(audit.clone())
+        .with_workflows(workflows.clone())
+        .with_services(services.clone());
+
+    let grpc_addr = cfg.grpc_addr.parse().context("parse HELION_GRPC_ADDR")?;
+    let grpc_task = tokio::spawn(async move {
+        tracing::info!(addr = %grpc_addr, "gRPC server listening (mTLS)");
+        let result = GrpcServer::builder()
+            .tls_config(tls_config)
+            .context("configure gRPC TLS")?
+            .add_service(helion_proto::coordinator_service_server::CoordinatorServiceServer::new(
+                coordinator_server,
+            ))
+            .serve(grpc_addr)
+            .await;
+        if let Err(err) = &result {
+            tracing::error!(error = %err, "gRPC server stopped");
+        }
+        result.context("gRPC server")
+    });
+
+    // ── HTTP API server: mount all ported REST routers ───────────────────
+    let auth_state = helion_api::AuthState { tokens: token_manager.clone() };
+
+    let cluster_state = ClusterApiState {
+        registry: registry.clone(),
+        auth: auth_state.clone(),
+        audit: Some(audit.clone()),
+        jobs: Some(jobs.clone()),
+    };
+    let job_state = JobApiState {
+        jobs: jobs.clone(),
+        auth: auth_state.clone(),
+        audit: Some(audit.clone()),
+        env_denylist_exceptions: Vec::new(),
+    };
+    let workflow_state =
+        WorkflowApiState { workflows: workflows.clone(), jobs: jobs.clone(), auth: auth_state.clone() };
+    let service_state = ServiceApiState { services: Some(services.clone()), auth: auth_state.clone() };
+    let registry_rate_limiter = Arc::new(helion_api::RateLimiter::new(2.0, 30.0));
+    let registry_api_state = RegistryApiState {
+        registry: registry_store.clone(),
+        auth: auth_state.clone(),
+        audit: Some(audit.clone()),
+        events: Some(Arc::new(event_bus.clone())),
+        rate_limiter: registry_rate_limiter,
+    };
+    let ws_state =
+        WsApiState { jobs: jobs.clone(), auth: auth_state.clone(), event_bus: Some(event_bus.clone()), registry: Some(registry.clone()) };
+
+    let app = axum::Router::new()
+        .merge(cluster_router(cluster_state))
+        .merge(job_router(job_state))
+        .merge(workflow_router(workflow_state))
+        .merge(service_router(service_state))
+        .merge(registry_router(registry_api_state))
+        .merge(ws_router(ws_state));
+
+    let http_addr = cfg.http_addr.clone();
+    let http_task = tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::bind(&http_addr)
+            .await
+            .with_context(|| format!("bind HTTP API listener on {http_addr}"))?;
+        tracing::info!(addr = %http_addr, "HTTP API listening (plaintext — see #120 close comment for the REST-mTLS follow-up)");
+        axum::serve(listener, app).await.context("HTTP server")
+    });
+
+    // ── Job dispatch loop ─────────────────────────────────────────────
+    let dispatch_policy = Box::new(RoundRobinPolicy::new());
+    let dispatch_scheduler = Arc::new(Scheduler::new(registry.clone(), dispatch_policy));
+    let node_dispatcher = Arc::new(GrpcNodeDispatcher::new(tokio::runtime::Handle::current()));
+    let dispatch_loop = Arc::new(
+        DispatchLoop::new(jobs.clone(), dispatch_scheduler, node_dispatcher, Duration::from_secs(2))
+            .with_workflows(workflows.clone())
+            .with_event_bus(event_bus.clone()),
+    );
+    tracing::info!("dispatch loop initialized");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let dispatch_task = {
+        let dispatch_loop = dispatch_loop.clone();
+        let shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move { dispatch_loop.run(shutdown_rx).await })
+    };
+
+    // ── Background: node-prune loop ─────────────────────────────────────
+    let prune_task = {
+        let registry = registry.clone();
+        let mut shutdown_rx = shutdown_rx.clone();
+        let interval = cfg.heartbeat_interval;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let evicted = registry.prune_stale_nodes();
+                        if !evicted.is_empty() {
+                            tracing::info!(count = evicted.len(), "pruned stale nodes");
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    // ── Optional analytics pipeline ─────────────────────────────────────
+    // `Sink::start` spawns a detached background task subscribed to the
+    // event bus; dropping the `Sink` handle here does not cancel it (its
+    // `JoinHandle` is only used to check completion, not abort on drop),
+    // so we don't need to keep the handle alive past this block.
+    let mut analytics_pool: Option<sqlx::PgPool> = None;
+    if let Some(analytics_cfg) = &cfg.analytics {
+        tracing::info!("analytics: connecting to PostgreSQL");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect(&analytics_cfg.dsn)
+            .await
+            .context("analytics: connect to PostgreSQL")?;
+
+        let applied = helion_analytics::migrations::migrate(&pool)
+            .await
+            .context("analytics: migrations failed")?;
+        if applied > 0 {
+            tracing::info!(count = applied, "analytics: migrations applied");
+        }
+
+        let sink_cfg = helion_analytics::SinkConfig {
+            batch_size: analytics_cfg.batch_size,
+            flush_interval: analytics_cfg.flush_interval,
+            buffer_limit: analytics_cfg.buffer_limit,
+        };
+        let pg_sink = helion_analytics::PgSink::new(pool.clone(), helion_analytics::PiiConfig::default());
+        let mut sink = helion_analytics::Sink::new(pg_sink, sink_cfg);
+        sink.start(&event_bus);
+
+        tracing::info!(
+            batch_size = sink_cfg.batch_size,
+            buffer_limit = sink_cfg.buffer_limit,
+            "analytics pipeline enabled"
+        );
+        analytics_pool = Some(pool);
+    }
+
+    // ── Wait for shutdown signal ─────────────────────────────────────────
+    wait_for_shutdown_signal().await;
+    tracing::info!("shutdown signal received");
+    let _ = shutdown_tx.send(true);
+
+    if let Err(err) = audit.log_coordinator_stop("graceful shutdown", None) {
+        tracing::warn!(error = %err, "failed to log coordinator stop");
+    }
+
+    grpc_task.abort();
+    http_task.abort();
+    dispatch_task.abort();
+    prune_task.abort();
+    if let Some(pool) = analytics_pool {
+        pool.close().await;
+    }
+
+    tracing::info!("helion-coordinator stopped");
+    Ok(())
+}
+
+/// Waits for either SIGINT (Ctrl-C) or, on Unix, SIGTERM — mirrors Go's
+/// `signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)`. Windows has
+/// no SIGTERM equivalent tokio can listen for, so this only waits on
+/// Ctrl-C there.
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
