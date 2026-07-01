@@ -1,7 +1,6 @@
-//! Feature 25 — dynamic-loader env-var denylist + per-node exceptions,
-//! ported from `internal/api/env_denylist.go`'s layers 1 and 2 (the
-//! dangerous-path/dangerous-library artifact checks, layer 3, aren't part
-//! of #108's scope).
+//! Feature 25 — dynamic-loader env-var denylist + per-node exceptions
+//! (layers 1 and 2), plus dangerous-path / loader-library artifact
+//! checks (layer 3), ported from `internal/api/env_denylist.go`.
 //!
 //! `envKeyBlocked` refuses env var keys that feed the dynamic loader or a
 //! glibc/glib module system — without this check, any caller with submit
@@ -168,6 +167,166 @@ pub fn denylist_check(
     r
 }
 
+// ── Dangerous-path / dangerous-library artifact checks ─────────────────────
+
+/// Absolute path prefixes (trailing slash) the coordinator refuses to
+/// reference as a `file://` artifact URI: dynamic loader, shared
+/// libraries, kernel-exported filesystems, credential material. Trailing
+/// slash so `/lib64-foo` isn't spuriously caught.
+const DANGEROUS_SYSTEM_PATH_PREFIXES: &[&str] = &[
+    "/lib/",
+    "/lib64/",
+    "/libexec/",
+    "/usr/lib/",
+    "/usr/lib64/",
+    "/usr/libexec/",
+    "/usr/local/lib/",
+    "/usr/local/lib64/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+    "/boot/",
+    "/etc/",
+    "/root/",
+    "/var/run/secrets/",
+    "/run/secrets/",
+    "/run/credentials/",
+];
+
+/// Collapses repeated slashes and resolves `.`/`..` segments in an
+/// absolute POSIX-style path, mirroring Go's `path.Clean` for the rooted
+/// case this function is always called with (a leading ".." can never
+/// climb above "/"). Not a filesystem call — this operates on the
+/// string form of a `file://` URI's path portion.
+fn clean_absolute_posix_path(p: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                stack.pop();
+            }
+            _ => stack.push(seg),
+        }
+    }
+    format!("/{}", stack.join("/"))
+}
+
+/// Reports whether `abs_path` lies under one of the sensitive system
+/// directories. `abs_path` must be absolute — a relative path is never a
+/// system-library path (`validate_local_path` already rejects absolute
+/// `local_path`s, so callers only route `file://` URI paths here).
+/// Returns the matched prefix (no trailing slash) for the error/audit
+/// message.
+fn is_dangerous_system_path(abs_path: &str) -> Option<&'static str> {
+    if abs_path.is_empty() || !abs_path.starts_with('/') {
+        return None;
+    }
+    let clean = clean_absolute_posix_path(abs_path);
+    let cmp = if clean.ends_with('/') { clean.clone() } else { format!("{clean}/") };
+    DANGEROUS_SYSTEM_PATH_PREFIXES
+        .iter()
+        .find(|p| cmp.starts_with(*p))
+        .map(|p| p.trim_end_matches('/'))
+}
+
+const DANGEROUS_LIBRARY_EXACT_BASENAMES: &[&str] = &[
+    "libc.so",
+    "libpthread.so",
+    "libdl.so",
+    "libm.so",
+    "librt.so",
+    "libnsl.so",
+    "libutil.so",
+    "libresolv.so",
+    "libcrypt.so",
+    "ld.so",
+];
+
+const DANGEROUS_LIBRARY_PREFIXES: &[&str] = &[
+    "libc.so.",
+    "libpthread.so.",
+    "libdl.so.",
+    "libm.so.",
+    "librt.so.",
+    "libnsl.so.",
+    "libutil.so.",
+    "libresolv.so.",
+    "libcrypt.so.",
+    "libnss_",
+    "ld-linux",
+    "ld-musl",
+    "ld.so.",
+    "ld-2.",
+    "libc-",
+];
+
+/// Reports whether `basename` (no directory component) is a
+/// loader-critical shared library. Compared verbatim — case-sensitive,
+/// matching Unix filesystem and loader semantics. Returns a reason
+/// suitable for a 400 body / audit detail field.
+fn is_dangerous_library_basename(basename: &str) -> Option<String> {
+    if basename.is_empty() {
+        return None;
+    }
+    if DANGEROUS_LIBRARY_EXACT_BASENAMES.contains(&basename) {
+        return Some("loader-critical shared library".to_string());
+    }
+    DANGEROUS_LIBRARY_PREFIXES
+        .iter()
+        .find(|p| basename.starts_with(*p))
+        .map(|p| format!("loader-critical shared library ({p}* prefix)"))
+}
+
+/// Extracts the filesystem path portion of a `file://` URI for the
+/// dangerous-path check. Returns `None` for any other scheme so the
+/// caller can skip the check on `s3://` (bucket object names aren't
+/// filesystem-meaningful).
+///
+/// Handles both `file:///abs/path` (triple slash, RFC-compliant) and
+/// `file://host/path` (host portion ignored by local stagers).
+fn artifact_uri_path(uri: &str) -> Option<&str> {
+    let rest = uri.strip_prefix("file://")?;
+    if let Some(p) = rest.strip_prefix('/') {
+        return Some(&rest[..1 + p.len()]);
+    }
+    if let Some(idx) = rest.find('/') {
+        return Some(&rest[idx..]);
+    }
+    Some("")
+}
+
+/// Returns the filename portion of a forward-slash path. Safe to call on
+/// an already-validated `local_path` (relative, no `..`/`.` segments,
+/// no backslashes — see `validate_local_path` in `job_handlers.rs`).
+pub fn last_path_segment(p: &str) -> &str {
+    match p.rfind('/') {
+        Some(i) => &p[i + 1..],
+        None => p,
+    }
+}
+
+/// Runs the layer-3 dangerous-path / dangerous-library checks on one
+/// artifact binding's `uri` and `local_path`. Mirrors the feature-25
+/// block in `handlers_jobs.go`'s `validateArtifactBindings`. Returns
+/// `Err` with a message suitable for a 400 body on the first violation.
+pub fn check_dangerous_artifact_binding(uri: &str, local_path: &str) -> Result<(), String> {
+    if !uri.is_empty() {
+        if let Some(p) = artifact_uri_path(uri) {
+            if let Some(matched) = is_dangerous_system_path(p) {
+                return Err(format!("uri refuses to reference system path {matched}* (feature 25)"));
+            }
+        }
+    }
+    let base = last_path_segment(local_path);
+    if !base.is_empty() {
+        if let Some(reason) = is_dangerous_library_basename(base) {
+            return Err(format!("local_path basename \"{base}\" is a {reason} (feature 25)"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +451,153 @@ mod tests {
             allowed_keys: allowed,
         }];
         assert!(!env_key_allowed_by_exception("PATH", &map(&[("role", "gpu")]), &exceptions));
+    }
+
+    // ── layer 3: dangerous system paths ─────────────────────────────────
+
+    #[test]
+    fn dangerous_system_path_rejects_system_dirs() {
+        let cases = [
+            "/lib/libc.so.6",
+            "/lib64/ld-linux-x86-64.so.2",
+            "/usr/lib/libm.so.6",
+            "/usr/lib64/libpthread.so.0",
+            "/usr/local/lib/libfoo.so",
+            "/proc/self/environ",
+            "/sys/kernel/security",
+            "/etc/passwd",
+            "/etc/shadow",
+            "/boot/vmlinuz",
+            "/root/.ssh/id_rsa",
+            "/dev/tcp/127.0.0.1/22",
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            "/run/secrets/docker-token",
+            "/libexec/sudo/sudoers.so",
+        ];
+        for p in cases {
+            assert!(is_dangerous_system_path(p).is_some(), "{p} should be blocked");
+        }
+    }
+
+    #[test]
+    fn dangerous_system_path_allows_safe_dirs() {
+        let safe = [
+            "/home/user/data.csv",
+            "/mnt/models/classifier.onnx",
+            "/opt/helion/data/train.parquet",
+            "/tmp/job-123/input.txt",
+            "/srv/artifacts/model.pt",
+            "/workspace/code.py",
+            "/library/README.md",
+            "/lib64-alt/file",
+            "/procedure/doc.md",
+            "/systemd/log",
+        ];
+        for p in safe {
+            assert!(is_dangerous_system_path(p).is_none(), "{p} should be allowed");
+        }
+    }
+
+    #[test]
+    fn dangerous_system_path_normalises_double_slashes() {
+        assert!(is_dangerous_system_path("/usr//lib/evil.so").is_some());
+    }
+
+    #[test]
+    fn dangerous_system_path_ignores_relative_and_empty() {
+        for p in ["", "lib/libc.so", "./proc/self"] {
+            assert!(is_dangerous_system_path(p).is_none(), "{p} should be allowed");
+        }
+    }
+
+    // ── layer 3: dangerous library basenames ────────────────────────────
+
+    #[test]
+    fn dangerous_library_basename_exact_matches() {
+        for b in ["libc.so", "libpthread.so", "libdl.so", "ld.so"] {
+            assert!(is_dangerous_library_basename(b).is_some(), "{b} should be blocked");
+        }
+    }
+
+    #[test]
+    fn dangerous_library_basename_prefix_matches() {
+        let cases = [
+            "libc.so.6",
+            "libc.so.6.0.0",
+            "libpthread.so.0",
+            "ld-linux-x86-64.so.2",
+            "ld-linux.so.2",
+            "ld-musl-x86_64.so.1",
+            "libnss_files.so.2",
+            "libnss_dns.so.2",
+            "ld-2.31.so",
+            "libc-2.31.so",
+        ];
+        for b in cases {
+            assert!(is_dangerous_library_basename(b).is_some(), "{b} should be blocked");
+        }
+    }
+
+    #[test]
+    fn dangerous_library_basename_allowed() {
+        let safe = [
+            "",
+            "model.onnx",
+            "train.parquet",
+            "data.csv",
+            "libcudart.so.11.0",
+            "libtorch.so",
+            "liblibc_foo.so",
+            "libcore.so",
+            "libjson.so",
+            "my_ld_script.py",
+            "README_ld_linux.md",
+        ];
+        for b in safe {
+            assert!(is_dangerous_library_basename(b).is_none(), "{b} should be allowed");
+        }
+    }
+
+    // ── layer 3: artifact_uri_path ───────────────────────────────────────
+
+    #[test]
+    fn artifact_uri_path_file_triple_slash() {
+        assert_eq!(artifact_uri_path("file:///lib/libc.so.6"), Some("/lib/libc.so.6"));
+    }
+
+    #[test]
+    fn artifact_uri_path_file_with_host() {
+        assert_eq!(artifact_uri_path("file://host.example.com/etc/passwd"), Some("/etc/passwd"));
+    }
+
+    #[test]
+    fn artifact_uri_path_non_file_returns_none() {
+        for uri in ["s3://bucket/obj", "http://a/b", ""] {
+            assert_eq!(artifact_uri_path(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn artifact_uri_path_empty_path_portion() {
+        assert_eq!(artifact_uri_path("file://justhost"), Some(""));
+    }
+
+    // ── layer 3: check_dangerous_artifact_binding ───────────────────────
+
+    #[test]
+    fn check_dangerous_artifact_binding_rejects_system_path_uri() {
+        let err = check_dangerous_artifact_binding("file:///lib/libc.so.6", "libc.so.6").unwrap_err();
+        assert!(err.contains("system path /lib*"), "{err}");
+    }
+
+    #[test]
+    fn check_dangerous_artifact_binding_rejects_library_basename() {
+        let err = check_dangerous_artifact_binding("s3://bucket/obj", "staged/libc.so.6").unwrap_err();
+        assert!(err.contains("loader-critical shared library"), "{err}");
+    }
+
+    #[test]
+    fn check_dangerous_artifact_binding_allows_safe_binding() {
+        assert!(check_dangerous_artifact_binding("s3://bucket/model.onnx", "model.onnx").is_ok());
     }
 }
