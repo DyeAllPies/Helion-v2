@@ -19,6 +19,19 @@ rustls config (see `crates/helion-pqcrypto/src/ca.rs`'s
 `ensure_crypto_provider`). Don't assume disabling default-features
 elsewhere fixes it — feature unification means one crate anywhere in the
 graph enabling `aws-lc-rs` is enough.
+This is a **per-call-site** fix, not a per-binary one: `helion-pqcrypto`'s
+`ensure_crypto_provider` only runs when code goes through its own
+`server_tls_config`/`node_tls_config`. #121's Docker E2E smoke test
+(2026-07) hit the identical panic a second time in `helion-node::main`,
+which builds a `tonic::ClientTlsConfig` directly (bypassing
+`helion-pqcrypto` entirely) — needed its own `Once`-guarded install
+right before that build. Also note tonic's `Endpoint::tls_config()`
+builds its rustls `ClientConfig` **eagerly** (unlike the server side,
+which appears to defer until first accept) — the install must happen
+before that call, not just before `connect_lazy()`/first use. Grep for
+existing `rustls::crypto::ring::default_provider().install_default()`
+call sites before assuming a new binary/crate needs a fresh one, but
+don't assume one memory means every binary is covered, either.
 
 **`scripts/test-rust-docker.sh` / CI's `test-rust` job, Debian's
 `protobuf-compiler` apt package** (#121, 2026-07): doesn't pull in
