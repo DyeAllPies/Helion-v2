@@ -88,6 +88,17 @@ test boundaries, and the tests+security checklist, see `testing-conventions`
   (`helion-rust-rewrite/gotchas.md`) was safe only because that session
   had nothing uncommitted at the time — confirm that before repeating the
   pattern, or just use `git diff`/a worktree instead.
+- **Never chain `git stash && <long-running command> && git stash pop`
+  in one shell call.** A 2026-07 `oxidation` session (#136) did this to
+  check a pre-existing-vs-new compile error, and the middle command hit
+  the Bash tool's default 2-minute timeout — the whole compound command
+  died there, *before* `git stash pop` ran, leaving real uncommitted
+  edits sitting in the stash with no obvious signal (the tool just
+  reported a timeout, not "your stash pop never ran"). Recovered via
+  `git status` + `git stash pop` as separate calls once noticed, but it
+  could as easily have gone unnoticed into a commit missing those edits.
+  Run the stash, the command, and the pop as separate tool calls, or set
+  an explicit timeout longer than the command needs.
 
 ## What NOT to do
 

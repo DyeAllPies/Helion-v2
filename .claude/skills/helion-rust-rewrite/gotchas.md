@@ -104,6 +104,33 @@ the lib scaffold before committing — the crate itself stays bin-only.
 Don't add a permanent `[lib]` target just to route around this; it
 changes the crate's public shape for a one-session verification need.
 
+**The `[lib]`-scaffold workaround above doesn't help when the change is
+in `main.rs`/`server.rs` themselves** (#136, 2026-07-01): those modules
+pull in `runtime_client`/`gpu` (the actually Unix-gated code) through the
+normal module tree, so there's no isolated subset to `--lib` check. The
+only way to verify on a Windows session is a real Linux build: `docker
+run --rm -v "$(pwd)":/app -v <a-named-volume>:/usr/local/cargo/registry
+-w /app rust:1-bookworm bash -c "apt-get update -qq && apt-get install
+-y -qq protobuf-compiler && cargo build/clippy/test -p helion-node -p
+helion-coordinator ..."` (install `protobuf-compiler` via apt in the
+*same* `bash -c`, separately from `rustup component add clippy` — mixing
+an invalid apt package name like `clippy` into the same `apt-get install`
+call fails the whole apt invocation silently past `-qq`, which then
+surfaces later as a confusing "Could not find protoc" from
+`helion-proto`'s build script rather than an apt error). This is a real
+Linux compile, not the docker-compose E2E gate `make test-rust-docker`
+covers — running it per-issue for `helion-node`/`helion-coordinator`
+changes doesn't violate the "gate sequencing is end-loaded" rule, it's
+the Windows-session substitute for the native `cargo build/clippy/test`
+every other crate gets for free. Budget ~10 minutes per cold `cargo
+build`/`clippy`/`test` invocation the first time in a session (a named
+volume caches `~/.cargo/registry` across runs, but `target/` lives in
+the bind-mounted repo, so `cargo clean` after verifying — required by
+this skill's own build-hygiene step — means the *next* session pays the
+same ~10 minutes again). This also means Docker must actually be running
+(not just installed) before you commit to this path — confirm with
+`docker info` first.
+
 **Setting a directory's mtime for a "stale entry" test fails on Windows**
 (#84): `std::fs::File::open(dir).unwrap().set_modified(t)` works on Unix
 but returns `PermissionDenied` opening a directory as a file on Windows.
