@@ -11,14 +11,19 @@
 //! string, unlike [`crate::auth::AuthenticatedPrincipal`]'s header-based
 //! extractor, which can't run before the WebSocket upgrade completes.
 //!
+//! `/ws/metrics` (#116) ports `handleMetricsStream`: after auth, pushes a
+//! `helion-metrics::ClusterMetrics` snapshot every 5 seconds, same interval
+//! as the Go original's `time.NewTicker(5 * time.Second)`. Unlike the Go
+//! version, which relies solely on `WriteJSON` failing to detect a
+//! disconnect (it never reads after auth), this also polls `socket.recv()`
+//! in the same `tokio::select!`, consistent with `handle_event_stream`'s
+//! existing fan-out shape in this file.
+//!
 //! ## Narrower than the Go original
 //!
 //! No `DisableAuth`/`tokenManager == nil` bypass branch — mirrors
 //! `auth.rs`'s doc comment: every connection must complete the auth
-//! handshake. `GET /ws/metrics` (server-push cluster metrics) is not
-//! ported here; it depends on a Rust metrics-provider equivalent the same
-//! way the REST `/metrics` handler does (issue #94) — port both together
-//! when #94 lands.
+//! handshake.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRef, Path, State};
@@ -27,10 +32,14 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
 use helion_events::EventBus;
+use helion_metrics::{ClusterMetrics, JobCounter, JobStatusKind, NodeCounter, Provider as MetricsProvider};
+use helion_scheduler::registry::NodeRegistry;
+use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::JobStore;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::auth::AuthState;
 
@@ -41,6 +50,47 @@ pub struct WsApiState {
     /// `None` mirrors the Go original's `s.eventBus == nil` guard —
     /// `/ws/events` responds 501 until a bus is wired in.
     pub event_bus: Option<EventBus>,
+    /// `None` mirrors the Go original's `s.metrics != nil` guard —
+    /// `/ws/metrics` responds 501 until a node registry is wired in
+    /// (`jobs` above is always present, so this is the only piece needed
+    /// to build a `helion_metrics::Provider`, same split as
+    /// `cluster_handlers::ClusterApiState`).
+    pub registry: Option<Arc<NodeRegistry>>,
+}
+
+/// Adapts [`JobStore`] to [`JobCounter`]. See `cluster_handlers`'s
+/// identical adapter — duplicated rather than shared because the two
+/// crates' state structs hold the store differently and neither module
+/// depends on the other.
+struct JobStoreCounter<'a>(&'a JobStore);
+
+impl JobCounter for JobStoreCounter<'_> {
+    fn count_by_status(&self, status: JobStatusKind) -> usize {
+        let status = match status {
+            JobStatusKind::Running => JobStatus::Running,
+            JobStatusKind::Pending => JobStatus::Pending,
+            JobStatusKind::Completed => JobStatus::Completed,
+            JobStatusKind::Failed => JobStatus::Failed,
+        };
+        self.0.jobs_by_status(status).len()
+    }
+
+    fn count_total(&self) -> usize {
+        self.0.count_total()
+    }
+}
+
+/// Adapts [`NodeRegistry`] to [`NodeCounter`]. See [`JobStoreCounter`].
+struct NodeRegistryCounter<'a>(&'a NodeRegistry);
+
+impl NodeCounter for NodeRegistryCounter<'_> {
+    fn count_total(&self) -> usize {
+        self.0.len()
+    }
+
+    fn count_healthy(&self) -> usize {
+        self.0.count_healthy()
+    }
 }
 
 impl FromRef<WsApiState> for AuthState {
@@ -53,6 +103,7 @@ pub fn router(state: WsApiState) -> Router {
     Router::new()
         .route("/ws/jobs/{id}/logs", get(handle_job_log_stream))
         .route("/ws/events", get(handle_event_stream))
+        .route("/ws/metrics", get(handle_metrics_stream))
         .with_state(state)
 }
 
@@ -195,6 +246,51 @@ async fn handle_event_stream(
     })
 }
 
+/// Mirrors `handleMetricsStream`: after auth, pushes a `ClusterMetrics`
+/// snapshot every 5 seconds until the client disconnects. 501s when no
+/// registry is wired, matching the REST `/metrics` handler's guard.
+async fn handle_metrics_stream(
+    State(state): State<WsApiState>,
+    ws: WebSocketUpgrade,
+) -> axum::response::Response {
+    let Some(registry) = state.registry.clone() else {
+        return (StatusCode::NOT_IMPLEMENTED, "metrics provider not configured").into_response();
+    };
+
+    ws.on_upgrade(move |mut socket| async move {
+        if !authenticate(&mut socket, &state.auth).await {
+            return;
+        }
+
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let jobs_counter = JobStoreCounter(&state.jobs);
+                    let nodes_counter = NodeRegistryCounter(&registry);
+                    let provider = MetricsProvider::new(&jobs_counter, &nodes_counter);
+                    let now_nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as i64)
+                        .unwrap_or(0);
+                    let metrics: ClusterMetrics = provider.cluster_metrics(now_nanos);
+                    let Ok(payload) = serde_json::to_string(&metrics) else { continue };
+                    if socket.send(Message::Text(payload.into())).await.is_err() {
+                        return;
+                    }
+                }
+                msg = socket.recv() => {
+                    if msg.is_none() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,7 +326,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: None };
         let addr = spawn(state).await;
 
         let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/missing/logs"))
@@ -249,7 +345,7 @@ mod tests {
         jobs.submit("job-1").unwrap();
         let tokens = token_manager(dir.path());
         let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: None };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
@@ -271,7 +367,7 @@ mod tests {
         let (_jdir, jobs) = open_store();
         jobs.submit("job-1").unwrap();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: None };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
@@ -291,7 +387,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: None };
         let addr = spawn(state).await;
 
         let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
@@ -310,7 +406,7 @@ mod tests {
         let tokens = token_manager(dir.path());
         let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
         let bus = EventBus::new(0);
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: Some(bus.clone()) };
+        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: Some(bus.clone()), registry: None };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
@@ -341,7 +437,7 @@ mod tests {
         let tokens = token_manager(dir.path());
         let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
         let bus = EventBus::new(0);
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: Some(bus) };
+        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: Some(bus), registry: None };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
@@ -357,5 +453,57 @@ mod tests {
             .unwrap();
         let err = ws.next().await.unwrap().unwrap();
         assert!(err.into_text().unwrap().contains("send {"));
+    }
+
+    fn open_registry() -> (tempfile::TempDir, Arc<NodeRegistry>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).expect("open");
+        (dir, Arc::new(registry))
+    }
+
+    #[tokio::test]
+    async fn metrics_stream_501_without_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_jdir, jobs) = open_store();
+        let tokens = token_manager(dir.path());
+        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: None };
+        let addr = spawn(state).await;
+
+        let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/metrics"))
+            .await
+            .unwrap_err();
+        let tokio_tungstenite::tungstenite::Error::Http(resp) = err else {
+            panic!("expected an HTTP handshake rejection, got {err:?}");
+        };
+        assert_eq!(resp.status(), 501);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metrics_stream_pushes_snapshot_after_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_jdir, jobs) = open_store();
+        jobs.submit("job-1").unwrap();
+        let (_rdir, registry) = open_registry();
+        registry.register("node-1", "127.0.0.1:9000", std::collections::HashMap::new(), None).unwrap();
+        let tokens = token_manager(dir.path());
+        let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
+        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: Some(registry) };
+        let addr = spawn(state).await;
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/metrics"))
+            .await
+            .unwrap();
+        ws.send(TMessage::Text(json!({"type": "auth", "token": token}).to_string()))
+            .await
+            .unwrap();
+        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("auth_ok"));
+
+        // Paused virtual time auto-advances to the next timer once every
+        // task is idle, so this resolves as soon as the 5s ticker fires
+        // instead of the test wall-clock actually waiting 5 seconds.
+        let received = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&received).unwrap();
+        assert_eq!(body["jobs"]["total"], 1);
+        assert_eq!(body["nodes"]["total"], 1);
     }
 }
