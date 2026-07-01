@@ -7,13 +7,11 @@
 //!
 //! ## Narrower than the Go original
 //!
-//! No Rust port of the per-subject `analyticsQueryAllow` token-bucket rate
-//! limiter exists yet anywhere in `helion-api` (same gap `registry_handlers`/
-//! `job_handlers`/`workflow_handlers` already carry — see
-//! `registry_handlers`'s doc comment). `federation-export` still gets its
-//! admin gate (`authz_check(Action::Admin, Resource::system())`, mirroring
-//! Go's `adminMiddleware`), since that one's a fixed authz check rather than
-//! a stateful limiter.
+//! `federation-export` still gets its admin gate
+//! (`authz_check(Action::Admin, Resource::system())`, mirroring Go's
+//! `adminMiddleware`) *in addition to* the shared rate limiter below — the
+//! Go original rides both `analyticsQueryAllow` and `adminMiddleware`, not
+//! one instead of the other.
 //!
 //! SQL text/parameter binding for every query below is a direct port of the
 //! Go original — untested against a live Postgres in this session (no local
@@ -38,11 +36,21 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::rate_limit::RateLimiter;
 
 /// Mirrors `analyticsMaxRange` (365 days).
 const MAX_RANGE_DAYS: i64 = 365;
 /// Mirrors `analyticsMaxLimit` (used by `/api/analytics/events`).
 const MAX_EVENTS_LIMIT: i64 = 1000;
+/// Mirrors `analyticsQueryRate`/`analyticsQueryBurst` (5 rps, burst 60 —
+/// sized for the dashboard's 7-parallel-call reload + 2-5s polling cadence).
+/// `pub` + `#[allow(dead_code)]`: no live-Postgres test in this session
+/// constructs `AnalyticsApiState` (same #114 gap), and the binary that
+/// assembles it for real is Phase 6 wiring, not yet in this crate.
+#[allow(dead_code)]
+pub const ANALYTICS_QUERY_RATE: f64 = 5.0;
+#[allow(dead_code)]
+pub const ANALYTICS_QUERY_BURST: f64 = 60.0;
 
 #[derive(Clone)]
 pub struct AnalyticsApiState {
@@ -51,6 +59,21 @@ pub struct AnalyticsApiState {
     /// `None` mirrors the Go original's `s.analyticsDB == nil` guard — every
     /// route in this module 501s rather than panicking when unwired.
     pub audit: Option<Arc<AuditLogger>>,
+    /// Per-subject token bucket, mirrors `analyticsQueryAllow` (#118).
+    pub rate_limiter: Arc<RateLimiter>,
+}
+
+impl AnalyticsApiState {
+    /// Runs the `analyticsQueryAllow` preflight for `principal`. Returns a
+    /// 429 response if the caller's bucket is empty.
+    #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
+    fn rate_check(&self, principal: &Principal) -> Result<(), axum::response::Response> {
+        if self.rate_limiter.allow(&principal.id()) {
+            Ok(())
+        } else {
+            Err(err(StatusCode::TOO_MANY_REQUESTS, "analytics query rate limit exceeded"))
+        }
+    }
 }
 
 impl FromRef<AnalyticsApiState> for AuthState {
@@ -202,6 +225,9 @@ async fn throughput(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -249,6 +275,9 @@ async fn node_reliability(
     State(state): State<AnalyticsApiState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "node-reliability"})).await;
 
     let rows: Vec<NodeReliabilityRow> = match sqlx::query_as(
@@ -290,6 +319,9 @@ async fn retry_effectiveness(
     State(state): State<AnalyticsApiState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "retry-effectiveness"})).await;
 
     let rows: Vec<RetryEffectivenessRow> = match sqlx::query_as(
@@ -328,6 +360,9 @@ async fn queue_wait(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -373,6 +408,9 @@ async fn workflow_outcomes(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -422,6 +460,9 @@ async fn events(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -503,6 +544,9 @@ async fn submission_history(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -585,6 +629,9 @@ async fn auth_events(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -653,6 +700,9 @@ async fn unschedulable(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -697,6 +747,9 @@ async fn registry_growth(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -741,6 +794,9 @@ async fn service_probe(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -807,6 +863,9 @@ async fn artifact_throughput(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -847,6 +906,9 @@ async fn job_logs(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.job_logs"})).await;
 
     let Some(job_id) = params.get("job_id").filter(|v| !v.is_empty()) else {
@@ -897,6 +959,9 @@ async fn ml_runs(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.ml_runs"})).await;
 
     let limit = parse_limit(&params, "limit", 50, 500);
@@ -964,6 +1029,9 @@ async fn federation_export(
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
     if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
         return resp;
     }
