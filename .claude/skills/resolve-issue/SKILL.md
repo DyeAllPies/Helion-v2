@@ -311,12 +311,23 @@ somewhat-hard-to-reverse action on a shared system.
     has real conflicts or the safety judgment is genuinely unclear (not
     just "this touches auth"), that's still a stop-and-flag case — note it
     in the issue rather than forcing a resolution.
+- **The instant `gh issue close`/`gh pr merge`/the merge-to-`dev` `git
+  merge` succeeds, stop before writing anything else and run `wrap-up`
+  first** — don't compose the "here's what I did" report and then
+  remember wrap-up afterward. A 2026-07 session merged and closed a
+  rust-rewrite issue, wrote a "Merged and closed" chat message, and only
+  ran `wrap-up` because the user separately asked "did you run wrap up
+  skill?" — putting the reminder only in `wrap-up`'s own text doesn't
+  work, since a session that's already skipping the invocation never
+  reads that file. The enforcement has to live here, at the call site:
+  treat the merge/close tool result itself as the trigger, not the
+  drafting of a final summary.
 - Report back: which issue(s), what changed (file:line references), what
   tests were added/passed, issue close/comment status, whether the branch
   was folded into `dev`, and what's still open (the `dev`→`main` merge
-  decision, remaining issues by priority). **Then run `wrap-up`** before
-  ending the session — raise skill/workflow friction unprompted rather
-  than only on request.
+  decision, remaining issues by priority) — folding in whatever `wrap-up`
+  surfaced, raising skill/workflow friction unprompted rather than only
+  on request.
 
 ## Maintaining this skill
 
