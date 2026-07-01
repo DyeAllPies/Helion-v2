@@ -212,6 +212,20 @@ impl CA {
         }
     }
 
+    /// Verifies a node cert's out-of-band ML-DSA signature, extracting the
+    /// serial from `cert_der` itself — mirrors the Go `VerifyNodeCertMLDSA`
+    /// signature (`derBytes []byte`), used at Register-RPC time when the
+    /// caller only has the presented DER bytes, not the serial that was
+    /// returned from [`Self::issue_node_cert`]. No-op if ML-DSA is not
+    /// enabled on this CA.
+    pub fn verify_node_cert_mldsa_der(&self, cert_der: &[u8]) -> Result<()> {
+        if self.mldsa.read().expect("mldsa lock").is_none() {
+            return Ok(());
+        }
+        let serial = parse_cert_serial(cert_der)?;
+        self.verify_node_cert_mldsa(serial, cert_der)
+    }
+
     /// Returns a rustls `ServerConfig` for the coordinator, presenting `cert_pem`/`key_pem`
     /// and requiring (and verifying) a client certificate signed by this CA.
     pub fn server_tls_config(&self, cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConfig> {
@@ -287,6 +301,26 @@ fn fresh_serial() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before unix epoch")
         .as_nanos() as u64
+}
+
+/// Extracts the certificate serial as a `u64`, matching the encoding
+/// [`fresh_serial`] produces. DER INTEGERs are minimal big-endian and may
+/// carry a leading `0x00` pad byte to keep the sign bit clear; strip it
+/// before reconstructing the `u64`.
+fn parse_cert_serial(cert_der: &[u8]) -> Result<u64> {
+    use x509_parser::prelude::FromDer;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
+        .map_err(|e| Error::InvalidInput(format!("parse node cert DER: {e}")))?;
+    let raw = cert.raw_serial();
+    let raw = if raw.len() > 8 && raw[0] == 0 { &raw[1..] } else { raw };
+    if raw.len() > 8 {
+        return Err(Error::InvalidInput(
+            "node cert serial does not fit in u64".into(),
+        ));
+    }
+    let mut buf = [0u8; 8];
+    buf[8 - raw.len()..].copy_from_slice(raw);
+    Ok(u64::from_be_bytes(buf))
 }
 
 fn parse_cert_chain(pem_str: &str) -> Result<Vec<CertificateDer<'static>>> {
@@ -403,6 +437,44 @@ mod tests {
         let pem_obj = pem::parse(&issued.cert_pem).unwrap();
         ca.verify_node_cert_mldsa(issued.serial, pem_obj.contents())
             .unwrap();
+    }
+
+    #[test]
+    fn mldsa_verify_der_extracts_serial_from_cert_bytes() {
+        // Unlike `verify_node_cert_mldsa`, callers at Register-RPC time only
+        // have the presented DER bytes, not the serial `issue_node_cert`
+        // returned — `verify_node_cert_mldsa_der` must recover it itself.
+        let ca = CA::new(None).unwrap();
+        ca.enable_mldsa().unwrap();
+        let issued = ca.issue_node_cert("node-mldsa", &[]).unwrap();
+        let pem_obj = pem::parse(&issued.cert_pem).unwrap();
+        ca.verify_node_cert_mldsa_der(pem_obj.contents()).unwrap();
+    }
+
+    #[test]
+    fn mldsa_verify_der_rejects_tampered_cert() {
+        let ca = CA::new(None).unwrap();
+        ca.enable_mldsa().unwrap();
+        let issued = ca.issue_node_cert("node-mldsa", &[]).unwrap();
+        let mut tampered = pem::parse(&issued.cert_pem).unwrap().contents().to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(ca.verify_node_cert_mldsa_der(&tampered).is_err());
+    }
+
+    #[test]
+    fn mldsa_verify_der_is_noop_when_disabled() {
+        let ca = CA::new(None).unwrap();
+        let issued = ca.issue_node_cert("node-1", &[]).unwrap();
+        let pem_obj = pem::parse(&issued.cert_pem).unwrap();
+        ca.verify_node_cert_mldsa_der(pem_obj.contents()).unwrap();
+    }
+
+    #[test]
+    fn mldsa_verify_der_rejects_malformed_der() {
+        let ca = CA::new(None).unwrap();
+        ca.enable_mldsa().unwrap();
+        assert!(ca.verify_node_cert_mldsa_der(b"not a certificate").is_err());
     }
 
     #[test]

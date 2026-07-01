@@ -18,9 +18,11 @@
 //! to). `StreamLogs` here drains and acks the stream so a node's call
 //! doesn't fail, without yet persisting chunks anywhere. ML-DSA cert
 //! verification and coordinator-signed cert issuance for `Register`
-//! (`RegisterResponse.signed_certificate`) remain deferred — see
-//! `NodeRegistry`'s module doc comment; `CertVerifier`/`CertIssuer` need
-//! `internal/pqcrypto`, which Phase 3 hasn't ported.
+//! (#134) now happen inside `NodeRegistry::register` when a `CA` is wired
+//! via `NodeRegistry::set_ca` — this method only forwards
+//! `outcome.signed_certificate` into `RegisterResponse`. Revocation-
+//! triggered stream teardown and per-message heartbeat rate limiting
+//! remain deferred (#135).
 
 use std::sync::Arc;
 
@@ -105,6 +107,7 @@ fn registry_err_to_status(err: RegistryError) -> Status {
         RegistryError::InvalidNodeId(_) => Status::invalid_argument(err.to_string()),
         RegistryError::Revoked(_) => Status::permission_denied(err.to_string()),
         RegistryError::FingerprintMismatch(_) => Status::permission_denied(err.to_string()),
+        RegistryError::MlDsaVerification(_) => Status::permission_denied(err.to_string()),
         RegistryError::NotRegistered(_) => Status::not_found(err.to_string()),
         RegistryError::Persistence(_) => Status::internal(err.to_string()),
     }
@@ -132,13 +135,14 @@ impl CoordinatorService for CoordinatorServer {
         };
 
         let certificate = (!req.certificate.is_empty()).then_some(req.certificate.as_slice());
-        registry
+        let outcome = registry
             .register(&req.node_id, &req.address, req.labels.clone(), certificate)
             .map_err(registry_err_to_status)?;
 
         Ok(Response::new(RegisterResponse {
             node_id: req.node_id,
             heartbeat_interval_seconds: self.heartbeat_interval_seconds,
+            signed_certificate: outcome.signed_certificate.unwrap_or_default(),
             ..Default::default()
         }))
     }
