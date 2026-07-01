@@ -78,6 +78,7 @@ pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::CoordinatorServer;
 pub use env_denylist::{parse_env_denylist_exceptions, EnvDenylistException};
 pub use job_handlers::{router as job_router, JobApiState};
+pub use rate_limit::RateLimiter;
 pub use registry_handlers::{router as registry_router, RegistryApiState};
 pub use service_handlers::{router as service_router, ServiceApiState};
 pub use workflow_handlers::{router as workflow_router, WorkflowApiState};

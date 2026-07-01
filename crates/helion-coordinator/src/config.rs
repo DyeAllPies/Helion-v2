@@ -1,0 +1,169 @@
+//! Environment-variable configuration surface. Mirrors the env-var table
+//! documented at the top of `cmd/helion-coordinator/main.go` on the frozen
+//! `v2` Go reference — same names, same defaults, same "unset means
+//! disabled" semantics for the optional analytics pipeline.
+
+use std::env;
+use std::time::Duration;
+
+/// Coordinator startup configuration, read once from the process
+/// environment. Fields not yet wired by this binary (WebAuthn, groups,
+/// secret policy, webhooks, artifacts, operator-cert revocation — none of
+/// these have a Rust port yet) are intentionally absent here rather than
+/// stubbed; see this crate's `main.rs` module doc comment for the full
+/// deferred list.
+pub struct Config {
+    pub db_path: String,
+    pub grpc_addr: String,
+    pub http_addr: String,
+    pub heartbeat_interval: Duration,
+    pub rotate_token: bool,
+    pub token_file: String,
+    pub node_pins: Vec<(String, String)>,
+    pub analytics: Option<AnalyticsConfig>,
+}
+
+pub struct AnalyticsConfig {
+    pub dsn: String,
+    pub batch_size: usize,
+    pub flush_interval: Duration,
+    pub buffer_limit: usize,
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
+}
+
+fn env_int(key: &str, default: i64) -> i64 {
+    match env::var(key) {
+        Ok(v) if !v.is_empty() => match v.parse() {
+            Ok(n) => n,
+            Err(_) => {
+                tracing::warn!(key, value = %v, default, "invalid integer env var, using default");
+                default
+            }
+        },
+        _ => default,
+    }
+}
+
+fn env_bool(key: &str, default: bool) -> anyhow::Result<bool> {
+    match env::var(key) {
+        Ok(v) if !v.is_empty() => match v.to_ascii_lowercase().as_str() {
+            "1" | "true" | "t" | "yes" => Ok(true),
+            "0" | "false" | "f" | "no" => Ok(false),
+            other => anyhow::bail!("invalid boolean value for {key}: {other:?}"),
+        },
+        _ => Ok(default),
+    }
+}
+
+/// Parses `HELION_NODE_PINS`: `nodeID1:sha256hex,nodeID2:sha256hex,...`.
+/// Whitespace around entries/components is trimmed; empty entries are
+/// skipped. Each fingerprint must be exactly 64 lowercase-hex characters.
+/// An empty/unset value returns an empty vec (no pre-configured pins,
+/// falls back to first-seen).
+fn parse_node_pins(raw: &str) -> anyhow::Result<Vec<(String, String)>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pins = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (node_id, fp) = entry
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("HELION_NODE_PINS: entry {entry:?} missing ':' separator"))?;
+        let node_id = node_id.trim();
+        let fp = fp.trim();
+        if node_id.is_empty() {
+            anyhow::bail!("HELION_NODE_PINS: entry {entry:?} has empty node ID");
+        }
+        if fp.len() != 64 || !fp.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) {
+            anyhow::bail!(
+                "HELION_NODE_PINS: entry {entry:?}: fingerprint must be 64 lowercase hex chars"
+            );
+        }
+        pins.push((node_id.to_string(), fp.to_string()));
+    }
+    Ok(pins)
+}
+
+impl Config {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let db_path = env_or("HELION_DB_PATH", "/var/lib/helion/db");
+        let grpc_addr = env_or("HELION_GRPC_ADDR", "0.0.0.0:9090");
+        let http_addr = env_or("HELION_HTTP_ADDR", "0.0.0.0:8080");
+        let heartbeat_sec = env_int("HELION_HEARTBEAT_SEC", 10).max(1) as u64;
+        let rotate_token = env_bool("HELION_ROTATE_TOKEN", true)?;
+        let token_file = env_or("HELION_TOKEN_FILE", "/var/lib/helion/root-token");
+        let node_pins = parse_node_pins(&env::var("HELION_NODE_PINS").unwrap_or_default())?;
+
+        let analytics = match env::var("HELION_ANALYTICS_DSN") {
+            Ok(dsn) if !dsn.is_empty() => Some(AnalyticsConfig {
+                dsn,
+                batch_size: env_int("HELION_ANALYTICS_BATCH", 100).max(1) as usize,
+                flush_interval: Duration::from_millis(env_int("HELION_ANALYTICS_FLUSH_MS", 500).max(1) as u64),
+                buffer_limit: env_int("HELION_ANALYTICS_BUFFER", 10_000).max(1) as usize,
+            }),
+            _ => None,
+        };
+
+        Ok(Config {
+            db_path,
+            grpc_addr,
+            http_addr,
+            heartbeat_interval: Duration::from_secs(heartbeat_sec),
+            rotate_token,
+            token_file,
+            node_pins,
+            analytics,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_node_pins_empty_is_empty() {
+        assert!(parse_node_pins("").unwrap().is_empty());
+        assert!(parse_node_pins("   ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_node_pins_valid_entries() {
+        let fp = "a".repeat(64);
+        let raw = format!("node-1:{fp}, node-2:{fp}");
+        let pins = parse_node_pins(&raw).unwrap();
+        assert_eq!(pins, vec![("node-1".to_string(), fp.clone()), ("node-2".to_string(), fp)]);
+    }
+
+    #[test]
+    fn parse_node_pins_rejects_missing_separator() {
+        assert!(parse_node_pins("node-1").is_err());
+    }
+
+    #[test]
+    fn parse_node_pins_rejects_bad_fingerprint_length() {
+        assert!(parse_node_pins("node-1:abc").is_err());
+    }
+
+    #[test]
+    fn parse_node_pins_rejects_uppercase_hex() {
+        let fp = "A".repeat(64);
+        assert!(parse_node_pins(&format!("node-1:{fp}")).is_err());
+    }
+
+    #[test]
+    fn env_bool_rejects_garbage() {
+        std::env::set_var("HELION_TEST_BOOL_GARBAGE", "banana");
+        let result = env_bool("HELION_TEST_BOOL_GARBAGE", true);
+        std::env::remove_var("HELION_TEST_BOOL_GARBAGE");
+        assert!(result.is_err());
+    }
+}
