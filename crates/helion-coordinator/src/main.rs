@@ -127,6 +127,9 @@ async fn main() -> Result<()> {
 
     // ── mTLS bundle (CA + coordinator cert) ─────────────────────────────
     let bundle = Bundle::new_coordinator_bundle().context("create mTLS bundle")?;
+    // Wires ML-DSA out-of-band verification + coordinator-signed cert
+    // issuance into Register — see `NodeRegistry::set_ca`'s doc comment.
+    registry.set_ca(bundle.ca.clone());
 
     // ── Auth: token manager + root-token rotation ───────────────────────
     let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);

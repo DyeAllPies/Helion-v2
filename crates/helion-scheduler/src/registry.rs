@@ -22,19 +22,22 @@
 //!
 //! ## Deferred
 //!
-//! `CertVerifier` (ML-DSA signature check) and `CertIssuer`
-//! (coordinator-signed cert issuance) need `internal/pqcrypto`, which
-//! Phase 3 (#71) hasn't ported yet — `register` only does fingerprint
-//! pinning via [`crate::certpin`]. `StreamRevoker` (forcibly closing a
-//! node's active heartbeat stream on revocation) needs a gRPC server,
-//! which doesn't exist in this crate — `revoke_node` removes the node and
-//! clears its pin but cannot proactively close a connection.
+//! `register` now verifies ML-DSA out-of-band signatures and issues
+//! coordinator-signed node certs via an injected [`helion_pqcrypto::CA`]
+//! (see [`NodeRegistry::set_ca`]) — a single concrete type covers both
+//! roles the Go `CertVerifier`/`CertIssuer` interfaces split apart, the
+//! same one-implementation-no-trait call [`crate::certpin::CertPinner`]'s
+//! doc comment already makes. `StreamRevoker` (forcibly closing a node's
+//! active heartbeat stream on revocation) still needs a gRPC server, which
+//! doesn't exist in this crate — `revoke_node` removes the node and clears
+//! its pin but cannot proactively close a connection.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use helion_persistence::Store as PersistenceStore;
+use helion_pqcrypto::CA;
 
 use crate::certpin::{self, CertPinner, FingerprintMismatch};
 use crate::node_record::{sanitise_node_labels, validate_node_id, NodeRecord};
@@ -49,6 +52,9 @@ pub enum RegistryError {
 
     #[error(transparent)]
     FingerprintMismatch(#[from] FingerprintMismatch),
+
+    #[error("node {0}: ML-DSA signature verification failed")]
+    MlDsaVerification(String),
 
     #[error("registry: node not registered: {0}")]
     NotRegistered(String),
@@ -83,8 +89,29 @@ pub struct NodeRegistry {
     nodes: RwLock<HashMap<String, NodeRecord>>,
     revoked: RwLock<HashSet<String>>,
     cert_pinner: RwLock<Option<CertPinner>>,
+    ca: RwLock<Option<Arc<CA>>>,
     persistence: PersistenceStore,
     stale_after: Duration,
+}
+
+/// Returned by [`NodeRegistry::register`]. Derefs to the stored
+/// [`NodeRecord`] so callers that only need the record (most existing call
+/// sites, including tests) don't need to change.
+#[derive(Debug)]
+pub struct RegisterOutcome {
+    pub record: NodeRecord,
+    /// Coordinator-signed cert PEM + key PEM, concatenated — mirrors
+    /// `RegisterResponse.signed_certificate` (the node splits the two PEM
+    /// blocks by block type). `None` unless a CA is wired via
+    /// [`NodeRegistry::set_ca`] and issuance succeeds.
+    pub signed_certificate: Option<Vec<u8>>,
+}
+
+impl std::ops::Deref for RegisterOutcome {
+    type Target = NodeRecord;
+    fn deref(&self) -> &NodeRecord {
+        &self.record
+    }
 }
 
 impl NodeRegistry {
@@ -96,6 +123,7 @@ impl NodeRegistry {
             nodes: RwLock::new(HashMap::new()),
             revoked: RwLock::new(HashSet::new()),
             cert_pinner: RwLock::new(None),
+            ca: RwLock::new(None),
             persistence: PersistenceStore::open(path)?,
             stale_after: 2 * heartbeat_interval,
         })
@@ -108,6 +136,7 @@ impl NodeRegistry {
             nodes: RwLock::new(HashMap::new()),
             revoked: RwLock::new(HashSet::new()),
             cert_pinner: RwLock::new(None),
+            ca: RwLock::new(None),
             persistence,
             stale_after: 2 * heartbeat_interval,
         }
@@ -117,6 +146,13 @@ impl NodeRegistry {
     /// fingerprint pinning. Intended for startup wiring only.
     pub fn set_cert_pinner(&self, pinner: CertPinner) {
         *self.cert_pinner.write().expect("cert_pinner lock poisoned") = Some(pinner);
+    }
+
+    /// Injects a [`CA`] so [`NodeRegistry::register`] verifies a presented
+    /// cert's out-of-band ML-DSA signature and issues a coordinator-signed
+    /// node cert on success. Intended for startup wiring only.
+    pub fn set_ca(&self, ca: Arc<CA>) {
+        *self.ca.write().expect("ca lock poisoned") = Some(ca);
     }
 
     fn append_audit(&self, event_type: &str, target: &str, detail: &str) {
@@ -142,17 +178,20 @@ impl NodeRegistry {
     // ── register ─────────────────────────────────────────────────────
 
     /// Mirrors `Register`: validates the node ID, rejects revoked nodes,
+    /// verifies the presented cert's out-of-band ML-DSA signature and
     /// enforces certificate pinning when `certificate` is presented, then
-    /// inserts or refreshes the node entry. Certificate verification
-    /// (ML-DSA) and signed-cert issuance are deferred — see module doc
-    /// comment.
+    /// inserts or refreshes the node entry. When a [`CA`] is wired (see
+    /// [`Self::set_ca`]), issues a coordinator-signed node cert afterwards —
+    /// a failure to issue is logged and leaves `signed_certificate: None`
+    /// rather than failing the registration (mirrors the Go handler, which
+    /// only logs `IssueNodeCert` errors).
     pub fn register(
         &self,
         node_id: &str,
         address: &str,
         labels: HashMap<String, String>,
         certificate: Option<&[u8]>,
-    ) -> Result<NodeRecord> {
+    ) -> Result<RegisterOutcome> {
         validate_node_id(node_id).map_err(RegistryError::InvalidNodeId)?;
 
         if self.is_revoked(node_id) {
@@ -160,6 +199,10 @@ impl NodeRegistry {
         }
 
         if let Some(der) = certificate {
+            if let Some(ca) = self.ca.read().expect("ca lock poisoned").as_ref() {
+                ca.verify_node_cert_mldsa_der(der)
+                    .map_err(|_| RegistryError::MlDsaVerification(node_id.to_string()))?;
+            }
             self.enforce_cert_pin(node_id, der)?;
         }
 
@@ -180,7 +223,17 @@ impl NodeRegistry {
             &format!("address={address} new={is_new} labels={}", format_labels_for_audit(&labels)),
         );
 
-        Ok(snapshot)
+        let signed_certificate = self.ca.read().expect("ca lock poisoned").as_ref().and_then(|ca| {
+            match ca.issue_node_cert(node_id, &[]) {
+                Ok(issued) => Some([issued.cert_pem.as_bytes(), issued.key_pem.as_bytes()].concat()),
+                Err(err) => {
+                    tracing::error!(node_id, %err, "registry: issue node cert failed");
+                    None
+                }
+            }
+        });
+
+        Ok(RegisterOutcome { record: snapshot, signed_certificate })
     }
 
     fn enforce_cert_pin(&self, node_id: &str, der: &[u8]) -> Result<()> {
@@ -427,6 +480,65 @@ mod tests {
         let got = reg.register("node-1", "10.0.0.1:9090", labels, None).unwrap();
         assert_eq!(got.labels.len(), 1);
         assert!(got.labels.contains_key("ok"));
+    }
+
+    // ── ML-DSA verification + cert issuance ───────────────────────────
+
+    #[test]
+    fn register_without_ca_has_no_signed_certificate() {
+        let (_dir, reg) = open_temp();
+        let got = reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None).unwrap();
+        assert!(got.signed_certificate.is_none());
+    }
+
+    #[test]
+    fn register_with_ca_but_no_certificate_still_issues_signed_cert() {
+        // Mirrors the Go handler: cert-presentation checks only run when
+        // the request carries DER bytes, but issuance always runs when a
+        // CertIssuer/CA is wired.
+        let (_dir, reg) = open_temp();
+        let ca = Arc::new(CA::new(None).unwrap());
+        reg.set_ca(ca);
+        let got = reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None).unwrap();
+        let signed = got.signed_certificate.as_ref().expect("signed cert issued");
+        assert!(String::from_utf8_lossy(signed).contains("BEGIN CERTIFICATE"));
+    }
+
+    #[test]
+    fn register_with_ca_mldsa_enabled_accepts_ca_issued_cert() {
+        let (_dir, reg) = open_temp();
+        let ca = Arc::new(CA::new(None).unwrap());
+        ca.enable_mldsa().unwrap();
+        // First register (no certificate presented) issues a coordinator
+        // cert whose ML-DSA signature is now stored — present that cert's
+        // DER back on a re-register to exercise the verification path.
+        reg.set_ca(ca.clone());
+        let first = reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None).unwrap();
+        let cert_pem = std::str::from_utf8(first.signed_certificate.as_ref().unwrap()).unwrap();
+        let block = pem::parse(cert_pem).unwrap();
+        let der = block.contents();
+
+        let got = reg.register("node-1", "10.0.0.2:9090", HashMap::new(), Some(der)).unwrap();
+        assert_eq!(got.address, "10.0.0.2:9090");
+    }
+
+    #[test]
+    fn register_with_ca_mldsa_enabled_rejects_foreign_cert() {
+        let (_dir, reg) = open_temp();
+        let ca = Arc::new(CA::new(None).unwrap());
+        ca.enable_mldsa().unwrap();
+        reg.set_ca(ca);
+
+        // A cert never signed by this CA's ML-DSA key has no stored
+        // signature — verification must reject it, not silently pass.
+        let foreign = CA::new(None).unwrap();
+        let issued = foreign.issue_node_cert("node-1", &[]).unwrap();
+        let block = pem::parse(&issued.cert_pem).unwrap();
+
+        let err = reg
+            .register("node-1", "10.0.0.1:9090", HashMap::new(), Some(block.contents()))
+            .unwrap_err();
+        assert!(matches!(err, RegistryError::MlDsaVerification(_)));
     }
 
     // ── cert pinning ─────────────────────────────────────────────────
