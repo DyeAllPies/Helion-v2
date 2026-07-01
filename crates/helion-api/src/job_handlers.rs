@@ -5,22 +5,22 @@
 //! ## Narrower than the Go original
 //!
 //! #106 closed the `timeout_seconds`/`working_dir`/cgroup `ResourceLimits`
-//! gap and ported the `?dry_run=` preflight (feature 24). Still not
-//! ported: the env-var dynamic-loader denylist (feature 25, needs a
-//! per-node exception config this crate has no store for), and the
-//! key-level secret-ACL policy check (`checkSecretSetPolicy`, issue #27 —
-//! key-level ACL tracking is still an open backlog item). `secret_keys`
-//! declaration shape validation and GET-time redaction (feature 26) *are*
-//! ported, since both are pure functions with no external policy
-//! dependency.
+//! gap and ported the `?dry_run=` preflight (feature 24). #108 ported the
+//! env-var dynamic-loader denylist (feature 25, `crate::env_denylist`),
+//! including per-node `HELION_ENV_DENYLIST_EXCEPTIONS` overrides — this is
+//! this module's first `Arc<AuditLogger>` wiring (`JobApiState::audit`),
+//! emitting `EnvDenylistReject`/`EnvDenylistOverride` only. Still not
+//! ported: the key-level secret-ACL policy check (`checkSecretSetPolicy`,
+//! issue #27 — key-level ACL tracking is still an open backlog item).
+//! `secret_keys` declaration shape validation and GET-time redaction
+//! (feature 26) *are* ported, since both are pure functions with no
+//! external policy dependency.
 //!
-//! No audit-log persistence for submit/cancel/patch (mirrors
-//! `workflow_handlers.rs`: optional `audit` field, `tracing::warn!` only
-//! when absent) — unlike `cluster_handlers.rs`'s `/audit` GET route, this
-//! module doesn't (yet) write `job.submit`/`job.priority_edit` audit
-//! events; see that struct's `audit` field doc for the wiring this needs
-//! once it's worth the work to make every Job-mutating route pass an
-//! `Arc<AuditLogger>` through.
+//! No `job.submit`/`job.priority_edit` audit events yet outside the
+//! env-denylist ones above (mirrors `workflow_handlers.rs`: optional
+//! `audit` field, `tracing::warn!` on log failure) — unlike
+//! `cluster_handlers.rs`'s `/audit` GET route, most of this module still
+//! doesn't write audit events for every Job-mutating route.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,6 +30,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
+use helion_audit::{EventType, Logger as AuditLogger};
 use helion_authz::{Action, Resource};
 use helion_scheduler::record::{
     ArtifactBindingRecord, JobRecord, JobSpec, ResourceLimitsRecord, ResourceRequestRecord,
@@ -80,6 +81,14 @@ const MAX_CPU_CORES: u64 = 512;
 pub struct JobApiState {
     pub jobs: Arc<JobStore>,
     pub auth: AuthState,
+    /// Optional so tests/callers that don't care about audit trails don't
+    /// need to stand up a `Store` — mirrors `registry_handlers`/
+    /// `cluster_handlers`'s `audit` field.
+    pub audit: Option<Arc<AuditLogger>>,
+    /// Parsed `HELION_ENV_DENYLIST_EXCEPTIONS` rules (see
+    /// `crate::env_denylist`). Empty means no per-node overrides — every
+    /// denylisted key is rejected outright.
+    pub env_denylist_exceptions: Vec<crate::env_denylist::EnvDenylistException>,
 }
 
 impl FromRef<JobApiState> for AuthState {
@@ -766,6 +775,40 @@ async fn submit_job(
         return resp;
     }
 
+    // Feature 25 — dynamic-loader env-var denylist. Must run after the
+    // authz check (mirrors the Go handler's ordering) and before the
+    // dry-run branch so a dry-run of a denylisted submit still 400s —
+    // dry-run is not a validation-skip probe.
+    let spec_ref = record.spec.as_ref().expect("spec set above via with_spec");
+    let env_check =
+        crate::env_denylist::denylist_check(&spec_ref.env, &spec_ref.node_selector, &state.env_denylist_exceptions);
+    let actor = principal.id();
+    if let Some(err) = env_check.err {
+        if let Some(audit) = &state.audit {
+            let details = serde_json::json!({
+                "job_id": record.id,
+                "blocked_key": env_check.blocked_key,
+                "dry_run": dry_run,
+            });
+            if let Err(e) = audit.log(EventType::EnvDenylistReject, &actor, details, Some(&principal)) {
+                tracing::warn!(error = %e, "audit log env_denylist_reject failed");
+            }
+        }
+        return error_response(StatusCode::BAD_REQUEST, err);
+    }
+    for k in &env_check.overridden_keys {
+        if let Some(audit) = &state.audit {
+            let details = serde_json::json!({
+                "job_id": record.id,
+                "env_key": k,
+                "dry_run": dry_run,
+            });
+            if let Err(e) = audit.log(EventType::EnvDenylistOverride, &actor, details, Some(&principal)) {
+                tracing::warn!(error = %e, "audit log env_denylist_override failed");
+            }
+        }
+    }
+
     // Feature 24 — every validator above has already run; at this point
     // the request would be accepted on the real path. Skip persistence
     // and respond with the would-be record so the caller can diff
@@ -952,7 +995,12 @@ mod tests {
         let jobs = Arc::new(JobStore::open(dir.path().join("jobs")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let state = JobApiState { jobs, auth: AuthState { tokens: Arc::clone(&tokens) } };
+        let state = JobApiState {
+            jobs,
+            auth: AuthState { tokens: Arc::clone(&tokens) },
+            audit: None,
+            env_denylist_exceptions: Vec::new(),
+        };
         (dir, state, tokens)
     }
 
@@ -1335,5 +1383,113 @@ mod tests {
         let resp = auth_client(&token).get(format!("http://{addr}/jobs/job-owned")).send().await.unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["owner_principal"], "user:alice");
+    }
+
+    // ── Feature 25: env-var dynamic-loader denylist (#108) ──────────────
+
+    fn open_state_with_audit() -> (tempfile::TempDir, JobApiState, Arc<helion_auth::TokenManager>, Arc<AuditLogger>) {
+        let (dir, mut state, tokens) = open_state();
+        let audit_store = Arc::new(helion_persistence::Store::open(dir.path().join("audit")).unwrap());
+        let audit = Arc::new(AuditLogger::new(audit_store, None));
+        state.audit = Some(audit.clone());
+        (dir, state, tokens, audit)
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_ld_preload_env_key() {
+        let (_dir, state, tokens, audit) = open_state_with_audit();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({
+                "id": "job-1", "command": "echo", "env": { "LD_PRELOAD": "/tmp/evil.so" },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EventType::EnvDenylistReject);
+        assert_eq!(events[0].details["blocked_key"], "LD_PRELOAD");
+    }
+
+    #[tokio::test]
+    async fn submit_allows_denylisted_key_via_node_selector_exception() {
+        let (_dir, mut state, tokens, audit) = open_state_with_audit();
+        state.env_denylist_exceptions =
+            crate::env_denylist::parse_env_denylist_exceptions("role=gpu:LD_LIBRARY_PATH").unwrap();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({
+                "id": "job-1", "command": "echo",
+                "env": { "LD_LIBRARY_PATH": "/opt/cuda/lib" },
+                "node_selector": { "role": "gpu" },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EventType::EnvDenylistOverride);
+        assert_eq!(events[0].details["env_key"], "LD_LIBRARY_PATH");
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_denylisted_key_when_selector_does_not_match_exception() {
+        let (_dir, mut state, tokens, _audit) = open_state_with_audit();
+        state.env_denylist_exceptions =
+            crate::env_denylist::parse_env_denylist_exceptions("role=gpu:LD_LIBRARY_PATH").unwrap();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({
+                "id": "job-1", "command": "echo",
+                "env": { "LD_LIBRARY_PATH": "/opt/cuda/lib" },
+                "node_selector": { "role": "build" },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_dry_run_still_rejects_denylisted_key() {
+        let (_dir, state, tokens, _audit) = open_state_with_audit();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs?dry_run=true"))
+            .json(&serde_json::json!({
+                "id": "job-1", "command": "echo", "env": { "GCONV_PATH": "/tmp/evil" },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_without_audit_configured_still_enforces_denylist() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({
+                "id": "job-1", "command": "echo", "env": { "LD_PRELOAD": "/tmp/evil.so" },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
     }
 }
