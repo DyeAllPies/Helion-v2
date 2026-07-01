@@ -18,11 +18,21 @@
 # every small edit. For routine iteration, review the diff by hand and let
 # CI's Linux runner be the verification.
 #
-# NOT YET VERIFIED END-TO-END: written by mirroring test-race.sh's proven
-# `docker run` pattern, but never actually run (Docker daemon was off when
-# this was authored). Don't fully trust it until someone runs it for real
-# and confirms it builds/clippys/tests cleanly — fix this comment once that
-# happens.
+# VERIFIED END-TO-END 2026-07-01 (#121): first real run, on a session with
+# Docker Desktop actually up. Caught two real bugs:
+#  1. `protobuf-compiler` alone doesn't pull in
+#     `/usr/include/google/protobuf/*.proto` (the well-known types, e.g.
+#     timestamp.proto) on Debian; those ship in `libprotobuf-dev`. Without
+#     it, helion-proto's build.rs fails: "Import
+#     \"google/protobuf/timestamp.proto\" was not found". CI's `.github/
+#     workflows/ci.yml` test-rust job has the same one-package apt-get line
+#     — fixed there too.
+#  2. The `rust:1-bookworm` image's default toolchain has no `clippy`
+#     component installed — `cargo clippy` fails with "'cargo-clippy' is not
+#     installed for the toolchain". CI doesn't hit this because
+#     dtolnay/rust-toolchain@stable is given `components: clippy` explicitly;
+#     this script talks to the image's toolchain directly, so it needs its
+#     own `rustup component add clippy`.
 #
 # Usage:
 #   ./scripts/test-rust-docker.sh
@@ -46,7 +56,8 @@ MSYS_NO_PATHCONV=1 docker run --rm \
   rust:1-bookworm \
   bash -c "
     set -euo pipefail
-    apt-get update -y >/dev/null && apt-get install -y --no-install-recommends protobuf-compiler >/dev/null
+    apt-get update -y >/dev/null && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev >/dev/null
+    rustup component add clippy >/dev/null
     cargo build --workspace
     cargo clippy --workspace -- -D warnings
     cargo test --workspace

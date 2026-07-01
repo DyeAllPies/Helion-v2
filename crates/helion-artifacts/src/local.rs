@@ -379,7 +379,6 @@ async fn create_tempfile(dir: &Path, prefix: &str) -> Result<(PathBuf, fs::File)
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let f = opts.open(&path).await?;
