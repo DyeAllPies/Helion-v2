@@ -399,6 +399,10 @@ fn validate_artifact_bindings(
         if require_uri && !is_allowed_artifact_scheme(&b.uri) {
             return Err(format!("{kind}[{i}].uri scheme must be file:// or s3://"));
         }
+        // Feature 25 layer 3 — dangerous-path / loader-library guards.
+        if let Err(msg) = crate::env_denylist::check_dangerous_artifact_binding(&b.uri, &b.local_path) {
+            return Err(format!("{kind}[{i}].{msg}"));
+        }
     }
     Ok(())
 }
