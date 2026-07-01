@@ -53,6 +53,13 @@
 //! dry-run short-circuit; `JobApiState::audit`/`env_denylist_exceptions`
 //! also give `submit_job` its first `Arc<AuditLogger>` wiring.
 //!
+//! [`artifact_router`]/[`ArtifactApiState`] (#126) covers the dataset
+//! upload REST surface (`upload-url`/`upload-proxy`/`multipart-init`/
+//! `multipart-part`/`multipart-complete`/`multipart-abort`) backed by
+//! `helion-artifacts`' `Store`/`Presigner`/`Multiparter`/`PartPutter`
+//! traits — see `artifact_handlers`' module doc comment for the
+//! [`ArtifactBackend`] enum that replaces Go's per-request type assertions.
+//!
 //! [`dispatch::DispatchLoop`] (#77) is the dispatch *loop* — polling
 //! `JobStore` for pending jobs, workflow-eligibility gating, node
 //! selection, and firing [`GrpcNodeDispatcher`] (or any other
@@ -61,6 +68,7 @@
 //! retry backoff windows).
 
 mod analytics_handlers;
+mod artifact_handlers;
 mod auth;
 mod cluster_handlers;
 mod coordinator_server;
@@ -74,6 +82,7 @@ mod workflow_handlers;
 mod ws_handlers;
 
 pub use analytics_handlers::{router as analytics_router, AnalyticsApiState};
+pub use artifact_handlers::{router as artifact_router, ArtifactApiState, ArtifactBackend};
 pub use auth::{authz_check, AuthState, AuthenticatedPrincipal};
 pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::CoordinatorServer;
