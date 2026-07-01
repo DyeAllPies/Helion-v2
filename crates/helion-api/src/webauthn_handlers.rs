@@ -28,9 +28,20 @@
 //! ## Narrower than the Go original
 //!
 //! No `aaguid_hex` on the credential-list response — `Passkey`'s public API
-//! doesn't expose the attested AAGUID. No WebAuthn-tier enforcement
-//! middleware (`helion_webauthn::Tier`) on non-WebAuthn routes — this
-//! module only adds the ceremony endpoints themselves.
+//! doesn't expose the attested AAGUID.
+//!
+//! ## WebAuthn-tier enforcement (feature 34, #139)
+//!
+//! Mirrors Go's `adminMiddleware`: when `HELION_AUTH_WEBAUTHN_REQUIRED` is
+//! `warn`/`on`, every admin route in this module *except* the four
+//! ceremony routes (register-begin/finish, login-begin/finish — a fresh
+//! operator has no WebAuthn credential yet, so those must stay reachable
+//! with a legacy bearer token) requires `claims.auth_method == "webauthn"`.
+//! `list_credentials` and `revoke_credential` are the two routes this
+//! applies to today; `warn` logs+audits and falls through, `on` also
+//! rejects with 401. [`webauthn_tier_check`] is the shared gate — any
+//! future admin route ported into this crate that should be covered by
+//! the same policy can call it the same way.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -57,7 +68,7 @@ use webauthn_rs::prelude::{
     Webauthn, WebauthnBuilder,
 };
 
-use crate::auth::{AuthState, AuthenticatedPrincipal};
+use crate::auth::{AuthState, AuthenticatedClaims, AuthenticatedPrincipal};
 
 /// Lifetime of a WebAuthn-minted JWT. Short (15 minutes) because the
 /// hardware touch is the load-bearing security property — mirrors Go's
@@ -83,6 +94,10 @@ pub struct WebAuthnApiState {
     pub auth: AuthState,
     /// `None` mirrors the Go original's `s.audit != nil` guard.
     pub audit: Option<Arc<AuditLogger>>,
+    /// `HELION_AUTH_WEBAUTHN_REQUIRED` enforcement posture (feature 34).
+    /// Defaults to `Tier::Off` via [`WebAuthnApiState::new`]'s caller if
+    /// unset — mirrors Go's zero-value `wauthn.TierOff`.
+    pub webauthn_tier: helion_webauthn::Tier,
     /// register-begin -> register-finish metadata handoff, mirrors Go's
     /// `s.webauthnRegMeta`.
     reg_meta: Arc<Mutex<HashMap<String, RegisterMetadata>>>,
@@ -95,6 +110,7 @@ impl WebAuthnApiState {
         tokens: Arc<helion_auth::TokenManager>,
         auth: AuthState,
         audit: Option<Arc<AuditLogger>>,
+        webauthn_tier: helion_webauthn::Tier,
     ) -> Self {
         Self {
             webauthn: Arc::new(webauthn),
@@ -104,6 +120,7 @@ impl WebAuthnApiState {
             tokens,
             auth,
             audit,
+            webauthn_tier,
             reg_meta: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -195,6 +212,48 @@ fn admin_gate(principal: &Principal) -> Result<(), axum::response::Response> {
     } else {
         Err(error_response(StatusCode::FORBIDDEN, "admin role required"))
     }
+}
+
+/// Mirrors Go's `adminMiddleware`'s feature-34 block: when `tier` isn't
+/// `Off`, a caller whose token wasn't minted via a WebAuthn ceremony
+/// (`auth_method != "webauthn"`) is audited (`EventType::WebauthnRequired`)
+/// and, in `Tier::On`, rejected with 401. `Tier::Warn` audits and falls
+/// through. Callers on the four ceremony routes (register/login-begin/
+/// finish) must never call this — those are the bootstrap paths a
+/// bearer-only operator needs to reach in order to ever get a WebAuthn
+/// credential in the first place (mirrors `isWebAuthnBootstrapPath`).
+#[allow(clippy::result_large_err)]
+async fn webauthn_tier_check(
+    state: &WebAuthnApiState,
+    principal: &Principal,
+    auth_method: &str,
+    path: &str,
+) -> Result<(), axum::response::Response> {
+    if state.webauthn_tier == helion_webauthn::Tier::Off || auth_method == "webauthn" {
+        return Ok(());
+    }
+
+    let subject = principal.display_name().to_string();
+    audit_webauthn(
+        state,
+        principal,
+        EventType::WebauthnRequired,
+        &subject,
+        json!({
+            "subject": subject,
+            "path": path,
+            "enforced": state.webauthn_tier == helion_webauthn::Tier::On,
+        }),
+    )
+    .await;
+
+    if state.webauthn_tier == helion_webauthn::Tier::On {
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "WebAuthn-backed JWT required (HELION_AUTH_WEBAUTHN_REQUIRED=on)",
+        ));
+    }
+    Ok(())
 }
 
 fn store_error_response(err: StoreError) -> axum::response::Response {
@@ -531,9 +590,14 @@ async fn login_finish(
 
 async fn list_credentials(
     State(state): State<WebAuthnApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = admin_gate(&principal) {
+        return resp;
+    }
+    if let Err(resp) =
+        webauthn_tier_check(&state, &principal, &auth_method, "/admin/webauthn/credentials").await
+    {
         return resp;
     }
     let all = match state.store.list() {
@@ -549,11 +613,21 @@ async fn list_credentials(
 
 async fn revoke_credential(
     State(state): State<WebAuthnApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Path(id): Path<String>,
     body: Bytes,
 ) -> axum::response::Response {
     if let Err(resp) = admin_gate(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        &state,
+        &principal,
+        &auth_method,
+        &format!("/admin/webauthn/credentials/{id}"),
+    )
+    .await
+    {
         return resp;
     }
     let cred_id = match decode_credential_id(&id) {
@@ -593,6 +667,12 @@ mod tests {
     use std::net::SocketAddr;
 
     fn open_state() -> (tempfile::TempDir, WebAuthnApiState, Arc<helion_auth::TokenManager>) {
+        open_state_with_tier(helion_webauthn::Tier::Off)
+    }
+
+    fn open_state_with_tier(
+        tier: helion_webauthn::Tier,
+    ) -> (tempfile::TempDir, WebAuthnApiState, Arc<helion_auth::TokenManager>) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
@@ -603,6 +683,7 @@ mod tests {
             Arc::clone(&tokens),
             AuthState { tokens: Arc::clone(&tokens) },
             None,
+            tier,
         );
         (dir, state, tokens)
     }
@@ -709,6 +790,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 422);
+    }
+
+    #[tokio::test]
+    async fn tier_on_rejects_bearer_only_admin_on_list_credentials() {
+        let (_dir, state, tokens) = open_state_with_tier(helion_webauthn::Tier::On);
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client.get(format!("http://{addr}/admin/webauthn/credentials")).send().await.unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn tier_on_rejects_bearer_only_admin_on_revoke() {
+        let (_dir, state, tokens) = open_state_with_tier(helion_webauthn::Tier::On);
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client.delete(format!("http://{addr}/admin/webauthn/credentials/AA")).send().await.unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn tier_on_allows_webauthn_backed_token_on_list_credentials() {
+        let (_dir, state, tokens) = open_state_with_tier(helion_webauthn::Tier::On);
+        let claims = helion_auth::TokenClaims::new("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .with_auth_method("webauthn");
+        let token = tokens.generate_token_with_claims(claims).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client.get(format!("http://{addr}/admin/webauthn/credentials")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn tier_on_still_allows_bearer_only_admin_on_bootstrap_routes() {
+        let (_dir, state, tokens) = open_state_with_tier(helion_webauthn::Tier::On);
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client.post(format!("http://{addr}/admin/webauthn/register-begin")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let resp = client.post(format!("http://{addr}/admin/webauthn/login-begin")).send().await.unwrap();
+        assert_eq!(resp.status(), 400); // no credentials registered, but not 401 — bootstrap path is exempt
+    }
+
+    #[tokio::test]
+    async fn tier_warn_falls_through_for_bearer_only_admin() {
+        let (_dir, state, tokens) = open_state_with_tier(helion_webauthn::Tier::Warn);
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client.get(format!("http://{addr}/admin/webauthn/credentials")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
     }
 
     #[tokio::test]

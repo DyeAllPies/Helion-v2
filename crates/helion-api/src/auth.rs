@@ -16,8 +16,10 @@
 //! No equivalent of `DisableAuth` (Go's dev-mode bypass that stamps a
 //! synthetic `dev-admin` principal) — every request needs a valid bearer
 //! token. No cert-CN binding check (feature 33, needs the mTLS surface this
-//! crate doesn't have yet), no WebAuthn-tier enforcement (feature 34, no
-//! routes ported yet that need it), no group-membership lookup (feature 38's
+//! crate doesn't have yet). WebAuthn-tier enforcement (feature 34) is
+//! wired in `webauthn_handlers::webauthn_tier_check`, applied to that
+//! module's non-bootstrap routes only — see #139. No group-membership
+//! lookup (feature 38's
 //! `populateGroups` — needs a Rust groups store), and no persisted audit
 //! trail: `EventAuthzDeny`/`LogAuthFailure` have no Rust port (`internal/audit`
 //! isn't ported), so denies and auth failures are only `tracing::warn!`'d,
@@ -45,6 +47,30 @@ fn unauthorized(message: &str) -> axum::response::Response {
     (StatusCode::UNAUTHORIZED, Json(ErrorResponse { error: message.into() })).into_response()
 }
 
+/// Validates the bearer token in `parts` against `auth_state`, returning
+/// the raw [`helion_auth::Claims`] on success. Shared by
+/// [`AuthenticatedPrincipal`] (which only needs the resolved [`Principal`])
+/// and [`AuthenticatedClaims`] (which also needs `claims.auth_method`, e.g.
+/// for WebAuthn-tier enforcement).
+async fn authenticate(
+    parts: &mut Parts,
+    auth_state: &AuthState,
+) -> Result<helion_auth::Claims, axum::response::Response> {
+    let header_value = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| unauthorized("missing or invalid authorization header"))?;
+    let token = header_value
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| unauthorized("missing or invalid authorization header"))?;
+
+    auth_state.tokens.validate_token(token).map_err(|err| {
+        tracing::warn!(error = %err, "token validation failed");
+        unauthorized("authentication failed")
+    })
+}
+
 /// An authenticated caller, resolved from a validated bearer token.
 /// Extracting this is the only way a handler observes a [`Principal`] —
 /// there is no "trust the request body" path, unlike the pre-#92 handlers
@@ -60,22 +86,34 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let auth_state = AuthState::from_ref(state);
-
-        let header_value = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| unauthorized("missing or invalid authorization header"))?;
-        let token = header_value
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| unauthorized("missing or invalid authorization header"))?;
-
-        let claims = auth_state.tokens.validate_token(token).map_err(|err| {
-            tracing::warn!(error = %err, "token validation failed");
-            unauthorized("authentication failed")
-        })?;
-
+        let claims = authenticate(parts, &auth_state).await?;
         Ok(AuthenticatedPrincipal(principal_from_claims(&claims)))
+    }
+}
+
+/// Like [`AuthenticatedPrincipal`], but also carries `claims.auth_method`
+/// (`"webauthn"` after a hardware-key ceremony, empty/"bearer" otherwise) —
+/// needed by routes that must enforce `HELION_AUTH_WEBAUTHN_REQUIRED`
+/// (feature 34; see `webauthn_handlers::webauthn_tier_check`).
+pub struct AuthenticatedClaims {
+    pub principal: Principal,
+    pub auth_method: String,
+}
+
+impl<S> FromRequestParts<S> for AuthenticatedClaims
+where
+    AuthState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let auth_state = AuthState::from_ref(state);
+        let claims = authenticate(parts, &auth_state).await?;
+        Ok(AuthenticatedClaims {
+            principal: principal_from_claims(&claims),
+            auth_method: claims.auth_method.clone(),
+        })
     }
 }
 

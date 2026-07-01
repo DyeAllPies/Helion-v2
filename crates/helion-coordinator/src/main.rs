@@ -310,9 +310,10 @@ async fn main() -> Result<()> {
             token_manager.clone(),
             auth_state.clone(),
             Some(audit.clone()),
+            cfg.webauthn_tier,
         );
         app = app.merge(webauthn_router(webauthn_state));
-        tracing::info!(rp_id = %wa_cfg.rp_id, "WebAuthn admin routes mounted");
+        tracing::info!(rp_id = %wa_cfg.rp_id, webauthn_tier = %cfg.webauthn_tier, "WebAuthn admin routes mounted");
     }
 
     let http_addr = cfg.http_addr.clone();
