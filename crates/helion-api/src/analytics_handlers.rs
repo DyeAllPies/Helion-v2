@@ -1,0 +1,1068 @@
+//! Analytics-dashboard REST handlers — ports `internal/api/handlers_analytics.go`,
+//! `handlers_analytics_unified.go`, and `handlers_analytics_federation.go`'s 15
+//! `GET /api/analytics/*` routes, the REST-handler scope #69's Phase 5 close
+//! comment flagged as still-unfiled (filed as #117). All read-only queries
+//! against the feature-28 Postgres tables `helion_analytics::PgSink` (#100)
+//! already writes.
+//!
+//! ## Narrower than the Go original
+//!
+//! No Rust port of the per-subject `analyticsQueryAllow` token-bucket rate
+//! limiter exists yet anywhere in `helion-api` (same gap `registry_handlers`/
+//! `job_handlers`/`workflow_handlers` already carry — see
+//! `registry_handlers`'s doc comment). `federation-export` still gets its
+//! admin gate (`authz_check(Action::Admin, Resource::system())`, mirroring
+//! Go's `adminMiddleware`), since that one's a fixed authz check rather than
+//! a stateful limiter.
+//!
+//! SQL text/parameter binding for every query below is a direct port of the
+//! Go original — untested against a live Postgres in this session (no local
+//! instance available), same caveat #114 already tracks for `pg_sink.rs`.
+//! Bucket width goes through `Bucket::from_query`'s closed enum before it
+//! ever reaches `date_trunc`, same allowlist-not-raw-splice guard as the Go
+//! `parseBucketParam`/`analyticsBuckets`.
+
+use std::sync::Arc;
+
+use axum::extract::{FromRef, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Json};
+use axum::routing::get;
+use axum::Router;
+use helion_audit::{EventType, Logger as AuditLogger};
+use helion_authz::{Action, Principal, Resource};
+use serde::Serialize;
+use serde_json::json;
+use sqlx::{FromRow, PgPool};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
+
+use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+
+/// Mirrors `analyticsMaxRange` (365 days).
+const MAX_RANGE_DAYS: i64 = 365;
+/// Mirrors `analyticsMaxLimit` (used by `/api/analytics/events`).
+const MAX_EVENTS_LIMIT: i64 = 1000;
+
+#[derive(Clone)]
+pub struct AnalyticsApiState {
+    pub db: PgPool,
+    pub auth: AuthState,
+    /// `None` mirrors the Go original's `s.analyticsDB == nil` guard — every
+    /// route in this module 501s rather than panicking when unwired.
+    pub audit: Option<Arc<AuditLogger>>,
+}
+
+impl FromRef<AnalyticsApiState> for AuthState {
+    fn from_ref(state: &AnalyticsApiState) -> AuthState {
+        state.auth.clone()
+    }
+}
+
+pub fn router(state: AnalyticsApiState) -> Router {
+    Router::new()
+        .route("/api/analytics/throughput", get(throughput))
+        .route("/api/analytics/node-reliability", get(node_reliability))
+        .route("/api/analytics/retry-effectiveness", get(retry_effectiveness))
+        .route("/api/analytics/queue-wait", get(queue_wait))
+        .route("/api/analytics/workflow-outcomes", get(workflow_outcomes))
+        .route("/api/analytics/events", get(events))
+        .route("/api/analytics/submission-history", get(submission_history))
+        .route("/api/analytics/auth-events", get(auth_events))
+        .route("/api/analytics/unschedulable", get(unschedulable))
+        .route("/api/analytics/registry-growth", get(registry_growth))
+        .route("/api/analytics/service-probe", get(service_probe))
+        .route("/api/analytics/artifact-throughput", get(artifact_throughput))
+        .route("/api/analytics/job-logs", get(job_logs))
+        .route("/api/analytics/ml-runs", get(ml_runs))
+        .route("/api/analytics/federation-export", get(federation_export))
+        .with_state(state)
+}
+
+// ── Shared error/response helpers ───────────────────────────────────────────
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+fn err(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
+    (status, Json(ErrorBody { error: message.into() })).into_response()
+}
+
+fn internal_error(context: &str, cause: sqlx::Error) -> axum::response::Response {
+    tracing::error!(error = %cause, context, "analytics query failed");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+}
+
+fn ok_json(body: impl Serialize) -> axum::response::Response {
+    Json(body).into_response()
+}
+
+// ── Bucket allowlist ─────────────────────────────────────────────────────────
+
+/// Mirrors `analyticsBuckets`/`parseBucketParam`: a closed set of
+/// `date_trunc` widths, so caller-supplied `?bucket=` values never reach the
+/// SQL text directly (it isn't parameterisable in this position).
+#[derive(Clone, Copy)]
+enum Bucket {
+    Second,
+    Minute,
+    Hour,
+    Day,
+}
+
+impl Bucket {
+    /// `default_to_day = false` matches `parseBucketParam`'s "hour" default
+    /// (the original throughput/queue-wait endpoints); `true` matches
+    /// `bucketFromQuery`'s "minute" default used by artifact-throughput.
+    /// Neither Go helper accepted "day" *and* defaulted to it, so the two
+    /// defaults stay distinct rather than merged into one shared default.
+    fn from_query(params: &std::collections::HashMap<String, String>, default: Bucket) -> Bucket {
+        match params.get("bucket").map(String::as_str) {
+            Some("second") => Bucket::Second,
+            Some("minute") => Bucket::Minute,
+            Some("hour") => Bucket::Hour,
+            Some("day") => Bucket::Day,
+            _ => default,
+        }
+    }
+
+    fn as_sql(self) -> &'static str {
+        match self {
+            Bucket::Second => "second",
+            Bucket::Minute => "minute",
+            Bucket::Hour => "hour",
+            Bucket::Day => "day",
+        }
+    }
+}
+
+// ── Time range parsing ───────────────────────────────────────────────────────
+
+/// Mirrors `parseTimeRange`: defaults to the last 7 days, rejects malformed/
+/// inverted ranges or ranges wider than [`MAX_RANGE_DAYS`].
+#[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
+fn parse_time_range(params: &std::collections::HashMap<String, String>) -> Result<(OffsetDateTime, OffsetDateTime), axum::response::Response> {
+    let now = OffsetDateTime::now_utc();
+    let from = match params.get("from") {
+        Some(v) if !v.is_empty() => OffsetDateTime::parse(v, &Rfc3339)
+            .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid 'from' timestamp: must be RFC3339"))?,
+        _ => now - Duration::days(7),
+    };
+    let to = match params.get("to") {
+        Some(v) if !v.is_empty() => OffsetDateTime::parse(v, &Rfc3339)
+            .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid 'to' timestamp: must be RFC3339"))?,
+        _ => now,
+    };
+    if to <= from {
+        return Err(err(StatusCode::BAD_REQUEST, "'to' must be after 'from'"));
+    }
+    if to - from > Duration::days(MAX_RANGE_DAYS) {
+        return Err(err(StatusCode::BAD_REQUEST, "time range exceeds 365-day maximum"));
+    }
+    Ok((from, to))
+}
+
+/// Mirrors `parseLimit`/`parseIntParam`: defaults to `def`, clamps to `max`,
+/// falls back to `def` on anything non-numeric or non-positive rather than
+/// 400ing (matches the Go originals' "never fail a query over a bad limit"
+/// stance for this endpoint family).
+fn parse_limit(params: &std::collections::HashMap<String, String>, key: &str, def: i64, max: i64) -> i64 {
+    params
+        .get(key)
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .map(|n| n.min(max))
+        .unwrap_or(def)
+}
+
+/// Audits an analytics read, mirroring `analyticsPreflight`'s step 4. Errors
+/// are logged, not surfaced — an audit-write failure shouldn't 500 a read.
+async fn audit_query(state: &AnalyticsApiState, principal: &Principal, event: EventType, actor: &str, details: serde_json::Value) {
+    let Some(audit) = &state.audit else { return };
+    if let Err(e) = audit.log(event, actor, details, Some(principal)) {
+        tracing::warn!(error = %e, "analytics audit log failed");
+    }
+}
+
+// ── throughput ───────────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct ThroughputRow {
+    hour: OffsetDateTime,
+    final_status: String,
+    job_count: i64,
+    avg_duration_ms: f64,
+    p95_duration_ms: f64,
+}
+
+async fn throughput(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "throughput"})).await;
+
+    let bucket = Bucket::from_query(&params, Bucket::Hour).as_sql();
+    let sql = format!(
+        r#"
+        SELECT
+            date_trunc('{bucket}', completed_at) AS hour,
+            final_status,
+            COUNT(*)                         AS job_count,
+            COALESCE(AVG(duration_ms), 0)    AS avg_duration_ms,
+            COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms), 0) AS p95_duration_ms
+        FROM job_summary
+        WHERE completed_at IS NOT NULL
+          AND completed_at >= $1
+          AND completed_at < $2
+        GROUP BY 1, 2
+        ORDER BY 1
+        "#
+    );
+    let rows: Vec<ThroughputRow> = match sqlx::query_as(&sql).bind(from).bind(to).fetch_all(&state.db).await {
+        Ok(r) => r,
+        Err(e) => return internal_error("throughput", e),
+    };
+    ok_json(json!({"from": from, "to": to, "data": rows}))
+}
+
+// ── node-reliability ─────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct NodeReliabilityRow {
+    node_id: String,
+    address: String,
+    jobs_completed: i32,
+    jobs_failed: i32,
+    failure_rate_pct: f64,
+    times_stale: i32,
+    times_revoked: i32,
+}
+
+async fn node_reliability(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+) -> axum::response::Response {
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "node-reliability"})).await;
+
+    let rows: Vec<NodeReliabilityRow> = match sqlx::query_as(
+        r#"
+        SELECT
+            node_id,
+            COALESCE(address, '')         AS address,
+            jobs_completed,
+            jobs_failed,
+            COALESCE(ROUND(
+                jobs_failed::numeric / NULLIF(jobs_completed + jobs_failed, 0) * 100, 2
+            ), 0)                         AS failure_rate_pct,
+            times_stale,
+            times_revoked
+        FROM node_summary
+        ORDER BY failure_rate_pct DESC
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("node-reliability", e),
+    };
+    ok_json(json!({"data": rows}))
+}
+
+// ── retry-effectiveness ───────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct RetryEffectivenessRow {
+    category: String,
+    final_status: String,
+    job_count: i64,
+    avg_duration_ms: f64,
+}
+
+async fn retry_effectiveness(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+) -> axum::response::Response {
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "retry-effectiveness"})).await;
+
+    let rows: Vec<RetryEffectivenessRow> = match sqlx::query_as(
+        r#"
+        SELECT
+            CASE WHEN attempts > 1 THEN 'retried' ELSE 'first_attempt' END AS category,
+            final_status,
+            COUNT(*)            AS job_count,
+            COALESCE(AVG(duration_ms), 0) AS avg_duration_ms
+        FROM job_summary
+        WHERE final_status IN ('completed', 'failed')
+        GROUP BY 1, 2
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("retry-effectiveness", e),
+    };
+    ok_json(json!({"data": rows}))
+}
+
+// ── queue-wait ────────────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct QueueWaitRow {
+    hour: OffsetDateTime,
+    avg_wait_ms: f64,
+    p95_wait_ms: f64,
+    job_count: i64,
+}
+
+async fn queue_wait(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "queue-wait"})).await;
+
+    let bucket = Bucket::from_query(&params, Bucket::Hour).as_sql();
+    let sql = format!(
+        r#"
+        SELECT
+            date_trunc('{bucket}', started_at) AS hour,
+            COALESCE(AVG(EXTRACT(EPOCH FROM (started_at - submitted_at)) * 1000), 0) AS avg_wait_ms,
+            COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (
+                ORDER BY EXTRACT(EPOCH FROM (started_at - submitted_at)) * 1000
+            ), 0) AS p95_wait_ms,
+            COUNT(*) AS job_count
+        FROM job_summary
+        WHERE started_at IS NOT NULL
+          AND started_at >= $1
+          AND started_at < $2
+        GROUP BY 1
+        ORDER BY 1
+        "#
+    );
+    let rows: Vec<QueueWaitRow> = match sqlx::query_as(&sql).bind(from).bind(to).fetch_all(&state.db).await {
+        Ok(r) => r,
+        Err(e) => return internal_error("queue-wait", e),
+    };
+    ok_json(json!({"from": from, "to": to, "data": rows}))
+}
+
+// ── workflow-outcomes ─────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct WorkflowOutcomeRow {
+    event_type: String,
+    day: OffsetDateTime,
+    count: i64,
+}
+
+async fn workflow_outcomes(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "workflow-outcomes"})).await;
+
+    let rows: Vec<WorkflowOutcomeRow> = match sqlx::query_as(
+        r#"
+        SELECT
+            event_type,
+            date_trunc('day', timestamp) AS day,
+            COUNT(*) AS count
+        FROM events
+        WHERE event_type IN ('workflow.completed', 'workflow.failed')
+          AND timestamp >= $1
+          AND timestamp < $2
+        GROUP BY 1, 2
+        ORDER BY 2
+        "#,
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("workflow-outcomes", e),
+    };
+    ok_json(json!({"from": from, "to": to, "data": rows}))
+}
+
+// ── events ────────────────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct EventRow {
+    id: String,
+    event_type: String,
+    timestamp: OffsetDateTime,
+    data: serde_json::Value,
+    job_id: Option<String>,
+    node_id: Option<String>,
+    workflow_id: Option<String>,
+}
+
+async fn events(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "events"})).await;
+
+    let limit = parse_limit(&params, "limit", 100, MAX_EVENTS_LIMIT);
+    let offset = parse_limit(&params, "offset", 0, i64::MAX);
+    let event_type = params.get("type").filter(|v| !v.is_empty());
+
+    let query = if let Some(event_type) = event_type {
+        sqlx::query_as(
+            r#"
+            SELECT id, event_type, timestamp, data, job_id, node_id, workflow_id
+            FROM events
+            WHERE event_type = $1
+              AND timestamp >= $2
+              AND timestamp < $3
+            ORDER BY timestamp DESC
+            LIMIT $4 OFFSET $5
+            "#,
+        )
+        .bind(event_type)
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .bind(offset)
+    } else {
+        sqlx::query_as(
+            r#"
+            SELECT id, event_type, timestamp, data, job_id, node_id, workflow_id
+            FROM events
+            WHERE timestamp >= $1
+              AND timestamp < $2
+            ORDER BY timestamp DESC
+            LIMIT $3 OFFSET $4
+            "#,
+        )
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .bind(offset)
+    };
+
+    let rows: Vec<EventRow> = match query.fetch_all(&state.db).await {
+        Ok(r) => r,
+        Err(e) => return internal_error("events", e),
+    };
+    ok_json(json!({"from": from, "to": to, "limit": limit, "offset": offset, "data": rows}))
+}
+
+// ── submission-history ───────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct SubmissionHistoryRow {
+    id: String,
+    submitted_at: OffsetDateTime,
+    actor: String,
+    operator_cn: String,
+    source: String,
+    kind: String,
+    resource_id: String,
+    dry_run: bool,
+    accepted: bool,
+    reject_reason: String,
+    user_agent: String,
+}
+
+#[derive(Serialize)]
+struct SubmissionHistoryResponse {
+    rows: Vec<SubmissionHistoryRow>,
+    total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+}
+
+async fn submission_history(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.submission_history"})).await;
+
+    let limit = parse_limit(&params, "limit", 50, 500);
+    let actor_filter = params.get("actor").filter(|v| !v.is_empty());
+    let kind_filter = params.get("kind").filter(|v| v.as_str() == "job" || v.as_str() == "workflow");
+    let accepted_filter = params.get("accepted").and_then(|v| match v.as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    });
+
+    // Same dynamic-predicate shape as the Go original (`sql += ...`
+    // per active filter) — each clause still binds through `$n`, never
+    // string-interpolates a caller value.
+    let mut sql = String::from(
+        "SELECT id, submitted_at, actor, COALESCE(operator_cn, ''), source, kind, resource_id, \
+         dry_run, accepted, COALESCE(reject_reason, ''), COALESCE(user_agent, '') \
+         FROM submission_history WHERE submitted_at >= $1 AND submitted_at < $2",
+    );
+    let mut idx = 3;
+    if actor_filter.is_some() {
+        sql += &format!(" AND actor = ${idx}");
+        idx += 1;
+    }
+    if kind_filter.is_some() {
+        sql += &format!(" AND kind = ${idx}");
+        idx += 1;
+    }
+    if accepted_filter.is_some() {
+        sql += &format!(" AND accepted = ${idx}");
+        idx += 1;
+    }
+    sql += &format!(" ORDER BY submitted_at DESC LIMIT ${idx}");
+
+    let mut query = sqlx::query_as::<_, SubmissionHistoryRow>(&sql).bind(from).bind(to);
+    if let Some(a) = actor_filter {
+        query = query.bind(a);
+    }
+    if let Some(k) = kind_filter {
+        query = query.bind(k);
+    }
+    if let Some(a) = accepted_filter {
+        query = query.bind(a);
+    }
+    query = query.bind(limit + 1);
+
+    let mut rows: Vec<SubmissionHistoryRow> = match query.fetch_all(&state.db).await {
+        Ok(r) => r,
+        Err(e) => return internal_error("submission-history", e),
+    };
+
+    let limit = limit as usize;
+    let mut next_cursor = None;
+    if rows.len() > limit {
+        rows.truncate(limit);
+        next_cursor = rows.last().map(|r| r.submitted_at.format(&Rfc3339).unwrap_or_default());
+    }
+    let total = rows.len();
+    ok_json(SubmissionHistoryResponse { rows, total, next_cursor })
+}
+
+// ── auth-events ───────────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct AuthEventRow {
+    occurred_at: OffsetDateTime,
+    event_type: String,
+    actor: String,
+    remote_ip: String,
+    user_agent: String,
+    reason: String,
+}
+
+async fn auth_events(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.auth_events"})).await;
+
+    let limit = parse_limit(&params, "limit", 100, 1000);
+    let event_type_filter = params.get("event_type").filter(|v| !v.is_empty());
+
+    let rows: Vec<AuthEventRow> = if let Some(event_type) = event_type_filter {
+        match sqlx::query_as(
+            r#"
+            SELECT occurred_at, event_type, COALESCE(actor, ''),
+                   COALESCE(host(remote_ip), ''), COALESCE(user_agent, ''), COALESCE(reason, '')
+            FROM auth_events
+            WHERE occurred_at >= $1 AND occurred_at < $2 AND event_type = $3
+            ORDER BY occurred_at DESC LIMIT $4
+            "#,
+        )
+        .bind(from)
+        .bind(to)
+        .bind(event_type)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return internal_error("auth-events", e),
+        }
+    } else {
+        match sqlx::query_as(
+            r#"
+            SELECT occurred_at, event_type, COALESCE(actor, ''),
+                   COALESCE(host(remote_ip), ''), COALESCE(user_agent, ''), COALESCE(reason, '')
+            FROM auth_events
+            WHERE occurred_at >= $1 AND occurred_at < $2
+            ORDER BY occurred_at DESC LIMIT $3
+            "#,
+        )
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return internal_error("auth-events", e),
+        }
+    };
+    let total = rows.len();
+    ok_json(json!({"rows": rows, "total": total}))
+}
+
+// ── unschedulable ─────────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct UnschedulableRow {
+    occurred_at: OffsetDateTime,
+    job_id: String,
+    reason: String,
+    selector: String,
+}
+
+async fn unschedulable(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.unschedulable"})).await;
+
+    let limit = parse_limit(&params, "limit", 100, 500);
+    let rows: Vec<UnschedulableRow> = match sqlx::query_as(
+        r#"
+        SELECT occurred_at, job_id, reason, selector::text
+        FROM unschedulable_events
+        WHERE occurred_at >= $1 AND occurred_at < $2
+        ORDER BY occurred_at DESC
+        LIMIT $3
+        "#,
+    )
+    .bind(from)
+    .bind(to)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("unschedulable", e),
+    };
+    let total = rows.len();
+    ok_json(json!({"rows": rows, "total": total}))
+}
+
+// ── registry-growth ───────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct RegistryGrowthRow {
+    day: String,
+    kind: String,
+    net: i64,
+    added: i64,
+}
+
+async fn registry_growth(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.registry_growth"})).await;
+
+    let rows: Vec<RegistryGrowthRow> = match sqlx::query_as(
+        r#"
+        SELECT to_char(date_trunc('day', occurred_at), 'YYYY-MM-DD') AS day,
+               kind,
+               SUM(CASE WHEN action = 'registered' THEN 1 WHEN action = 'deleted' THEN -1 ELSE 0 END) AS net,
+               SUM(CASE WHEN action = 'registered' THEN 1 ELSE 0 END) AS added
+        FROM registry_mutations
+        WHERE occurred_at >= $1 AND occurred_at < $2
+        GROUP BY day, kind
+        ORDER BY day ASC, kind ASC
+        "#,
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("registry-growth", e),
+    };
+    ok_json(json!({"rows": rows}))
+}
+
+// ── service-probe ─────────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct ServiceProbeRow {
+    occurred_at: OffsetDateTime,
+    job_id: String,
+    new_state: String,
+    consecutive_fails: i32,
+}
+
+async fn service_probe(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.service_probe"})).await;
+
+    let limit = parse_limit(&params, "limit", 100, 500);
+    let job_id_filter = params.get("job_id").filter(|v| !v.is_empty());
+
+    let rows: Vec<ServiceProbeRow> = if let Some(job_id) = job_id_filter {
+        match sqlx::query_as(
+            r#"
+            SELECT occurred_at, job_id, new_state, COALESCE(consecutive_fails, 0)
+            FROM service_probe_events
+            WHERE occurred_at >= $1 AND occurred_at < $2 AND job_id = $3
+            ORDER BY occurred_at DESC LIMIT $4
+            "#,
+        )
+        .bind(from)
+        .bind(to)
+        .bind(job_id)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return internal_error("service-probe", e),
+        }
+    } else {
+        match sqlx::query_as(
+            r#"
+            SELECT occurred_at, job_id, new_state, COALESCE(consecutive_fails, 0)
+            FROM service_probe_events
+            WHERE occurred_at >= $1 AND occurred_at < $2
+            ORDER BY occurred_at DESC LIMIT $3
+            "#,
+        )
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return internal_error("service-probe", e),
+        }
+    };
+    let total = rows.len();
+    ok_json(json!({"rows": rows, "total": total}))
+}
+
+// ── artifact-throughput ───────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct ArtifactThroughputRow {
+    bucket: OffsetDateTime,
+    direction: String,
+    bytes: i64,
+    count: i64,
+}
+
+async fn artifact_throughput(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.artifact_throughput"})).await;
+
+    let bucket = Bucket::from_query(&params, Bucket::Minute).as_sql();
+    let sql = format!(
+        r#"
+        SELECT date_trunc('{bucket}', occurred_at) AS bucket,
+               direction,
+               COALESCE(SUM(bytes), 0) AS bytes,
+               COUNT(*) AS count
+        FROM artifact_transfers
+        WHERE occurred_at >= $1 AND occurred_at < $2
+        GROUP BY bucket, direction
+        ORDER BY bucket ASC, direction ASC
+        "#
+    );
+    let rows: Vec<ArtifactThroughputRow> = match sqlx::query_as(&sql).bind(from).bind(to).fetch_all(&state.db).await {
+        Ok(r) => r,
+        Err(e) => return internal_error("artifact-throughput", e),
+    };
+    ok_json(json!({"rows": rows}))
+}
+
+// ── job-logs ──────────────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct JobLogRow {
+    occurred_at: OffsetDateTime,
+    seq: i64,
+    data: String,
+}
+
+async fn job_logs(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.job_logs"})).await;
+
+    let Some(job_id) = params.get("job_id").filter(|v| !v.is_empty()) else {
+        return err(StatusCode::BAD_REQUEST, "job_id is required");
+    };
+    let limit = parse_limit(&params, "limit", 500, 5000);
+
+    let rows: Vec<JobLogRow> = match sqlx::query_as(
+        r#"
+        SELECT occurred_at, seq, data
+        FROM job_log_entries
+        WHERE job_id = $1
+        ORDER BY seq ASC
+        LIMIT $2
+        "#,
+    )
+    .bind(job_id)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("job-logs", e),
+    };
+    let total = rows.len();
+    ok_json(json!({"job_id": job_id, "rows": rows, "total": total}))
+}
+
+// ── ml-runs ───────────────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct MlRunRow {
+    workflow_id: String,
+    status: String,
+    completed_at: OffsetDateTime,
+    job_count: i32,
+    success_count: i32,
+    failed_count: i32,
+    failed_job: String,
+    owner_principal: String,
+    tags: serde_json::Value,
+    started_at: Option<OffsetDateTime>,
+    duration_ms: Option<i64>,
+}
+
+async fn ml_runs(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.ml_runs"})).await;
+
+    let limit = parse_limit(&params, "limit", 50, 500);
+
+    // No mandatory time-range filter, mirroring `handleAnalyticsMLRuns` —
+    // a demo run completing seconds ago shouldn't risk falling outside a
+    // default 24h/7d window on a fresh test cluster.
+    let rows: Vec<MlRunRow> = match sqlx::query_as(
+        r#"
+        SELECT workflow_id, status, completed_at,
+               job_count, success_count, failed_count,
+               COALESCE(failed_job, ''),
+               COALESCE(owner_principal, ''),
+               COALESCE(tags, '{}'::JSONB),
+               started_at, duration_ms
+        FROM workflow_outcomes
+        ORDER BY completed_at DESC
+        LIMIT $1
+        "#,
+    )
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("ml-runs", e),
+    };
+    let total = rows.len();
+    ok_json(json!({"rows": rows, "total": total}))
+}
+
+// ── federation-export ─────────────────────────────────────────────────────────
+
+#[derive(FromRow, Serialize)]
+struct FederationExportRow {
+    job_id: String,
+    command: String,
+    priority: i32,
+    workflow_id: String,
+    node_id: String,
+    final_status: String,
+    submitted_at: OffsetDateTime,
+    started_at: Option<OffsetDateTime>,
+    completed_at: Option<OffsetDateTime>,
+    duration_ms: Option<i64>,
+    attempts: i32,
+    last_error: String,
+    last_exit_code: Option<i32>,
+}
+
+#[derive(Serialize)]
+struct FederationExportResponse {
+    rows: Vec<FederationExportRow>,
+    total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+}
+
+/// Mirrors `handleAnalyticsFederationExport` (issue #41): admin-gated raw
+/// row dump for an external aggregator, cursor-paginated ascending by
+/// `submitted_at` so repeated calls walk the table forward as new rows
+/// land.
+async fn federation_export(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+
+    let limit = parse_limit(&params, "limit", 100, MAX_EVENTS_LIMIT);
+    let cursor = match params.get("cursor").filter(|v| !v.is_empty()) {
+        Some(v) => match OffsetDateTime::parse(v, &Rfc3339) {
+            Ok(t) => t,
+            Err(_) => return err(StatusCode::BAD_REQUEST, "invalid 'cursor': must be RFC3339Nano"),
+        },
+        None => OffsetDateTime::UNIX_EPOCH,
+    };
+
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsFederationExport,
+        &principal.id(),
+        json!({"cursor": cursor.format(&Rfc3339).unwrap_or_default(), "limit": limit.to_string()}),
+    )
+    .await;
+
+    let mut rows: Vec<FederationExportRow> = match sqlx::query_as(
+        r#"
+        SELECT job_id, COALESCE(command, ''), COALESCE(priority, 0),
+               COALESCE(workflow_id, ''), COALESCE(node_id, ''),
+               COALESCE(final_status, ''), submitted_at, started_at,
+               completed_at, duration_ms, attempts,
+               COALESCE(last_error, ''), last_exit_code
+        FROM job_summary
+        WHERE submitted_at > $1
+        ORDER BY submitted_at ASC
+        LIMIT $2
+        "#,
+    )
+    .bind(cursor)
+    .bind(limit + 1)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_error("federation-export", e),
+    };
+
+    let limit = limit as usize;
+    let mut next_cursor = None;
+    if rows.len() > limit {
+        rows.truncate(limit);
+        next_cursor = rows.last().map(|r| r.submitted_at.format(&Rfc3339).unwrap_or_default());
+    }
+    let total = rows.len();
+    ok_json(FederationExportResponse { rows, total, next_cursor })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn bucket_from_query_falls_back_to_default_on_unknown() {
+        assert!(matches!(Bucket::from_query(&params(&[("bucket", "fortnight")]), Bucket::Hour), Bucket::Hour));
+        assert!(matches!(Bucket::from_query(&params(&[]), Bucket::Minute), Bucket::Minute));
+        assert!(matches!(Bucket::from_query(&params(&[("bucket", "day")]), Bucket::Hour), Bucket::Day));
+    }
+
+    #[test]
+    fn parse_limit_clamps_and_defaults() {
+        assert_eq!(parse_limit(&params(&[("limit", "10")]), "limit", 50, 500), 10);
+        assert_eq!(parse_limit(&params(&[("limit", "9999")]), "limit", 50, 500), 500);
+        assert_eq!(parse_limit(&params(&[("limit", "-5")]), "limit", 50, 500), 50);
+        assert_eq!(parse_limit(&params(&[("limit", "nope")]), "limit", 50, 500), 50);
+        assert_eq!(parse_limit(&params(&[]), "limit", 50, 500), 50);
+    }
+
+    #[test]
+    fn parse_time_range_defaults_to_last_7_days() {
+        let (from, to) = parse_time_range(&params(&[])).unwrap();
+        assert!(to - from >= Duration::days(6) && to - from <= Duration::days(7) + Duration::minutes(1));
+    }
+
+    #[test]
+    fn parse_time_range_rejects_inverted_range() {
+        let p = params(&[("from", "2026-01-02T00:00:00Z"), ("to", "2026-01-01T00:00:00Z")]);
+        assert!(parse_time_range(&p).is_err());
+    }
+
+    #[test]
+    fn parse_time_range_rejects_range_over_365_days() {
+        let p = params(&[("from", "2020-01-01T00:00:00Z"), ("to", "2026-01-01T00:00:00Z")]);
+        assert!(parse_time_range(&p).is_err());
+    }
+
+    #[test]
+    fn parse_time_range_rejects_malformed_timestamp() {
+        let p = params(&[("from", "not-a-date")]);
+        assert!(parse_time_range(&p).is_err());
+    }
+}
