@@ -134,3 +134,20 @@ not in this crate's runtime deps) and match on
 `tungstenite::Error::Http(response)` for the status code — `axum = "0.8"`
 also needs `features = ["ws"]` explicitly, it's not in the default
 feature set.
+
+**`sqlx::Transaction` passed as `&mut Transaction<'_, Postgres>` into a
+helper function needs a double deref (`&mut **tx`), not `&mut *tx`, to
+satisfy `Executor`** (#100, 2026-06). `Transaction<DB>` implements
+`DerefMut<Target = DB::Connection>`, and `&mut DB::Connection` (e.g.
+`&mut PgConnection`) is what implements `Executor` — not `&mut
+Transaction` itself. When a function *owns* the transaction
+(`tx: Transaction<'_, Postgres>`, as in this crate's `migrations.rs`),
+`&mut *tx` already reaches the connection and compiles. When a function
+instead takes the transaction *by reference* (`tx: &mut Transaction<'_,
+Postgres>`, needed to thread one transaction through several upsert
+helper calls in sequence), `*tx` only strips the outer `&mut` and lands
+back on `Transaction` — one more `*` is required to reach the
+connection. The compiler error (`the trait bound &mut Transaction<'_,
+Postgres>: Executor<'_> is not satisfied`) doesn't say "add another
+deref"; it lists unrelated `Executor` impls (`&mut PgConnection`, `&mut
+PgListener`, `&Pool`) which makes the fix non-obvious on first read.
