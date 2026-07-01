@@ -105,9 +105,15 @@ in the wrap-up text" is not a valid resting place for either:
 - **The finding is about the codebase/product** — a missing capability, an
   architectural gap, a piece of infrastructure that turned out not to
   exist, something a future task will trip over again → **file a GitHub
-  issue for it** (`gh issue create` + `gh project item-add` — see
-  `helion-conventions`' "Issue tracking" section for the mechanics —
-  labeled `deferred` + a priority). A sentence in
+  issue for it** (`gh issue create` + `gh project item-add 4 --owner
+  DyeAllPies --url <issue-url>` — project number **4** ("Helion"), not a
+  guess — see `helion-conventions`' "Issue tracking" section for the full
+  mechanics — labeled `deferred` + a priority). A 2026-07 session guessed
+  project `1` ("Lab Agile Planning", an unrelated board) instead of
+  checking, boarded two issues there, and had to `gh project item-delete`
+  them and re-add to `4` after noticing during this same audit step — if
+  you don't already know the number, run `gh project list --owner
+  DyeAllPies` rather than guessing. A sentence in
   the chat transcript is not discoverable by the next session; an issue on
   the board is. This applies even when you already fixed the gap inline as
   part of the current issue's own acceptance criteria — "I patched it" and
