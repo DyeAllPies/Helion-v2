@@ -109,7 +109,16 @@ here. Additionally:
    nailed down — confirm against #65 rather than assuming.
 8. **`cargo clean`** once clippy/test are green, per `testing-conventions`'
    "Rust build-artifact hygiene" — `target/debug` grows unbounded across
-   issues otherwise (a 2026-06 session found it at 44GB).
+   issues otherwise (a 2026-06 session found it at 44GB). **This is a
+   hard gate on the merge in "Wrapping up" below, not an optional
+   last-item-on-a-list step** — a 2026-07 session (#141) ran clippy/test
+   green, merged, closed the issue, and never ran `cargo clean`; the
+   7.6GB `target/` sat there until a *later, unrelated* session noticed
+   and cleaned it. Do not run `git merge --no-ff` into `oxidation` (the
+   next step) until `cargo clean` has actually been run and you've
+   confirmed it (`du -sh target` before/after, or just watch the "N files
+   removed" output) — don't just recall doing it, look at the command's
+   own result.
 
 ## When an issue is too big for one session
 
@@ -121,9 +130,16 @@ against its narrowed scope) — it can recurse onto a follow-up issue too.
 
 Identical to `resolve-issue`'s "Keeping the issue accurate" and "Wrapping
 up a session" — close with a comment, `--no-ff` merge into `oxidation`,
-delete the branch, run `wrap-up`. One addition: when your close comment
-says "tested," also say what you parity-checked against (which Go
-behavior, which inputs).
+delete the branch, run `wrap-up`. Two additions:
+
+- When your close comment says "tested," also say what you parity-checked
+  against (which Go behavior, which inputs).
+- **`cargo clean` (step 8 above) must have actually run before the merge
+  step, confirmed by its own output — not assumed done because it's on
+  the list.** Treat "did I run cargo clean" as a checklist item you
+  verify by looking, the same way you'd verify a subagent's "tests pass"
+  claim (see `helion-conventions`' "Verifying delegated work") rather
+  than trusting your own recollection of having done it.
 
 ## Phase transitions
 
