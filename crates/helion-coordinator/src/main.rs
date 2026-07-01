@@ -282,6 +282,7 @@ async fn main() -> Result<()> {
         backend: artifact_backend,
         upload_tokens: Some(upload_tokens_store),
         auth: auth_state.clone(),
+        audit: Some(audit.clone()),
     };
 
     let mut app = axum::Router::new()

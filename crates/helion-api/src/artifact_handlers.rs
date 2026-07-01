@@ -39,11 +39,7 @@
 //!
 //! ## Narrower than the Go original
 //!
-//! No audit-log wiring yet (mirrors this crate's existing "optional
-//! `Arc<AuditLogger>` field, `tracing::warn!` on log failure" convention —
-//! but this module's `audit` field is `None`-only for now since none of its
-//! callers wire one in yet; a follow-up can pass one through
-//! `ArtifactApiState` the same way `RegistryApiState` does). No
+//! No
 //! `registryPreflight`-style rate limiting (Go's dataset-upload handlers
 //! don't call it either — only the read-heavy registry GETs do). Uses
 //! `AuthenticatedPrincipal` (JWT bearer) for the two `POST .../init` routes
@@ -63,6 +59,7 @@ use axum::routing::{post, put};
 use axum::Router;
 use futures_util::TryStreamExt;
 use helion_artifacts::{ArtifactError, CompletedPart, KeyUrier, LocalStore, Multiparter, PartPutter, Presigner, S3Store};
+use helion_audit::{EventType, Logger as AuditLogger};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio_util::io::StreamReader;
@@ -99,6 +96,8 @@ pub struct ArtifactApiState {
     /// module's `artifact_store_configured`-equivalent gating.
     pub upload_tokens: Option<Arc<helion_persistence::Store>>,
     pub auth: AuthState,
+    /// `None` mirrors the Go original's `s.audit != nil` guard.
+    pub audit: Option<Arc<AuditLogger>>,
 }
 
 impl FromRef<ArtifactApiState> for AuthState {
@@ -335,7 +334,7 @@ async fn upload_url(
     let expires_at_nanos = now_plus_nanos(UPLOAD_URL_TTL);
     let actor = principal.id();
 
-    match &state.backend {
+    let response = match &state.backend {
         ArtifactBackend::S3(s3) => {
             let url = match s3.presign_put(&key, UPLOAD_URL_TTL).await {
                 Ok(u) => u,
@@ -363,7 +362,16 @@ async fn upload_url(
             })
             .into_response()
         }
+    };
+
+    if let Some(audit) = &state.audit {
+        let details = serde_json::json!({ "name": req.name, "version": req.version });
+        if let Err(err) = audit.log(EventType::DatasetUploadUrlIssued, &actor, details, Some(&principal)) {
+            tracing::warn!(error = %err, "audit log datasets.upload_url_issued failed");
+        }
     }
+
+    response
 }
 
 // ── PUT /api/datasets/upload-proxy ──────────────────────────────────────
@@ -402,6 +410,13 @@ async fn upload_proxy(
         Ok(u) => u,
         Err(err) => return artifact_error_response(err),
     };
+
+    if let Some(audit) = &state.audit {
+        let details = serde_json::json!({ "key": rec.key, "uri": uri.to_string() });
+        if let Err(err) = audit.log(EventType::DatasetUploadProxyPut, &rec.subject, details, None) {
+            tracing::warn!(error = %err, "audit log datasets.upload_proxy_put failed");
+        }
+    }
 
     Json(serde_json::json!({ "uri": uri.to_string() })).into_response()
 }
@@ -468,6 +483,13 @@ async fn multipart_init(
                     expires_at_nanos,
                 });
             }
+        }
+    }
+
+    if let Some(audit) = &state.audit {
+        let details = serde_json::json!({ "name": req.name, "version": req.version, "parts": req.parts });
+        if let Err(err) = audit.log(EventType::DatasetMultipartInit, &actor, details, Some(&principal)) {
+            tracing::warn!(error = %err, "audit log datasets.multipart_init failed");
         }
     }
 
@@ -540,6 +562,13 @@ async fn multipart_complete(
         Err(err) => return artifact_error_response(err),
     };
 
+    if let Some(audit) = &state.audit {
+        let details = serde_json::json!({ "key": rec.key, "uri": uri.to_string() });
+        if let Err(err) = audit.log(EventType::DatasetMultipartComplete, &rec.subject, details, None) {
+            tracing::warn!(error = %err, "audit log datasets.multipart_complete failed");
+        }
+    }
+
     Json(serde_json::json!({ "uri": uri.to_string() })).into_response()
 }
 
@@ -566,6 +595,13 @@ async fn multipart_abort(
         return artifact_error_response(err);
     }
 
+    if let Some(audit) = &state.audit {
+        let details = serde_json::json!({ "key": rec.key });
+        if let Err(err) = audit.log(EventType::DatasetMultipartAbort, &rec.subject, details, None) {
+            tracing::warn!(error = %err, "audit log datasets.multipart_abort failed");
+        }
+    }
+
     Json(serde_json::json!({ "status": "aborted" })).into_response()
 }
 
@@ -585,6 +621,7 @@ mod tests {
             backend: ArtifactBackend::Local(Arc::new(local)),
             upload_tokens: Some(upload_tokens),
             auth: AuthState { tokens: Arc::clone(&tokens) },
+            audit: None,
         };
         (dir, state, tokens)
     }
