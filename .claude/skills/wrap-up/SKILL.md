@@ -19,8 +19,17 @@ time, by the workflow itself, not by the user remembering to ask it.
 Any skill whose own "wrapping up" / "session end" section says "see
 `wrap-up`" should trigger this before that skill's task is reported as
 done. Don't wait for the user to ask "how did that go?" — run this
-unprompted, as part of finishing the task. Every skill-driven task gets
-this audit, full stop — including when the answer turns out to be
+unprompted, as part of finishing the task. **Treat "I'm about to write my
+final summary to the user" as the trigger, not "did I remember to check
+whether some skill mentioned wrap-up."** A 2026-07 session merged and
+closed a rust-rewrite issue, went straight to a completion summary, and
+only ran this audit after the user separately pushed back on where a
+lesson had been recorded — the merge/close sequence never re-surfaced the
+"see wrap-up" instruction at the point it mattered. If you catch yourself
+composing a final "here's what I did" message for any task that touched
+a skill this session, that's the cue to run this first, even if you don't
+consciously recall the invoking skill's text saying so. Every skill-driven
+task gets this audit, full stop — including when the answer turns out to be
 "nothing to report" (see the rubber-stamp warning above): don't skip it
 just because the task felt routine or small.
 
@@ -58,15 +67,27 @@ it:
    decision the skill should have let you make on your own?** That's a gap
    in the skill's coverage, not just a one-off.
 7. **Did any commit message, PR description, or close comment you wrote
-   this session contain deferral language without a matching tracking
-   issue?** Re-read your own write-ups (not just your memory of them) for
-   phrases like "out of scope," "future issue," "left for," "deferred to,"
-   "revisit when" — then check whether an issue actually exists for each
-   one (`gh issue list` / `gh issue view`). Issue #21 (2026-06) shipped
-   with exactly this gap — a close comment deferred two of three proposed
-   designs to "a future issue" that was never filed, and it took the user
-   spotting the phrase to catch it. Don't rely on the user catching it
-   again; this is the check that's supposed to catch it first.
+   this session list something as not done — as a promise or as a plain
+   statement of fact — without a matching tracking issue?** Re-read your
+   own write-ups (not just your memory of them) for phrases like "out of
+   scope," "future issue," "left for," "deferred to," "revisit when," and
+   also for plain enumerations like "Deferred: X, Y, Z" or "no Rust port
+   exists yet for A/B/C" that don't explicitly promise a follow-up — those
+   count too. **"It's not phrased as a promise" is not an exemption; a
+   listed capability gap needs an issue whether or not you committed to
+   filing one.** Then check whether an issue actually exists for each item
+   (`gh issue list` / `gh issue view`, or a label/keyword search across
+   both open and closed issues to rule out an existing one before filing a
+   duplicate). Issue #21 (2026-06) shipped with exactly this gap — a close
+   comment deferred two of three proposed designs to "a future issue" that
+   was never filed. A 2026-07 session repeated the same failure in a new
+   shape: #120's close comment enumerated ten deferred capabilities as
+   flat fact ("Deferred... out of this issue's scope"), and the first pass
+   of this exact audit still waved it off with "not a promise, so no
+   gap" — caught only when the user asked "isn't that an issue?" directly.
+   Don't rely on the user catching it either time; enumerate every item in
+   your own deferred-list language and check each one, not just the ones
+   phrased as commitments.
 
 Only after exhausting the above: did anything work unusually smoothly
 enough that it's worth confirming as the right approach going forward?
@@ -93,6 +114,22 @@ in the wrap-up text" is not a valid resting place for either:
   "the next session can find out this was a gap" are different things, and
   a one-line issue ("X was missing until issue #N added it; flagging in
   case other call sites need the same fix") costs little.
+
+**Auto-memory (the `type: feedback`/`project` files) is not a valid
+destination for either bucket.** It's for facts about the user, the
+project's state, or standing preferences — not for process lessons a
+skill should have encoded. A 2026-07 session hit exactly this: a
+background subagent's "tests pass" claim on the `helion-coordinator`
+crate (#120) turned out false (5 real compile errors), and the general
+process lesson — "verify a subagent's claimed success by re-running the
+build yourself" — got written into the rust-rewrite status *memory*
+file instead of into a skill, because `wrap-up` was never invoked after
+the task finished (`helion-rust-rewrite`'s own "Wrapping up" section
+calls for it, but nothing enforced it). The user had to catch the
+misplacement and redirect it into `helion-conventions`. If you notice
+yourself about to write a "takeaway" or "lesson learned" into a memory
+file, that is itself the signal that you skipped this skill — stop, run
+the audit above, and put the lesson in the skill it belongs to instead.
 - A 2026-06 session resolving issue #44 noted in its wrap-up, as plain
   prose, that the coordinator had never wired an `artifacts.Store` into
   the API at all before that issue — a real architectural gap, not a

@@ -202,6 +202,24 @@ skill that creates or audits issues, not just `resolve-issue`.
   items; a workflow-specific label like `rust-rewrite` when one exists for
   the effort) so board-based sweeps can find them by topic.
 
+## Verifying delegated (subagent) work
+
+When a subagent (background or foreground) reports a change as done and
+tested — "clippy/tests green," "verified," etc. — re-run the actual
+build/test command yourself before merging or closing an issue. Don't
+treat the transcript summary as verification. A 2026-07 `oxidation`
+session delegated the `helion-coordinator` binary crate (#120) to a
+background agent whose final report claimed green clippy/tests; the
+task-completion notification separately flagged that the safety
+classifier was unavailable to review that run. Running `cargo build`
+directly turned up 5 real compile errors the agent's report hadn't
+surfaced (a `mod` declaration with no backing file, a type mismatch, a
+wrong-arity method call, two calls to methods that didn't exist). None
+of these were subtle — the crate didn't compile at all — so "it reported
+success" is not evidence of success. This applies beyond Rust: for any
+delegated code change, run the same build/lint/test commands you'd run
+for work you wrote yourself, before acting on the subagent's claim.
+
 ## When you find something else wrong
 
 If you discover a bug, inconsistency, or follow-up item that isn't what
