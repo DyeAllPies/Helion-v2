@@ -220,6 +220,20 @@ success" is not evidence of success. This applies beyond Rust: for any
 delegated code change, run the same build/lint/test commands you'd run
 for work you wrote yourself, before acting on the subagent's claim.
 
+## Verifying a long-running background command before you commit to waiting
+
+When you kick off a slow command (`run_in_background`, e.g. a cold-cache
+Docker build) and tell the user you'll wait for its completion
+notification, don't just assert that and go idle — actually check it's
+progressing first (`docker ps`/`docker exec ... ps aux`, tail the output
+file, whatever fits the command) before declaring "waiting." A 2026-07
+`oxidation` session launched `test-rust-docker.sh` in the background,
+told the user it would wait for the notification, and the user had to
+separately ask "check it's actually running before waiting" — the
+session had asserted progress without having looked. The check itself is
+cheap (one `docker ps` call); the cost of skipping it is reporting a
+false sense of certainty to the user during a long silent gap.
+
 ## When you find something else wrong
 
 If you discover a bug, inconsistency, or follow-up item that isn't what
