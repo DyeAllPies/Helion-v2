@@ -1,31 +1,36 @@
-//! Coordinator-side `CoordinatorService` gRPC server. Mirrors the
-//! `ReportResult`/`StreamLogs` half of `internal/grpcserver/handlers.go` —
-//! the node->coordinator callbacks a node agent makes after a job
-//! finishes (issue #85; security-violation audit logging and
-//! workflow-completion notification followed in #87).
-//!
-//! `Register`/`Heartbeat` are a different phase's scope (node registration/
-//! cert issuance and the heartbeat loop aren't ported yet) and return
-//! `Status::unimplemented` here rather than being silently dropped.
+//! Coordinator-side `CoordinatorService` gRPC server. Mirrors
+//! `internal/grpcserver/handlers.go` — the node->coordinator callbacks a
+//! node agent makes on startup (`Register`), periodically (`Heartbeat`),
+//! and after a job finishes (`ReportResult`, issue #85; security-violation
+//! audit logging and workflow-completion notification followed in #87).
 //! `ReportServiceEvent` (issue #104) is ported — see that method's doc
-//! comment for what's still deferred within it.
+//! comment for what's still deferred within it. `Register`/`Heartbeat`
+//! (issue #124) delegate to `helion_scheduler::registry::NodeRegistry`,
+//! which already carries the validation/cert-pinning/persistence logic
+//! ported from `registry_register.go`/`registry_heartbeat.go` — this
+//! module only adapts the gRPC wire types to that registry's API.
 //!
-//! Also deferred, tracked by the Phase-4 follow-ups already filed:
+//! Also deferred, tracked by the Phase-4/Phase-6 follow-ups already filed:
 //! artifact-output attestation and `Runtime` stamping on `TransitionOptions`
 //! (#84 — staging isn't ported, so nodes can't report outputs yet), and
 //! durable log storage / dashboard websocket fan-out for `StreamLogs` (#86 —
 //! no `internal/api` REST/WebSocket surface exists in Rust yet to fan out
 //! to). `StreamLogs` here drains and acks the stream so a node's call
-//! doesn't fail, without yet persisting chunks anywhere.
+//! doesn't fail, without yet persisting chunks anywhere. ML-DSA cert
+//! verification and coordinator-signed cert issuance for `Register`
+//! (`RegisterResponse.signed_certificate`) remain deferred — see
+//! `NodeRegistry`'s module doc comment; `CertVerifier`/`CertIssuer` need
+//! `internal/pqcrypto`, which Phase 3 hasn't ported.
 
 use std::sync::Arc;
 
 use helion_audit::Logger as AuditLogger;
 use helion_proto::coordinator_service_server::CoordinatorService;
 use helion_proto::{
-    Ack, HeartbeatAck, HeartbeatMessage, JobResult, LogChunk, RegisterRequest, RegisterResponse,
-    ServiceEvent,
+    Ack, HeartbeatAck, HeartbeatMessage, JobResult, LogChunk, NodeCommand, RegisterRequest,
+    RegisterResponse, ServiceEvent,
 };
+use helion_scheduler::registry::{HeartbeatCapacity, NodeRegistry, RegistryError};
 use helion_scheduler::service_registry::{ServiceEndpoint, ServiceRegistry};
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::{JobStore, JobStoreError, TransitionOptions};
@@ -45,11 +50,28 @@ pub struct CoordinatorServer {
     /// drops the payload (with a warning) when no registry is wired,
     /// rather than failing the node's RPC.
     services: Option<Arc<ServiceRegistry>>,
+    /// `None` mirrors `s.registry == nil` in the Go original — `register`
+    /// falls back to echoing the node ID (the mTLS-handshake test path),
+    /// and `heartbeat` acks every message with `NODE_COMMAND_NONE` without
+    /// tracking any node state.
+    registry: Option<Arc<NodeRegistry>>,
+    /// Cluster-wide heartbeat interval echoed in `RegisterResponse` — the
+    /// node must not use a self-chosen interval. Defaults to the Go
+    /// original's 10s default when no registry (and thus no coordinator
+    /// config) is wired.
+    heartbeat_interval_seconds: i64,
 }
 
 impl CoordinatorServer {
     pub fn new(jobs: Arc<JobStore>) -> Self {
-        Self { jobs, audit: None, workflows: None, services: None }
+        Self {
+            jobs,
+            audit: None,
+            workflows: None,
+            services: None,
+            registry: None,
+            heartbeat_interval_seconds: 10,
+        }
     }
 
     pub fn with_audit(mut self, audit: Arc<AuditLogger>) -> Self {
@@ -66,6 +88,26 @@ impl CoordinatorServer {
         self.services = Some(services);
         self
     }
+
+    /// `heartbeat_interval_seconds` is echoed verbatim in every
+    /// `RegisterResponse` — pass the same value the coordinator configured
+    /// its `NodeRegistry`'s `stale_after` from (`heartbeat_interval`, not
+    /// the derived `2x` staleness window).
+    pub fn with_registry(mut self, registry: Arc<NodeRegistry>, heartbeat_interval_seconds: i64) -> Self {
+        self.registry = Some(registry);
+        self.heartbeat_interval_seconds = heartbeat_interval_seconds;
+        self
+    }
+}
+
+fn registry_err_to_status(err: RegistryError) -> Status {
+    match err {
+        RegistryError::InvalidNodeId(_) => Status::invalid_argument(err.to_string()),
+        RegistryError::Revoked(_) => Status::permission_denied(err.to_string()),
+        RegistryError::FingerprintMismatch(_) => Status::permission_denied(err.to_string()),
+        RegistryError::NotRegistered(_) => Status::not_found(err.to_string()),
+        RegistryError::Persistence(_) => Status::internal(err.to_string()),
+    }
 }
 
 fn store_err_to_status(err: JobStoreError) -> Status {
@@ -79,23 +121,94 @@ fn store_err_to_status(err: JobStoreError) -> Status {
 impl CoordinatorService for CoordinatorServer {
     async fn register(
         &self,
-        _request: Request<RegisterRequest>,
+        request: Request<RegisterRequest>,
     ) -> Result<Response<RegisterResponse>, Status> {
-        Err(Status::unimplemented(
-            "node registration is a separate rust-rewrite follow-up",
-        ))
+        let req = request.into_inner();
+
+        let Some(registry) = &self.registry else {
+            // No registry injected — mirrors the Go fallback used by the
+            // mTLS-handshake test path.
+            return Ok(Response::new(RegisterResponse { node_id: req.node_id, ..Default::default() }));
+        };
+
+        let certificate = (!req.certificate.is_empty()).then_some(req.certificate.as_slice());
+        registry
+            .register(&req.node_id, &req.address, req.labels.clone(), certificate)
+            .map_err(registry_err_to_status)?;
+
+        Ok(Response::new(RegisterResponse {
+            node_id: req.node_id,
+            heartbeat_interval_seconds: self.heartbeat_interval_seconds,
+            ..Default::default()
+        }))
     }
 
     type HeartbeatStream =
         std::pin::Pin<Box<dyn tonic::codegen::tokio_stream::Stream<Item = Result<HeartbeatAck, Status>> + Send>>;
 
+    /// Mirrors `Server.Heartbeat`'s bidi-stream loop: for each inbound
+    /// `HeartbeatMessage`, delegates to `NodeRegistry::handle_heartbeat`
+    /// and sends back an ack. A heartbeat from a node that never called
+    /// `register` terminates the stream with `NotFound`, same as the Go
+    /// original's `ErrNodeNotRegistered` handling — the node must call
+    /// `Register` before sending heartbeats.
+    ///
+    /// Deferred from the Go original: `CancelStream`/revocation-triggered
+    /// stream teardown (needs `StreamRevoker`, not ported — see
+    /// `NodeRegistry`'s module doc comment) and the node-principal /
+    /// rate-limiter stamping the Go handler does per-message (no
+    /// `principal`/streaming-rate-limiter equivalent exists in this crate
+    /// yet).
     async fn heartbeat(
         &self,
-        _request: Request<Streaming<HeartbeatMessage>>,
+        request: Request<Streaming<HeartbeatMessage>>,
     ) -> Result<Response<Self::HeartbeatStream>, Status> {
-        Err(Status::unimplemented(
-            "node heartbeat is a separate rust-rewrite follow-up",
-        ))
+        let mut inbound = request.into_inner();
+        let registry = self.registry.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+
+        tokio::spawn(async move {
+            loop {
+                let msg = match inbound.message().await {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => return, // client closed the send side
+                    Err(_) => return,   // context cancelled / network error
+                };
+
+                if let Some(registry) = &registry {
+                    let capacity = HeartbeatCapacity {
+                        cpu_millicores: msg.cpu_millicores,
+                        total_mem_bytes: msg.total_memory_bytes,
+                        max_slots: msg.max_slots,
+                        total_gpus: msg.total_gpus,
+                    };
+                    match registry.handle_heartbeat(&msg.node_id, msg.running_jobs, capacity) {
+                        Ok(()) => {}
+                        Err(RegistryError::NotRegistered(node_id)) => {
+                            let _ = tx
+                                .send(Err(Status::not_found(format!(
+                                    "node not registered: call Register before sending heartbeats: {node_id}"
+                                ))))
+                                .await;
+                            return;
+                        }
+                        Err(err) => {
+                            tracing::error!(node_id = %msg.node_id, %err, "heartbeat handler error");
+                            // Non-fatal for other errors — log and continue,
+                            // same as the Go original.
+                        }
+                    }
+                }
+
+                let ack = HeartbeatAck { seq: msg.seq, command: NodeCommand::None as i32 };
+                if tx.send(Ok(ack)).await.is_err() {
+                    return; // receiver dropped
+                }
+            }
+        });
+
+        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        Ok(Response::new(Box::pin(stream)))
     }
 
     /// Mirrors `Server.ReportResult`: pins the reporting node, runs the
@@ -424,6 +537,133 @@ mod tests {
     fn open_audit(dir: &std::path::Path) -> Arc<AuditLogger> {
         let store = Arc::new(helion_persistence::Store::open(dir.join("audit-db")).expect("open"));
         Arc::new(AuditLogger::new(store, None))
+    }
+
+    fn open_registry(dir: &std::path::Path) -> Arc<NodeRegistry> {
+        Arc::new(
+            NodeRegistry::open(dir.join("node-db"), std::time::Duration::from_secs(10))
+                .expect("open registry"),
+        )
+    }
+
+    // ── register ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn register_without_registry_echoes_node_id() {
+        let (_dir, jobs) = open_store();
+        let server = CoordinatorServer::new(jobs);
+
+        let resp = server
+            .register(Request::new(RegisterRequest { node_id: "node-1".into(), ..Default::default() }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(resp.node_id, "node-1");
+    }
+
+    #[tokio::test]
+    async fn register_with_registry_records_node_and_echoes_interval() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_jdir, jobs) = open_store();
+        let registry = open_registry(dir.path());
+        let server = CoordinatorServer::new(jobs).with_registry(registry.clone(), 15);
+
+        let resp = server
+            .register(Request::new(RegisterRequest {
+                node_id: "node-1".into(),
+                address: "10.0.0.1:9090".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(resp.node_id, "node-1");
+        assert_eq!(resp.heartbeat_interval_seconds, 15);
+        assert!(registry.lookup("node-1").is_some());
+    }
+
+    #[tokio::test]
+    async fn register_rejects_invalid_node_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_jdir, jobs) = open_store();
+        let registry = open_registry(dir.path());
+        let server = CoordinatorServer::new(jobs).with_registry(registry, 10);
+
+        let err = server
+            .register(Request::new(RegisterRequest { node_id: "-bad".into(), ..Default::default() }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    // ── heartbeat ────────────────────────────────────────────────────
+
+    /// `Request<Streaming<T>>` can't be constructed directly outside the
+    /// tonic codegen path — same loopback-gRPC pattern `stream_logs_drains_
+    /// and_acks` uses.
+    async fn serve_heartbeat(
+        server: CoordinatorServer,
+    ) -> helion_proto::coordinator_service_client::CoordinatorServiceClient<tonic::transport::Channel>
+    {
+        use helion_proto::coordinator_service_server::CoordinatorServiceServer;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CoordinatorServiceServer::new(server))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        helion_proto::coordinator_service_client::CoordinatorServiceClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn heartbeat_from_registered_node_is_acked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_jdir, jobs) = open_store();
+        let registry = open_registry(dir.path());
+        registry.register("node-1", "10.0.0.1:9090", Default::default(), None).unwrap();
+        let server = CoordinatorServer::new(jobs).with_registry(registry.clone(), 10);
+        let mut client = serve_heartbeat(server).await;
+
+        let msgs = vec![HeartbeatMessage { node_id: "node-1".into(), seq: 1, running_jobs: 2, ..Default::default() }];
+        let mut stream = client
+            .heartbeat(tokio_stream::iter(msgs))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let ack = stream.message().await.unwrap().unwrap();
+        assert_eq!(ack.seq, 1);
+        assert_eq!(registry.lookup("node-1").unwrap().running_jobs, 2);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_from_unregistered_node_terminates_stream() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_jdir, jobs) = open_store();
+        let registry = open_registry(dir.path());
+        let server = CoordinatorServer::new(jobs).with_registry(registry, 10);
+        let mut client = serve_heartbeat(server).await;
+
+        let msgs = vec![HeartbeatMessage { node_id: "nope".into(), seq: 1, ..Default::default() }];
+        let mut stream = client
+            .heartbeat(tokio_stream::iter(msgs))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let err = stream.message().await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]

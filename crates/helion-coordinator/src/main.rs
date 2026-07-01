@@ -30,7 +30,8 @@
 //! ## Scope: what's wired vs. deferred
 //!
 //! Wired: persistence/registry/job/workflow bring-up + restore, mTLS gRPC
-//! (`CoordinatorServer`'s `ReportResult`/`StreamLogs`/`ReportServiceEvent`),
+//! (`CoordinatorServer`'s `Register`/`Heartbeat`/`ReportResult`/
+//! `StreamLogs`/`ReportServiceEvent`),
 //! node dispatch (`GrpcNodeDispatcher` + `DispatchLoop`), crash recovery on
 //! startup, cert-pin preconfiguration (`HELION_NODE_PINS`), the HTTP API
 //! surface that's actually been ported so far (cluster/job/workflow/
@@ -174,7 +175,8 @@ async fn main() -> Result<()> {
     let coordinator_server = CoordinatorServer::new(jobs.clone())
         .with_audit(audit.clone())
         .with_workflows(workflows.clone())
-        .with_services(services.clone());
+        .with_services(services.clone())
+        .with_registry(registry.clone(), cfg.heartbeat_interval.as_secs() as i64);
 
     let grpc_addr = cfg.grpc_addr.parse().context("parse HELION_GRPC_ADDR")?;
     let grpc_task = tokio::spawn(async move {
