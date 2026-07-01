@@ -25,7 +25,7 @@ tracing = "0.1"
 rand    = "0.8"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
