@@ -1,0 +1,13 @@
+[package]
+name = "helion-groups"
+version = "0.1.0"
+edition = "2021"
+description = "Feature-38 group-membership store — named flat sets of principal IDs usable as a Share grantee (replaces internal/groups)"
+
+[dependencies]
+helion-persistence = { path = "../helion-persistence" }
+prost = "0.13"
+thiserror = "1"
+
+[dev-dependencies]
+tempfile = "3"
