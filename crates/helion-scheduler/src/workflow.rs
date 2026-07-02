@@ -68,6 +68,9 @@ pub enum WorkflowError {
 
     #[error("persistence error: {0}")]
     Persistence(#[from] helion_persistence::Error),
+
+    #[error("secret env: {0}")]
+    SecretEnv(#[from] crate::secret_env::Error),
 }
 
 pub type Result<T> = std::result::Result<T, WorkflowError>;

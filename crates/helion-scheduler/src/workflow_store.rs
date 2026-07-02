@@ -32,13 +32,15 @@
 //! still computed server-side since it's cheap arithmetic, not a format.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use helion_dag::DependencyCondition;
 use helion_events::{topics, Event, EventBus};
 use helion_persistence::Store as PersistenceStore;
+use helion_secretstore::KeyRing;
 use serde_json::json;
 
+use crate::secret_env;
 use crate::status::JobStatus;
 use crate::store::JobStore;
 use crate::workflow::{now_nanos, Result, Workflow, WorkflowError, WorkflowStatus};
@@ -49,6 +51,7 @@ pub struct WorkflowStore {
     workflows: RwLock<HashMap<String, Workflow>>,
     persistence: PersistenceStore,
     event_bus: Option<EventBus>,
+    keyring: Option<Arc<KeyRing>>,
 }
 
 impl WorkflowStore {
@@ -60,6 +63,7 @@ impl WorkflowStore {
             workflows: RwLock::new(HashMap::new()),
             persistence: PersistenceStore::open(path)?,
             event_bus: None,
+            keyring: None,
         })
     }
 
@@ -70,6 +74,7 @@ impl WorkflowStore {
             workflows: RwLock::new(HashMap::new()),
             persistence,
             event_bus: None,
+            keyring: None,
         }
     }
 
@@ -78,6 +83,15 @@ impl WorkflowStore {
     /// `WorkflowStore.eventBus` field.
     pub fn with_event_bus(mut self, bus: EventBus) -> Self {
         self.event_bus = Some(bus);
+        self
+    }
+
+    /// Attaches a [`KeyRing`] so each child `WorkflowJob.spec.env`'s secret
+    /// values are moved into `encrypted_env` at every persist and reversed
+    /// on [`WorkflowStore::restore`] (feature 30, #148) — the
+    /// `WorkflowStore` counterpart to [`crate::store::JobStore::with_keyring`].
+    pub fn with_keyring(mut self, keyring: Option<Arc<KeyRing>>) -> Self {
+        self.keyring = keyring;
         self
     }
 
@@ -100,9 +114,14 @@ impl WorkflowStore {
         }
     }
 
+    /// Writes `w`'s on-disk form (each child job's secret `env` values
+    /// moved into `encrypted_env` when a keyring is attached) under its
+    /// key. The in-memory `w` passed in is never mutated — see
+    /// [`secret_env::on_disk_workflow`]'s doc comment.
     fn save(&self, w: &Workflow) -> Result<()> {
         let key = helion_persistence::workflow_key(&w.id);
-        self.persistence.put(&key, w)?;
+        let on_disk = secret_env::on_disk_workflow(w, self.keyring.as_deref())?;
+        self.persistence.put(&key, on_disk.as_ref())?;
         Ok(())
     }
 
@@ -514,7 +533,8 @@ impl WorkflowStore {
             .list(helion_persistence::PREFIX_WORKFLOWS.as_bytes())?;
         let mut workflows = self.workflows.write().expect("workflows lock poisoned");
         let total = records.len();
-        for w in records {
+        for mut w in records {
+            secret_env::in_memory_workflow(&mut w, self.keyring.as_deref())?;
             workflows.insert(w.id.clone(), w);
         }
         drop(workflows);

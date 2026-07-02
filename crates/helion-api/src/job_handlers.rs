@@ -674,6 +674,10 @@ fn job_store_error_response(err: JobStoreError) -> axum::response::Response {
             tracing::error!(error = %err, "job persistence error");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
+        JobStoreError::SecretEnv(_) => {
+            tracing::error!(error = %err, "job secret env encrypt/decrypt error");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
     }
 }
 
@@ -763,6 +767,7 @@ async fn submit_job(
             cpu_quota_us: l.cpu_quota_us,
             cpu_period_us: l.cpu_period_us,
         }),
+        encrypted_env: std::collections::HashMap::new(),
     };
 
     let record = JobRecord::from_data(

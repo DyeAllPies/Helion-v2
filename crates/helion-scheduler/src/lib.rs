@@ -102,6 +102,7 @@ pub mod recovery;
 pub mod registry;
 pub mod retry;
 pub mod scheduler;
+pub mod secret_env;
 pub mod service_registry;
 pub mod status;
 pub mod store;

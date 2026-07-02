@@ -248,6 +248,10 @@ fn workflow_error_response(err: WorkflowError) -> axum::response::Response {
             tracing::error!(error = %err, "workflow persistence error");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
+        WorkflowError::SecretEnv(_) => {
+            tracing::error!(error = %err, "workflow secret env encrypt/decrypt error");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
     }
 }
 
