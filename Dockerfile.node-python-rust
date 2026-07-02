@@ -83,8 +83,8 @@ COPY --from=rust-builder /build/crates/helion-runtime/target/release/helion-runt
 COPY scripts/entrypoint-node-rust.sh /usr/local/bin/entrypoint-node-rust.sh
 RUN chmod +x /usr/local/bin/entrypoint-node-rust.sh
 
-RUN mkdir -p /app/state /run/helion \
- && chown helion:helion /app/state /run/helion
+RUN mkdir -p /app/state /app/artifacts /run/helion \
+ && chown helion:helion /app/state /app/artifacts /run/helion
 USER helion
 
 ENV HELION_RUNTIME=rust

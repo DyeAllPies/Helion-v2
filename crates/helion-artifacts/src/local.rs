@@ -42,7 +42,9 @@ impl LocalStore {
         // data, and the full set of job IDs on the host. World-readable
         // permissions would leak that metadata to any unprivileged user
         // on a shared machine.
-        create_dir_private(&abs).await?;
+        create_dir_private(&abs)
+            .await
+            .map_err(|e| ArtifactError::Other(format!("create artifact root {abs:?}: {e}")))?;
         Ok(Self { root: abs })
     }
 

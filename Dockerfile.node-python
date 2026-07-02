@@ -69,7 +69,7 @@ ENV PYTHONPATH=/app/ml-iris:/app/ml-mnist
 RUN groupadd -g 101 helion && useradd -u 100 -g 101 -M helion
 COPY --from=go-builder /helion-node /usr/local/bin/helion-node
 
-RUN mkdir -p /app/state && chown helion:helion /app/state
+RUN mkdir -p /app/state /app/artifacts && chown helion:helion /app/state /app/artifacts
 USER helion
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
