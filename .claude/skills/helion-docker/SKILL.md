@@ -167,17 +167,11 @@ build`/`test-rust-docker.sh`/`rust-docker-check.sh`:
    what counts as "reclaimable" within that cache.
 3. `docker image prune -a`/`docker system prune -af --volumes` are
    machine-wide, not scoped to this repo — they will remove other
-   projects' images and unused volumes on the same Docker daemon. **The
-   user has confirmed (2026-07-02) that the other images/volumes
-   observed on this machine (`bioavanced-v2-*`, `mongo`, `neo4j`,
-   `redis`, `influxdb`, `alpine/openssl`, `rust:1-bookworm`, plus 5
-   anonymous volumes traced to one of those images) are small/disposable
-   student projects, easily rebuilt — a full `docker system prune -af
-   --volumes` is authorized without asking again.** If new, unfamiliar
-   images/volumes show up later that don't match this known set, go back
-   to confirming by name before a machine-wide prune — this authorization
-   covers the specific inventory observed as of that date, not a
-   standing blanket rule for anything that might appear later.
+   projects' images and unused volumes on the same Docker daemon. Always
+   ask before running either, listing what's currently on the daemon
+   (`docker images`, `docker volume ls`) so the user can confirm what's
+   safe to lose — don't assume a prior session's answer still holds;
+   ask fresh each time this comes up.
    `docker volume prune` (and `system prune --volumes`) only removes
    *anonymous* volumes by default — named volumes (including this
    skill's own `helion-cargo-*`/`helion-rust-target`) survive unless
