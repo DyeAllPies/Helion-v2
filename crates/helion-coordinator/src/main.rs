@@ -251,6 +251,11 @@ async fn main() -> Result<()> {
     let grpc_addr = cfg.grpc_addr.parse().context("parse HELION_GRPC_ADDR")?;
     let grpc_task = tokio::spawn(async move {
         tracing::info!(addr = %grpc_addr, "gRPC server listening (mTLS)");
+        // See helion_pqcrypto::ca::ensure_crypto_provider's doc comment: this
+        // ServerTlsConfig build is a call site that bypasses helion-pqcrypto's
+        // own Bundle/CA helpers, so it needs its own explicit install before
+        // rustls builds the ServerConfig (#146).
+        helion_pqcrypto::ca::ensure_crypto_provider();
         let result = GrpcServer::builder()
             .tls_config(tls_config)
             .context("configure gRPC TLS")?
