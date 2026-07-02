@@ -681,7 +681,7 @@ mod tests {
             webauthn,
             Arc::new(MemStore::new()),
             Arc::clone(&tokens),
-            AuthState { tokens: Arc::clone(&tokens) },
+            AuthState { tokens: Arc::clone(&tokens), groups: None },
             None,
             tier,
         );

@@ -329,7 +329,7 @@ mod tests {
         let store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
-        (auth_dir, ClusterApiState { registry, auth: AuthState { tokens }, audit: None, jobs: None }, token)
+        (auth_dir, ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: None, jobs: None }, token)
     }
 
     /// Like [`auth_state`] but with an audit logger wired, for `/audit` tests.
@@ -344,7 +344,7 @@ mod tests {
         let audit = Arc::new(AuditLogger::new(audit_store, None));
         (
             auth_dir,
-            ClusterApiState { registry, auth: AuthState { tokens }, audit: Some(audit.clone()), jobs: None },
+            ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: Some(audit.clone()), jobs: None },
             token,
             audit,
         )
@@ -361,7 +361,7 @@ mod tests {
         let jobs = Arc::new(JobStore::open(auth_dir.path().join("jobs")).unwrap());
         (
             auth_dir,
-            ClusterApiState { registry, auth: AuthState { tokens }, audit: None, jobs: Some(jobs.clone()) },
+            ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: None, jobs: Some(jobs.clone()) },
             token,
             jobs,
         )

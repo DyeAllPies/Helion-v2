@@ -18,9 +18,13 @@
 //! token. No cert-CN binding check (feature 33, needs the mTLS surface this
 //! crate doesn't have yet). WebAuthn-tier enforcement (feature 34) is
 //! wired in `webauthn_handlers::webauthn_tier_check`, applied to that
-//! module's non-bootstrap routes only — see #139. No group-membership
-//! lookup (feature 38's
-//! `populateGroups` — needs a Rust groups store), and no persisted audit
+//! module's non-bootstrap routes only — see #139. Group membership
+//! (feature 38's `populateGroups`) is wired via `AuthState::groups` (#143):
+//! when set, both extractors call `GroupStore::groups_for` and attach the
+//! result via `Principal::with_groups`, mirroring Go's
+//! `resolvePrincipalFromClaims` and `populateGroups` together. `None` (the
+//! default for states that don't need it) leaves `Principal` group-less,
+//! same as before #143. No persisted audit
 //! trail: `EventAuthzDeny`/`LogAuthFailure` have no Rust port (`internal/audit`
 //! isn't ported), so denies and auth failures are only `tracing::warn!`'d,
 //! not durably recorded. A Rust audit crate is a separate follow-up; until
@@ -30,12 +34,18 @@ use axum::extract::{FromRef, FromRequestParts};
 use axum::http::{header, request::Parts, StatusCode};
 use axum::response::{IntoResponse, Json};
 use helion_authz::{Action, DenyError, Principal, Resource};
+use helion_groups::GroupStore;
 use serde::Serialize;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AuthState {
     pub tokens: Arc<helion_auth::TokenManager>,
+    /// Group-membership lookup for `Principal::with_groups` (feature 38,
+    /// #143). `None` where a route surface has no need for group-share
+    /// matching — same optional-wiring pattern as `audit`/`events` on the
+    /// individual `*ApiState`s.
+    pub groups: Option<Arc<GroupStore>>,
 }
 
 #[derive(Serialize)]
@@ -87,7 +97,7 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let auth_state = AuthState::from_ref(state);
         let claims = authenticate(parts, &auth_state).await?;
-        Ok(AuthenticatedPrincipal(principal_from_claims(&claims)))
+        Ok(AuthenticatedPrincipal(populate_groups(principal_from_claims(&claims), &auth_state)))
     }
 }
 
@@ -111,7 +121,7 @@ where
         let auth_state = AuthState::from_ref(state);
         let claims = authenticate(parts, &auth_state).await?;
         Ok(AuthenticatedClaims {
-            principal: principal_from_claims(&claims),
+            principal: populate_groups(principal_from_claims(&claims), &auth_state),
             auth_method: claims.auth_method.clone(),
         })
     }
@@ -125,6 +135,24 @@ fn principal_from_claims(claims: &helion_auth::Claims) -> Principal {
         "node" => Principal::node(claims.sub.clone()),
         "job" => Principal::job(claims.sub.clone()),
         _ => Principal::user(claims.sub.clone(), claims.role.clone()),
+    }
+}
+
+/// Mirrors Go's `populateGroups`: looks `p`'s [`Principal::id`] up in
+/// `auth_state.groups` (when wired) and attaches the result. A lookup
+/// failure is logged and treated as "no groups" — a transient store error
+/// should degrade to "no group-share access" rather than failing auth
+/// outright, same tradeoff `authz_check` makes for deny-reason logging.
+fn populate_groups(p: Principal, auth_state: &AuthState) -> Principal {
+    let Some(groups) = &auth_state.groups else {
+        return p;
+    };
+    match groups.groups_for(&p.id()) {
+        Ok(names) => p.with_groups(names),
+        Err(err) => {
+            tracing::warn!(error = %err, principal = %p.id(), "group lookup failed");
+            p
+        }
     }
 }
 

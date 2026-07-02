@@ -657,7 +657,7 @@ mod tests {
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let state = RegistryApiState {
             registry,
-            auth: AuthState { tokens: Arc::clone(&tokens) },
+            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
             audit: None,
             events: None,
             rate_limiter: Arc::new(RateLimiter::new(REGISTRY_QUERY_RATE, REGISTRY_QUERY_BURST)),
