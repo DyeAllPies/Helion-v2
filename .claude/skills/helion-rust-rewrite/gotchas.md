@@ -33,19 +33,11 @@ existing `rustls::crypto::ring::default_provider().install_default()`
 call sites before assuming a new binary/crate needs a fresh one, but
 don't assume one memory means every binary is covered, either.
 
-**`scripts/test-rust-docker.sh` / CI's `test-rust` job, Debian's
-`protobuf-compiler` apt package** (#121, 2026-07): doesn't pull in
-`/usr/include/google/protobuf/*.proto` (the well-known types —
-`timestamp.proto` etc.) — those ship in the separate `libprotobuf-dev`
-package. Without it, any crate whose `.proto` imports a well-known type
-fails `tonic_build`/`prost_build` with "Import ... was not found", even
-though the same `.proto` compiles fine on a dev machine with a
-full protoc release-zip install (which bundles `include/google/protobuf`
-next to the binary). Install both packages together. Also: `rust:1-*`
-Docker images ship no `clippy` component by default (unlike CI's
-`dtolnay/rust-toolchain@stable` step, which requests it explicitly) —
-`rustup component add clippy` before the first `cargo clippy` call in any
-Dockerfile/script that talks to the image's toolchain directly.
+**Docker/Windows-Git-Bash gotchas (protobuf-compiler apt trap,
+`rust-docker-check.sh` usage/caching, MSYS path mangling, backgrounded-
+build visibility, CRLF entrypoint scripts, etc.) now live in
+`helion-docker`'s `gotchas.md`** — check there before hand-rolling any
+`docker`/`Dockerfile` work, not here.
 
 **Extracting `/tmp` files for a subagent on Windows** (#72, 2026-06): Git
 Bash's `/tmp` is a Git-for-Windows mount, not `C:\tmp`, and `Read`/`Glob`
@@ -121,73 +113,12 @@ changes the crate's public shape for a one-session verification need.
 in `main.rs`/`server.rs` themselves** (#136, 2026-07-01): those modules
 pull in `runtime_client`/`gpu` (the actually Unix-gated code) through the
 normal module tree, so there's no isolated subset to `--lib` check. The
-only way to verify on a Windows session is a real Linux build: `docker
-run --rm -v "$(pwd)":/app -v <a-named-volume>:/usr/local/cargo/registry
--w /app rust:1-bookworm bash -c "apt-get update -qq && apt-get install
--y -qq protobuf-compiler && cargo build/clippy/test -p helion-node -p
-helion-coordinator ..."` (install `protobuf-compiler` via apt in the
-*same* `bash -c`, separately from `rustup component add clippy` — mixing
-an invalid apt package name like `clippy` into the same `apt-get install`
-call fails the whole apt invocation silently past `-qq`, which then
-surfaces later as a confusing "Could not find protoc" from
-`helion-proto`'s build script rather than an apt error). This is a real
-Linux compile, not the docker-compose E2E gate `make test-rust-docker`
-covers — running it per-issue for `helion-node`/`helion-coordinator`
-changes doesn't violate the "gate sequencing is end-loaded" rule, it's
-the Windows-session substitute for the native `cargo build/clippy/test`
-every other crate gets for free. Budget ~10 minutes per cold `cargo
-build`/`clippy`/`test` invocation the first time in a session (a named
-volume caches `~/.cargo/registry` across runs, but `target/` lives in
-the bind-mounted repo, so `cargo clean` after verifying — required by
-this skill's own build-hygiene step — means the *next* session pays the
-same ~10 minutes again). This also means Docker must actually be running
-(not just installed) before you commit to this path — confirm with
-`docker info` first.
-
-**This Windows-session Docker-Linux build isn't only for `helion-node`/
-`helion-coordinator`'s Unix-only-code problem** (#127, 2026-07-01): any
-crate pulling in a dependency that shells out to `openssl-sys` (seen via
-`webauthn-rs`/`sqlx`'s transitive graph) fails native Windows builds with
-"Could not find directory of OpenSSL installation" even with no Unix-only
-code of its own — confirmed by `git stash`-ing to unmodified `oxidation`
-and reproducing the same failure, same verification method as the
-`helion-node` gotcha above. `helion-api` hit this despite having nothing
-to do with `UnixStream`. Same fix (Docker Linux build), different
-trigger — if `cargo build -p <any-crate>` fails with an `openssl-sys`
-build-script error on Windows, don't chase an OpenSSL install; go
-straight to the Docker path. Also: use a named volume for
-`/usr/local/cargo/registry` (`-v <name>:/usr/local/cargo/registry`)
-across repeated `docker run --rm` invocations in the same session — a
-2026-07-01 session skipped this and re-downloaded the entire dependency
-graph (~7 minutes) on every single `docker run`, multiplied by ~5 runs
-(build, test, clippy fix-and-rerun, coordinator build, coordinator
-clippy) for one issue.
-
-**Piping a Docker-Linux `cargo clippy`/`cargo test` through `| tail -N`
-before `&& echo DONE` hides a real failure** (#143, 2026-07-01): `&&`
-checks the exit code of the last command in the pipe (`tail`, always 0),
-not `cargo`'s. A session ran `cargo clippy ... | tail -200 && echo
-CLIPPY_DONE && cargo test ...` in one `docker run`; clippy actually failed
-(5 `clippy::doc_lazy_continuation` errors from a doc comment edit), but
-`CLIPPY_DONE` printed anyway and `cargo test` ran next, passing against
-whatever was already built — the failure was only caught by habit
-(`grep`-ing the log for `error:` afterward), not by the pipeline's own
-signal. Redirect to a file and echo `$?` explicitly instead:
-`cargo clippy ... > /tmp/clippy.log 2>&1; echo CLIPPY_EXIT=$?; tail -N
-/tmp/clippy.log` — then grep the output file for the `CLIPPY_EXIT=`/
-`TEST_EXIT=` line as the actual pass/fail signal, not the log's tail.
-
-**Launch this Docker-Linux build with the harness's `run_in_background`,
-never a shell `&`** (#141, 2026-07-01): backgrounding the `docker run`
-with a bare `&` orphans a container the harness doesn't track — if the
-command then gets retried (with `run_in_background: true` this time, as
-the corrected path), the earlier orphan is still running and both
-containers bind-mount the same repo directory to `/app`, racing writes
-to the same `target/`. Confirm with `docker ps` before assuming only one
-build is in flight; if an orphan turns up, ask before `docker stop`-ing
-it rather than doing it unprompted — stopping a container the user didn't
-ask you to stop is a risky-action call, not a routine cleanup step, even
-when you caused the orphan yourself.
+only way to verify on a Windows session is a real Linux build via
+`helion-docker`'s `scripts/rust-docker-check.sh` — see that skill (and
+its `gotchas.md`) for usage, caching behavior, and the Docker-specific
+traps (exit-code-through-`tail`, backgrounded-build orphans/visibility,
+etc.) around it. Don't hand-roll a fresh `docker run` for this; use the
+script.
 
 **Setting a directory's mtime for a "stale entry" test fails on Windows**
 (#84): `std::fs::File::open(dir).unwrap().set_modified(t)` works on Unix
@@ -310,55 +241,9 @@ Windows without a manually-installed OpenSSL + `OPENSSL_DIR` env var, so
 `cargo build/check/clippy/test` for any crate pulling in `webauthn-rs`
 (directly or transitively) needs the same Docker-Linux-build workaround
 `helion-node`/`helion-coordinator` already need for their Unix-only
-`tokio::net::UnixStream` imports (see the entries above) -- this isn't
-specific to WebAuthn's own code, so don't waste time trying to feature-
-flag it away.
-
-**`docker run -v <path>:/app -w /app` from Git Bash on Windows mangles
-`/app`** (#125, 2026-07): Git Bash's automatic Unix-path-to-Windows-path
-conversion rewrites the container-side `/app` argument (in both `-v`
-and `-w`) into a host path like `C:/Program Files/Git/app` before Docker
-ever sees it, producing "the working directory '...' is invalid, it
-needs to be an absolute path" -- even though the command looks correct.
-Prefix the whole `docker run` invocation with `MSYS_NO_PATHCONV=1` to
-disable that conversion; also pass the host-side mount path in
-Windows-drive form (`pwd -W`, e.g. `C:/Users/.../helion-v2`, not the
-Git-Bash `/c/Users/...` form) since Docker Desktop on Windows expects
-that form for the host side of a bind mount.
-The same mangling hits **any** leading-`/` argument passed through to the
-containerized process, not just `-v`/`-w` (#140, 2026-07-01): a plain
-`docker run ... image --ca-cert /app/state/ca.pem` had `/app/state/ca.pem`
-silently rewritten to `C:/Program Files/Git/app/state/ca.pem` even though
-that flag never touches Docker's own path handling at all — it's Git
-Bash's shell-level rewrite firing on every `/`-leading token in the
-command line, applied before `docker` even sees argv. `MSYS_NO_PATHCONV=1`
-fixes this case too; when a containerized binary reports a "file not
-found" for a path that's clearly correct, check `echo` of the exact
-argument under Git Bash before assuming the binary or its file I/O is at
-fault. Also hits `docker exec` the same way (#121, 2026-07-01):
-`docker exec <container> cat /app/state/root-token` silently became `cat
-'C:/Program Files/Git/app/state/root-token'` and failed with "No such
-file or directory" against the *host* filesystem, not the container's —
-`MSYS_NO_PATHCONV=1 docker exec ...` fixed it. Default to prefixing every
-`docker` invocation (not just `run`) with `MSYS_NO_PATHCONV=1` on Windows
-whenever an argument has a leading `/` meant for the container's
-filesystem.
-
-**Ad-hoc `docker run -v <name>:/path` against a Compose-managed named
-volume needs the Compose project-name prefix, or it silently creates a
-second, empty volume with the same short name** (#140, 2026-07-01): a
-top-level `volumes: { rust-e2e-state: {} }` in a compose file with `name:
-helion-v2-rust-e2e` is actually created as
-`helion-v2-rust-e2e_rust-e2e-state` — running `docker run -v
-rust-e2e-state:/app/state ...` for a manual debug/inspection container
-doesn't attach to that volume, it auto-creates a brand-new empty one
-matching the short name (Docker never errors on this; it's valid
-behavior for "volume doesn't exist yet"). This produced a confusing
-"file not found" for a file that demonstrably existed (confirmed via
-`docker exec` into the real container) — the tell is `docker volume ls`
-showing two similarly-named volumes. Always copy the exact prefixed name
-from `docker volume ls` (or `docker compose config --volumes`) before an
-ad-hoc `docker run` that needs a compose stack's persisted data.
+`tokio::net::UnixStream` imports (see `helion-docker`'s
+`rust-docker-check.sh`) -- this isn't specific to WebAuthn's own code,
+so don't waste time trying to feature-flag it away.
 
 **`tonic::transport::Channel::tls_config(...)` does not actually enable
 TLS unless the endpoint URI scheme is `https://`** (#140, 2026-07-01):
@@ -378,17 +263,3 @@ set). Any endpoint string headed into a `ClientTlsConfig`-configured
 channel must be built as `https://` explicitly — don't rely on
 `tls_config()` alone, and don't assume a "broken pipe" transport error
 during mTLS bring-up is necessarily about certificates.
-
-**A Dockerfile-referenced shell script checked out on Windows can pick up
-CRLF line endings and crashloop the container with `exec: no such file or
-directory`** (#140, 2026-07-01): `scripts/entrypoint-node-full-rust.sh`'s
-shebang line became `#!/bin/sh\r`, which the container's `/bin/sh`
-doesn't recognize as `/bin/sh` at all — the resulting error names the
-*script itself* as missing, not "bad interpreter", which reads like a
-`COPY`/path bug in the Dockerfile rather than a line-ending problem.
-`file <script>` (reports "with CRLF line terminators") confirms it in
-seconds; fix by normalizing the file and adding `*.sh text eol=lf` to a
-repo-root `.gitattributes` so Windows' `core.autocrlf` can't reintroduce
-it on a future checkout. Check any `*.sh` a Dockerfile `COPY`s/`ENTRYPOINT`s
-first with `file` when a Windows-session Docker build crashloops on an
-"exec"/"not found" error for a file that visibly exists in the image.

@@ -8,7 +8,8 @@ description: Helion v2 testing, verification, and CI conventions — what to run
 This skill captures testing-process conventions for Helion v2. For code
 structure, git hygiene, and the "don't run CI/Docker per-iteration" framing,
 see `helion-conventions` — read both; this one goes deeper on *what* to run
-and *when*.
+and *when*. For anything Docker-specific (caching, Windows/Git-Bash traps,
+hygiene), see `helion-docker`.
 
 ## Before every push
 
@@ -248,32 +249,12 @@ runs — the same 2026-06 session found it at 19GB, bigger than the Rust
 periodically, e.g. at the end of a session that touched the dashboard,
 same reasoning as `cargo clean` above.
 
-**Confirmed 2026-07-01**: Docker does accumulate the same way, but the
-Helion-attributable share is small — `docker system df` after an
-E2E/`make test-rust-docker`-heavy session showed ~19GB in images, but only
-~450MB of that was Helion's own ephemeral `helion-v2-rust-e2e-*` test
-images (rebuilt fresh every E2E run, safe to remove) plus ~526MB of build
-cache. **The rest was other projects' images already on the same
-machine** (`bioavanced-v2-*`, `neo4j`, `mongo`, `redis`, `influxdb`, etc.)
-— those are not this workflow's mess to clean up and a machine-wide
-`docker system prune`/`image prune -a` would delete them too. `rust:1-
-bookworm` (the gotchas.md Docker-Linux-build base image) is also worth
-keeping — it's reused every session that needs the Windows-session
-substitute build, and re-pulling it is slow.
-
-At the end of any session that ran `docker build`/`docker compose build`/
-`make test-rust-docker`:
-1. `docker images` — check for `helion-v2-*` or other Helion-named tags
-   left over from a manual E2E run (`docker rmi` those by name; they
-   rebuild automatically on the next E2E run).
-2. `docker builder prune -f` — build cache, safe and Helion-agnostic to
-   clear (only removes cache, not images other projects reference).
-3. Leave `docker image prune -a` / `docker system prune` / `docker volume
-   prune` alone unless you've confirmed by name which images/volumes are
-   safe to remove — these commands are machine-wide, not scoped to this
-   repo, and will prompt for confirmation (Claude Code's auto-mode
-   classifier blocks them outright as irreversible local destruction) if
-   run without naming specific targets.
+Docker accumulates the same way, but its hygiene routine (what's safe to
+prune vs. what's a stray from another project on the same machine, and
+which named volumes/images are meant to persist across sessions) now
+lives in `helion-docker`'s "Docker hygiene" section — check there at the
+end of any session that ran `docker build`/`docker compose build`/
+`make test-rust-docker`/`rust-docker-check.sh`, don't restate it here.
 
 ## Maintaining this skill
 

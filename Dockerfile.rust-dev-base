@@ -1,0 +1,12 @@
+# Dockerfile.rust-dev-base
+#
+# Pre-baked base image for the Windows-session Linux verification build
+# (scripts/rust-docker-check.sh) — protoc and the clippy component are
+# installed once here instead of via apt-get/rustup on every `docker run`
+# invocation. Not used by CI or the shipped app images (Dockerfile.*-rust);
+# this is dev-loop tooling only.
+
+FROM rust:1-bookworm
+RUN apt-get update -y && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup component add clippy

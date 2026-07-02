@@ -1,25 +1,55 @@
+# syntax=docker/dockerfile:1
 # Dockerfile.coordinator-rust
 #
 # Fully-Rust coordinator image: crates/helion-coordinator, no Go process.
 # Used by docker-compose.rust-e2e.yml for #121's full-Rust cluster smoke
 # test (dashboard/E2E parity with the Go coordinator is not yet complete —
 # see that compose file's header comment for what's covered).
+#
+# cargo-chef splits dependency compilation into its own Docker layer (the
+# "cook" step) keyed on the dependency recipe, not the crate source — so
+# a normal `docker build` (CI included, no BuildKit local-cache state
+# needed) reuses that layer whenever Cargo.lock/manifests are unchanged,
+# even though crates/ itself changes on nearly every rewrite commit.
+# BuildKit cache mounts (registry + target/) are stacked on top for local
+# iteration, where they also survive across builds on the same machine.
+# The binary is copied out of the cache-mounted target/ into a plain
+# layer path before the RUN ends, since cache mount contents don't
+# survive into the final image or later COPY --from stages.
 
-FROM rust:1-bookworm AS builder
+FROM rust:1-bookworm AS chef
 RUN apt-get update -y && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \
     && rm -rf /var/lib/apt/lists/*
+RUN cargo install cargo-chef --locked
 WORKDIR /build
+
+FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
 COPY proto/ ./proto/
 COPY crates/ ./crates/
-RUN cargo build --release -p helion-coordinator
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /build/recipe.json recipe.json
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    cargo chef cook --release -p helion-coordinator --recipe-path recipe.json
+COPY Cargo.toml Cargo.lock ./
+COPY proto/ ./proto/
+COPY crates/ ./crates/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    cargo build --release -p helion-coordinator \
+    && cp target/release/helion-coordinator /build/helion-coordinator-bin
 
 FROM debian:bookworm-slim
 RUN apt-get update -y && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 RUN groupadd -r helion && useradd -r -g helion helion
-COPY --from=builder /build/target/release/helion-coordinator /usr/local/bin/helion-coordinator
+COPY --from=builder /build/helion-coordinator-bin /usr/local/bin/helion-coordinator
 RUN mkdir -p /app/state && chown helion:helion /app/state
 
 USER helion
