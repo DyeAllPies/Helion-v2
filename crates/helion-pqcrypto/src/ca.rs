@@ -25,7 +25,7 @@ use crate::mldsa::MlDsaKeyPair;
 /// `test-rust-docker.sh` run — `cargo test`'s single-process-per-binary
 /// model means whichever provider some other test/binary installed first
 /// would otherwise win by accident. Install explicitly instead.
-fn ensure_crypto_provider() {
+pub fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
