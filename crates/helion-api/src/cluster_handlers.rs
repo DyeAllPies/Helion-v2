@@ -24,7 +24,10 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::get;
 use axum::Router;
 use helion_audit::{Event as AuditEvent, EventType, Logger as AuditLogger, Query as AuditQuery};
-use helion_metrics::{ClusterMetrics, JobCounter, JobStatusKind, NodeCounter, Provider as MetricsProvider};
+use helion_metrics::{
+    build_registry, ClusterCollector, ClusterMetrics, ExtraJobStatusCounts, JobCounter, JobStatusKind, NodeCounter,
+    Provider as MetricsProvider,
+};
 use helion_scheduler::registry::NodeRegistry;
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::JobStore;
@@ -77,6 +80,45 @@ impl NodeCounter for NodeRegistryCounter<'_> {
     }
 }
 
+/// Owning counterpart of [`JobStoreCounter`] — [`ClusterCollector::new`]
+/// needs `Arc<dyn JobCounter>` (`'static`, for `Collector: Sync + Send`
+/// registry registration), not a borrow.
+struct JobStoreCounterOwned(Arc<JobStore>);
+
+impl JobCounter for JobStoreCounterOwned {
+    fn count_by_status(&self, status: JobStatusKind) -> usize {
+        JobStoreCounter(&self.0).count_by_status(status)
+    }
+
+    fn count_total(&self) -> usize {
+        self.0.count_total()
+    }
+}
+
+/// Owning counterpart of [`NodeRegistryCounter`]. See [`JobStoreCounterOwned`].
+struct NodeRegistryCounterOwned(Arc<NodeRegistry>);
+
+impl NodeCounter for NodeRegistryCounterOwned {
+    fn count_total(&self) -> usize {
+        self.0.len()
+    }
+
+    fn count_healthy(&self) -> usize {
+        self.0.count_healthy()
+    }
+}
+
+/// No extra job-status counts tracked yet on the Rust side (TIMEOUT, LOST,
+/// CANCELLED, SKIPPED, RETRYING, SCHEDULED) — mirrors the nil-counter
+/// convention noted on [`ExtraJobStatusCounts`] itself.
+struct NoExtraJobStatusCounts;
+
+impl ExtraJobStatusCounts for NoExtraJobStatusCounts {
+    fn count(&self, _status: &str) -> usize {
+        0
+    }
+}
+
 impl FromRef<ClusterApiState> for AuthState {
     fn from_ref(state: &ClusterApiState) -> AuthState {
         state.auth.clone()
@@ -90,6 +132,7 @@ pub fn router(state: ClusterApiState) -> Router {
         .route("/nodes", get(list_nodes))
         .route("/audit", get(get_audit))
         .route("/metrics", get(get_metrics))
+        .route("/metrics/prometheus", get(get_metrics_prometheus))
         .with_state(state)
 }
 
@@ -309,6 +352,44 @@ async fn get_metrics(
     let metrics: ClusterMetrics = provider.cluster_metrics(now_nanos);
 
     Json(metrics).into_response()
+}
+
+/// Standalone Prometheus text-exposition scrape endpoint, separate from
+/// [`get_metrics`]'s JSON snapshot — mirrors Go's `s.promHandler` branch,
+/// except kept as its own route rather than replacing `/metrics`, since
+/// the JSON route already has consumers (dashboard) and this crate has no
+/// equivalent of the Go side's build-time choice between the two. No auth,
+/// same as the Go original ("scrapers work without tokens").
+///
+/// 501s when no job store is wired, same guard as [`get_metrics`].
+async fn get_metrics_prometheus(State(state): State<ClusterApiState>) -> axum::response::Response {
+    let Some(jobs) = &state.jobs else {
+        return audit_error(StatusCode::NOT_IMPLEMENTED, "metrics provider not configured").into_response();
+    };
+
+    let jobs_counter: Arc<dyn JobCounter> = Arc::new(JobStoreCounterOwned(jobs.clone()));
+    let nodes_counter: Arc<dyn NodeCounter> = Arc::new(NodeRegistryCounterOwned(state.registry.clone()));
+    let extra: Arc<dyn ExtraJobStatusCounts> = Arc::new(NoExtraJobStatusCounts);
+    let collector = ClusterCollector::new(jobs_counter, extra, nodes_counter);
+
+    let (registry, _event_counters) = match build_registry(collector) {
+        Ok(built) => built,
+        Err(err) => {
+            tracing::error!(error = %err, "build prometheus registry failed");
+            return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+        }
+    };
+
+    let encoder = prometheus::TextEncoder::new();
+    use prometheus::Encoder as _;
+    let families = registry.gather();
+    let mut buf = String::new();
+    if let Err(err) = encoder.encode_utf8(&families, &mut buf) {
+        tracing::error!(error = %err, "encode prometheus metrics failed");
+        return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+    }
+
+    (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, encoder.format_type())], buf).into_response()
 }
 
 #[cfg(test)]
@@ -632,5 +713,43 @@ mod tests {
         assert_eq!(body["jobs"]["running"], 1);
         assert_eq!(body["jobs"]["pending"], 1);
         assert!(body["timestamp_unix_nanos"].as_i64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn prometheus_metrics_returns_501_when_not_configured() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, _token) = auth_state(registry);
+        let addr = spawn(state).await;
+
+        let resp = reqwest::get(format!("http://{addr}/metrics/prometheus")).await.unwrap();
+        assert_eq!(resp.status(), 501);
+    }
+
+    #[tokio::test]
+    async fn prometheus_metrics_requires_no_auth_and_exposes_text_format() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        registry.register("node-1", "127.0.0.1:9000", HashMap::new(), None).unwrap();
+        registry
+            .handle_heartbeat(
+                "node-1",
+                0,
+                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, total_gpus: 0 },
+            )
+            .unwrap();
+        let (_auth_dir, state, _token, jobs) = auth_state_with_jobs(registry);
+        jobs.submit("job-1").unwrap();
+        let addr = spawn(state).await;
+
+        // No Authorization header — scrapers must work without a bearer token.
+        let resp = reqwest::get(format!("http://{addr}/metrics/prometheus")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap().to_str().unwrap().to_string();
+        assert!(content_type.contains("text/plain"), "unexpected content-type: {content_type}");
+
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("helion_total_nodes"));
+        assert!(body.contains("helion_pending_jobs"));
     }
 }

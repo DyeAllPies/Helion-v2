@@ -17,6 +17,7 @@ helion-registry    = { path = "../helion-registry" }
 helion-groups      = { path = "../helion-groups" }
 helion-secretstore = { path = "../helion-secretstore" }
 helion-metrics     = { path = "../helion-metrics" }
+prometheus = "0.14"
 helion-webauthn    = { path = "../helion-webauthn" }
 helion-artifacts   = { path = "../helion-artifacts" }
 webauthn-rs = { version = "0.5", default-features = false }
