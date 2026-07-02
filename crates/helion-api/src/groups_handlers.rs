@@ -226,7 +226,7 @@ mod tests {
         let groups = Arc::new(GroupStore::open(dir.path().join("groups")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let state = GroupsApiState { groups, auth: AuthState { tokens: Arc::clone(&tokens) } };
+        let state = GroupsApiState { groups, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
         (dir, state, tokens)
     }
 

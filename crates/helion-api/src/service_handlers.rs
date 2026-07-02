@@ -212,7 +212,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let state = ServiceApiState { services, auth: AuthState { tokens: Arc::clone(&tokens) } };
+        let state = ServiceApiState { services, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
         (dir, state, tokens)
     }
 

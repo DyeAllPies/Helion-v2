@@ -408,7 +408,7 @@ mod tests {
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let state =
-            SharesApiState { jobs, workflows, registry, auth: AuthState { tokens: Arc::clone(&tokens) } };
+            SharesApiState { jobs, workflows, registry, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
         (dir, state, tokens)
     }
 

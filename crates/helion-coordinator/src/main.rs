@@ -257,7 +257,8 @@ async fn main() -> Result<()> {
     });
 
     // ── HTTP API server: mount all ported REST routers ───────────────────
-    let auth_state = helion_api::AuthState { tokens: token_manager.clone() };
+    let auth_state =
+        helion_api::AuthState { tokens: token_manager.clone(), groups: Some(group_store.clone()) };
 
     let cluster_state = ClusterApiState {
         registry: registry.clone(),

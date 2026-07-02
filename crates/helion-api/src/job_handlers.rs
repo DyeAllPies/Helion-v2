@@ -1001,7 +1001,7 @@ mod tests {
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let state = JobApiState {
             jobs,
-            auth: AuthState { tokens: Arc::clone(&tokens) },
+            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
             audit: None,
             env_denylist_exceptions: Vec::new(),
         };

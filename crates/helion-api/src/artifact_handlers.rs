@@ -620,7 +620,7 @@ mod tests {
         let state = ArtifactApiState {
             backend: ArtifactBackend::Local(Arc::new(local)),
             upload_tokens: Some(upload_tokens),
-            auth: AuthState { tokens: Arc::clone(&tokens) },
+            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
             audit: None,
         };
         (dir, state, tokens)

@@ -326,7 +326,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
         let addr = spawn(state).await;
 
         let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/missing/logs"))
@@ -345,7 +345,7 @@ mod tests {
         jobs.submit("job-1").unwrap();
         let tokens = token_manager(dir.path());
         let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
@@ -367,7 +367,7 @@ mod tests {
         let (_jdir, jobs) = open_store();
         jobs.submit("job-1").unwrap();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
@@ -387,7 +387,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
         let addr = spawn(state).await;
 
         let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
@@ -406,7 +406,7 @@ mod tests {
         let tokens = token_manager(dir.path());
         let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
         let bus = EventBus::new(0);
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: Some(bus.clone()), registry: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: Some(bus.clone()), registry: None };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
@@ -437,7 +437,7 @@ mod tests {
         let tokens = token_manager(dir.path());
         let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
         let bus = EventBus::new(0);
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: Some(bus), registry: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: Some(bus), registry: None };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
@@ -466,7 +466,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: None };
+        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
         let addr = spawn(state).await;
 
         let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/metrics"))
@@ -487,7 +487,7 @@ mod tests {
         registry.register("node-1", "127.0.0.1:9000", std::collections::HashMap::new(), None).unwrap();
         let tokens = token_manager(dir.path());
         let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
-        let state = WsApiState { jobs, auth: AuthState { tokens }, event_bus: None, registry: Some(registry) };
+        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: Some(registry) };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/metrics"))

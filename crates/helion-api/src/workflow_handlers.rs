@@ -446,7 +446,7 @@ mod tests {
         let jobs = Arc::new(JobStore::open(dir.path().join("jobs")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let state = WorkflowApiState { workflows, jobs, auth: AuthState { tokens: Arc::clone(&tokens) } };
+        let state = WorkflowApiState { workflows, jobs, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
         (dir, state, tokens)
     }
 
