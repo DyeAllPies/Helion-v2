@@ -49,13 +49,16 @@
 //! `db_root.join("upload-tokens")`. Operator groups + resource-sharing
 //! admin CRUD (#127) are wired via `helion_groups::GroupStore` (persisted
 //! under `db_root.join("groups")`) and `helion-api`'s `groups_router`/
-//! `shares_router`.
+//! `shares_router`. Per-key secret-ACL policy rule CRUD (#128) is wired via
+//! `helion_secretstore::PolicyStore` (persisted under
+//! `db_root.join("secret-policy")`) and `helion-api`'s
+//! `secret_policy_router` — enforcement (the "set"/"reveal" hooks) is not
+//! wired yet, see that router's module doc comment for why.
 //!
 //! Deferred — no Rust port exists yet for any of these, so wiring them here
 //! would mean inventing new library code inside a binary crate, which this
 //! issue's scope is "assemble what exists," not "port more libraries":
-//! - Per-key secret-ACL policy rules, webhook registration/delivery, and
-//!   operator-cert revocation (CRL).
+//! - Webhook registration/delivery and operator-cert revocation (CRL).
 //! - The standalone Prometheus scrape endpoint (`helion-metrics::
 //!   build_registry`/`ClusterCollector`) — `cluster_handlers::get_metrics`'s
 //!   JSON `/metrics` route (already mounted below) covers the same data via
@@ -76,10 +79,11 @@ use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
     artifact_router, build_webauthn, cluster_router, groups_router, job_router, registry_router,
-    service_router, shares_router, webauthn_router, workflow_router, ws_router, ArtifactApiState,
-    ArtifactBackend, ClusterApiState, CoordinatorServer, DispatchLoop, GroupsApiState,
-    GrpcNodeDispatcher, JobApiState, RegistryApiState, ServiceApiState, SharesApiState,
-    WebAuthnApiState, WorkflowApiState, WsApiState,
+    secret_policy_router, service_router, shares_router, webauthn_router, workflow_router,
+    ws_router, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
+    DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState, RegistryApiState,
+    SecretPolicyApiState, ServiceApiState, SharesApiState, WebAuthnApiState, WorkflowApiState,
+    WsApiState,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -166,6 +170,11 @@ async fn main() -> Result<()> {
 
     // ── Group store (feature-38 operator groups, #127) ──────────────────
     let group_store = Arc::new(helion_groups::GroupStore::open(db_root.join("groups")).context("open group store")?);
+
+    // ── Secret-policy store (per-key secret-ACL rules, #128) ────────────
+    let secret_policy_store = Arc::new(
+        helion_secretstore::PolicyStore::open(db_root.join("secret-policy")).context("open secret policy store")?,
+    );
 
     // ── Artifact store (dataset upload REST surface, #126) ──────────────
     // Mirrors Go's `SetArtifactStore`: always wired, backend chosen by
@@ -292,6 +301,7 @@ async fn main() -> Result<()> {
         audit: Some(audit.clone()),
     };
     let groups_state = GroupsApiState { groups: group_store, auth: auth_state.clone() };
+    let secret_policy_state = SecretPolicyApiState { policies: secret_policy_store, auth: auth_state.clone() };
     let shares_state = SharesApiState {
         jobs: jobs.clone(),
         workflows: workflows.clone(),
@@ -307,6 +317,7 @@ async fn main() -> Result<()> {
         .merge(registry_router(registry_api_state))
         .merge(artifact_router(artifact_state))
         .merge(groups_router(groups_state))
+        .merge(secret_policy_router(secret_policy_state))
         .merge(shares_router(shares_state))
         .merge(ws_router(ws_state));
 

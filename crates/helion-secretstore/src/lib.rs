@@ -5,10 +5,13 @@
 mod error;
 mod keyring;
 mod parse;
+mod policy;
+mod policy_record;
 
 pub use error::{Error, Result};
 pub use keyring::{EncryptedEnvValue, KekVersion, KeyRing, KEK_SIZE};
 pub use parse::parse_kek;
+pub use policy::{check as check_policy, match_key, validate_key_pattern, PolicyAction, PolicyError, PolicyRule, PolicyStore};
 
 #[cfg(test)]
 mod tests {
