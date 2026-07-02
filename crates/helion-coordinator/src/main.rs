@@ -53,7 +53,12 @@
 //! `helion_secretstore::PolicyStore` (persisted under
 //! `db_root.join("secret-policy")`) and `helion-api`'s
 //! `secret_policy_router` — enforcement (the "set"/"reveal" hooks) is not
-//! wired yet, see that router's module doc comment for why.
+//! wired yet, see that router's module doc comment for why. The
+//! envelope-encryption keyring (#131, `HELION_SECRETSTORE_KEK`) is
+//! constructed here and wraps the JWT signing secret and root token via
+//! `helion_auth::sealed`; wrapping job/workflow `Env` secret values at rest
+//! is not wired yet — no Rust `JobStore`/`WorkflowStore` support exists for
+//! it (tracked separately).
 //!
 //! Deferred — no Rust port exists yet for any of these, so wiring them here
 //! would mean inventing new library code inside a binary crate, which this
@@ -64,9 +69,6 @@
 //!   JSON `/metrics` route (already mounted below) covers the same data via
 //!   a different exposition format; a `/metrics/prometheus`-style route is
 //!   a follow-up, not required for parity with what's already ported.
-//! - `helion-secretstore` envelope encryption at rest
-//!   (`HELION_SECRETSTORE_KEK`) — not in this issue's required env-var
-//!   surface list.
 //! - `analytics backfill` subcommand and the Badger-log/Postgres
 //!   reconciler loop — utility/maintenance paths, not core process wiring.
 
@@ -146,9 +148,25 @@ async fn main() -> Result<()> {
     // the node side) can trust it. No-op when HELION_CA_FILE is unset.
     helion_auth::write_ca_file(bundle.ca.cert_pem().as_bytes(), &cfg.ca_file).context("write CA file")?;
 
+    // ── Secretstore keyring (feature 30 envelope encryption, #131) ──────
+    // Also wraps the JWT signing secret and root token below — see
+    // `helion_auth::sealed`'s module doc comment.
+    let secret_ring = config::secretstore_keyring_from_env().context("configure secretstore keyring")?;
+    match &secret_ring {
+        Some(ring) => tracing::info!(
+            active_version = ring.active_version().get(),
+            loaded_versions = ring.versions().len(),
+            "secretstore keyring configured"
+        ),
+        None => tracing::warn!(
+            "HELION_SECRETSTORE_KEK not set — secret env values, the JWT signing secret, and the root token will be persisted in plaintext; set the env var to enable envelope encryption at rest"
+        ),
+    }
+
     // ── Auth: token manager + root-token rotation ───────────────────────
     let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);
-    let token_manager = Arc::new(TokenManager::new(auth_store, None).context("create token manager")?);
+    let token_manager =
+        Arc::new(TokenManager::new(auth_store, secret_ring.clone()).context("create token manager")?);
 
     let root_token = if cfg.rotate_token {
         token_manager.rotate_root_token().context("rotate root token")?

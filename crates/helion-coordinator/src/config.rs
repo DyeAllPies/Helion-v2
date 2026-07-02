@@ -4,7 +4,11 @@
 //! disabled" semantics for the optional analytics pipeline.
 
 use std::env;
+use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
+
+use helion_secretstore::KeyRing;
 
 /// Coordinator startup configuration, read once from the process
 /// environment. Fields not yet wired by this binary (groups, secret
@@ -177,6 +181,52 @@ impl Config {
     }
 }
 
+/// Builds the envelope-encryption `KeyRing` from `HELION_SECRETSTORE_KEK`
+/// (feature 30), mirroring `cmd/helion-coordinator/main.go`'s inline setup.
+///
+/// `HELION_SECRETSTORE_KEK` is the root KEK, hex (64 chars) or base64.
+/// Unset returns `Ok(None)` — legacy plaintext behaviour; callers should log
+/// a security-relevant warning, same as Go. `HELION_SECRETSTORE_KEK_VERSION`
+/// (default `1`) names the active version; up to 16 additional versions can
+/// be loaded via `HELION_SECRETSTORE_KEK_V<N>` for rotation windows, kept
+/// decryptable until a rewrap sweep retires them.
+///
+/// Parsed KEK bytes are wiped from their intermediate `Vec` once the
+/// `KeyRing` holds its own copy, same defence-in-depth as the Go original.
+pub fn secretstore_keyring_from_env() -> anyhow::Result<Option<Arc<KeyRing>>> {
+    let kek_str = match env::var("HELION_SECRETSTORE_KEK") {
+        Ok(v) if !v.is_empty() => v,
+        _ => return Ok(None),
+    };
+
+    let mut kek = helion_secretstore::parse_kek(&kek_str)
+        .map_err(|err| anyhow::anyhow!("HELION_SECRETSTORE_KEK parse failed: {err}"))?;
+    let version = env_int("HELION_SECRETSTORE_KEK_VERSION", 1);
+    let version = NonZeroU32::new(version.max(0) as u32)
+        .ok_or_else(|| anyhow::anyhow!("HELION_SECRETSTORE_KEK_VERSION must be non-zero"))?;
+
+    let ring = KeyRing::new(version, &kek).map_err(|err| anyhow::anyhow!("create secretstore keyring: {err}"))?;
+    kek.fill(0);
+
+    for v in 1..=16u32 {
+        if v == version.get() {
+            continue;
+        }
+        let raw = match env::var(format!("HELION_SECRETSTORE_KEK_V{v}")) {
+            Ok(v) if !v.is_empty() => v,
+            _ => continue,
+        };
+        let mut extra = helion_secretstore::parse_kek(&raw)
+            .map_err(|err| anyhow::anyhow!("HELION_SECRETSTORE_KEK_V{v} parse failed: {err}"))?;
+        let extra_version = NonZeroU32::new(v).expect("loop range excludes zero");
+        ring.add_kek(extra_version, &extra)
+            .map_err(|err| anyhow::anyhow!("add KEK version {v} to ring: {err}"))?;
+        extra.fill(0);
+    }
+
+    Ok(Some(Arc::new(ring)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +267,64 @@ mod tests {
         let result = env_bool("HELION_TEST_BOOL_GARBAGE", true);
         std::env::remove_var("HELION_TEST_BOOL_GARBAGE");
         assert!(result.is_err());
+    }
+
+    /// Serializes the KEK-env-var tests since they all mutate the same
+    /// process-global `HELION_SECRETSTORE_KEK*` vars.
+    static KEK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn clear_kek_env() {
+        std::env::remove_var("HELION_SECRETSTORE_KEK");
+        std::env::remove_var("HELION_SECRETSTORE_KEK_VERSION");
+        for v in 1..=16u32 {
+            std::env::remove_var(format!("HELION_SECRETSTORE_KEK_V{v}"));
+        }
+    }
+
+    #[test]
+    fn secretstore_keyring_unset_is_none() {
+        let _guard = KEK_ENV_LOCK.lock().unwrap();
+        clear_kek_env();
+        assert!(secretstore_keyring_from_env().unwrap().is_none());
+    }
+
+    #[test]
+    fn secretstore_keyring_invalid_kek_errors() {
+        let _guard = KEK_ENV_LOCK.lock().unwrap();
+        clear_kek_env();
+        std::env::set_var("HELION_SECRETSTORE_KEK", "not-a-valid-key");
+        let result = secretstore_keyring_from_env();
+        clear_kek_env();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn secretstore_keyring_zero_version_errors() {
+        let _guard = KEK_ENV_LOCK.lock().unwrap();
+        clear_kek_env();
+        std::env::set_var("HELION_SECRETSTORE_KEK", hex::encode([7u8; 32]));
+        std::env::set_var("HELION_SECRETSTORE_KEK_VERSION", "0");
+        let result = secretstore_keyring_from_env();
+        clear_kek_env();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn secretstore_keyring_loads_active_and_extra_versions() {
+        let _guard = KEK_ENV_LOCK.lock().unwrap();
+        clear_kek_env();
+        std::env::set_var("HELION_SECRETSTORE_KEK", hex::encode([7u8; 32]));
+        std::env::set_var("HELION_SECRETSTORE_KEK_VERSION", "2");
+        std::env::set_var("HELION_SECRETSTORE_KEK_V1", hex::encode([9u8; 32]));
+        let ring = secretstore_keyring_from_env().unwrap().expect("ring configured");
+        clear_kek_env();
+
+        assert_eq!(ring.active_version().get(), 2);
+        let mut versions: Vec<u32> = ring.versions().iter().map(|v| v.get()).collect();
+        versions.sort_unstable();
+        assert_eq!(versions, vec![1, 2]);
+
+        let env = ring.encrypt(b"secret").unwrap();
+        assert_eq!(ring.decrypt(&env).unwrap(), b"secret");
     }
 }
