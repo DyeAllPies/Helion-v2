@@ -25,7 +25,7 @@ COPY --from=builder /build/target/release/helion-runtime /usr/local/bin/helion-r
 COPY scripts/entrypoint-node-full-rust.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
-RUN mkdir -p /run/helion /app/state && chown helion:helion /run/helion /app/state
+RUN mkdir -p /run/helion /app/state /app/artifacts && chown helion:helion /run/helion /app/state /app/artifacts
 
 USER helion
 EXPOSE 8080 9100

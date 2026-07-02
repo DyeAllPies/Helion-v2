@@ -40,6 +40,7 @@ services:
       - HELION_ROTATE_TOKEN=false
       - HELION_TOKEN_FILE=/app/state/root-token
       - HELION_CA_FILE=/app/state/ca.pem
+      - HELION_ARTIFACTS_PATH=/app/state/artifacts
       - RUST_LOG=info
     volumes:
       - rust-e2e-state:/app/state

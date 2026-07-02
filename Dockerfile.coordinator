@@ -15,7 +15,9 @@ RUN addgroup -S helion && adduser -S -G helion helion
 COPY --from=builder /helion-coordinator /usr/local/bin/helion-coordinator
 
 # Pre-create state directory so named Docker volumes inherit correct ownership.
-RUN mkdir -p /app/state && chown helion:helion /app/state
+# /app/artifacts covers the local artifact-store backend's default path
+# (./artifacts) when no S3 override is configured — see #145.
+RUN mkdir -p /app/state /app/artifacts && chown helion:helion /app/state /app/artifacts
 
 USER helion
 EXPOSE 9090
