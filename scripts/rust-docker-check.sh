@@ -73,19 +73,19 @@ MSYS_NO_PATHCONV=1 docker run --rm \
   -w //src \
   "$BASE_IMAGE" \
   bash -c "
-    set -euo pipefail
-    $CMD > /tmp/build.log 2>&1; BUILD_EXIT=\$?
+    set -uo pipefail
+    $CMD > /tmp/build.log 2>&1 && BUILD_EXIT=0 || BUILD_EXIT=\$?
     echo BUILD_EXIT=\$BUILD_EXIT
     tail -n 200 /tmp/build.log
     if [ \$BUILD_EXIT -ne 0 ]; then exit \$BUILD_EXIT; fi
     if [ -n '$CLIPPY_CMD' ]; then
-      $CLIPPY_CMD > /tmp/clippy.log 2>&1; CLIPPY_EXIT=\$?
+      $CLIPPY_CMD > /tmp/clippy.log 2>&1 && CLIPPY_EXIT=0 || CLIPPY_EXIT=\$?
       echo CLIPPY_EXIT=\$CLIPPY_EXIT
       tail -n 200 /tmp/clippy.log
       if [ \$CLIPPY_EXIT -ne 0 ]; then exit \$CLIPPY_EXIT; fi
     fi
     if [ -n '$TEST_CMD' ]; then
-      $TEST_CMD > /tmp/test.log 2>&1; TEST_EXIT=\$?
+      $TEST_CMD > /tmp/test.log 2>&1 && TEST_EXIT=0 || TEST_EXIT=\$?
       echo TEST_EXIT=\$TEST_EXIT
       tail -n 200 /tmp/test.log
       if [ \$TEST_EXIT -ne 0 ]; then exit \$TEST_EXIT; fi

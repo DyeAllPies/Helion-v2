@@ -53,15 +53,17 @@
 //! therefore moot here and not ported.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use helion_events::{topics, Event, EventBus};
 use helion_persistence::Store as PersistenceStore;
+use helion_secretstore::KeyRing;
 use serde_json::json;
 
 use crate::record::JobRecord;
 use crate::retry::{self, RetryContext};
+use crate::secret_env;
 use crate::status::{self, JobStatus};
 
 /// Mirrors the Go sentinel errors in `job.go`/`job_update_priority.go`.
@@ -84,6 +86,9 @@ pub enum JobStoreError {
 
     #[error("persistence error: {0}")]
     Persistence(#[from] helion_persistence::Error),
+
+    #[error("secret env: {0}")]
+    SecretEnv(#[from] secret_env::Error),
 }
 
 pub type Result<T> = std::result::Result<T, JobStoreError>;
@@ -105,6 +110,7 @@ pub struct JobStore {
     jobs: RwLock<HashMap<String, JobRecord>>,
     persistence: PersistenceStore,
     event_bus: Option<EventBus>,
+    keyring: Option<Arc<KeyRing>>,
 }
 
 impl JobStore {
@@ -116,6 +122,7 @@ impl JobStore {
             jobs: RwLock::new(HashMap::new()),
             persistence: PersistenceStore::open(path)?,
             event_bus: None,
+            keyring: None,
         })
     }
 
@@ -126,6 +133,7 @@ impl JobStore {
             jobs: RwLock::new(HashMap::new()),
             persistence,
             event_bus: None,
+            keyring: None,
         }
     }
 
@@ -136,6 +144,28 @@ impl JobStore {
     pub fn with_event_bus(mut self, bus: EventBus) -> Self {
         self.event_bus = Some(bus);
         self
+    }
+
+    /// Attaches a [`KeyRing`] so `spec.env` values named in
+    /// `spec.secret_keys` are moved into `spec.encrypted_env` at every
+    /// persist and reversed on [`JobStore::restore`] (feature 30, #148).
+    /// Mirrors Go's `BadgerJSONPersister.keyring` — optional, since a
+    /// coordinator with no `HELION_SECRETSTORE_KEK` configured (and most
+    /// unit tests) persists `env` in plaintext, same as before this field
+    /// existed.
+    pub fn with_keyring(mut self, keyring: Option<Arc<KeyRing>>) -> Self {
+        self.keyring = keyring;
+        self
+    }
+
+    /// Writes `job`'s on-disk form (secret `env` values moved into
+    /// `encrypted_env` when a keyring is attached) under `key`. The
+    /// in-memory `job` passed in is never mutated — see
+    /// [`secret_env::on_disk_job`]'s doc comment.
+    fn persist_job(&self, key: &[u8], job: &JobRecord) -> Result<()> {
+        let on_disk = secret_env::on_disk_job(job, self.keyring.as_deref())?;
+        self.persistence.put(key, on_disk.as_ref())?;
+        Ok(())
     }
 
     fn publish(&self, event: Event) {
@@ -185,7 +215,7 @@ impl JobStore {
             return Err(JobStoreError::AlreadyExists(record.id.clone()));
         }
         let key = helion_persistence::job_key(&record.id);
-        self.persistence.put(&key, &record)?;
+        self.persist_job(&key, &record)?;
         let id = record.id.clone();
         jobs.insert(id.clone(), record);
         drop(jobs);
@@ -241,7 +271,8 @@ impl JobStore {
     pub fn restore(&self) -> Result<()> {
         let records: Vec<JobRecord> = self.persistence.list(helion_persistence::PREFIX_JOBS.as_bytes())?;
         let mut jobs = self.jobs.write().expect("jobs lock poisoned");
-        for r in records {
+        for mut r in records {
+            secret_env::in_memory_job(&mut r, self.keyring.as_deref())?;
             jobs.insert(r.id.clone(), r);
         }
         Ok(())
@@ -270,11 +301,11 @@ impl JobStore {
         job.set_status(to);
 
         let key = helion_persistence::job_key(id);
-        if let Err(err) = self.persistence.put(&key, job) {
+        if let Err(err) = self.persist_job(&key, job) {
             // Roll back the in-memory mutation on persist failure, mirroring
             // `Transition`'s `j.Status = from` rollback.
             job.set_status(from);
-            return Err(err.into());
+            return Err(err);
         }
 
         let snapshot = job.clone();
@@ -379,11 +410,11 @@ impl JobStore {
         job.error = Some(reason.to_string());
 
         let key = helion_persistence::job_key(id);
-        if let Err(err) = self.persistence.put(&key, job) {
+        if let Err(err) = self.persist_job(&key, job) {
             job.set_status(prev);
             job.finished_at_nanos = None;
             job.error = None;
-            return Err(err.into());
+            return Err(err);
         }
         let snapshot = job.clone();
         drop(jobs);
@@ -419,9 +450,9 @@ impl JobStore {
         job.exit_code = 0;
 
         let key = helion_persistence::job_key(id);
-        if let Err(err) = self.persistence.put(&key, job) {
+        if let Err(err) = self.persist_job(&key, job) {
             *job = backup;
-            return Err(err.into());
+            return Err(err);
         }
         let snapshot = job.clone();
         drop(jobs);
@@ -476,7 +507,7 @@ impl JobStore {
         job.error = None;
 
         let key = helion_persistence::job_key(id);
-        if let Err(err) = self.persistence.put(&key, job) {
+        if let Err(err) = self.persist_job(&key, job) {
             *job = backup;
             tracing::warn!(job_id = id, %err, "retry persist failed");
             return false;
@@ -528,9 +559,9 @@ impl JobStore {
         job.priority = priority;
 
         let key = helion_persistence::job_key(id);
-        if let Err(err) = self.persistence.put(&key, job) {
+        if let Err(err) = self.persist_job(&key, job) {
             job.priority = previous;
-            return Err(err.into());
+            return Err(err);
         }
         Ok(())
     }
@@ -578,9 +609,9 @@ impl JobStore {
         job.dispatched_at_nanos = None;
 
         let key = helion_persistence::job_key(id);
-        if let Err(err) = self.persistence.put(&key, job) {
+        if let Err(err) = self.persist_job(&key, job) {
             *job = backup;
-            return Err(err.into());
+            return Err(err);
         }
         let snapshot = job.clone();
         drop(jobs);
@@ -606,9 +637,9 @@ impl JobStore {
         job.set_shares(shares);
 
         let key = helion_persistence::job_key(id);
-        if let Err(err) = self.persistence.put(&key, job) {
+        if let Err(err) = self.persist_job(&key, job) {
             job.shares = previous;
-            return Err(err.into());
+            return Err(err);
         }
         Ok(())
     }
@@ -631,9 +662,9 @@ impl JobStore {
         job.unschedulable_reason = reason;
 
         let key = helion_persistence::job_key(id);
-        if let Err(err) = self.persistence.put(&key, job) {
+        if let Err(err) = self.persist_job(&key, job) {
             job.unschedulable_reason = previous;
-            return Err(err.into());
+            return Err(err);
         }
         Ok(())
     }

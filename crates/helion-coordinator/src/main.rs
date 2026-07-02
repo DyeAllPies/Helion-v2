@@ -122,11 +122,33 @@ async fn main() -> Result<()> {
     let db_root = std::path::Path::new(&cfg.db_path);
     std::fs::create_dir_all(db_root).with_context(|| format!("create db root {}", db_root.display()))?;
 
+    // ── Secretstore keyring (feature 30 envelope encryption, #131/#148) ──
+    // Built before JobStore/WorkflowStore below so it can be threaded into
+    // both via `with_keyring` — also wraps the JWT signing secret and root
+    // token further down — see `helion_auth::sealed`'s module doc comment.
+    let secret_ring = config::secretstore_keyring_from_env().context("configure secretstore keyring")?;
+    match &secret_ring {
+        Some(ring) => tracing::info!(
+            active_version = ring.active_version().get(),
+            loaded_versions = ring.versions().len(),
+            "secretstore keyring configured"
+        ),
+        None => tracing::warn!(
+            "HELION_SECRETSTORE_KEK not set — secret env values, the JWT signing secret, and the root token will be persisted in plaintext; set the env var to enable envelope encryption at rest"
+        ),
+    }
+
     // ── Persistence -> Registry + JobStore + WorkflowStore ─────────────
-    let jobs = Arc::new(JobStore::open(db_root.join("jobs")).context("open job store")?);
+    let jobs = Arc::new(
+        JobStore::open(db_root.join("jobs")).context("open job store")?.with_keyring(secret_ring.clone()),
+    );
     let registry =
         Arc::new(NodeRegistry::open(db_root.join("nodes"), cfg.heartbeat_interval).context("open node registry")?);
-    let workflows = Arc::new(WorkflowStore::open(db_root.join("workflows")).context("open workflow store")?);
+    let workflows = Arc::new(
+        WorkflowStore::open(db_root.join("workflows"))
+            .context("open workflow store")?
+            .with_keyring(secret_ring.clone()),
+    );
     let services = Arc::new(ServiceRegistry::new());
 
     if !cfg.node_pins.is_empty() {
@@ -147,21 +169,6 @@ async fn main() -> Result<()> {
     // Export the CA cert so out-of-cluster node agents (HELION_CA_CERT on
     // the node side) can trust it. No-op when HELION_CA_FILE is unset.
     helion_auth::write_ca_file(bundle.ca.cert_pem().as_bytes(), &cfg.ca_file).context("write CA file")?;
-
-    // ── Secretstore keyring (feature 30 envelope encryption, #131) ──────
-    // Also wraps the JWT signing secret and root token below — see
-    // `helion_auth::sealed`'s module doc comment.
-    let secret_ring = config::secretstore_keyring_from_env().context("configure secretstore keyring")?;
-    match &secret_ring {
-        Some(ring) => tracing::info!(
-            active_version = ring.active_version().get(),
-            loaded_versions = ring.versions().len(),
-            "secretstore keyring configured"
-        ),
-        None => tracing::warn!(
-            "HELION_SECRETSTORE_KEK not set — secret env values, the JWT signing secret, and the root token will be persisted in plaintext; set the env var to enable envelope encryption at rest"
-        ),
-    }
 
     // ── Auth: token manager + root-token rotation ───────────────────────
     let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);

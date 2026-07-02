@@ -315,6 +315,13 @@ pub struct JobSpec {
     /// Mirrors Go's `Job.Limits` (`cpb.ResourceLimits`).
     #[prost(message, optional, tag = "14")]
     pub limits: Option<ResourceLimitsRecord>,
+    /// On-disk-only envelope encryption for `secret_keys` values (feature
+    /// 30, #148). Empty in the in-memory/API-facing form — populated only
+    /// on the shallow copy written to `helion_persistence::Store`, and
+    /// cleared again immediately after a load. See
+    /// `crate::secret_env::{on_disk_copy, in_memory_form}`.
+    #[prost(map = "string, message", tag = "15")]
+    pub encrypted_env: std::collections::HashMap<String, helion_secretstore::EncryptedEnvValue>,
 }
 
 /// cgroup-v2 resource limits enforced on the job's process by the node
@@ -576,6 +583,7 @@ mod tests {
             timeout_seconds: 600,
             working_dir: "/work/train".to_string(),
             limits: Some(ResourceLimitsRecord { memory_bytes: 8_000_000_000, cpu_quota_us: 50_000, cpu_period_us: 100_000 }),
+            encrypted_env: std::collections::HashMap::new(),
         };
 
         let r = JobRecord::new("job-spec").with_spec(spec);

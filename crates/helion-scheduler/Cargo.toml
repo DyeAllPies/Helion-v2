@@ -10,6 +10,7 @@ helion-dag = { path = "../helion-dag" }
 helion-events = { path = "../helion-events" }
 helion-persistence = { path = "../helion-persistence" }
 helion-pqcrypto = { path = "../helion-pqcrypto" }
+helion-secretstore = { path = "../helion-secretstore" }
 prost = "0.13"
 serde_json = "1"
 sha2 = "0.10"
