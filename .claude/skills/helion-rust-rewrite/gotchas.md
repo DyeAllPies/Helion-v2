@@ -144,6 +144,25 @@ same ~10 minutes again). This also means Docker must actually be running
 (not just installed) before you commit to this path — confirm with
 `docker info` first.
 
+**This Windows-session Docker-Linux build isn't only for `helion-node`/
+`helion-coordinator`'s Unix-only-code problem** (#127, 2026-07-01): any
+crate pulling in a dependency that shells out to `openssl-sys` (seen via
+`webauthn-rs`/`sqlx`'s transitive graph) fails native Windows builds with
+"Could not find directory of OpenSSL installation" even with no Unix-only
+code of its own — confirmed by `git stash`-ing to unmodified `oxidation`
+and reproducing the same failure, same verification method as the
+`helion-node` gotcha above. `helion-api` hit this despite having nothing
+to do with `UnixStream`. Same fix (Docker Linux build), different
+trigger — if `cargo build -p <any-crate>` fails with an `openssl-sys`
+build-script error on Windows, don't chase an OpenSSL install; go
+straight to the Docker path. Also: use a named volume for
+`/usr/local/cargo/registry` (`-v <name>:/usr/local/cargo/registry`)
+across repeated `docker run --rm` invocations in the same session — a
+2026-07-01 session skipped this and re-downloaded the entire dependency
+graph (~7 minutes) on every single `docker run`, multiplied by ~5 runs
+(build, test, clippy fix-and-rerun, coordinator build, coordinator
+clippy) for one issue.
+
 **Launch this Docker-Linux build with the harness's `run_in_background`,
 never a shell `&`** (#141, 2026-07-01): backgrounding the `docker run`
 with a bare `&` orphans a container the harness doesn't track — if the
