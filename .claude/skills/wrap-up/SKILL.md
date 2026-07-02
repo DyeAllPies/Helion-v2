@@ -88,6 +88,20 @@ it:
    Don't rely on the user catching it either time; enumerate every item in
    your own deferred-list language and check each one, not just the ones
    phrased as commitments.
+8. **Did the work touch or introduce anything security- or
+   safety-relevant** — a new unauthenticated route, a relaxed validator, a
+   secret that flows somewhere new, a rate limit that doesn't apply to a
+   new path, a trust boundary crossed without the usual check? File an
+   issue for it even when you're confident it's *correct* — "matches
+   existing behavior elsewhere in the codebase" or "the route's own doc
+   comment explains why" is not a substitute for a recorded decision.
+   A 2026-07 session (#132) added an intentionally unauthenticated
+   Prometheus scrape route, reasoned through why in a code comment, and
+   moved on without filing anything — the user caught it afterward and it
+   became #147. Don't wait to be asked "isn't that worth flagging?" a
+   second time; treat every new or touched auth/authz/validation/secret-
+   handling surface as something this checklist item makes you check
+   before writing the final summary.
 
 Only after exhausting the above: did anything work unusually smoothly
 enough that it's worth confirming as the right approach going forward?

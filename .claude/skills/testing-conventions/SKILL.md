@@ -142,6 +142,28 @@ validators) are higher priority than defence-in-depth controls (TLS
 warnings, store probes, `GetAndVerify` against bit-rot). Both matter;
 tier the work accordingly when scoping a slice.
 
+**3. A security/safety gap you notice — even one you didn't introduce and
+even one matching pre-existing behavior — gets a `gh issue create`, not
+just a code comment or a line in the session's summary.** "It matches
+what Go already does" or "it's deliberate, per the route's own doc
+comment" is not the same as "someone reviewed this and decided it's
+acceptable" — the first is an observation, the second needs a record.
+A 2026-07 session added an unauthenticated Prometheus scrape route
+(`GET /metrics/prometheus`, #132) that intentionally skips auth to
+mirror Go's `promHandler` branch, wrote a code comment explaining why,
+and moved on — no issue, because the reasoning felt settled in the
+moment. The user caught it afterward: unauthenticated access to cluster
+metrics with no documented network mitigation is a standing gap whether
+or not the code is "correct" relative to its Go counterpart, and it
+needed to be discoverable by the next session, not buried in a commit's
+doc comment. Filed as #147. Apply this to auth gaps, missing rate
+limits, unvalidated inputs crossing a trust boundary, secrets logged or
+returned where they shouldn't be, and any other item that would appear
+in a security review if one were run — the wrap-up audit's "finding
+needs a destination" rule covers these the same as capability gaps, but
+call it out explicitly here since security findings are easy to
+rationalize away as "matches existing behavior" instead of flagged.
+
 ## GPU tests
 
 GitHub Actions free-tier runners have no GPU. A test whose pass/fail
@@ -225,6 +247,23 @@ encoded there, it doesn't reach Rust. Grep `proto/runtime.proto` for the
 concept; if absent, decide between extending the proto+Rust executor or
 doing the work above the runtime. If deferred, the nodeserver should
 fail-closed when dispatching the affected job to a Rust-runtime node.
+
+## Don't pipe `cargo build`/`test`/`clippy` through `tail` in the background
+
+Running `cargo <cmd> ... 2>&1 | tail -N` via the Bash tool's
+`run_in_background` reports the *pipeline's* exit code in the completion
+notification — which is `tail`'s exit code, not cargo's. A 2026-07
+session ran `cargo test -p helion-api ... | tail -80` this way and the
+notification said "completed (exit code 0)" while the actual run had
+failed to even build (an unrelated pre-existing `openssl-sys` link
+error via `webauthn-rs` — see `helion-docker`'s gotchas.md). The 0 was
+`tail`'s, not cargo's. Caught only by reading the output file directly
+and grepping for `error:`/`test result:` rather than trusting the
+notification summary — do that every time, not just when something
+feels off. `scripts/rust-docker-check.sh` already avoids this trap for
+its own invocations (captures `BUILD_EXIT=`/`CLIPPY_EXIT=`/`TEST_EXIT=`
+explicitly), but a plain ad hoc `cargo ... | tail` command doesn't get
+that protection for free.
 
 ## Rust build-artifact hygiene
 
