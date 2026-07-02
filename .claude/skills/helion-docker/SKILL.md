@@ -165,34 +165,34 @@ build`/`test-rust-docker.sh`/`rust-docker-check.sh`:
    is exactly as Helion-agnostic as `-f` — it's still scoped to build
    cache, not volumes or images from other projects — just thorough about
    what counts as "reclaimable" within that cache.
-3. Leave `docker image prune -a`/`docker system prune` alone unless
-   you've confirmed by name which images are safe to remove — these are
-   machine-wide, not scoped to this repo, and will affect other projects'
-   images on the same Docker daemon. Confirmed 2026-07-01: a Helion-heavy
-   Docker session showed ~19GB in images total, but only ~450MB was
-   Helion's own ephemeral test images plus ~526MB build cache — the rest
-   belonged to unrelated projects on the same machine.
+3. `docker image prune -a`/`docker system prune -af --volumes` are
+   machine-wide, not scoped to this repo — they will remove other
+   projects' images and unused volumes on the same Docker daemon. **The
+   user has confirmed (2026-07-02) that the other images/volumes
+   observed on this machine (`bioavanced-v2-*`, `mongo`, `neo4j`,
+   `redis`, `influxdb`, `alpine/openssl`, `rust:1-bookworm`, plus 5
+   anonymous volumes traced to one of those images) are small/disposable
+   student projects, easily rebuilt — a full `docker system prune -af
+   --volumes` is authorized without asking again.** If new, unfamiliar
+   images/volumes show up later that don't match this known set, go back
+   to confirming by name before a machine-wide prune — this authorization
+   covers the specific inventory observed as of that date, not a
+   standing blanket rule for anything that might appear later.
+   `docker volume prune` (and `system prune --volumes`) only removes
+   *anonymous* volumes by default — named volumes (including this
+   skill's own `helion-cargo-*`/`helion-rust-target`) survive unless
+   `docker volume prune --all` is passed explicitly; confirmed 2026-07-02
+   that a full `system prune -af --volumes` run left all three Helion
+   named volumes intact while clearing every image (Helion's own
+   `helion-rust-dev-base` included — it rebuilds from cache next
+   `rust-docker-check.sh` run since the registry/target volumes survive)
+   and the 5 anonymous volumes.
 4. The named volumes this skill's tooling creates
-   (`helion-cargo-registry`, `helion-cargo-git`, `helion-rust-target`,
-   `helion-rust-dev-base` image) are meant to persist *across* sessions —
-   don't clean these up as part of routine hygiene; they're the whole
-   point of the caching fix. Only remove one if you've confirmed by name
-   it's a stray duplicate (e.g. from an old hand-rolled `docker run`
-   before this script existed).
-5. `docker volume ls` — check for **anonymous volumes** (long hex names,
-   not `helion-*`): these are usually leftovers from an image's own
-   `VOLUME` declaration (e.g. `mongo`, `neo4j`, `redis`, `influxdb` all
-   declare one) surviving a `docker rm`/`docker compose down` that didn't
-   pass `-v`. None of this repo's compose files (`docker-compose*.yml`)
-   declare or mount anonymous volumes — every Helion-owned volume in this
-   daemon is named (`e2e-state`, `e2e-analytics-pgdata`, `rust-e2e-state`,
-   `helion-cargo-*`, `helion-rust-target`). So if a hex-named volume
-   traces back to a Helion compose run (cross-check creation timestamp
-   against a session's `docker compose down` without `-v`), remove it by
-   ID with `docker volume rm <id>`; otherwise treat it as another
-   project's leftover on the same daemon and leave it, per the
-   image/system-prune caution above — don't blanket `docker volume
-   prune`.
+   (`helion-cargo-registry`, `helion-cargo-git`, `helion-rust-target`)
+   are meant to persist *across* sessions — don't clean these up as part
+   of routine hygiene; they're the whole point of the caching fix, and
+   (per the point above) a plain `docker system prune --volumes` won't
+   touch them anyway since they're named, not anonymous.
 
 ## Windows / Git Bash gotchas
 
