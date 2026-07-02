@@ -10,5 +10,9 @@ prost = "0.13"
 thiserror = "1"
 base64 = "0.22"
 hex = "0.4"
+rand = "0.8"
+helion-persistence = { path = "../helion-persistence" }
+helion-groups = { path = "../helion-groups" }
 
 [dev-dependencies]
+tempfile = "3"

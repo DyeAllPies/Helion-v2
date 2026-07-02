@@ -19,6 +19,7 @@ helion-audit        = { path = "../helion-audit" }
 helion-metrics      = { path = "../helion-metrics" }
 helion-registry     = { path = "../helion-registry" }
 helion-groups       = { path = "../helion-groups" }
+helion-secretstore  = { path = "../helion-secretstore" }
 helion-events       = { path = "../helion-events" }
 helion-analytics    = { path = "../helion-analytics" }
 helion-api          = { path = "../helion-api" }
