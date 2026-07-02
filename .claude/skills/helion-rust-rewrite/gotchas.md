@@ -163,6 +163,20 @@ graph (~7 minutes) on every single `docker run`, multiplied by ~5 runs
 (build, test, clippy fix-and-rerun, coordinator build, coordinator
 clippy) for one issue.
 
+**Piping a Docker-Linux `cargo clippy`/`cargo test` through `| tail -N`
+before `&& echo DONE` hides a real failure** (#143, 2026-07-01): `&&`
+checks the exit code of the last command in the pipe (`tail`, always 0),
+not `cargo`'s. A session ran `cargo clippy ... | tail -200 && echo
+CLIPPY_DONE && cargo test ...` in one `docker run`; clippy actually failed
+(5 `clippy::doc_lazy_continuation` errors from a doc comment edit), but
+`CLIPPY_DONE` printed anyway and `cargo test` ran next, passing against
+whatever was already built — the failure was only caught by habit
+(`grep`-ing the log for `error:` afterward), not by the pipeline's own
+signal. Redirect to a file and echo `$?` explicitly instead:
+`cargo clippy ... > /tmp/clippy.log 2>&1; echo CLIPPY_EXIT=$?; tail -N
+/tmp/clippy.log` — then grep the output file for the `CLIPPY_EXIT=`/
+`TEST_EXIT=` line as the actual pass/fail signal, not the log's tail.
+
 **Launch this Docker-Linux build with the harness's `run_in_background`,
 never a shell `&`** (#141, 2026-07-01): backgrounding the `docker run`
 with a bare `&` orphans a container the harness doesn't track — if the
