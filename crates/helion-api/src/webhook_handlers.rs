@@ -1,0 +1,292 @@
+//! Webhook admin CRUD REST handlers — ports
+//! `internal/api/handlers_webhooks.go` (issue #9).
+//!
+//! ## Route map
+//!
+//!   POST   /webhooks        {url, topics, secret} -> Webhook (secret omitted)
+//!   GET    /webhooks                              -> [Webhook...] (secrets omitted)
+//!   DELETE /webhooks/{id}
+//!
+//! Every route requires `Action::Admin` against `Resource::system()`,
+//! matching the Go original's `adminMiddleware` wrap (registering a
+//! webhook lets an operator-controlled URL see a copy of every matching
+//! coordinator event, which is admin-equivalent visibility into cluster
+//! activity — the same trust tier as group management). Kept at the
+//! Go original's literal `/webhooks` path rather than `/admin/webhooks`
+//! (unlike `groups_handlers`/`secret_policy_handlers`) since that's the
+//! actual Go route and this crate's rewrite otherwise preserves route
+//! paths byte-for-byte for Playwright E2E parity.
+//!
+//! Per-route `webauthn_tier_check` wiring is tracked separately (#142) —
+//! consistent with every other admin-surface handler ported so far
+//! (`groups_handlers`, `secret_policy_handlers`, `secretstore_admin_handlers`),
+//! none of which call it either.
+
+use std::sync::Arc;
+
+use axum::extract::{FromRef, Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Json};
+use axum::routing::post;
+use axum::Router;
+use helion_authz::{Action, Resource};
+use helion_webhooks::{Webhook, WebhookError, WebhookStore};
+use serde::{Deserialize, Serialize};
+
+use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+
+#[derive(Clone)]
+pub struct WebhooksApiState {
+    pub webhooks: Arc<WebhookStore>,
+    pub auth: AuthState,
+}
+
+impl FromRef<WebhooksApiState> for AuthState {
+    fn from_ref(state: &WebhooksApiState) -> AuthState {
+        state.auth.clone()
+    }
+}
+
+pub fn router(state: WebhooksApiState) -> Router {
+    Router::new()
+        .route("/webhooks", post(create_webhook).get(list_webhooks))
+        .route("/webhooks/{id}", axum::routing::delete(delete_webhook))
+        .with_state(state)
+}
+
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
+    (status, Json(ErrorResponse { error: message.into() })).into_response()
+}
+
+#[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
+fn require_admin(principal: &helion_authz::Principal) -> Result<(), axum::response::Response> {
+    authz_check(principal, Action::Admin, &Resource::system())
+}
+
+fn webhook_error_response(err: WebhookError) -> axum::response::Response {
+    match err {
+        WebhookError::NotFound => error_response(StatusCode::NOT_FOUND, "webhook not found"),
+        WebhookError::Validation(e) => error_response(StatusCode::BAD_REQUEST, e.to_string()),
+        WebhookError::Persistence(e) => {
+            tracing::error!(error = %e, "webhook persistence error");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
+fn iso8601(t: std::time::SystemTime) -> String {
+    time::OffsetDateTime::from(t).format(&time::format_description::well_known::Rfc3339).expect("valid timestamp")
+}
+
+/// Mirrors `WebhookResponse` — deliberately omits the signing secret.
+#[derive(Serialize)]
+struct WebhookResponse {
+    id: String,
+    url: String,
+    topics: Vec<String>,
+    enabled: bool,
+    consecutive_failures: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_delivery_at: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    last_error: String,
+    created_at: String,
+    created_by: String,
+    updated_at: String,
+}
+
+fn webhook_to_response(w: &Webhook) -> WebhookResponse {
+    WebhookResponse {
+        id: w.id.clone(),
+        url: w.url.clone(),
+        topics: w.topics.clone(),
+        enabled: w.enabled,
+        consecutive_failures: w.consecutive_failures,
+        last_delivery_at: w.last_delivery_at.map(iso8601),
+        last_error: w.last_error.clone(),
+        created_at: iso8601(w.created_at),
+        created_by: w.created_by.clone(),
+        updated_at: iso8601(w.updated_at),
+    }
+}
+
+#[derive(Serialize)]
+struct WebhookListResponse {
+    webhooks: Vec<WebhookResponse>,
+    total: usize,
+}
+
+#[derive(Deserialize)]
+struct WebhookCreateRequest {
+    url: String,
+    #[serde(default)]
+    topics: Vec<String>,
+    secret: String,
+}
+
+async fn create_webhook(
+    State(state): State<WebhooksApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Json(req): Json<WebhookCreateRequest>,
+) -> axum::response::Response {
+    if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    match state.webhooks.create(&req.url, &req.topics, &req.secret, &principal.id()) {
+        Ok(w) => (StatusCode::CREATED, Json(webhook_to_response(&w))).into_response(),
+        Err(err) => webhook_error_response(err),
+    }
+}
+
+async fn list_webhooks(
+    State(state): State<WebhooksApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+) -> axum::response::Response {
+    if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    match state.webhooks.list() {
+        Ok(all) => {
+            let webhooks: Vec<WebhookResponse> = all.iter().map(webhook_to_response).collect();
+            Json(WebhookListResponse { total: webhooks.len(), webhooks }).into_response()
+        }
+        Err(err) => webhook_error_response(err),
+    }
+}
+
+async fn delete_webhook(
+    State(state): State<WebhooksApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    match state.webhooks.delete(&id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => webhook_error_response(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use tempfile::tempdir;
+
+    fn open_state() -> (tempfile::TempDir, WebhooksApiState, Arc<helion_auth::TokenManager>) {
+        let dir = tempdir().unwrap();
+        let webhooks = Arc::new(WebhookStore::open(dir.path().join("webhooks")).unwrap());
+        let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
+        let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
+        let state = WebhooksApiState { webhooks, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
+        (dir, state, tokens)
+    }
+
+    async fn spawn(state: WebhooksApiState) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        addr
+    }
+
+    fn auth_client(token: &str) -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("valid header value"),
+        );
+        reqwest::Client::builder().default_headers(headers).build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_then_list_round_trips_without_secret() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client
+            .post(format!("http://{addr}/webhooks"))
+            .json(&serde_json::json!({"url": "https://example.com/hook", "topics": ["job.*"], "secret": "shh"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["url"], "https://example.com/hook");
+        assert!(body.get("secret").is_none());
+
+        let resp = client.get(format!("http://{addr}/webhooks")).send().await.unwrap();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn non_admin_is_forbidden() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/webhooks"))
+            .json(&serde_json::json!({"url": "https://example.com/hook", "topics": ["job.*"], "secret": "shh"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn create_rejects_invalid_url() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/webhooks"))
+            .json(&serde_json::json!({"url": "not-a-url", "topics": ["job.*"], "secret": "shh"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn delete_webhook_then_list_is_empty() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client
+            .post(format!("http://{addr}/webhooks"))
+            .json(&serde_json::json!({"url": "https://example.com/hook", "topics": ["job.*"], "secret": "shh"}))
+            .send()
+            .await
+            .unwrap();
+        let created: serde_json::Value = resp.json().await.unwrap();
+        let id = created["id"].as_str().unwrap();
+
+        let resp = client.delete(format!("http://{addr}/webhooks/{id}")).send().await.unwrap();
+        assert_eq!(resp.status(), 204);
+
+        let resp = client.get(format!("http://{addr}/webhooks")).send().await.unwrap();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn delete_unknown_is_404() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token).delete(format!("http://{addr}/webhooks/nope")).send().await.unwrap();
+        assert_eq!(resp.status(), 404);
+    }
+}
