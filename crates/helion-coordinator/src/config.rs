@@ -40,6 +40,12 @@ pub struct Config {
     /// can ever present `auth_method == "webauthn"`. Defaults to
     /// `Tier::Off`, matching Go's zero value.
     pub webauthn_tier: helion_webauthn::Tier,
+    /// `HELION_REST_CLIENT_CERT_REQUIRED` (feature 27, #154) — REST-listener
+    /// client-cert enforcement tier. Defaults to `Off`, matching Go's zero
+    /// value and this crate's pre-#154 plaintext-only behaviour. Malformed
+    /// values are fatal (same "never silently weaken security" rule as
+    /// `ParseClientCertTierFromEnv` on the Go side).
+    pub client_cert_tier: helion_api::ClientCertTier,
     /// Artifact-store backend config (`helion_artifacts::Config`, #126).
     /// Unlike `webauthn`/`analytics`, this is never `None` — mirrors Go's
     /// `SetArtifactStore` always being called at startup with whatever
@@ -164,6 +170,14 @@ impl Config {
 
         let artifacts = helion_artifacts::Config::from_env();
 
+        let client_cert_tier: helion_api::ClientCertTier = env::var("HELION_REST_CLIENT_CERT_REQUIRED")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse())
+            .transpose()
+            .map_err(|err| anyhow::anyhow!("HELION_REST_CLIENT_CERT_REQUIRED: {err}"))?
+            .unwrap_or_default();
+
         Ok(Config {
             db_path,
             grpc_addr,
@@ -177,6 +191,7 @@ impl Config {
             webauthn_tier,
             webauthn,
             artifacts,
+            client_cert_tier,
         })
     }
 }

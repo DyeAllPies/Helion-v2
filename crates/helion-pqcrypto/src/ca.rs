@@ -249,13 +249,36 @@ impl CA {
     /// Returns a rustls `ServerConfig` for the coordinator, presenting `cert_pem`/`key_pem`
     /// and requiring (and verifying) a client certificate signed by this CA.
     pub fn server_tls_config(&self, cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConfig> {
+        self.server_tls_config_with_client_auth(cert_pem, key_pem, true)
+    }
+
+    /// Like [`Self::server_tls_config`], but `require_client_cert` controls
+    /// whether a cert-less handshake is refused at the TLS layer
+    /// (`true`, the gRPC node-listener shape) or merely verifies-if-given
+    /// (`false`) — the shape feature 27's REST client-cert tiers need: both
+    /// `warn` and `on` set `ClientAuth::optional` at this layer so
+    /// `/healthz`/`/readyz` and cert-less bearer-token callers keep
+    /// working, and the enforcement decision (401 in `on`, audit-only in
+    /// `warn`) happens above, at the HTTP layer, mirroring Go's
+    /// `clientCertMiddleware` doc comment on why TLS-level `ClientAuth` and
+    /// app-level tier enforcement are deliberately two different gates.
+    pub fn server_tls_config_with_client_auth(
+        &self,
+        cert_pem: &str,
+        key_pem: &str,
+        require_client_cert: bool,
+    ) -> Result<rustls::ServerConfig> {
         ensure_crypto_provider();
         let cert_chain = parse_cert_chain(cert_pem)?;
         let key = parse_private_key(key_pem)?;
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.cert_der.clone())?;
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+        let mut builder = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots));
+        if !require_client_cert {
+            builder = builder.allow_unauthenticated();
+        }
+        let verifier = builder.build()?;
 
         let cfg = rustls::ServerConfig::builder()
             .with_client_cert_verifier(verifier)
@@ -393,6 +416,14 @@ mod tests {
         let node = ca.issue_node_cert("coord", &[]).unwrap();
         ca.server_tls_config(&node.cert_pem, &node.key_pem).unwrap();
         ca.node_tls_config(&node.cert_pem, &node.key_pem).unwrap();
+    }
+
+    #[test]
+    fn server_tls_config_optional_client_auth_builds() {
+        let ca = CA::new(None).unwrap();
+        let node = ca.issue_node_cert("coord", &[]).unwrap();
+        ca.server_tls_config_with_client_auth(&node.cert_pem, &node.key_pem, false)
+            .unwrap();
     }
 
     #[test]
