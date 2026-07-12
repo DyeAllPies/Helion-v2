@@ -25,8 +25,8 @@ use axum::routing::get;
 use axum::Router;
 use helion_audit::{Event as AuditEvent, EventType, Logger as AuditLogger, Query as AuditQuery};
 use helion_metrics::{
-    build_registry, ClusterCollector, ClusterMetrics, ExtraJobStatusCounts, JobCounter, JobStatusKind, NodeCounter,
-    Provider as MetricsProvider,
+    build_registry, ClusterCollector, ClusterMetrics, ExtraJobStatusCounts, GpuUsageSource, JobCounter,
+    JobStatusKind, NodeCounter, Provider as MetricsProvider,
 };
 use helion_scheduler::registry::NodeRegistry;
 use helion_scheduler::status::JobStatus;
@@ -105,6 +105,21 @@ impl NodeCounter for NodeRegistryCounterOwned {
 
     fn count_healthy(&self) -> usize {
         self.0.count_healthy()
+    }
+}
+
+/// Adapts [`NodeRegistry`] to [`GpuUsageSource`], owning variant (see
+/// [`JobStoreCounterOwned`]) — reads each node's last-reported GPU capacity
+/// straight off its heartbeat snapshot.
+struct NodeRegistryGpuUsage(Arc<NodeRegistry>);
+
+impl GpuUsageSource for NodeRegistryGpuUsage {
+    fn gpu_usage_by_node(&self) -> Vec<(String, u32, u32)> {
+        self.0
+            .snapshot()
+            .into_iter()
+            .map(|n| (n.node_id, n.gpus_in_use, n.total_gpus))
+            .collect()
     }
 }
 
@@ -370,7 +385,8 @@ async fn get_metrics_prometheus(State(state): State<ClusterApiState>) -> axum::r
     let jobs_counter: Arc<dyn JobCounter> = Arc::new(JobStoreCounterOwned(jobs.clone()));
     let nodes_counter: Arc<dyn NodeCounter> = Arc::new(NodeRegistryCounterOwned(state.registry.clone()));
     let extra: Arc<dyn ExtraJobStatusCounts> = Arc::new(NoExtraJobStatusCounts);
-    let collector = ClusterCollector::new(jobs_counter, extra, nodes_counter);
+    let gpu_usage: Arc<dyn GpuUsageSource> = Arc::new(NodeRegistryGpuUsage(state.registry.clone()));
+    let collector = ClusterCollector::new(jobs_counter, extra, nodes_counter).with_gpu_usage_source(gpu_usage);
 
     let (registry, _event_counters) = match build_registry(collector) {
         Ok(built) => built,
@@ -520,7 +536,7 @@ mod tests {
             .handle_heartbeat(
                 "node-1",
                 2,
-                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, total_gpus: 0 },
+                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, ..Default::default() },
             )
             .unwrap();
         let (_auth_dir, state, token) = auth_state(registry);
@@ -694,7 +710,7 @@ mod tests {
             .handle_heartbeat(
                 "node-1",
                 0,
-                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, total_gpus: 0 },
+                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, ..Default::default() },
             )
             .unwrap();
         let (_auth_dir, state, token, jobs) = auth_state_with_jobs(registry);
@@ -735,7 +751,7 @@ mod tests {
             .handle_heartbeat(
                 "node-1",
                 0,
-                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, total_gpus: 0 },
+                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, ..Default::default() },
             )
             .unwrap();
         let (_auth_dir, state, _token, jobs) = auth_state_with_jobs(registry);

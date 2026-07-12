@@ -85,6 +85,8 @@ pub struct NodeRecord {
     pub total_gpus: u32,
     #[prost(map = "string, string", tag = "10")]
     pub labels: HashMap<String, String>,
+    #[prost(uint32, tag = "11")]
+    pub gpus_in_use: u32,
 }
 
 impl NodeRecord {
@@ -100,6 +102,7 @@ impl NodeRecord {
             max_slots: 0,
             total_gpus: 0,
             labels: HashMap::new(),
+            gpus_in_use: 0,
         }
     }
 

@@ -5,10 +5,10 @@
 //! [`JobCounter`]/[`NodeCounter`]/[`DurationSource`] — no background task,
 //! same as the Go side.
 
-use crate::provider::{JobCounter, JobStatusKind, NodeCounter};
+use crate::provider::{GpuUsageSource, JobCounter, JobStatusKind, NodeCounter};
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
-use prometheus::{CounterVec, Histogram, HistogramOpts, IntGauge, Opts};
+use prometheus::{CounterVec, GaugeVec, Histogram, HistogramOpts, IntGauge, Opts};
 use std::sync::Arc;
 
 /// Elapsed durations (seconds) of all terminal jobs. See [`JobCounter`]
@@ -57,6 +57,7 @@ pub struct ClusterCollector {
     durations: Option<Arc<dyn DurationSource>>,
     registry: Option<Arc<dyn RegistryCounter>>,
     services: Option<Arc<dyn ServiceCounter>>,
+    gpu_usage: Option<Arc<dyn GpuUsageSource>>,
     descs: Vec<Desc>,
 }
 
@@ -137,6 +138,12 @@ impl ClusterCollector {
                 vec![],
                 Default::default(),
             ),
+            Desc::new(
+                "helion_node_gpus_in_use".into(),
+                "Whole GPUs currently claimed by running jobs on this node, per last heartbeat.".into(),
+                vec!["node_id".into()],
+                Default::default(),
+            ),
         ]
         .into_iter()
         .map(|d| d.expect("static collector descriptors are well-formed"))
@@ -149,6 +156,7 @@ impl ClusterCollector {
             durations: None,
             registry: None,
             services: None,
+            gpu_usage: None,
             descs,
         }
     }
@@ -165,6 +173,11 @@ impl ClusterCollector {
 
     pub fn with_service_counter(mut self, counter: Arc<dyn ServiceCounter>) -> Self {
         self.services = Some(counter);
+        self
+    }
+
+    pub fn with_gpu_usage_source(mut self, source: Arc<dyn GpuUsageSource>) -> Self {
+        self.gpu_usage = Some(source);
         self
     }
 }
@@ -275,6 +288,21 @@ impl Collector for ClusterCollector {
             .expect("static opts are well-formed");
             services_total.set(services.count() as i64);
             out.extend(services_total.collect());
+        }
+
+        if let Some(gpu_usage) = &self.gpu_usage {
+            let gpus_in_use = GaugeVec::new(
+                Opts::new(
+                    "helion_node_gpus_in_use",
+                    "Whole GPUs currently claimed by running jobs on this node, per last heartbeat.",
+                ),
+                &["node_id"],
+            )
+            .expect("static opts are well-formed");
+            for (node_id, in_use, _total) in gpu_usage.gpu_usage_by_node() {
+                gpus_in_use.with_label_values(&[&node_id]).set(in_use as f64);
+            }
+            out.extend(gpus_in_use.collect());
         }
 
         out

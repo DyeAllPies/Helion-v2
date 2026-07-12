@@ -113,11 +113,9 @@ impl GpuAllocator {
         self.busy.lock().unwrap().retain(|_, owner| owner != job_id);
     }
 
-    /// Current count of claimed devices. Observability only — no metrics
-    /// call site wires this in yet (pub API for a future GPU-utilization
-    /// gauge), so allow dead_code rather than deleting a used-by-tests,
-    /// intentionally-public accessor.
-    #[allow(dead_code)]
+    /// Current count of claimed devices. Reported on every heartbeat as
+    /// `gpus_in_use` so the coordinator can expose per-node GPU
+    /// utilization without a separate node-local /metrics surface.
     pub fn in_use(&self) -> usize {
         self.busy.lock().unwrap().len()
     }

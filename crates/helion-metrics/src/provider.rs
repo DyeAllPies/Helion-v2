@@ -30,6 +30,13 @@ pub trait NodeCounter: Sync + Send {
     fn count_healthy(&self) -> usize;
 }
 
+/// Per-node GPU allocation, as last reported on that node's heartbeat.
+/// See [`JobCounter`] for why this is a trait rather than a concrete type.
+pub trait GpuUsageSource: Sync + Send {
+    /// One entry per registered node: `(node_id, gpus_in_use, total_gpus)`.
+    fn gpu_usage_by_node(&self) -> Vec<(String, u32, u32)>;
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 pub struct NodeMetrics {
     pub total: usize,

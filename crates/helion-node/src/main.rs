@@ -203,6 +203,7 @@ async fn register_and_start_heartbeat(
     advertise_address: String,
     running_jobs: std::sync::Arc<std::sync::atomic::AtomicI32>,
     total_gpus: u32,
+    gpu_allocator: std::sync::Arc<crate::gpu::GpuAllocator>,
     reconnect: Option<ReconnectCtx>,
 ) -> Result<CoordinatorServiceClient<Channel>> {
     let capacity = capacity::detect();
@@ -259,6 +260,7 @@ async fn register_and_start_heartbeat(
                 let node_id = node_id.clone();
                 let advertise_address = advertise_address.clone();
                 let running_jobs = running_jobs.clone();
+                let gpu_allocator = gpu_allocator.clone();
                 tokio::spawn(async move {
                     loop {
                         seq += 1;
@@ -272,6 +274,7 @@ async fn register_and_start_heartbeat(
                             total_memory_bytes: capacity.total_mem_bytes,
                             max_slots: capacity.max_slots,
                             total_gpus,
+                            gpus_in_use: gpu_allocator.in_use() as u32,
                         };
                         if outbound_tx.send(msg).await.is_err() {
                             return;
@@ -370,6 +373,7 @@ async fn main() -> Result<()> {
             advertise_address,
             server.running_jobs_handle(),
             args.total_gpus,
+            server.gpu_allocator_handle(),
             reconnect,
         )
         .await?;
