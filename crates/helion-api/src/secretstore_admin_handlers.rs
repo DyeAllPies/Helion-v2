@@ -1,0 +1,289 @@
+//! Secretstore admin REST surface — ports `internal/api/handlers_secretstore.go`
+//! (feature 30, #149; the sweep itself lives in
+//! `helion_scheduler::store::JobStore::rewrap_all`/
+//! `helion_scheduler::workflow_store::WorkflowStore::rewrap_all`, ported
+//! from `internal/cluster/persistence_rotate.go` in the same issue).
+//!
+//! ## Route map
+//!
+//!   POST /admin/secretstore/rotate  -> runs a rewrap sweep over every
+//!                                      persisted job + workflow, blocking
+//!                                      until it completes.
+//!   GET  /admin/secretstore/status  -> read-only keyring diagnostics.
+//!
+//! Both routes run `Action::Admin` against `Resource::system()`, matching
+//! `secret_policy_handlers`' handler-level-check convention.
+//!
+//! ## Only mounted when a keyring is configured
+//!
+//! Unlike most of this crate's routers, [`router`] takes the keyring
+//! directly (not `Option<Arc<KeyRing>>`) — the caller only merges this
+//! router into the app when `HELION_SECRETSTORE_KEK` is set, mirroring Go's
+//! `SetSecretStoreAdmin` only registering these handlers when the persister
+//! has a live keyring. A deployment without envelope encryption never sees
+//! these routes at all, rather than reaching a defensive 503.
+
+use std::sync::Arc;
+
+use axum::extract::{FromRef, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Json};
+use axum::routing::{get, post};
+use axum::Router;
+use helion_audit::Logger as AuditLogger;
+use helion_authz::{Action, Resource};
+use helion_scheduler::store::JobStore;
+use helion_scheduler::workflow_store::WorkflowStore;
+use helion_secretstore::KeyRing;
+use serde::Serialize;
+
+use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+
+#[derive(Clone)]
+pub struct SecretStoreAdminApiState {
+    pub jobs: Arc<JobStore>,
+    pub workflows: Arc<WorkflowStore>,
+    pub keyring: Arc<KeyRing>,
+    /// `None` mirrors the Go original's `s.audit != nil` guard.
+    pub audit: Option<Arc<AuditLogger>>,
+    pub auth: AuthState,
+}
+
+impl FromRef<SecretStoreAdminApiState> for AuthState {
+    fn from_ref(state: &SecretStoreAdminApiState) -> AuthState {
+        state.auth.clone()
+    }
+}
+
+pub fn router(state: SecretStoreAdminApiState) -> Router {
+    Router::new()
+        .route("/admin/secretstore/rotate", post(rotate))
+        .route("/admin/secretstore/status", get(status))
+        .with_state(state)
+}
+
+#[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
+fn require_admin(principal: &helion_authz::Principal) -> Result<(), axum::response::Response> {
+    authz_check(principal, Action::Admin, &Resource::system())
+}
+
+/// Response body for both `rotate` and `status` — a rotate sweep that hits
+/// zero work still reports the keyring's current state, same shape Go
+/// returns from `handleSecretStoreRotate` on success.
+#[derive(Serialize)]
+struct RotateResponse {
+    active_version: u32,
+    loaded_versions: Vec<u32>,
+    rewrapped_envelopes: usize,
+    scanned_records: usize,
+}
+
+#[derive(Serialize)]
+struct StatusResponse {
+    enabled: bool,
+    active_version: u32,
+    loaded_versions: Vec<u32>,
+}
+
+/// Runs a rewrap sweep across both stores, then audits the outcome —
+/// mirroring `handleSecretStoreRotate` auditing *before* returning so a
+/// mid-sweep coordinator restart still leaves evidence rotation was
+/// triggered.
+async fn rotate(
+    State(state): State<SecretStoreAdminApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+) -> axum::response::Response {
+    if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+
+    let result = (|| -> Result<(usize, usize), String> {
+        let (jobs_rewrapped, jobs_scanned) = state.jobs.rewrap_all().map_err(|e| e.to_string())?;
+        let (wf_rewrapped, wf_scanned) = state.workflows.rewrap_all().map_err(|e| e.to_string())?;
+        Ok((jobs_rewrapped + wf_rewrapped, jobs_scanned + wf_scanned))
+    })();
+
+    let active_version = state.keyring.active_version().get();
+    let loaded_versions: Vec<u32> = state.keyring.versions().iter().map(|v| v.get()).collect();
+    let (rewrapped, scanned) = *result.as_ref().unwrap_or(&(0, 0));
+
+    if let Some(audit) = &state.audit {
+        let err_ref = result.as_ref().err().map(String::as_str);
+        if let Err(err) = audit.log_secretstore_rotate(
+            &principal.id(),
+            active_version,
+            &loaded_versions,
+            rewrapped,
+            scanned,
+            err_ref,
+        ) {
+            tracing::error!(error = %err, "audit log secretstore.rotate failed — critical security event");
+        }
+    }
+
+    match result {
+        Ok(_) => Json(RotateResponse {
+            active_version,
+            loaded_versions,
+            rewrapped_envelopes: rewrapped,
+            scanned_records: scanned,
+        })
+        .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "secretstore rotate sweep failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(RotateResponse {
+                    active_version,
+                    loaded_versions,
+                    rewrapped_envelopes: rewrapped,
+                    scanned_records: scanned,
+                }),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Read-only keyring diagnostics — never mutates anything, so no audit
+/// entry (mirrors Go's `handleSecretStoreStatus`).
+async fn status(
+    State(state): State<SecretStoreAdminApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+) -> axum::response::Response {
+    if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    Json(StatusResponse {
+        enabled: true,
+        active_version: state.keyring.active_version().get(),
+        loaded_versions: state.keyring.versions().iter().map(|v| v.get()).collect(),
+    })
+    .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::num::NonZeroU32;
+    use tempfile::tempdir;
+
+    fn open_state() -> (tempfile::TempDir, SecretStoreAdminApiState, Arc<helion_auth::TokenManager>) {
+        let dir = tempdir().unwrap();
+        let keyring =
+            Arc::new(KeyRing::new(NonZeroU32::new(1).unwrap(), &[7u8; helion_secretstore::KEK_SIZE]).unwrap());
+        let jobs = Arc::new(
+            JobStore::open(dir.path().join("jobs")).unwrap().with_keyring(Some(keyring.clone())),
+        );
+        let workflows = Arc::new(
+            WorkflowStore::open(dir.path().join("workflows"))
+                .unwrap()
+                .with_keyring(Some(keyring.clone())),
+        );
+        let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
+        let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
+        let state = SecretStoreAdminApiState {
+            jobs,
+            workflows,
+            keyring,
+            audit: None,
+            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+        };
+        (dir, state, tokens)
+    }
+
+    async fn spawn(state: SecretStoreAdminApiState) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        addr
+    }
+
+    fn auth_client(token: &str) -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("valid header value"),
+        );
+        reqwest::Client::builder().default_headers(headers).build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_reports_active_and_loaded_versions() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/admin/secretstore/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["active_version"], 1);
+        assert_eq!(body["loaded_versions"], serde_json::json!([1]));
+    }
+
+    #[tokio::test]
+    async fn rotate_with_nothing_to_rewrap_reports_zero_counts() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/admin/secretstore/rotate"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["rewrapped_envelopes"], 0);
+        assert_eq!(body["scanned_records"], 0);
+    }
+
+    #[tokio::test]
+    async fn rotate_rewraps_a_job_under_a_newly_active_kek() {
+        let (_dir, state, tokens) = open_state();
+        let mut env = std::collections::HashMap::new();
+        env.insert("TOKEN".to_string(), "s3cr3t".to_string());
+        let spec = helion_scheduler::record::JobSpec {
+            env,
+            secret_keys: vec!["TOKEN".to_string()],
+            ..Default::default()
+        };
+        let mut record = helion_scheduler::record::JobRecord::new("job-1");
+        record = record.with_spec(spec);
+        state.jobs.submit_record(record).unwrap();
+
+        state.keyring.add_kek(NonZeroU32::new(2).unwrap(), &[9u8; helion_secretstore::KEK_SIZE]).unwrap();
+        state.keyring.set_active(NonZeroU32::new(2).unwrap()).unwrap();
+
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/admin/secretstore/rotate"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["rewrapped_envelopes"], 1);
+        assert_eq!(body["scanned_records"], 1);
+    }
+
+    #[tokio::test]
+    async fn non_admin_is_forbidden() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/admin/secretstore/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+    }
+}

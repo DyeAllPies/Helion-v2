@@ -81,11 +81,11 @@ use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
     artifact_router, build_webauthn, cluster_router, groups_router, job_router, registry_router,
-    secret_policy_router, service_router, shares_router, webauthn_router, workflow_router,
-    ws_router, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
-    DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState, RegistryApiState,
-    SecretPolicyApiState, ServiceApiState, SharesApiState, WebAuthnApiState, WorkflowApiState,
-    WsApiState,
+    secret_policy_router, secretstore_admin_router, service_router, shares_router, webauthn_router,
+    workflow_router, ws_router, ArtifactApiState, ArtifactBackend, ClusterApiState,
+    CoordinatorServer, DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState,
+    RegistryApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
+    SharesApiState, WebAuthnApiState, WorkflowApiState, WsApiState,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -350,6 +350,21 @@ async fn main() -> Result<()> {
         .merge(secret_policy_router(secret_policy_state))
         .merge(shares_router(shares_state))
         .merge(ws_router(ws_state));
+
+    // Secretstore admin routes (rotate/status, feature 30, #149) — only
+    // reachable when envelope encryption is actually configured, mirroring
+    // Go's `SetSecretStoreAdmin` only registering these handlers when the
+    // persister has a live keyring.
+    if let Some(keyring) = secret_ring.clone() {
+        let secretstore_admin_state = SecretStoreAdminApiState {
+            jobs: jobs.clone(),
+            workflows: workflows.clone(),
+            keyring,
+            audit: Some(audit.clone()),
+            auth: auth_state.clone(),
+        };
+        app = app.merge(secretstore_admin_router(secretstore_admin_state));
+    }
 
     // WebAuthn/FIDO2 admin routes (#125) — gated on `HELION_WEBAUTHN_RP_ORIGIN`.
     // Credential storage is `RedbStore`, persisted alongside the other

@@ -160,6 +160,31 @@ impl Logger {
         )
     }
 
+    /// Records a secretstore KEK-rotation sweep (feature 30, #149) — a
+    /// critical security event, so logged whether or not the sweep
+    /// succeeded (`error` is present in `details` on failure), mirroring
+    /// Go's `handleSecretStoreRotate` auditing before returning.
+    pub fn log_secretstore_rotate(
+        &self,
+        actor: &str,
+        active_version: u32,
+        loaded_versions: &[u32],
+        rewrapped_envelopes: usize,
+        scanned_records: usize,
+        error: Option<&str>,
+    ) -> Result<Event> {
+        let mut details = serde_json::json!({
+            "active_version": active_version,
+            "loaded_versions": loaded_versions,
+            "rewrapped_envelopes": rewrapped_envelopes,
+            "scanned_records": scanned_records,
+        });
+        if let Some(err) = error {
+            details["error"] = serde_json::Value::String(err.to_string());
+        }
+        self.log(EventType::SecretstoreRotate, actor, details, None)
+    }
+
     pub fn log_security_violation(&self, node_id: &str, job_id: &str, violation: &str) -> Result<Event> {
         self.log(
             EventType::SecurityViolation,

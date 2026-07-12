@@ -278,6 +278,49 @@ impl JobStore {
         Ok(())
     }
 
+    /// Mirrors `rewrapJobRecord`'s sweep half of
+    /// `internal/cluster/persistence_rotate.go` (feature 30, #149): rereads
+    /// every on-disk job, rewraps any `encrypted_env` entry not already under
+    /// [`KeyRing::active_version`], and rewrites the record when at least one
+    /// envelope changed. Returns `(rewrapped_envelopes, scanned_records)`.
+    ///
+    /// Reads the persisted (on-disk) form directly rather than going through
+    /// the in-memory index — the index only ever holds the decrypted form
+    /// (see [`secret_env::in_memory_job`]), so the still-encrypted envelope
+    /// with its `kek_version` tag only exists on disk. A no-op (returns
+    /// `(0, 0)`) when no keyring is configured, same as Go's `RewrapAll`
+    /// short-circuit on a `nil` keyring.
+    pub fn rewrap_all(&self) -> Result<(usize, usize)> {
+        let Some(ring) = self.keyring.as_deref() else { return Ok((0, 0)) };
+        let active = ring.active_version().get();
+        let records: Vec<JobRecord> = self.persistence.list(helion_persistence::PREFIX_JOBS.as_bytes())?;
+
+        let mut rewrapped = 0usize;
+        let mut scanned = 0usize;
+        for mut record in records {
+            let Some(spec) = record.spec.as_mut() else { continue };
+            if spec.encrypted_env.is_empty() {
+                continue;
+            }
+            let mut changed = 0usize;
+            for blob in spec.encrypted_env.values_mut() {
+                if blob.kek_version == active {
+                    continue;
+                }
+                *blob = ring.rewrap(blob).map_err(secret_env::Error::from)?;
+                changed += 1;
+            }
+            if changed == 0 {
+                continue;
+            }
+            let key = helion_persistence::job_key(&record.id);
+            self.persistence.put(&key, &record)?;
+            rewrapped += changed;
+            scanned += 1;
+        }
+        Ok((rewrapped, scanned))
+    }
+
     // ── transition ───────────────────────────────────────────────────
 
     /// Mirrors `Transition`. Validates against
@@ -1440,5 +1483,69 @@ mod tests {
 
         assert_eq!(store.get("job-a").unwrap().status(), JobStatus::Pending);
         assert_eq!(store.get("job-b").unwrap().status(), JobStatus::Dispatching);
+    }
+
+    // ── rewrap_all (feature 30, #149) ────────────────────────────────
+
+    fn keyring_v1() -> Arc<KeyRing> {
+        Arc::new(KeyRing::new(std::num::NonZeroU32::new(1).unwrap(), &[7u8; helion_secretstore::KEK_SIZE]).unwrap())
+    }
+
+    fn job_with_secret(id: &str) -> JobRecord {
+        let mut env = HashMap::new();
+        env.insert("TOKEN".to_string(), "s3cr3t".to_string());
+        let spec = crate::record::JobSpec {
+            env,
+            secret_keys: vec!["TOKEN".to_string()],
+            ..Default::default()
+        };
+        JobRecord::new(id).with_spec(spec)
+    }
+
+    #[test]
+    fn rewrap_all_with_no_keyring_is_noop() {
+        let (_dir, store) = open_temp();
+        store.submit("job-a").unwrap();
+        assert_eq!(store.rewrap_all().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn rewrap_all_with_nothing_encrypted_scans_zero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ring = keyring_v1();
+        let store = JobStore::open(dir.path().join("db")).unwrap().with_keyring(Some(ring));
+        store.submit("job-a").unwrap();
+        assert_eq!(store.rewrap_all().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn rewrap_all_advances_stale_envelopes_to_the_active_kek() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("db");
+        let ring = keyring_v1();
+
+        {
+            let store = JobStore::open(&db_path).unwrap().with_keyring(Some(ring.clone()));
+            store.submit_record(job_with_secret("job-secret")).unwrap();
+
+            let v2 = std::num::NonZeroU32::new(2).unwrap();
+            ring.add_kek(v2, &[9u8; helion_secretstore::KEK_SIZE]).unwrap();
+            ring.set_active(v2).unwrap();
+
+            let (rewrapped, scanned) = store.rewrap_all().unwrap();
+            assert_eq!(rewrapped, 1);
+            assert_eq!(scanned, 1);
+
+            // A second sweep is a no-op — every envelope is already at v2.
+            assert_eq!(store.rewrap_all().unwrap(), (0, 0));
+        }
+
+        // The plaintext still round-trips through restore under the new KEK.
+        let store = JobStore::open(&db_path).unwrap().with_keyring(Some(ring));
+        store.restore().unwrap();
+        assert_eq!(
+            store.get("job-secret").unwrap().spec.unwrap().env.get("TOKEN"),
+            Some(&"s3cr3t".to_string())
+        );
     }
 }
