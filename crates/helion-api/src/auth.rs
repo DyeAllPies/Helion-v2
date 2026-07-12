@@ -30,6 +30,7 @@
 //! not durably recorded. A Rust audit crate is a separate follow-up; until
 //! it lands, this is "wired but not yet auditable."
 
+use crate::mtls::{MaybeVerifiedPeerCert, VerifiedPeerCert};
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::{header, request::Parts, StatusCode};
 use axum::response::{IntoResponse, Json};
@@ -97,7 +98,10 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let auth_state = AuthState::from_ref(state);
         let claims = authenticate(parts, &auth_state).await?;
-        Ok(AuthenticatedPrincipal(populate_groups(principal_from_claims(&claims), &auth_state)))
+        let MaybeVerifiedPeerCert(peer_cert) =
+            MaybeVerifiedPeerCert::from_request_parts(parts, state).await.unwrap();
+        let principal = principal_from_claims(&claims, peer_cert.as_ref());
+        Ok(AuthenticatedPrincipal(populate_groups(principal, &auth_state)))
     }
 }
 
@@ -120,17 +124,32 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let auth_state = AuthState::from_ref(state);
         let claims = authenticate(parts, &auth_state).await?;
+        let MaybeVerifiedPeerCert(peer_cert) =
+            MaybeVerifiedPeerCert::from_request_parts(parts, state).await.unwrap();
+        let principal = principal_from_claims(&claims, peer_cert.as_ref());
         Ok(AuthenticatedClaims {
-            principal: populate_groups(principal_from_claims(&claims), &auth_state),
+            principal: populate_groups(principal, &auth_state),
             auth_method: claims.auth_method.clone(),
         })
     }
 }
 
-/// Mirrors `resolvePrincipalFromClaims`'s role→kind table:
-/// `"node"` → `Node`, `"job"` → `Job`, anything else (`"admin"`, `"user"`,
-/// empty, future roles) → `User`.
-fn principal_from_claims(claims: &helion_auth::Claims) -> Principal {
+/// Mirrors `resolvePrincipalFromClaims`'s role→kind table, extended for
+/// feature-27/35 cert-CN precedence: `"node"` → `Node`, `"job"` → `Job`,
+/// anything else (`"admin"`, `"user"`, empty, future roles) → `User`.
+///
+/// When `peer_cert` is `Some` (the TLS layer verified a client cert on this
+/// connection — only possible once `ClientCertTier` is `warn`/`on`), the
+/// resolved principal is an `Operator` carrying the cert's CN instead of the
+/// JWT subject, with the JWT's role still attached for authz/audit context.
+/// Mirrors Go's `authMiddleware` preserving the `Operator` principal
+/// `clientCertMiddleware` stamped into the context rather than overwriting
+/// it with a JWT-derived one — the cert CN is strictly stronger identity
+/// than the bearer token's subject claim alone.
+fn principal_from_claims(claims: &helion_auth::Claims, peer_cert: Option<&VerifiedPeerCert>) -> Principal {
+    if let Some(cert) = peer_cert {
+        return Principal::operator(cert.cn.clone(), claims.role.clone());
+    }
     match claims.role.as_str() {
         "node" => Principal::node(claims.sub.clone()),
         "job" => Principal::job(claims.sub.clone()),
@@ -183,4 +202,58 @@ pub fn authz_check(p: &Principal, action: Action, res: &Resource) -> Result<(), 
         )
             .into_response()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(role: &str) -> helion_auth::Claims {
+        helion_auth::Claims {
+            sub: "alice".into(),
+            exp: 0,
+            iat: 0,
+            jti: "jti-1".into(),
+            role: role.into(),
+            required_cn: String::new(),
+            auth_method: String::new(),
+        }
+    }
+
+    #[test]
+    fn no_peer_cert_falls_back_to_role_table() {
+        assert!(matches!(
+            principal_from_claims(&claims("admin"), None).kind(),
+            helion_authz::PrincipalKind::User { subject, role } if subject == "alice" && role == "admin"
+        ));
+        assert!(matches!(
+            principal_from_claims(&claims("node"), None).kind(),
+            helion_authz::PrincipalKind::Node { id } if id == "alice"
+        ));
+        assert!(matches!(
+            principal_from_claims(&claims("job"), None).kind(),
+            helion_authz::PrincipalKind::Job { workflow_id } if workflow_id == "alice"
+        ));
+    }
+
+    #[test]
+    fn verified_peer_cert_takes_precedence_with_jwt_role_attached() {
+        let cert = VerifiedPeerCert { cn: "bob@ops".into(), serial_hex: "deadbeef".into() };
+        let p = principal_from_claims(&claims("admin"), Some(&cert));
+        assert!(matches!(
+            p.kind(),
+            helion_authz::PrincipalKind::Operator { cn, role } if cn == "bob@ops" && role == "admin"
+        ));
+        assert_eq!(p.id(), "operator:bob@ops");
+        assert!(p.is_admin());
+    }
+
+    #[test]
+    fn verified_peer_cert_overrides_node_and_job_roles_too() {
+        let cert = VerifiedPeerCert { cn: "bob@ops".into(), serial_hex: "deadbeef".into() };
+        // A cert-bearing connection always resolves to Operator, even if the
+        // accompanying JWT carries a role that would otherwise map to Node/Job.
+        let p = principal_from_claims(&claims("node"), Some(&cert));
+        assert!(matches!(p.kind(), helion_authz::PrincipalKind::Operator { .. }));
+    }
 }
