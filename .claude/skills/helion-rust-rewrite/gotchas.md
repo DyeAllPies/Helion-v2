@@ -3,6 +3,18 @@
 Specific traps hit in past sessions. Check here if you're about to do one
 of the things below; otherwise skip this file.
 
+**`helion_persistence::Store::open` (redb-backed) panics with
+`Persistence(DatabaseOpen(DatabaseAlreadyOpen))` if you open a second
+handle at the same path while the first is still alive** (#149, 2026-07):
+common in "simulate a restart" tests (`restore_repopulates_index_from_disk`-
+style) where the pattern is open → write → drop → reopen → restore. If the
+first `Store`/`JobStore`/`WorkflowStore` isn't dropped (e.g. it's still
+borrowed across the reopen because both live in the same `let` binding
+scope), the second `open()` fails at runtime, not compile time. Fix: wrap
+the first store's usage in its own `{ }` block so it drops before the
+second `open()` call — see `store.rs`'s/`workflow_store.rs`'s
+`rewrap_all_advances_stale_envelopes_to_the_active_kek` tests.
+
 **rustls `ServerConfig`/`ClientConfig::builder()` panics with "Could not
 automatically determine the process-level CryptoProvider"** (#121,
 2026-07, first real `test-rust-docker.sh` run): a crate can request
