@@ -187,6 +187,29 @@ build`/`test-rust-docker.sh`/`rust-docker-check.sh`:
    of routine hygiene; they're the whole point of the caching fix, and
    (per the point above) a plain `docker system prune --volumes` won't
    touch them anyway since they're named, not anonymous.
+5. **Check the WSL2 backing disk's actual host-file size, not just
+   `docker system df`.** On Windows, everything above (`docker system
+   df`, `docker volume ls`, emptying a volume's contents) reports Docker's
+   own *logical* accounting inside its WSL2 VM — it does not tell you
+   whether the *physical* file backing that VM
+   (`%LOCALAPPDATA%\Docker\wsl\disk\docker_data.vhdx`) has actually
+   shrunk. A 2026-07-12 session emptied `helion-rust-target` down to 0B
+   (confirmed via `docker system df -v`), yet the vhdx stayed at
+   **38.54GB** on the real disk — `fstrim`/`--set-sparse true` only
+   clawed back about 1GB of it. Check the real file size with (adjust the
+   username):
+   ```powershell
+   Get-ChildItem "$env:LOCALAPPDATA\Docker\wsl" -Filter *.vhdx -Recurse | Select-Object FullName, @{n='SizeGB';e={[math]::Round($_.Length/1GB,2)}}
+   ```
+   If `docker_data.vhdx` has grown far past what `docker system df -v`
+   says is actually in use (tens of GB of daylight, not a rounding
+   difference), see `gotchas.md`'s "WSL2 vhdx physically bloats past
+   logical Docker usage" entry for the only procedure that's been
+   confirmed to actually shrink it — TRIM/sparse mode alone won't. Don't
+   run that reset procedure on a hunch every session; it wipes the base
+   image and cache volumes (cheap to rebuild, but not free), so only
+   reach for it when the gap is actually large (confirmed case: 34GB of
+   air behind 4GB of real content) rather than as routine hygiene.
 
 ## Windows / Git Bash gotchas
 

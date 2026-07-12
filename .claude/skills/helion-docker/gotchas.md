@@ -6,6 +6,80 @@ Rust-language traps that happened to surface via a Docker build (not
 about Docker/the container itself) live in `helion-rust-rewrite/
 gotchas.md` instead — see that skill's own file for those.
 
+**WSL2's `docker_data.vhdx` physically bloats far past what
+`docker system df`/`docker volume ls` reports, and routine hygiene
+(SKILL.md's steps 1-4) does not shrink it** (2026-07-12): a session
+emptied `helion-rust-target` to 0B and ran `docker builder prune -af`
+twice — `docker system df -v` correctly showed everything at or near 0B —
+yet `%LOCALAPPDATA%\Docker\wsl\disk\docker_data.vhdx` on the actual C:
+drive stayed at **38.54GB**. Inside the `docker-desktop` WSL distro,
+`df -h` on the device backing `/var/lib` (`/dev/sdd`, mounted at
+`/mnt/docker-desktop-disk`) showed `1006.9G size / 4.0G used` — i.e. the
+"1TB" is a *nominal* ext4 formatted-capacity ceiling that costs nothing
+until written to (don't panic at that number, and don't try to shrink it
+— there's no exposed control for it on this Docker Desktop version, and
+it isn't physical usage anyway). The real problem was the ~34GB gap
+between 4GB of real content and the vhdx's actual 38.54GB physical file
+size — historical growth that plain deletion inside the VM had marked
+free but never returned to Windows.
+
+What did **not** work, in the order tried:
+- `docker builder prune -af`, emptying named volumes: fixes Docker's own
+  accounting, doesn't touch the physical vhdx at all — different storage
+  layer entirely.
+- `wsl --manage docker-desktop --set-sparse true` then `fstrim -av`
+  inside the distro: reclaimed only ~1.2GB of the 34GB gap. The `fstrim`
+  report ("1002.1 GiB trimmed") is misleadingly huge — it's discarding a
+  mostly-already-sparse range, not proof of real reclaim. Sparse mode is
+  a prerequisite for eventual reclaim, not a fix by itself.
+- `wsl --unregister docker-desktop` while Docker Desktop's app/backend
+  processes were still running: appears to succeed, but Docker Desktop's
+  own watchdog silently re-registers a distro of the same name (and same
+  size) within seconds — `wsl -l -v` shows it back as `Running` almost
+  immediately. You have to fully quit the app first.
+- `Optimize-VHD` (Hyper-V's compaction cmdlet): unavailable on Windows
+  **Home** editions — the Hyper-V feature can't be enabled at all, so
+  `Get-Module -ListAvailable Hyper-V` comes back empty and
+  `Get-WindowsOptionalFeature` needs elevation this environment doesn't
+  have. Don't waste time trying this path on a Home-edition box; check
+  `(Get-WindowsEditionInfo` or just ask) before attempting it.
+- Plain `diskpart /s <script with select vdisk/attach/compact vdisk>`:
+  works in principle but needs an elevated shell; this environment's
+  PowerShell tool isn't elevated and the user pushed back on running it
+  blind anyway (fair — it's a much blunter instrument than what actually
+  worked below).
+
+**What actually worked — full reset of the distro, not a trim:**
+```
+taskkill /F /IM "Docker Desktop.exe"
+taskkill /F /IM "com.docker.backend.exe"
+taskkill /F /IM "com.docker.build.exe"
+wsl --shutdown
+wsl --unregister docker-desktop
+```
+Even after a clean unregister with the app fully dead, the vhdx file
+itself was left orphaned on disk (`wsl -l -v` no longer lists
+`docker-desktop`, but the file still exists) — confirm with
+`Test-Path`/`Get-ChildItem` and delete it manually if so:
+```powershell
+Remove-Item "$env:LOCALAPPDATA\Docker\wsl\disk\docker_data.vhdx" -Force
+```
+Then relaunch `Docker Desktop.exe`; it reinitializes a fresh distro and
+vhdx automatically (confirmed: **38.54GB → 1.29GB**). Cost: this wipes
+the base image (`helion-rust-dev-base`, rebuilds automatically next
+`rust-docker-check.sh` run) and the named cache volumes (rebuild
+incrementally from scratch — expect the next build to be a full cold
+build, several minutes, not the usual few seconds). Only worth it when
+the physical/logical gap is actually large (this case: 34GB) — don't run
+this as routine per-session hygiene, since the cache-rebuild cost is real
+and the whole point of the named volumes is to avoid paying it
+repeatedly. If you want a cadence: check the vhdx size (SKILL.md step 5)
+at the end of a session that did heavy Docker work, and only run this
+reset if the gap has become large again — there's no evidence yet of
+how fast it re-accumulates, so don't assume every-session is either
+necessary or sufficient; recording actual gap sizes in future sessions
+here would help calibrate that.
+
 **`scripts/test-rust-docker.sh` / CI's `test-rust` job, Debian's
 `protobuf-compiler` apt package** (#121, 2026-07): doesn't pull in
 `/usr/include/google/protobuf/*.proto` (the well-known types —
