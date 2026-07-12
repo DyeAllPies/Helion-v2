@@ -185,6 +185,7 @@ impl CoordinatorService for CoordinatorServer {
                         total_mem_bytes: msg.total_memory_bytes,
                         max_slots: msg.max_slots,
                         total_gpus: msg.total_gpus,
+                        gpus_in_use: msg.gpus_in_use,
                     };
                     match registry.handle_heartbeat(&msg.node_id, msg.running_jobs, capacity) {
                         Ok(()) => {}

@@ -126,6 +126,11 @@ message HeartbeatMessage {
   // dimension alongside CPU/memory/slots. Per-device attributes
   // (memory, model) are carried via node labels, not here.
   uint32 total_gpus         = 9;
+
+  // Whole-GPU count currently claimed by running jobs on this node.
+  // Always <= total_gpus. Lets the coordinator expose per-node GPU
+  // utilization without a separate node-local /metrics surface.
+  uint32 gpus_in_use        = 10;
 }
 
 message HeartbeatAck {

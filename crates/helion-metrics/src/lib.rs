@@ -15,5 +15,7 @@ pub mod registry;
 
 pub use collector::{ClusterCollector, DurationSource, ExtraJobStatusCounts, RegistryCounter, ServiceCounter};
 pub use counters::EventCounters;
-pub use provider::{ClusterMetrics, JobCounter, JobMetrics, JobStatusKind, NodeCounter, NodeMetrics, Provider};
+pub use provider::{
+    ClusterMetrics, GpuUsageSource, JobCounter, JobMetrics, JobStatusKind, NodeCounter, NodeMetrics, Provider,
+};
 pub use registry::build_registry;

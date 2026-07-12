@@ -139,6 +139,12 @@ impl Server {
         self.running_jobs.clone()
     }
 
+    /// Exposes the GPU allocator so the heartbeat loop can report live
+    /// `gpus_in_use` without borrowing `&self` across the loop's lifetime.
+    pub fn gpu_allocator_handle(&self) -> Arc<GpuAllocator> {
+        self.gpus.clone()
+    }
+
     /// Mirrors `server.go`'s `reportResult` + the unconditional
     /// `StreamLogs` call on the batch-dispatch tail. Best-effort: failures
     /// are logged, never surfaced to the Dispatch caller. Thin wrapper

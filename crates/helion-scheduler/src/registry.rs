@@ -74,6 +74,7 @@ pub struct HeartbeatCapacity {
     pub total_mem_bytes: u64,
     pub max_slots: u32,
     pub total_gpus: u32,
+    pub gpus_in_use: u32,
 }
 
 impl HeartbeatCapacity {
@@ -272,6 +273,7 @@ impl NodeRegistry {
             entry.total_mem_bytes = capacity.total_mem_bytes;
             entry.max_slots = capacity.max_slots;
             entry.total_gpus = capacity.total_gpus;
+            entry.gpus_in_use = capacity.gpus_in_use;
         }
         let snapshot = entry.clone();
         drop(nodes);
@@ -585,13 +587,20 @@ mod tests {
         reg.handle_heartbeat(
             "node-1",
             3,
-            HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, total_gpus: 1 },
+            HeartbeatCapacity {
+                cpu_millicores: 4000,
+                total_mem_bytes: 8_000_000_000,
+                max_slots: 4,
+                total_gpus: 1,
+                gpus_in_use: 1,
+            },
         )
         .unwrap();
         let got = reg.lookup("node-1").unwrap();
         assert_eq!(got.running_jobs, 3);
         assert_eq!(got.cpu_millicores, 4000);
         assert_eq!(got.total_gpus, 1);
+        assert_eq!(got.gpus_in_use, 1);
     }
 
     #[test]
