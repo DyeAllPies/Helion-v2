@@ -45,6 +45,43 @@ existing `rustls::crypto::ring::default_provider().install_default()`
 call sites before assuming a new binary/crate needs a fresh one, but
 don't assume one memory means every binary is covered, either.
 
+**Extracting a verified TLS peer certificate per-connection with
+`axum-server` + rustls** (#154, 2026-07): `axum::serve` has no TLS variant
+and gives no access to `rustls::ServerConnection` at all. The working
+pattern is `axum-server`'s `Accept` trait, not a tower layer or axum
+extractor: wrap `axum_server::tls_rustls::RustlsAcceptor` in a custom
+`Accept<I, S>` impl whose `accept()` calls the inner acceptor first (to
+get the `TlsStream<I>`), then reads `stream.get_ref().1.peer_certificates()`
+(the `rustls::ServerConnection` half of `tokio_rustls`'s `TlsStream::get_ref()`
+pair) and stamps the result into the request via `axum::Extension(value)
+.layer(service)` (`tower::Layer`, needs a direct `tower` dependency to
+`use` the trait even though it's transitively present). Handlers/extractors
+then read it with the ordinary `Extension<T>` `FromRequestParts` impl. This
+happens once per TCP connection, not per request — fine for REST (one
+peer identity per connection), would be wrong for anything multiplexing
+distinct peer identities over one connection. `rustls::server::
+WebPkiClientVerifier::builder(roots).allow_unauthenticated().build()` is
+the "verify-if-given" `ServerConfig` (Go's `tls.VerifyClientCertIfGiven`
+equivalent) — omit `.allow_unauthenticated()` for "required".
+`x509_parser::certificate::X509Certificate::from_der` + `.subject()
+.iter_common_name()` extracts the CN from the raw peer-cert DER; `CA`
+already depends on `x509-parser` for this (`parse_cert_serial`), reuse
+that pattern rather than re-deriving it.
+
+**A shared, widely-constructed state struct (e.g. `helion-api`'s
+`AuthState`) is the wrong place to add a field for one narrow feature**
+(#154, 2026-07): `AuthState { tokens, groups }` is constructed at 50+
+call sites across the crate (every `*ApiState`'s test fixtures included).
+Adding a field there for a single feature (e.g. a client-cert tier or an
+audit logger) means touching every one of those sites just to compile,
+which is a large, risky, hard-to-review diff for a feature most of those
+call sites don't care about. Prefer a separate, independently-constructed
+type (its own module, its own extractor) that only the routes/call sites
+that actually need the feature wire in — see `helion_api::mtls`'s
+`MaybeVerifiedPeerCert`, added alongside `AuthState` rather than folded
+into it. Revisit only once enough features actually need the same shared
+field that the fan-out cost is worth paying once.
+
 **Docker/Windows-Git-Bash gotchas (protobuf-compiler apt trap,
 `rust-docker-check.sh` usage/caching, MSYS path mangling, backgrounded-
 build visibility, CRLF entrypoint scripts, etc.) now live in
