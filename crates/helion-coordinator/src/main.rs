@@ -417,6 +417,13 @@ async fn main() -> Result<()> {
 
     let http_addr = cfg.http_addr.clone();
     let client_cert_tier = cfg.client_cert_tier;
+    // Feature 27 (#155) — the app-layer half of ClientCertTier enforcement
+    // (401 on cert-less requests in `on`, audit-log in `warn`/`on`),
+    // composed once around the whole router rather than threaded through
+    // every AuthState. See helion_api::mtls::enforce_client_cert_tier's doc.
+    app = app.layer(axum::middleware::from_fn(move |req, next| async move {
+        helion_api::enforce_client_cert_tier(client_cert_tier, req, next).await
+    }));
     let http_task = tokio::spawn(async move {
         if client_cert_tier == helion_api::ClientCertTier::Off {
             let listener = tokio::net::TcpListener::bind(&http_addr)

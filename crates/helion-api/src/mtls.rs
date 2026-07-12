@@ -13,28 +13,39 @@
 //!
 //! ## Narrower than the Go original
 //!
-//! This module only extracts the verified peer identity and constructs the
-//! `Principal::operator(cn, "")` shape (empty role — same as Go's
-//! `principal.Operator(cn, "")`, the JWT still supplies `role`). It does
-//! **not** yet:
-//! - wire into [`crate::AuthenticatedPrincipal`]/`AuthenticatedClaims`'s
-//!   precedence (Go's `clientCertMiddleware` runs *before* `authMiddleware`
-//!   and the latter preserves the Operator kind rather than overwriting it)
-//! - enforce the `warn`/`on` tier (reject cert-less at 401, audit-log
-//!   `operator_cert_missing`)
-//! - check `RevocationStore::is_revoked` (feature 31 — that's #151, which
-//!   this module's existence is what unblocks)
+//! #155 wired two more slices on top of #154's CN/serial extraction:
+//! [`crate::AuthenticatedPrincipal`]/`AuthenticatedClaims`'s precedence
+//! (`principal_from_claims` in `auth.rs` now produces
+//! `Principal::operator(cn, claims.role)` instead of `Principal::user(..)`
+//! when [`MaybeVerifiedPeerCert`] resolves — mirrors Go's `authMiddleware`
+//! preserving the Operator principal `clientCertMiddleware` already
+//! stamped into the context) and [`enforce_client_cert_tier`], a standalone
+//! `axum::middleware::from_fn` layer composed once around the whole router
+//! in `helion-coordinator`'s `main.rs` (not baked into `AuthState` — that
+//! would mean touching every one of the ~50 `AuthState { .. }` struct
+//! literals across this crate's test suites for a field only one binary
+//! needs) that rejects a cert-less request at 401 in `on`, audit-logs
+//! (`tracing::warn!`, no persisted audit trail yet — same caveat as
+//! `auth.rs`) `operator_cert_missing` in `warn`/`on`, and exempts
+//! `/healthz`/`/readyz`.
+//!
+//! It does **not** yet:
+//! - check `RevocationStore::is_revoked` (feature 31 — tracked separately
+//!   as #151, which this module's existence is what unblocks)
 //! - support the Nginx loopback-proxy header path (`X-SSL-Client-*`) — only
 //!   direct TLS termination by the coordinator itself
 //!
-//! Tracked as a follow-up; see #154's close comment.
+//! Tracked as a follow-up; see #154's/#155's close comments.
 
 use std::fmt;
 use std::str::FromStr;
 
-use axum::extract::{Extension, FromRequestParts};
-use axum::http::request::Parts;
+use axum::extract::{Extension, FromRequestParts, Request};
+use axum::http::{request::Parts, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Json};
 use helion_authz::Principal;
+use serde::Serialize;
 
 /// `HELION_REST_CLIENT_CERT_REQUIRED` enforcement tier. Mirrors
 /// `helion_webauthn::Tier`'s shape (same three-state off/warn/on parsing
@@ -122,6 +133,61 @@ where
     }
 }
 
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+/// #155 item 2 — the app-layer half of `ClientCertTier` enforcement Go's
+/// `clientCertMiddleware` performs (the TLS-handshake half, `ClientAuth`
+/// optional-vs-required, is #154's). An `axum::middleware::from_fn` layer
+/// rather than an `AuthState`-carried check: composed once around the whole
+/// router in `helion-coordinator`'s `main.rs`, so it needs no threading
+/// through the ~50 `AuthState { .. }` construction sites elsewhere in this
+/// crate.
+///
+/// `off` is a no-op (the common case — checked first so it costs nothing).
+/// `/healthz`/`/readyz` are exempt in every tier, matching Go's early
+/// return for k8s-probe ergonomics; those two routes don't use
+/// `AuthenticatedPrincipal` at all on the Rust side, but this layer wraps
+/// the *entire* router (all of `/healthz`, `/readyz`, and every
+/// authenticated route), unlike Go's per-route middleware composition, so
+/// the exemption has to be re-checked here too. A request that already
+/// carries a verified peer cert (extracted by the TLS acceptor into the
+/// `Option<VerifiedPeerCert>` extension #154 wired) always proceeds. A
+/// cert-less request is served-but-logged in `warn`, rejected 401 in `on`.
+pub async fn enforce_client_cert_tier(tier: ClientCertTier, req: Request, next: Next) -> axum::response::Response {
+    if tier == ClientCertTier::Off {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    if path == "/healthz" || path == "/readyz" {
+        return next.run(req).await;
+    }
+    let has_verified_cert =
+        req.extensions().get::<Option<VerifiedPeerCert>>().is_some_and(|c| c.is_some());
+    if has_verified_cert {
+        return next.run(req).await;
+    }
+    match tier {
+        ClientCertTier::On => {
+            tracing::warn!(path, tier = %tier, "operator_cert_missing (enforced)");
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorResponse {
+                    error: "client certificate required (HELION_REST_CLIENT_CERT_REQUIRED=on)".into(),
+                }),
+            )
+                .into_response()
+        }
+        ClientCertTier::Warn => {
+            tracing::warn!(path, tier = %tier, "operator_cert_missing");
+            next.run(req).await
+        }
+        ClientCertTier::Off => unreachable!("handled by the early return above"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +216,73 @@ mod tests {
         let p = cert.principal();
         assert_eq!(p.id(), "operator:alice@ops");
         assert_eq!(p.role(), Some(""));
+    }
+
+    // ── enforce_client_cert_tier ────────────────────────────────────────
+
+    use axum::extract::Extension;
+    use axum::routing::get;
+    use axum::Router;
+
+    async fn ok() -> &'static str {
+        "ok"
+    }
+
+    fn router(tier: ClientCertTier, cert: Option<VerifiedPeerCert>) -> Router {
+        Router::new()
+            .route("/foo", get(ok))
+            .route("/healthz", get(ok))
+            .route("/readyz", get(ok))
+            .layer(axum::middleware::from_fn(move |req, next| async move {
+                enforce_client_cert_tier(tier, req, next).await
+            }))
+            .layer(Extension(cert))
+    }
+
+    async fn spawn(app: Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn off_tier_serves_cert_less_requests() {
+        let addr = spawn(router(ClientCertTier::Off, None)).await;
+        let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn warn_tier_serves_cert_less_requests() {
+        let addr = spawn(router(ClientCertTier::Warn, None)).await;
+        let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn on_tier_rejects_cert_less_requests() {
+        let addr = spawn(router(ClientCertTier::On, None)).await;
+        let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn on_tier_serves_requests_with_a_verified_cert() {
+        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "abcd".into() };
+        let addr = spawn(router(ClientCertTier::On, Some(cert))).await;
+        let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn on_tier_exempts_healthz_and_readyz() {
+        let addr = spawn(router(ClientCertTier::On, None)).await;
+        let healthz = reqwest::get(format!("http://{addr}/healthz")).await.unwrap();
+        let readyz = reqwest::get(format!("http://{addr}/readyz")).await.unwrap();
+        assert_eq!(healthz.status(), 200);
+        assert_eq!(readyz.status(), 200);
     }
 }

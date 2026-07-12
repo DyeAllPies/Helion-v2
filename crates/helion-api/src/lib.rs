@@ -103,7 +103,9 @@ pub use coordinator_server::CoordinatorServer;
 pub use env_denylist::{parse_env_denylist_exceptions, EnvDenylistException};
 pub use groups_handlers::{router as groups_router, GroupsApiState};
 pub use job_handlers::{router as job_router, JobApiState};
-pub use mtls::{ClientCertTier, InvalidClientCertTier, MaybeVerifiedPeerCert, VerifiedPeerCert};
+pub use mtls::{
+    enforce_client_cert_tier, ClientCertTier, InvalidClientCertTier, MaybeVerifiedPeerCert, VerifiedPeerCert,
+};
 pub use rate_limit::RateLimiter;
 pub use registry_handlers::{router as registry_router, RegistryApiState};
 pub use revocation_handlers::{router as revocation_router, RevocationApiState};
