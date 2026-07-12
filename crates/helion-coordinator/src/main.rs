@@ -351,6 +351,11 @@ async fn main() -> Result<()> {
     let groups_state = GroupsApiState { groups: group_store, auth: auth_state.clone() };
     let webhooks_state = WebhooksApiState { webhooks: webhook_store.clone(), auth: auth_state.clone() };
     let secret_policy_state = SecretPolicyApiState { policies: secret_policy_store, auth: auth_state.clone() };
+    // #151 — the mTLS/auth-layer revocation gate needs the same store the
+    // admin revocation routes use; cloned here since `RevocationApiState`
+    // takes ownership of `revocation_store` below.
+    let revocation_check =
+        helion_api::RevocationCheck { db: revocation_store.clone(), audit: Some(audit.clone()) };
     let revocation_state = RevocationApiState {
         db: revocation_store,
         ca: bundle.ca.clone(),
@@ -421,8 +426,9 @@ async fn main() -> Result<()> {
     // (401 on cert-less requests in `on`, audit-log in `warn`/`on`),
     // composed once around the whole router rather than threaded through
     // every AuthState. See helion_api::mtls::enforce_client_cert_tier's doc.
-    app = app.layer(axum::middleware::from_fn(move |req, next| async move {
-        helion_api::enforce_client_cert_tier(client_cert_tier, req, next).await
+    app = app.layer(axum::middleware::from_fn(move |req, next| {
+        let revocation_check = revocation_check.clone();
+        async move { helion_api::enforce_client_cert_tier(client_cert_tier, Some(&revocation_check), req, next).await }
     }));
     let http_task = tokio::spawn(async move {
         if client_cert_tier == helion_api::ClientCertTier::Off {

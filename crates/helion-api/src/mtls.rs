@@ -29,22 +29,30 @@
 //! `auth.rs`) `operator_cert_missing` in `warn`/`on`, and exempts
 //! `/healthz`/`/readyz`.
 //!
-//! It does **not** yet:
-//! - check `RevocationStore::is_revoked` (feature 31 — tracked separately
-//!   as #151, which this module's existence is what unblocks)
-//! - support the Nginx loopback-proxy header path (`X-SSL-Client-*`) — only
-//!   direct TLS termination by the coordinator itself
+//! #151 wires the last piece: [`RevocationCheck`] +
+//! [`enforce_client_cert_tier`]'s revocation gate, mirroring Go's
+//! `clientCertMiddleware`'s `s.revocationStore.IsRevoked(serialHex)` call —
+//! `on` tier 401s a revoked cert, `warn` strips the cert extension and
+//! serves the request as cert-less (so downstream `AuthenticatedPrincipal`
+//! never stamps an Operator principal for it).
 //!
-//! Tracked as a follow-up; see #154's/#155's close comments.
+//! It does **not** yet:
+//! - support the Nginx loopback-proxy header path (`X-SSL-Client-*`) — only
+//!   direct TLS termination by the coordinator itself (tracked as #156)
+//!
+//! Tracked as a follow-up; see #154's/#155's/#151's close comments.
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use axum::extract::{Extension, FromRequestParts, Request};
 use axum::http::{request::Parts, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Json};
+use helion_audit::{EventType, Logger as AuditLogger};
 use helion_authz::Principal;
+use helion_pqcrypto::revocation::RevocationStore;
 use serde::Serialize;
 
 /// `HELION_REST_CLIENT_CERT_REQUIRED` enforcement tier. Mirrors
@@ -138,6 +146,71 @@ struct ErrorResponse {
     error: String,
 }
 
+/// #151 — the dependencies [`enforce_client_cert_tier`] needs to check
+/// `RevocationStore::is_revoked`. A small bundle passed directly into the
+/// middleware closure (`helion-coordinator`'s `main.rs`), not folded into
+/// `AuthState`/`RevocationApiState` — same reasoning as
+/// [`enforce_client_cert_tier`] itself already documents: this layer wraps
+/// the whole router, so widening a shared state struct for it would touch
+/// every one of that struct's construction sites for a feature most of them
+/// don't care about. `db` is the same `Arc<helion_persistence::Store>`
+/// `RevocationApiState::db` holds; a fresh `RevocationStore` is loaded from
+/// it per request (cheap in-memory scan, same cost model already accepted
+/// for the admin revocation routes) rather than held across requests, since
+/// `RevocationStore<'a>` borrows its `Store` and can't live in `Clone`
+/// axum state without self-referential machinery.
+#[derive(Clone)]
+pub struct RevocationCheck {
+    pub db: Arc<helion_persistence::Store>,
+    pub audit: Option<Arc<AuditLogger>>,
+}
+
+fn is_serial_revoked(revocation: &RevocationCheck, serial_hex: &str) -> bool {
+    match RevocationStore::load(&revocation.db) {
+        Ok(store) => store.is_revoked(serial_hex),
+        Err(err) => {
+            // Fail-open: unlike the admin revocation routes (rare, explicit
+            // calls that can afford to 500 on a store error), this runs on
+            // every request once tier != Off — a transient load error here
+            // must degrade to "not enforced this request", not "coordinator
+            // serves nothing".
+            tracing::error!(error = %err, "revocation store load failed; treating cert as not revoked");
+            false
+        }
+    }
+}
+
+fn audit_revoked_used(revocation: &RevocationCheck, tier: ClientCertTier, path: &str, cert: &VerifiedPeerCert) {
+    let Some(audit) = revocation.audit.as_ref() else { return };
+    let mut details = serde_json::json!({
+        "serial_hex": cert.serial_hex,
+        "common_name": cert.cn,
+        "path": path,
+    });
+    if tier == ClientCertTier::On {
+        details["enforced"] = serde_json::Value::Bool(true);
+    }
+    if let Err(err) = audit.log(EventType::OperatorCertRevokedUsed, &cert.cn, details, None) {
+        tracing::error!(error = %err, "operator_cert_revoked_used audit write failed");
+    }
+}
+
+fn audit_missing(revocation: &RevocationCheck, path: &str, actor: &str, reason: &str) {
+    let Some(audit) = revocation.audit.as_ref() else { return };
+    let details = serde_json::json!({ "path": path, "reason": reason });
+    if let Err(err) = audit.log(EventType::OperatorCertMissing, actor, details, None) {
+        tracing::error!(error = %err, "operator_cert_missing audit write failed");
+    }
+}
+
+fn revoked_response() -> axum::response::Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ErrorResponse { error: "client certificate is revoked".into() }),
+    )
+        .into_response()
+}
+
 /// #155 item 2 — the app-layer half of `ClientCertTier` enforcement Go's
 /// `clientCertMiddleware` performs (the TLS-handshake half, `ClientAuth`
 /// optional-vs-required, is #154's). An `axum::middleware::from_fn` layer
@@ -152,26 +225,61 @@ struct ErrorResponse {
 /// `AuthenticatedPrincipal` at all on the Rust side, but this layer wraps
 /// the *entire* router (all of `/healthz`, `/readyz`, and every
 /// authenticated route), unlike Go's per-route middleware composition, so
-/// the exemption has to be re-checked here too. A request that already
-/// carries a verified peer cert (extracted by the TLS acceptor into the
-/// `Option<VerifiedPeerCert>` extension #154 wired) always proceeds. A
-/// cert-less request is served-but-logged in `warn`, rejected 401 in `on`.
-pub async fn enforce_client_cert_tier(tier: ClientCertTier, req: Request, next: Next) -> axum::response::Response {
+/// the exemption has to be re-checked here too.
+///
+/// A request carrying a verified peer cert (extracted by the TLS acceptor
+/// into the `Option<VerifiedPeerCert>` extension #154 wired) whose serial is
+/// revoked (#151, `RevocationCheck::is_revoked` via `revocation`) is
+/// rejected 401 in `on`, or — in `warn` — has its cert extension stripped
+/// and is served as if cert-less, mirroring Go's `clientCertMiddleware`:
+/// the request proceeds, but without the Operator principal the revoked
+/// cert would otherwise have unlocked. A non-revoked verified cert (or no
+/// `revocation` configured at all, e.g. in tests) always proceeds
+/// unchanged. A cert-less request is served-but-logged in `warn`, rejected
+/// 401 in `on`.
+pub async fn enforce_client_cert_tier(
+    tier: ClientCertTier,
+    revocation: Option<&RevocationCheck>,
+    mut req: Request,
+    next: Next,
+) -> axum::response::Response {
     if tier == ClientCertTier::Off {
         return next.run(req).await;
     }
-    let path = req.uri().path();
+    let path = req.uri().path().to_string();
     if path == "/healthz" || path == "/readyz" {
         return next.run(req).await;
     }
-    let has_verified_cert =
-        req.extensions().get::<Option<VerifiedPeerCert>>().is_some_and(|c| c.is_some());
-    if has_verified_cert {
+
+    let cert = req.extensions().get::<Option<VerifiedPeerCert>>().cloned().flatten();
+
+    if let Some(cert) = cert {
+        // Serial-less certs (the not-yet-ported Nginx loopback-proxy path,
+        // #156) skip the revocation check entirely, matching Go: that
+        // deployment shape relies on the proxy's own `ssl_crl`.
+        let revoked = !cert.serial_hex.is_empty()
+            && revocation.is_some_and(|r| is_serial_revoked(r, &cert.serial_hex));
+        if revoked {
+            let revocation = revocation.expect("revoked implies revocation is Some");
+            audit_revoked_used(revocation, tier, &path, &cert);
+            if tier == ClientCertTier::On {
+                return revoked_response();
+            }
+            // `warn`: fall through WITHOUT the cert extension, so
+            // downstream `AuthenticatedPrincipal` (#155) treats this
+            // request as cert-less rather than stamping an Operator
+            // principal for a cert we just decided not to trust.
+            req.extensions_mut().insert::<Option<VerifiedPeerCert>>(None);
+            audit_missing(revocation, &path, &cert.cn, "revoked_cert_treated_as_certless");
+            tracing::warn!(path = %path, tier = %tier, "operator_cert_revoked_used (treated as certless)");
+            return next.run(req).await;
+        }
         return next.run(req).await;
     }
+
     match tier {
         ClientCertTier::On => {
-            tracing::warn!(path, tier = %tier, "operator_cert_missing (enforced)");
+            tracing::warn!(path = %path, tier = %tier, "operator_cert_missing (enforced)");
             (
                 StatusCode::UNAUTHORIZED,
                 Json(ErrorResponse {
@@ -181,7 +289,7 @@ pub async fn enforce_client_cert_tier(tier: ClientCertTier, req: Request, next: 
                 .into_response()
         }
         ClientCertTier::Warn => {
-            tracing::warn!(path, tier = %tier, "operator_cert_missing");
+            tracing::warn!(path = %path, tier = %tier, "operator_cert_missing");
             next.run(req).await
         }
         ClientCertTier::Off => unreachable!("handled by the early return above"),
@@ -228,15 +336,39 @@ mod tests {
         "ok"
     }
 
-    fn router(tier: ClientCertTier, cert: Option<VerifiedPeerCert>) -> Router {
+    async fn whoami(MaybeVerifiedPeerCert(cert): MaybeVerifiedPeerCert) -> String {
+        cert.map(|c| c.cn).unwrap_or_default()
+    }
+
+    fn router(tier: ClientCertTier, cert: Option<VerifiedPeerCert>, revocation: Option<RevocationCheck>) -> Router {
         Router::new()
             .route("/foo", get(ok))
+            .route("/whoami", get(whoami))
             .route("/healthz", get(ok))
             .route("/readyz", get(ok))
-            .layer(axum::middleware::from_fn(move |req, next| async move {
-                enforce_client_cert_tier(tier, req, next).await
+            .layer(axum::middleware::from_fn(move |req, next| {
+                let revocation = revocation.clone();
+                async move { enforce_client_cert_tier(tier, revocation.as_ref(), req, next).await }
             }))
             .layer(Extension(cert))
+    }
+
+    fn revocation_check(revoked_serial_hex: &str) -> (tempfile::TempDir, RevocationCheck) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(helion_persistence::Store::open(dir.path().join("revocation.redb")).unwrap());
+        {
+            let store = RevocationStore::load(&db).unwrap();
+            store
+                .revoke(helion_pqcrypto::revocation::RevocationRecord {
+                    serial_hex: revoked_serial_hex.to_string(),
+                    common_name: "alice@ops".into(),
+                    revoked_at: time::OffsetDateTime::now_utc(),
+                    revoked_by: "admin".into(),
+                    reason: "laptop stolen".into(),
+                })
+                .unwrap();
+        }
+        (dir, RevocationCheck { db, audit: None })
     }
 
     async fn spawn(app: Router) -> std::net::SocketAddr {
@@ -250,21 +382,21 @@ mod tests {
 
     #[tokio::test]
     async fn off_tier_serves_cert_less_requests() {
-        let addr = spawn(router(ClientCertTier::Off, None)).await;
+        let addr = spawn(router(ClientCertTier::Off, None, None)).await;
         let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
         assert_eq!(resp.status(), 200);
     }
 
     #[tokio::test]
     async fn warn_tier_serves_cert_less_requests() {
-        let addr = spawn(router(ClientCertTier::Warn, None)).await;
+        let addr = spawn(router(ClientCertTier::Warn, None, None)).await;
         let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
         assert_eq!(resp.status(), 200);
     }
 
     #[tokio::test]
     async fn on_tier_rejects_cert_less_requests() {
-        let addr = spawn(router(ClientCertTier::On, None)).await;
+        let addr = spawn(router(ClientCertTier::On, None, None)).await;
         let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
         assert_eq!(resp.status(), 401);
     }
@@ -272,17 +404,65 @@ mod tests {
     #[tokio::test]
     async fn on_tier_serves_requests_with_a_verified_cert() {
         let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "abcd".into() };
-        let addr = spawn(router(ClientCertTier::On, Some(cert))).await;
+        let addr = spawn(router(ClientCertTier::On, Some(cert), None)).await;
         let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
         assert_eq!(resp.status(), 200);
     }
 
     #[tokio::test]
     async fn on_tier_exempts_healthz_and_readyz() {
-        let addr = spawn(router(ClientCertTier::On, None)).await;
+        let addr = spawn(router(ClientCertTier::On, None, None)).await;
         let healthz = reqwest::get(format!("http://{addr}/healthz")).await.unwrap();
         let readyz = reqwest::get(format!("http://{addr}/readyz")).await.unwrap();
         assert_eq!(healthz.status(), 200);
         assert_eq!(readyz.status(), 200);
+    }
+
+    // ── #151 revocation gate ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn on_tier_rejects_revoked_cert() {
+        let (_dir, revocation) = revocation_check("abcd");
+        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "abcd".into() };
+        let addr = spawn(router(ClientCertTier::On, Some(cert), Some(revocation))).await;
+        let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn on_tier_serves_non_revoked_cert() {
+        let (_dir, revocation) = revocation_check("abcd");
+        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "ffff".into() };
+        let addr = spawn(router(ClientCertTier::On, Some(cert), Some(revocation))).await;
+        let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn warn_tier_serves_revoked_cert_as_cert_less() {
+        let (_dir, revocation) = revocation_check("abcd");
+        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "abcd".into() };
+        let addr = spawn(router(ClientCertTier::Warn, Some(cert), Some(revocation))).await;
+        let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn warn_tier_strips_revoked_cert_extension_from_downstream_extractors() {
+        let (_dir, revocation) = revocation_check("abcd");
+        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "abcd".into() };
+        let addr = spawn(router(ClientCertTier::Warn, Some(cert), Some(revocation))).await;
+        let resp = reqwest::get(format!("http://{addr}/whoami")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn on_tier_skips_revocation_check_for_serial_less_cert() {
+        let (_dir, revocation) = revocation_check("abcd");
+        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: String::new() };
+        let addr = spawn(router(ClientCertTier::On, Some(cert), Some(revocation))).await;
+        let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
+        assert_eq!(resp.status(), 200);
     }
 }
