@@ -58,12 +58,15 @@
 //! constructed here and wraps the JWT signing secret and root token via
 //! `helion_auth::sealed`; wrapping job/workflow `Env` secret values at rest
 //! is not wired yet — no Rust `JobStore`/`WorkflowStore` support exists for
-//! it (tracked separately).
+//! it (tracked separately). Webhook registration/delivery (issue #9, #129)
+//! is wired via `helion_webhooks::WebhookStore` (persisted under
+//! `db_root.join("webhooks")`), `helion-api`'s `webhook_router`, and a
+//! `helion_webhooks::Dispatcher` background task subscribed to `event_bus`.
 //!
 //! Deferred — no Rust port exists yet for any of these, so wiring them here
 //! would mean inventing new library code inside a binary crate, which this
 //! issue's scope is "assemble what exists," not "port more libraries":
-//! - Webhook registration/delivery and operator-cert revocation (CRL).
+//! - Operator-cert revocation (CRL).
 //! - The standalone Prometheus scrape endpoint (`helion-metrics::
 //!   build_registry`/`ClusterCollector`) — `cluster_handlers::get_metrics`'s
 //!   JSON `/metrics` route (already mounted below) covers the same data via
@@ -82,10 +85,10 @@ use config::Config;
 use helion_api::{
     artifact_router, build_webauthn, cluster_router, groups_router, job_router, registry_router,
     secret_policy_router, secretstore_admin_router, service_router, shares_router, webauthn_router,
-    workflow_router, ws_router, ArtifactApiState, ArtifactBackend, ClusterApiState,
+    webhook_router, workflow_router, ws_router, ArtifactApiState, ArtifactBackend, ClusterApiState,
     CoordinatorServer, DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState,
     RegistryApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
-    SharesApiState, WebAuthnApiState, WorkflowApiState, WsApiState,
+    SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -200,6 +203,10 @@ async fn main() -> Result<()> {
     let secret_policy_store = Arc::new(
         helion_secretstore::PolicyStore::open(db_root.join("secret-policy")).context("open secret policy store")?,
     );
+
+    // ── Webhook store (issue #9 registration/delivery, #129) ────────────
+    let webhook_store =
+        Arc::new(helion_webhooks::WebhookStore::open(db_root.join("webhooks")).context("open webhook store")?);
 
     // ── Artifact store (dataset upload REST surface, #126) ──────────────
     // Mirrors Go's `SetArtifactStore`: always wired, backend chosen by
@@ -331,6 +338,7 @@ async fn main() -> Result<()> {
         audit: Some(audit.clone()),
     };
     let groups_state = GroupsApiState { groups: group_store, auth: auth_state.clone() };
+    let webhooks_state = WebhooksApiState { webhooks: webhook_store.clone(), auth: auth_state.clone() };
     let secret_policy_state = SecretPolicyApiState { policies: secret_policy_store, auth: auth_state.clone() };
     let shares_state = SharesApiState {
         jobs: jobs.clone(),
@@ -347,6 +355,7 @@ async fn main() -> Result<()> {
         .merge(registry_router(registry_api_state))
         .merge(artifact_router(artifact_state))
         .merge(groups_router(groups_state))
+        .merge(webhook_router(webhooks_state))
         .merge(secret_policy_router(secret_policy_state))
         .merge(shares_router(shares_state))
         .merge(ws_router(ws_state));
@@ -414,6 +423,10 @@ async fn main() -> Result<()> {
         let shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move { dispatch_loop.run(shutdown_rx).await })
     };
+
+    // ── Background: webhook delivery dispatcher (issue #9, #129) ────────
+    let webhook_dispatcher = Arc::new(helion_webhooks::Dispatcher::new(webhook_store));
+    let webhook_task = tokio::spawn(webhook_dispatcher.run(event_bus.clone()));
 
     // ── Background: node-prune loop ─────────────────────────────────────
     let prune_task = {
@@ -490,6 +503,7 @@ async fn main() -> Result<()> {
     http_task.abort();
     dispatch_task.abort();
     prune_task.abort();
+    webhook_task.abort();
     if let Some(pool) = analytics_pool {
         pool.close().await;
     }

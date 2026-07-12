@@ -1,0 +1,25 @@
+[package]
+name = "helion-webhooks"
+version = "0.1.0"
+edition = "2021"
+description = "Webhook registration + event-bus delivery dispatcher (issue #9, replaces internal/webhooks)"
+
+[dependencies]
+helion-persistence = { path = "../helion-persistence" }
+helion-events = { path = "../helion-events" }
+prost = "0.13"
+thiserror = "1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+axum = "0.8"

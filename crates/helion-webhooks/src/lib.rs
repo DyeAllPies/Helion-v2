@@ -1,0 +1,18 @@
+//! Webhook registration + event-bus delivery, replacing `internal/webhooks`
+//! (issue #9).
+//!
+//! A webhook subscribes to one or more event-bus topics (the same topics
+//! the dashboard's `/ws` stream uses — see `helion_events::topics`) and
+//! receives a signed HTTP POST for every matching event, via [`Dispatcher`].
+//! Secrets are never returned by [`WebhookStore`]'s read paths in API
+//! responses — see `helion-api`'s webhook handlers — only used
+//! server-side to compute the HMAC-SHA256 delivery signature.
+
+mod dispatch;
+mod record;
+mod store;
+mod validate;
+
+pub use dispatch::Dispatcher;
+pub use store::{DeliveryOutcome, Webhook, WebhookError, WebhookStore, MAX_CONSECUTIVE_FAILURES, MAX_DELIVERY_ATTEMPTS};
+pub use validate::{validate_secret, validate_topics, validate_url, ValidationError};

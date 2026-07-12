@@ -89,6 +89,7 @@ mod secretstore_admin_handlers;
 mod service_handlers;
 mod shares_handlers;
 mod webauthn_handlers;
+mod webhook_handlers;
 mod workflow_handlers;
 mod ws_handlers;
 
@@ -107,6 +108,7 @@ pub use secretstore_admin_handlers::{router as secretstore_admin_router, SecretS
 pub use service_handlers::{router as service_router, ServiceApiState};
 pub use shares_handlers::{router as shares_router, SharesApiState};
 pub use webauthn_handlers::{build_webauthn, router as webauthn_router, WebAuthnApiState};
+pub use webhook_handlers::{router as webhook_router, WebhooksApiState};
 pub use workflow_handlers::{router as workflow_router, WorkflowApiState};
 pub use ws_handlers::{router as ws_router, WsApiState};
 

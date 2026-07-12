@@ -15,6 +15,7 @@
 //! logs/{jobID}/{seq}            – Job log chunk (stdout/stderr), append-only.
 //! groups/{name}                 – Feature-38 group-membership record.
 //! secretpolicy/rules/{id}       – Per-key secret-ACL policy rule record.
+//! webhooks/{id}                 – Issue #9 webhook registration record.
 //! ```
 //!
 //! The separator is `/` so a byte-order prefix scan returns every key under a
@@ -32,6 +33,7 @@ pub const PREFIX_MODELS: &str = "models/";
 pub const PREFIX_LOGS: &str = "logs/";
 pub const PREFIX_GROUPS: &str = "groups/";
 pub const PREFIX_SECRET_POLICY: &str = "secretpolicy/rules/";
+pub const PREFIX_WEBHOOKS: &str = "webhooks/";
 
 /// Key for the JWT signing secret (plaintext form).
 pub fn jwt_secret_key() -> Vec<u8> {
@@ -122,4 +124,9 @@ pub fn group_key(name: &str) -> Vec<u8> {
 /// opaque rule ID.
 pub fn secret_policy_key(id: &str) -> Vec<u8> {
     format!("{PREFIX_SECRET_POLICY}{id}").into_bytes()
+}
+
+/// Key for a webhook registration record. `id` is the server-generated UUID.
+pub fn webhook_key(id: &str) -> Vec<u8> {
+    format!("{PREFIX_WEBHOOKS}{id}").into_bytes()
 }
