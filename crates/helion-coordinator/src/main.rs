@@ -81,6 +81,7 @@
 //!   reconciler loop — utility/maintenance paths, not core process wiring.
 
 mod config;
+mod mtls;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -415,12 +416,36 @@ async fn main() -> Result<()> {
     }
 
     let http_addr = cfg.http_addr.clone();
+    let client_cert_tier = cfg.client_cert_tier;
     let http_task = tokio::spawn(async move {
-        let listener = tokio::net::TcpListener::bind(&http_addr)
+        if client_cert_tier == helion_api::ClientCertTier::Off {
+            let listener = tokio::net::TcpListener::bind(&http_addr)
+                .await
+                .with_context(|| format!("bind HTTP API listener on {http_addr}"))?;
+            tracing::info!(addr = %http_addr, "HTTP API listening (plaintext)");
+            return axum::serve(listener, app).await.context("HTTP server");
+        }
+
+        // Feature 27 (#154) — both `warn` and `on` set the TLS layer to
+        // verify-if-given (never require) so /healthz, /readyz, and
+        // cert-less bearer-token callers keep working; the tier's
+        // enforcement decision lives above this listener, at the app
+        // layer, once that's wired (see helion_api::mtls module doc).
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let rustls_cfg = bundle
+            .ca
+            .server_tls_config_with_client_auth(&bundle.cert_pem, &bundle.key_pem, false)
+            .context("configure REST TLS")?;
+        let tls_config = axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(rustls_cfg));
+        let acceptor = mtls::ClientCertAcceptor::new(axum_server::tls_rustls::RustlsAcceptor::new(tls_config));
+        let addr: std::net::SocketAddr =
+            http_addr.parse().with_context(|| format!("parse HELION_HTTP_ADDR {http_addr}"))?;
+        tracing::info!(addr = %http_addr, tier = %client_cert_tier, "HTTP API listening (TLS, client-cert tier active)");
+        axum_server::bind(addr)
+            .acceptor(acceptor)
+            .serve(app.into_make_service())
             .await
-            .with_context(|| format!("bind HTTP API listener on {http_addr}"))?;
-        tracing::info!(addr = %http_addr, "HTTP API listening (plaintext — see #120 close comment for the REST-mTLS follow-up)");
-        axum::serve(listener, app).await.context("HTTP server")
+            .context("HTTPS server")
     });
 
     // ── Job dispatch loop ─────────────────────────────────────────────

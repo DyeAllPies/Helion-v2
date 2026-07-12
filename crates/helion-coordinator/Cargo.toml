@@ -30,12 +30,19 @@ helion-webhooks     = { path = "../helion-webhooks" }
 tokio    = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 tonic    = { version = "0.12", features = ["tls"] }
 axum     = { version = "0.8", features = ["ws"] }
+axum-server = { version = "0.8", features = ["tls-rustls"] }
 sqlx     = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 anyhow   = "1"
 thiserror = "1"
 tracing  = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rustls   = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+x509-parser = "0.18"
+futures-util = "0.3"
+tower    = "0.5"
 
 [dev-dependencies]
 tempfile = "3"
 hex = "0.4"
+pem = "3"
