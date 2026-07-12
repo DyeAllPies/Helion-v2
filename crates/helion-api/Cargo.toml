@@ -13,6 +13,7 @@ helion-dag         = { path = "../helion-dag" }
 helion-auth        = { path = "../helion-auth" }
 helion-authz       = { path = "../helion-authz" }
 helion-audit       = { path = "../helion-audit" }
+helion-pqcrypto    = { path = "../helion-pqcrypto" }
 helion-registry    = { path = "../helion-registry" }
 helion-groups      = { path = "../helion-groups" }
 helion-secretstore = { path = "../helion-secretstore" }
