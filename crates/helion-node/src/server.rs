@@ -96,8 +96,8 @@ impl Server {
     /// Attaches a `Stager` used to handle jobs that carry artifact
     /// inputs/outputs. A node started without one rejects such jobs
     /// (mirrors `nodeserver.New`'s nil-stager handling in server.go).
-    pub fn with_stager(mut self, stager: Stager) -> Self {
-        self.stager = Some(Arc::new(stager));
+    pub fn with_stager(mut self, stager: impl Into<Arc<Stager>>) -> Self {
+        self.stager = Some(stager.into());
         self
     }
 

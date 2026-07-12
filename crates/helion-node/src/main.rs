@@ -304,6 +304,34 @@ async fn register_and_start_heartbeat(
     Ok(returned_client)
 }
 
+/// Periodically reaps orphaned per-job staging directories — a crashed
+/// node (or one that `keep_workdir`'d a lot of failed jobs) otherwise
+/// accumulates them forever, since `Stager::prepare`/`finalize` only
+/// clean up the workdirs of runs that actually complete their own
+/// lifecycle. Mirrors `cmd/helion-node/main.go`'s startup-only sweep, but
+/// runs on `staging::SWEEP_INTERVAL` for the lifetime of the process
+/// rather than once at boot.
+fn spawn_stale_workdir_sweep(stager: std::sync::Arc<Stager>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(staging::SWEEP_INTERVAL).await;
+            match tokio::task::spawn_blocking({
+                let stager = stager.clone();
+                move || stager.sweep_stale_workdirs(staging::DEFAULT_SWEEP_AGE)
+            })
+            .await
+            {
+                Ok(Ok(removed)) if removed > 0 => {
+                    tracing::info!(removed, "swept stale staging workdirs");
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => tracing::warn!(error = %err, "stale workdir sweep failed"),
+                Err(err) => tracing::warn!(error = %err, "stale workdir sweep task panicked"),
+            }
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -349,7 +377,14 @@ async fn main() -> Result<()> {
     }
     if !args.no_staging {
         let store = helion_artifacts::open(&helion_artifacts::Config::from_env()).await?;
-        let stager = Stager::new(std::sync::Arc::from(store), args.stage_work_root, args.keep_workdir);
+        let stager = std::sync::Arc::new(Stager::new(
+            std::sync::Arc::from(store),
+            args.stage_work_root,
+            args.keep_workdir,
+        ));
+        if !args.keep_workdir {
+            spawn_stale_workdir_sweep(stager.clone());
+        }
         server = server.with_stager(stager);
     }
 

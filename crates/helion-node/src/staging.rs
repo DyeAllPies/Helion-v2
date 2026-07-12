@@ -45,11 +45,12 @@ pub const MAX_OUTPUT_UPLOAD_BYTES: u64 = 2 << 30; // 2 GiB
 /// Age threshold [`Stager::sweep_stale_workdirs`] uses when the caller
 /// does not supply one. One hour comfortably covers any job that could
 /// still be in flight while reclaiming orphans from a crash hours ago.
-///
-/// No periodic-sweep call site is wired into `main.rs` yet (pub API for
-/// a future maintenance loop), so allow dead_code rather than deleting.
-#[allow(dead_code)]
 pub const DEFAULT_SWEEP_AGE: Duration = Duration::from_secs(3600);
+
+/// Interval between periodic sweep passes, run from `main.rs`'s
+/// background loop. Independent of [`DEFAULT_SWEEP_AGE`] (how stale a
+/// workdir must be) — this is how often we check.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Error)]
 pub enum StagingError {
@@ -185,7 +186,6 @@ impl Stager {
     /// empty/non-existent `work_root` (returns `Ok(0)`), and safe to
     /// run concurrently with active `Stager`s on the same root — only
     /// stale-mtime entries are touched.
-    #[allow(dead_code)]
     pub fn sweep_stale_workdirs(&self, max_age: Duration) -> Result<usize> {
         let max_age = if max_age.is_zero() { DEFAULT_SWEEP_AGE } else { max_age };
         let entries = match std::fs::read_dir(&self.work_root) {
