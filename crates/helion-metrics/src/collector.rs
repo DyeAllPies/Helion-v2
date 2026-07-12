@@ -352,6 +352,13 @@ mod tests {
         }
     }
 
+    struct MockGpuUsage(Vec<(String, u32, u32)>);
+    impl GpuUsageSource for MockGpuUsage {
+        fn gpu_usage_by_node(&self) -> Vec<(String, u32, u32)> {
+            self.0.clone()
+        }
+    }
+
     #[test]
     fn collect_emits_base_gauges_and_counters() {
         let jobs = Arc::new(MockJobs(
@@ -381,6 +388,36 @@ mod tests {
         // Optional metrics are omitted entirely when their source isn't wired.
         assert!(!names.contains(&"helion_job_duration_seconds"));
         assert!(!names.contains(&"helion_datasets_total"));
+        assert!(!names.contains(&"helion_node_gpus_in_use"));
+    }
+
+    #[test]
+    fn collect_includes_per_node_gpu_gauge_when_wired() {
+        let jobs = Arc::new(MockJobs(HashMap::new(), 0));
+        let nodes = Arc::new(MockNodes {
+            total: 0,
+            healthy: 0,
+        });
+        let extra = Arc::new(MockExtra(HashMap::new()));
+        let gpu_usage = Arc::new(MockGpuUsage(vec![
+            ("node-1".to_string(), 2, 4),
+            ("node-2".to_string(), 0, 0),
+        ]));
+        let collector = ClusterCollector::new(jobs, extra, nodes).with_gpu_usage_source(gpu_usage);
+
+        let registry = Registry::new();
+        registry.register(Box::new(collector)).unwrap();
+        let families = registry.gather();
+        let gauge = families
+            .iter()
+            .find(|f| f.name() == "helion_node_gpus_in_use")
+            .expect("gauge present");
+        let node_1 = gauge
+            .get_metric()
+            .iter()
+            .find(|m| m.get_label().iter().any(|l| l.value() == "node-1"))
+            .expect("node-1 series present");
+        assert_eq!(node_1.get_gauge().value(), 2.0);
     }
 
     #[test]
