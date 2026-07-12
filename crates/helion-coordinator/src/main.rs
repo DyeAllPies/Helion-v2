@@ -62,11 +62,16 @@
 //! is wired via `helion_webhooks::WebhookStore` (persisted under
 //! `db_root.join("webhooks")`), `helion-api`'s `webhook_router`, and a
 //! `helion_webhooks::Dispatcher` background task subscribed to `event_bus`.
+//! Operator-cert revocation + CRL export (feature 31, #130) is wired via
+//! a dedicated `helion_persistence::Store` (persisted under
+//! `db_root.join("revocation")`), the coordinator's own `bundle.ca` as CRL
+//! signer, and `helion-api`'s `revocation_router` — always mounted, since
+//! the CA is always present (unlike the opt-in secretstore-admin/webauthn
+//! surfaces).
 //!
 //! Deferred — no Rust port exists yet for any of these, so wiring them here
 //! would mean inventing new library code inside a binary crate, which this
 //! issue's scope is "assemble what exists," not "port more libraries":
-//! - Operator-cert revocation (CRL).
 //! - The standalone Prometheus scrape endpoint (`helion-metrics::
 //!   build_registry`/`ClusterCollector`) — `cluster_handlers::get_metrics`'s
 //!   JSON `/metrics` route (already mounted below) covers the same data via
@@ -84,11 +89,12 @@ use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
     artifact_router, build_webauthn, cluster_router, groups_router, job_router, registry_router,
-    secret_policy_router, secretstore_admin_router, service_router, shares_router, webauthn_router,
-    webhook_router, workflow_router, ws_router, ArtifactApiState, ArtifactBackend, ClusterApiState,
-    CoordinatorServer, DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState,
-    RegistryApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
-    SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState,
+    revocation_router, secret_policy_router, secretstore_admin_router, service_router,
+    shares_router, webauthn_router, webhook_router, workflow_router, ws_router, ArtifactApiState,
+    ArtifactBackend, ClusterApiState, CoordinatorServer, DispatchLoop, GroupsApiState,
+    GrpcNodeDispatcher, JobApiState, RegistryApiState, RevocationApiState, SecretPolicyApiState,
+    SecretStoreAdminApiState, ServiceApiState, SharesApiState, WebAuthnApiState, WebhooksApiState,
+    WorkflowApiState, WsApiState,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -207,6 +213,10 @@ async fn main() -> Result<()> {
     // ── Webhook store (issue #9 registration/delivery, #129) ────────────
     let webhook_store =
         Arc::new(helion_webhooks::WebhookStore::open(db_root.join("webhooks")).context("open webhook store")?);
+
+    // ── Operator-cert revocation store (feature 31 CRL, #130) ───────────
+    let revocation_store =
+        Arc::new(Store::open(db_root.join("revocation")).context("open revocation store")?);
 
     // ── Artifact store (dataset upload REST surface, #126) ──────────────
     // Mirrors Go's `SetArtifactStore`: always wired, backend chosen by
@@ -340,6 +350,12 @@ async fn main() -> Result<()> {
     let groups_state = GroupsApiState { groups: group_store, auth: auth_state.clone() };
     let webhooks_state = WebhooksApiState { webhooks: webhook_store.clone(), auth: auth_state.clone() };
     let secret_policy_state = SecretPolicyApiState { policies: secret_policy_store, auth: auth_state.clone() };
+    let revocation_state = RevocationApiState {
+        db: revocation_store,
+        ca: bundle.ca.clone(),
+        auth: auth_state.clone(),
+        audit: Some(audit.clone()),
+    };
     let shares_state = SharesApiState {
         jobs: jobs.clone(),
         workflows: workflows.clone(),
@@ -357,6 +373,7 @@ async fn main() -> Result<()> {
         .merge(groups_router(groups_state))
         .merge(webhook_router(webhooks_state))
         .merge(secret_policy_router(secret_policy_state))
+        .merge(revocation_router(revocation_state))
         .merge(shares_router(shares_state))
         .merge(ws_router(ws_state));
 
