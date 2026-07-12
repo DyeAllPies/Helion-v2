@@ -542,6 +542,46 @@ impl WorkflowStore {
         tracing::info!(total, "workflow store restored from persistence");
         Ok(())
     }
+
+    /// Mirrors `rewrapWorkflowRecord`'s sweep half of
+    /// `internal/cluster/persistence_rotate.go` (feature 30, #149) — the
+    /// `WorkflowStore` counterpart to [`crate::store::JobStore::rewrap_all`].
+    /// Rereads every on-disk workflow, rewraps any child job's
+    /// `encrypted_env` entry not already under
+    /// [`helion_secretstore::KeyRing::active_version`], and rewrites the
+    /// record when at least one envelope changed. Returns
+    /// `(rewrapped_envelopes, scanned_records)`. A no-op when no keyring is
+    /// configured.
+    pub fn rewrap_all(&self) -> Result<(usize, usize)> {
+        let Some(ring) = self.keyring.as_deref() else { return Ok((0, 0)) };
+        let active = ring.active_version().get();
+        let records: Vec<Workflow> =
+            self.persistence.list(helion_persistence::PREFIX_WORKFLOWS.as_bytes())?;
+
+        let mut rewrapped = 0usize;
+        let mut scanned = 0usize;
+        for mut wf in records {
+            let mut changed = 0usize;
+            for child in &mut wf.jobs {
+                let Some(spec) = child.spec.as_mut() else { continue };
+                for blob in spec.encrypted_env.values_mut() {
+                    if blob.kek_version == active {
+                        continue;
+                    }
+                    *blob = ring.rewrap(blob).map_err(secret_env::Error::from)?;
+                    changed += 1;
+                }
+            }
+            if changed == 0 {
+                continue;
+            }
+            let key = helion_persistence::workflow_key(&wf.id);
+            self.persistence.put(&key, &wf)?;
+            rewrapped += changed;
+            scanned += 1;
+        }
+        Ok((rewrapped, scanned))
+    }
 }
 
 /// Mirrors the failed-job attribution logic inlined in Go's
@@ -1103,5 +1143,64 @@ mod tests {
         let got = wf.get("wf-restore").unwrap();
         assert_eq!(got.status(), WorkflowStatus::Running);
         assert_eq!(got.jobs[0].job_id.as_deref(), Some("wf-restore/a"));
+    }
+
+    // ── rewrap_all (feature 30, #149) ────────────────────────────────
+
+    fn keyring_v1() -> Arc<helion_secretstore::KeyRing> {
+        Arc::new(
+            helion_secretstore::KeyRing::new(
+                std::num::NonZeroU32::new(1).unwrap(),
+                &[7u8; helion_secretstore::KEK_SIZE],
+            )
+            .unwrap(),
+        )
+    }
+
+    fn workflow_with_secret(id: &str) -> Workflow {
+        let mut env = HashMap::new();
+        env.insert("TOKEN".to_string(), "s3cr3t".to_string());
+        let spec = crate::record::JobSpec {
+            env,
+            secret_keys: vec!["TOKEN".to_string()],
+            ..Default::default()
+        };
+        Workflow::new(id, "name", "owner", 50, vec![crate::workflow::WorkflowJob::new("child").with_spec(spec)])
+    }
+
+    #[test]
+    fn rewrap_all_with_no_keyring_is_noop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wf = WorkflowStore::open(dir.path().join("wf-db")).unwrap();
+        wf.submit(workflow_with_secret("wf-a")).unwrap();
+        assert_eq!(wf.rewrap_all().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn rewrap_all_advances_stale_envelopes_to_the_active_kek() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ring = keyring_v1();
+        let wf_path = dir.path().join("wf-db");
+
+        {
+            let wf = WorkflowStore::open(&wf_path).unwrap().with_keyring(Some(ring.clone()));
+            wf.submit(workflow_with_secret("wf-secret")).unwrap();
+
+            let v2 = std::num::NonZeroU32::new(2).unwrap();
+            ring.add_kek(v2, &[9u8; helion_secretstore::KEK_SIZE]).unwrap();
+            ring.set_active(v2).unwrap();
+
+            let (rewrapped, scanned) = wf.rewrap_all().unwrap();
+            assert_eq!(rewrapped, 1);
+            assert_eq!(scanned, 1);
+            assert_eq!(wf.rewrap_all().unwrap(), (0, 0));
+        }
+
+        let wf = WorkflowStore::open(&wf_path).unwrap().with_keyring(Some(ring));
+        wf.restore().unwrap();
+        assert_eq!(
+            wf.get("wf-secret").unwrap().jobs[0].spec.as_ref().unwrap().env.get("TOKEN"),
+            Some(&"s3cr3t".to_string())
+        );
     }
 }
