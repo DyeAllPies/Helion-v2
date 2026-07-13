@@ -9,10 +9,16 @@
 //!     dispatching to nodes via `helion-api::GrpcNodeDispatcher`
 //!   HTTP API server (axum, mounting helion-api's already-ported REST
 //!     routers)
-//!   Background tasks: node-prune loop, job dispatch loop
+//!   Background tasks: node-prune loop, job dispatch loop, optional
+//!     log-store reconciler loop (gated on `HELION_LOGSTORE_RECONCILE`)
 //!   Root token rotation on startup
 //!   Optional analytics pipeline, gated on `HELION_ANALYTICS_DSN`
 //!   Graceful shutdown on SIGINT/SIGTERM
+//!
+//!   `helion-coordinator analytics backfill` also dispatches to a
+//!   standalone one-shot maintenance path (`maintenance::run`), exiting
+//!   before any of the above is brought up — see that module's doc
+//!   comment.
 //!
 //! ## One `redb` file per subsystem, not Go's single-BadgerDB-plus-prefix
 //!
@@ -77,10 +83,8 @@
 //!   JSON `/metrics` route (already mounted below) covers the same data via
 //!   a different exposition format; a `/metrics/prometheus`-style route is
 //!   a follow-up, not required for parity with what's already ported.
-//! - `analytics backfill` subcommand and the Badger-log/Postgres
-//!   reconciler loop — utility/maintenance paths, not core process wiring.
-
 mod config;
+mod maintenance;
 mod mtls;
 
 use std::sync::Arc;
@@ -119,6 +123,12 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+
+    let argv: Vec<String> = std::env::args().collect();
+    if maintenance::is_backfill_subcommand(&argv) {
+        maintenance::run(&argv).await?;
+        return Ok(());
+    }
 
     let cfg = Config::from_env()?;
     tracing::info!(
@@ -514,6 +524,10 @@ async fn main() -> Result<()> {
     // `JoinHandle` is only used to check completion, not abort on drop),
     // so we don't need to keep the handle alive past this block.
     let mut analytics_pool: Option<sqlx::PgPool> = None;
+    // Unlike `Sink`, dropping a `ReconcilerHandle` without `stop()` aborts
+    // its background task (see that type's doc comment) — kept alive here
+    // and stopped explicitly alongside the other background tasks below.
+    let mut reconciler_handle: Option<helion_logstore::ReconcilerHandle> = None;
     if let Some(analytics_cfg) = &cfg.analytics {
         tracing::info!("analytics: connecting to PostgreSQL");
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -542,6 +556,38 @@ async fn main() -> Result<()> {
             buffer_limit = sink_cfg.buffer_limit,
             "analytics pipeline enabled"
         );
+
+        // ── Log-store reconciler (feature 28, #133) ──────────────────────
+        // Only meaningful once the analytics DB is up, since it confirms
+        // against `job_log_entries`; opt-in via HELION_LOGSTORE_RECONCILE,
+        // same "unset means disabled" shape as `analytics` itself — mirrors
+        // Go's inline wiring in `cmd/helion-coordinator/main.go`.
+        let reconcile_enabled = std::env::var("HELION_LOGSTORE_RECONCILE")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if reconcile_enabled {
+            let log_store_db =
+                Arc::new(Store::open(db_root.join("logs")).context("open log store")?);
+            let log_store = helion_logstore::PersistentLogStore::new(log_store_db);
+            let confirmer = helion_analytics::LogConfirmer::new(pool.clone());
+            let reconciler_cfg = helion_logstore::ReconcilerConfig {
+                interval: Duration::from_secs(
+                    (config::env_int("HELION_LOGSTORE_RECONCILE_INTERVAL_MIN", 10).max(1) as u64) * 60,
+                ),
+                min_age: Duration::from_secs(
+                    (config::env_int("HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN", 5).max(1) as u64) * 60,
+                ),
+                batch_size: config::env_int("HELION_LOGSTORE_RECONCILE_BATCH", 200).max(1) as usize,
+            };
+            tracing::info!(
+                interval = ?reconciler_cfg.interval,
+                min_age = ?reconciler_cfg.min_age,
+                batch_size = reconciler_cfg.batch_size,
+                "log-store reconciler enabled"
+            );
+            reconciler_handle = Some(helion_logstore::spawn(log_store, confirmer, reconciler_cfg));
+        }
+
         analytics_pool = Some(pool);
     }
 
@@ -559,6 +605,9 @@ async fn main() -> Result<()> {
     dispatch_task.abort();
     prune_task.abort();
     webhook_task.abort();
+    if let Some(handle) = reconciler_handle {
+        handle.stop().await;
+    }
     if let Some(pool) = analytics_pool {
         pool.close().await;
     }

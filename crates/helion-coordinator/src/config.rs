@@ -72,7 +72,7 @@ fn env_or(key: &str, default: &str) -> String {
     env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
 }
 
-fn env_int(key: &str, default: i64) -> i64 {
+pub(crate) fn env_int(key: &str, default: i64) -> i64 {
     match env::var(key) {
         Ok(v) if !v.is_empty() => match v.parse() {
             Ok(n) => n,
