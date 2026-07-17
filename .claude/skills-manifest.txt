@@ -1,0 +1,19 @@
+# generic workflow skills
+work-issue
+resolve-issue
+rust-rewrite
+ship-integration-branch
+docker-workflow
+fix-bugs
+test-loop
+parallel-test-agents
+agent-delegation
+playwright-specs
+merge-from-main
+verify-intent
+wrap-up
+# project profile (conventions + testing-conventions)
+projects/helion-v2/conventions
+projects/helion-v2/testing-conventions
+# machine profile
+machines/dennis-windows

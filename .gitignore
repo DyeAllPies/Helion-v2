@@ -41,6 +41,7 @@ CLAUDE.local.md
 .claude/*
 !.claude/skills/
 !.claude/skills/**
+!.claude/skills-manifest.txt
 
 # Local coverage output directory (profiles + HTML reports)
 .coverage/
