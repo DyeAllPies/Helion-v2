@@ -44,7 +44,10 @@ services:
       - HELION_ROTATE_TOKEN=false
       - HELION_TOKEN_FILE=/app/state/root-token
       - HELION_DB_PATH=/app/state/db
-      - HELION_EXTRA_SANS=coordinator,localhost
+      # HELION_EXTRA_SANS removed — the Rust coordinator now rejects it at
+      # startup (see #157/config.rs): its TLS identity is pinned to a fixed
+      # CN, so this Go-era var has nothing to reconcile and setting it is a
+      # startup-fatal no-op rather than the silent one it used to be.
       - HELION_CA_FILE=/app/state/ca.pem
       # Feature 39 — E2E runs on TLS-on (was: HELION_REST_TLS=off).
       # HELION_REST_CLIENT_CERT_REQUIRED=warn flips the TLS

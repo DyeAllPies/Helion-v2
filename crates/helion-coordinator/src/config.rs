@@ -141,6 +141,26 @@ impl Config {
         let node_pins = parse_node_pins(&env::var("HELION_NODE_PINS").unwrap_or_default())?;
         let ca_file = env_or("HELION_CA_FILE", "");
 
+        // #157: Go's coordinator cert carries a fixed CN ("helion-coordinator")
+        // but nodes dial with a *different* hardcoded server-name expectation
+        // ("coordinator"), so HELION_EXTRA_SANS exists there to reconcile the
+        // two literals via the cert's SAN list. This crate's node/coordinator
+        // TLS check both use the same literal ("helion-coordinator" — see
+        // `helion_auth::Bundle::new_coordinator_bundle` and
+        // `helion-node/src/main.rs`'s `mtls_channel`), so there's no mismatch
+        // to reconcile and nothing reads this var. Setting it is a no-op that
+        // looks like it's doing something, so fail loud rather than silently
+        // ignoring it — an operator carrying this env var over from a Go
+        // deployment needs to know it does nothing here, not have config that
+        // silently strays from the SAN docs.
+        if env::var("HELION_EXTRA_SANS").is_ok_and(|v| !v.is_empty()) {
+            anyhow::bail!(
+                "HELION_EXTRA_SANS is set but not used by this coordinator: the Rust build pins \
+                 the coordinator's TLS identity to a fixed CN rather than deriving SANs from this \
+                 var (see #157). Unset it — it does nothing here."
+            );
+        }
+
         let analytics = match env::var("HELION_ANALYTICS_DSN") {
             Ok(dsn) if !dsn.is_empty() => Some(AnalyticsConfig {
                 dsn,
@@ -274,6 +294,29 @@ mod tests {
     fn parse_node_pins_rejects_uppercase_hex() {
         let fp = "A".repeat(64);
         assert!(parse_node_pins(&format!("node-1:{fp}")).is_err());
+    }
+
+    /// Serializes tests that set `HELION_EXTRA_SANS` — it's process-global
+    /// state and `Config::from_env` reads the real environment.
+    static EXTRA_SANS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn extra_sans_env_var_is_startup_fatal() {
+        let _guard = EXTRA_SANS_ENV_LOCK.lock().unwrap();
+        std::env::set_var("HELION_EXTRA_SANS", "coordinator,localhost");
+        let err = match Config::from_env() {
+            Ok(_) => panic!("HELION_EXTRA_SANS must be rejected, not silently ignored"),
+            Err(err) => err,
+        };
+        std::env::remove_var("HELION_EXTRA_SANS");
+        assert!(err.to_string().contains("HELION_EXTRA_SANS"));
+    }
+
+    #[test]
+    fn extra_sans_unset_is_fine() {
+        let _guard = EXTRA_SANS_ENV_LOCK.lock().unwrap();
+        std::env::remove_var("HELION_EXTRA_SANS");
+        assert!(Config::from_env().is_ok());
     }
 
     #[test]
