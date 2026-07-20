@@ -61,6 +61,14 @@ pub struct AnalyticsApiState {
     pub audit: Option<Arc<AuditLogger>>,
     /// Per-subject token bucket, mirrors `analyticsQueryAllow` (#118).
     pub rate_limiter: Arc<RateLimiter>,
+    /// Clusters enrolled for `federation-aggregate` (#42). Empty until
+    /// Phase 6 wiring resolves it from config — `federation_aggregate` 501s
+    /// rather than querying nothing, same "unwired 501s" convention as
+    /// `audit: None` above.
+    pub clusters: Arc<Vec<ClusterConfig>>,
+    /// Shared outbound client for `federation_aggregate`'s per-cluster
+    /// fan-out.
+    pub http: reqwest::Client,
 }
 
 impl AnalyticsApiState {
@@ -99,6 +107,7 @@ pub fn router(state: AnalyticsApiState) -> Router {
         .route("/api/analytics/job-logs", get(job_logs))
         .route("/api/analytics/ml-runs", get(ml_runs))
         .route("/api/analytics/federation-export", get(federation_export))
+        .route("/api/analytics/federation-aggregate", get(federation_aggregate))
         .with_state(state)
 }
 
@@ -995,7 +1004,7 @@ async fn ml_runs(
 
 // ── federation-export ─────────────────────────────────────────────────────────
 
-#[derive(FromRow, Serialize)]
+#[derive(Clone, FromRow, Serialize, serde::Deserialize)]
 struct FederationExportRow {
     job_id: String,
     command: String,
@@ -1018,6 +1027,11 @@ struct FederationExportResponse {
     total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteFederationExportResponse {
+    rows: Vec<FederationExportRow>,
 }
 
 /// Mirrors `handleAnalyticsFederationExport` (issue #41): admin-gated raw
@@ -1086,6 +1100,133 @@ async fn federation_export(
     ok_json(FederationExportResponse { rows, total, next_cursor })
 }
 
+// ── federation-aggregate (#42) ──────────────────────────────────────────────
+
+/// One coordinator enrolled for cross-cluster aggregation. Enrollment
+/// (config source, credential storage) is out of scope for #42 per its own
+/// "Scope" section — this only consumes an already-resolved list.
+#[derive(Clone)]
+pub struct ClusterConfig {
+    pub name: String,
+    pub base_url: String,
+    pub bearer_token: String,
+}
+
+/// A [`FederationExportRow`] tagged with the cluster it came from. #42's
+/// spec explicitly rules out dedupe ("rows are cluster-scoped, just
+/// concatenated/sorted post-merge") — `cluster` is the only shape change
+/// the merge makes versus the single-coordinator row.
+#[derive(Serialize)]
+struct ClusterTaggedRow {
+    cluster: String,
+    #[serde(flatten)]
+    row: FederationExportRow,
+}
+
+#[derive(Serialize)]
+struct FederationAggregateResponse {
+    rows: Vec<ClusterTaggedRow>,
+    total: usize,
+    /// Clusters that failed to answer this round — the merge tolerates
+    /// partial failure rather than 500ing the whole request over one
+    /// unreachable cluster (#42 doesn't specify this, but an aggregator
+    /// that hard-fails on the first offline cluster isn't useful for an
+    /// operator dashboard).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cluster_errors: Vec<String>,
+}
+
+/// Fetches one cluster's `federation-export` page. Networking is isolated
+/// here so [`merge_cluster_rows`] — the part with actual logic — stays a
+/// pure, unit-testable function with no HTTP/tokio in the test path.
+async fn fetch_cluster_rows(
+    http: &reqwest::Client,
+    cluster: &ClusterConfig,
+    limit: i64,
+    cursor: Option<&str>,
+) -> Result<Vec<FederationExportRow>, String> {
+    let mut req = http
+        .get(format!("{}/api/analytics/federation-export", cluster.base_url.trim_end_matches('/')))
+        .bearer_auth(&cluster.bearer_token)
+        .query(&[("limit", limit.to_string())]);
+    if let Some(c) = cursor {
+        req = req.query(&[("cursor", c)]);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<RemoteFederationExportResponse>().await.map(|r| r.rows).map_err(|e| e.to_string())
+}
+
+/// Merges per-cluster row batches into one list, sorted ascending by
+/// `submitted_at` to match `federation_export`'s own ordering — a caller
+/// walking cursors across clusters sees the same chronological order it
+/// would get from a single coordinator.
+fn merge_cluster_rows(batches: Vec<(String, Vec<FederationExportRow>)>) -> Vec<ClusterTaggedRow> {
+    let mut merged: Vec<ClusterTaggedRow> = batches
+        .into_iter()
+        .flat_map(|(cluster, rows)| rows.into_iter().map(move |row| ClusterTaggedRow { cluster: cluster.clone(), row }))
+        .collect();
+    merged.sort_by_key(|r| r.row.submitted_at);
+    merged
+}
+
+/// Mirrors #41's `federation_export` but fans the same query out to every
+/// enrolled cluster concurrently and merges the results (#42). No
+/// dashboard consumes this yet — #43 wires it into the Analytics tab.
+async fn federation_aggregate(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+    if state.clusters.is_empty() {
+        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+    }
+
+    let limit = parse_limit(&params, "limit", 100, MAX_EVENTS_LIMIT);
+    let cursor = params.get("cursor").filter(|v| !v.is_empty()).map(String::as_str);
+
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsFederationExport,
+        &principal.id(),
+        json!({"clusters": state.clusters.len().to_string(), "limit": limit.to_string()}),
+    )
+    .await;
+
+    let fetches = state.clusters.iter().map(|cluster| {
+        let cluster = cluster.clone();
+        let http = state.http.clone();
+        async move {
+            let result = fetch_cluster_rows(&http, &cluster, limit, cursor).await;
+            (cluster.name, result)
+        }
+    });
+    let results = futures_util::future::join_all(fetches).await;
+
+    let mut batches = Vec::with_capacity(results.len());
+    let mut cluster_errors = Vec::new();
+    for (name, result) in results {
+        match result {
+            Ok(rows) => batches.push((name, rows)),
+            Err(e) => cluster_errors.push(format!("{name}: {e}")),
+        }
+    }
+
+    let mut rows = merge_cluster_rows(batches);
+    rows.truncate(limit as usize);
+    let total = rows.len();
+    ok_json(FederationAggregateResponse { rows, total, cluster_errors })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,5 +1273,43 @@ mod tests {
     fn parse_time_range_rejects_malformed_timestamp() {
         let p = params(&[("from", "not-a-date")]);
         assert!(parse_time_range(&p).is_err());
+    }
+
+    fn row_at(seconds: i64) -> FederationExportRow {
+        FederationExportRow {
+            job_id: "job".into(),
+            command: "cmd".into(),
+            priority: 0,
+            workflow_id: "wf".into(),
+            node_id: "node".into(),
+            final_status: "succeeded".into(),
+            submitted_at: OffsetDateTime::UNIX_EPOCH + Duration::seconds(seconds),
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+            attempts: 1,
+            last_error: String::new(),
+            last_exit_code: None,
+        }
+    }
+
+    #[test]
+    fn merge_cluster_rows_sorts_across_clusters_without_dedupe() {
+        let batches = vec![
+            ("us".to_string(), vec![row_at(30), row_at(10)]),
+            ("eu".to_string(), vec![row_at(20)]),
+        ];
+        let merged = merge_cluster_rows(batches);
+        let seconds: Vec<i64> =
+            merged.iter().map(|r| (r.row.submitted_at - OffsetDateTime::UNIX_EPOCH).whole_seconds()).collect();
+        assert_eq!(seconds, vec![10, 20, 30]);
+        assert_eq!(merged.len(), 3, "no dedupe across clusters, per #42's scope");
+        assert_eq!(merged[0].cluster, "us");
+        assert_eq!(merged[1].cluster, "eu");
+    }
+
+    #[test]
+    fn merge_cluster_rows_empty_batches_yields_empty() {
+        assert!(merge_cluster_rows(vec![]).is_empty());
     }
 }
