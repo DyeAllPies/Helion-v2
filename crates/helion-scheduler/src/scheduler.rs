@@ -43,6 +43,19 @@ pub enum SchedulerError {
     NoNodeMatchesSelector,
 }
 
+/// `HELION_SCHEDULER` named a real Go policy this crate hasn't ported yet
+/// (#160) — currently only `"resource-aware"` (see this module's doc
+/// comment). Kept separate from [`SchedulerError`], which describes
+/// `Scheduler::pick_for_job` runtime outcomes and is matched exhaustively
+/// at call sites (`helion-api`'s dispatch path) that have nothing to do
+/// with startup env-var parsing.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error(
+    "HELION_SCHEDULER={0:?} is not supported: this coordinator has no Rust port of that Go policy \
+     yet. Unset HELION_SCHEDULER (round-robin) or use HELION_SCHEDULER=least."
+)]
+pub struct UnsupportedPolicyError(pub String);
+
 pub type Result<T> = std::result::Result<T, SchedulerError>;
 
 /// The narrow interface `Scheduler` uses to obtain the current node list.
@@ -163,6 +176,26 @@ impl Policy for LeastLoadedPolicy {
     }
 }
 
+// ── Policy factory ───────────────────────────────────────────────────
+
+/// Builds a [`Policy`] from the `HELION_SCHEDULER` env var's raw value,
+/// mirroring Go's `PolicyFromEnv`/`policy.go`. `None`/`""` and any value
+/// Go doesn't itself recognize fall back to round-robin, matching Go's
+/// "safe default" behavior for unrecognized strings. `"resource-aware"`
+/// is a real Go policy (`NewResourceAwarePolicy`) with no Rust port yet —
+/// unlike a truly unrecognized string, silently downgrading a named,
+/// known policy to round-robin would surprise an operator carrying a Go
+/// deployment's env over, so that one value is rejected instead (#160).
+pub fn policy_from_env_value(
+    value: Option<&str>,
+) -> std::result::Result<Box<dyn Policy + Send + Sync>, UnsupportedPolicyError> {
+    match value {
+        Some("least") => Ok(Box::new(LeastLoadedPolicy::new())),
+        Some("resource-aware") => Err(UnsupportedPolicyError("resource-aware".to_string())),
+        _ => Ok(Box::new(RoundRobinPolicy::new())),
+    }
+}
+
 // ── Scheduler ────────────────────────────────────────────────────────
 
 /// Wraps a [`NodeSource`] and a [`Policy`] to select a dispatch target.
@@ -269,6 +302,35 @@ mod tests {
 
     fn scheduler_with(nodes: Vec<NodeRecord>, policy: Box<dyn Policy + Send + Sync>) -> Scheduler {
         Scheduler::new(Arc::new(nodes), policy)
+    }
+
+    // ── policy_from_env_value ───────────────────────────────────────
+
+    #[test]
+    fn policy_from_env_value_least_is_least_loaded() {
+        let policy = policy_from_env_value(Some("least")).unwrap();
+        assert_eq!(policy.name(), "least-loaded");
+    }
+
+    #[test]
+    fn policy_from_env_value_unset_is_round_robin() {
+        let policy = policy_from_env_value(None).unwrap();
+        assert_eq!(policy.name(), "round-robin");
+    }
+
+    #[test]
+    fn policy_from_env_value_unrecognized_is_round_robin() {
+        let policy = policy_from_env_value(Some("unknown-policy")).unwrap();
+        assert_eq!(policy.name(), "round-robin");
+    }
+
+    #[test]
+    fn policy_from_env_value_resource_aware_is_rejected() {
+        let err = match policy_from_env_value(Some("resource-aware")) {
+            Err(err) => err,
+            Ok(_) => panic!("resource-aware must be rejected, not silently downgraded"),
+        };
+        assert_eq!(err, UnsupportedPolicyError("resource-aware".to_string()));
     }
 
     // ── round-robin ──────────────────────────────────────────────────
