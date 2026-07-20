@@ -16,6 +16,28 @@ pub struct Bundle {
 
 impl Bundle {
     /// Creates a CA and issues a coordinator certificate from it.
+    ///
+    /// The issued cert's CN/SAN is always the fixed literal
+    /// `"helion-coordinator"` — deliberately pinned, not derived from any
+    /// network address or env var (see #157's security review). The node
+    /// agent's client-side TLS config checks against that same literal
+    /// (`helion-node/src/main.rs`'s `mtls_channel`), so hostname
+    /// verification here isn't confirming "the address I dialed," it's
+    /// confirming "a cert this cluster's own private CA issued to the one
+    /// coordinator identity that's allowed to exist." That's the actual
+    /// trust boundary — the CA — for a single-coordinator cluster, and a
+    /// fixed pin removes a class of misconfiguration (a SAN list an
+    /// operator has to keep in sync with however nodes dial) at the cost of
+    /// requiring a code change, not just a new env var, to ever support
+    /// more than one coordinator identity. Go's equivalent instead used a
+    /// second hardcoded literal (`"coordinator"`, in `cmd/helion-node/
+    /// main.go`) reconciled against the CN via the `HELION_EXTRA_SANS` env
+    /// var — no more dynamic in practice, just an extra layer of
+    /// indirection between two literals that don't match. This crate's two
+    /// literals already match, so that indirection (and `HELION_EXTRA_SANS`
+    /// itself) is dropped entirely; the coordinator now fails fast at
+    /// startup if that var is set (`helion-coordinator/src/config.rs`)
+    /// rather than silently ignoring it.
     pub fn new_coordinator_bundle() -> Result<Self> {
         let ca = CA::new(None)?;
         let issued = ca.issue_node_cert("helion-coordinator", &[])?;
