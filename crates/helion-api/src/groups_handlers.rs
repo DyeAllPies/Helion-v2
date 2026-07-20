@@ -35,12 +35,18 @@ use helion_authz::{Action, Resource};
 use helion_groups::{Group, GroupError, GroupStore};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use helion_audit::Logger as AuditLogger;
+
+use crate::auth::{authz_check, webauthn_tier_check, AuthState, AuthenticatedClaims};
 
 #[derive(Clone)]
 pub struct GroupsApiState {
     pub groups: Arc<GroupStore>,
     pub auth: AuthState,
+    /// `None` mirrors the Go original's `s.audit != nil` guard.
+    pub audit: Option<Arc<AuditLogger>>,
+    /// `HELION_AUTH_WEBAUTHN_REQUIRED` enforcement posture (feature 34, #142).
+    pub webauthn_tier: helion_webauthn::Tier,
 }
 
 impl FromRef<GroupsApiState> for AuthState {
@@ -130,10 +136,16 @@ struct GroupAddMemberRequest {
 
 async fn create_group(
     State(state): State<GroupsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Json(req): Json<GroupCreateRequest>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) =
+        webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), &principal, &auth_method, "/admin/groups")
+            .await
+    {
         return resp;
     }
     match state.groups.create(&req.name, &req.members, &principal.id()) {
@@ -144,10 +156,21 @@ async fn create_group(
 
 async fn get_group(
     State(state): State<GroupsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Path(name): Path<String>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        &format!("/admin/groups/{name}"),
+    )
+    .await
+    {
         return resp;
     }
     match state.groups.get(&name) {
@@ -158,9 +181,15 @@ async fn get_group(
 
 async fn list_groups(
     State(state): State<GroupsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) =
+        webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), &principal, &auth_method, "/admin/groups")
+            .await
+    {
         return resp;
     }
     match state.groups.list() {
@@ -174,10 +203,21 @@ async fn list_groups(
 
 async fn delete_group(
     State(state): State<GroupsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Path(name): Path<String>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        &format!("/admin/groups/{name}"),
+    )
+    .await
+    {
         return resp;
     }
     match state.groups.delete(&name) {
@@ -188,11 +228,22 @@ async fn delete_group(
 
 async fn add_member(
     State(state): State<GroupsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Path(name): Path<String>,
     Json(req): Json<GroupAddMemberRequest>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        &format!("/admin/groups/{name}/members"),
+    )
+    .await
+    {
         return resp;
     }
     match state.groups.add_member(&name, &req.principal_id) {
@@ -203,10 +254,21 @@ async fn add_member(
 
 async fn remove_member(
     State(state): State<GroupsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Path((name, principal_id)): Path<(String, String)>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        &format!("/admin/groups/{name}/members/{principal_id}"),
+    )
+    .await
+    {
         return resp;
     }
     match state.groups.remove_member(&name, &principal_id) {
@@ -226,7 +288,12 @@ mod tests {
         let groups = Arc::new(GroupStore::open(dir.path().join("groups")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let state = GroupsApiState { groups, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
+        let state = GroupsApiState {
+            groups,
+            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
+        };
         (dir, state, tokens)
     }
 

@@ -44,12 +44,14 @@
 //! the same policy can call it the same way.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{FromRef, Path, State};
+use axum::extract::{ConnectInfo, FromRef, Path, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
@@ -101,7 +103,17 @@ pub struct WebAuthnApiState {
     /// register-begin -> register-finish metadata handoff, mirrors Go's
     /// `s.webauthnRegMeta`.
     reg_meta: Arc<Mutex<HashMap<String, RegisterMetadata>>>,
+    /// Strict per-client-IP limiter scoped to the login ceremony (#163,
+    /// mirrors Go's `webauthnLoginRateLimitMiddleware`/`webauthnLoginAllow`)
+    /// — distinct from `crate::global_rate_limit`'s whole-router limiter,
+    /// which still covers this route as a lenient backstop.
+    login_rate_limiter: Arc<crate::rate_limit::RateLimiter>,
 }
+
+/// Mirrors Go's `webauthnLoginRate`/`webauthnLoginBurst`: 10 attempts per
+/// 60s per client IP.
+const LOGIN_RATE_PER_SEC: f64 = 10.0 / 60.0;
+const LOGIN_BURST: f64 = 10.0;
 
 impl WebAuthnApiState {
     pub fn new(
@@ -122,6 +134,7 @@ impl WebAuthnApiState {
             audit,
             webauthn_tier,
             reg_meta: Arc::new(Mutex::new(HashMap::new())),
+            login_rate_limiter: Arc::new(crate::rate_limit::RateLimiter::new(LOGIN_RATE_PER_SEC, LOGIN_BURST)),
         }
     }
 }
@@ -138,12 +151,45 @@ struct RegisterMetadata {
     expires: Instant,
 }
 
+/// `axum::middleware::from_fn_with_state`-compatible check for the login
+/// ceremony's stricter per-IP limiter (#163). Applied via `route_layer` so
+/// it runs before the route's own extractors (auth/body), same "innermost,
+/// before auth" positioning as Go's `webauthnLoginRateLimitMiddleware`.
+/// Missing `ConnectInfo` fails open, same rationale as
+/// `crate::global_rate_limit::global_rate_limit`.
+async fn webauthn_login_rate_limit(State(state): State<WebAuthnApiState>, req: Request, next: Next) -> axum::response::Response {
+    match req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        Some(ConnectInfo(addr)) if !state.login_rate_limiter.allow(&addr.ip().to_string()) => {
+            error_response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded")
+        }
+        Some(_) => next.run(req).await,
+        None => {
+            // #164 — same loud-on-purpose posture as
+            // `crate::global_rate_limit::global_rate_limit`.
+            tracing::error!("webauthn_login_rate_limit: no ConnectInfo on request — limiter not applied");
+            next.run(req).await
+        }
+    }
+}
+
 pub fn router(state: WebAuthnApiState) -> Router {
     Router::new()
         .route("/admin/webauthn/register-begin", post(register_begin))
         .route("/admin/webauthn/register-finish", post(register_finish))
-        .route("/admin/webauthn/login-begin", post(login_begin))
-        .route("/admin/webauthn/login-finish", post(login_finish))
+        .route(
+            "/admin/webauthn/login-begin",
+            post(login_begin).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                webauthn_login_rate_limit,
+            )),
+        )
+        .route(
+            "/admin/webauthn/login-finish",
+            post(login_finish).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                webauthn_login_rate_limit,
+            )),
+        )
         .route("/admin/webauthn/credentials", get(list_credentials))
         .route("/admin/webauthn/credentials/{id}", axum::routing::delete(revoke_credential))
         .with_state(state)
@@ -229,31 +275,7 @@ async fn webauthn_tier_check(
     auth_method: &str,
     path: &str,
 ) -> Result<(), axum::response::Response> {
-    if state.webauthn_tier == helion_webauthn::Tier::Off || auth_method == "webauthn" {
-        return Ok(());
-    }
-
-    let subject = principal.display_name().to_string();
-    audit_webauthn(
-        state,
-        principal,
-        EventType::WebauthnRequired,
-        &subject,
-        json!({
-            "subject": subject,
-            "path": path,
-            "enforced": state.webauthn_tier == helion_webauthn::Tier::On,
-        }),
-    )
-    .await;
-
-    if state.webauthn_tier == helion_webauthn::Tier::On {
-        return Err(error_response(
-            StatusCode::UNAUTHORIZED,
-            "WebAuthn-backed JWT required (HELION_AUTH_WEBAUTHN_REQUIRED=on)",
-        ));
-    }
-    Ok(())
+    crate::auth::webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), principal, auth_method, path).await
 }
 
 fn store_error_response(err: StoreError) -> axum::response::Response {
@@ -697,6 +719,20 @@ mod tests {
         addr
     }
 
+    /// Like [`spawn`], but serves with real `ConnectInfo` — needed to
+    /// exercise `webauthn_login_rate_limit` (#163), which is a no-op
+    /// without it (same as `main.rs`'s real listeners).
+    async fn spawn_with_connect_info(state: WebAuthnApiState) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        });
+        addr
+    }
+
     fn auth_client(token: &str) -> reqwest::Client {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
@@ -734,6 +770,24 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert!(body.get("publicKey").is_some());
+    }
+
+    #[tokio::test]
+    async fn login_begin_rate_limits_after_burst_exhausted() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn_with_connect_info(state).await;
+        let client = auth_client(&token);
+
+        // LOGIN_BURST is 10; the calling principal is a bootstrap-exempt
+        // admin so every request reaches the rate-limit layer before
+        // failing later validation (empty body -> 400 once admitted).
+        for _ in 0..10 {
+            let resp = client.post(format!("http://{addr}/admin/webauthn/login-begin")).send().await.unwrap();
+            assert_eq!(resp.status(), 400);
+        }
+        let resp = client.post(format!("http://{addr}/admin/webauthn/login-begin")).send().await.unwrap();
+        assert_eq!(resp.status(), 429);
     }
 
     #[tokio::test]

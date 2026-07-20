@@ -9,12 +9,14 @@
 //! env-var dynamic-loader denylist (feature 25, `crate::env_denylist`),
 //! including per-node `HELION_ENV_DENYLIST_EXCEPTIONS` overrides — this is
 //! this module's first `Arc<AuditLogger>` wiring (`JobApiState::audit`),
-//! emitting `EnvDenylistReject`/`EnvDenylistOverride` only. Still not
-//! ported: the key-level secret-ACL policy check (`checkSecretSetPolicy`,
-//! issue #27 — key-level ACL tracking is still an open backlog item).
-//! `secret_keys` declaration shape validation and GET-time redaction
-//! (feature 26) *are* ported, since both are pure functions with no
-//! external policy dependency.
+//! emitting `EnvDenylistReject`/`EnvDenylistOverride` only. `secret_keys`
+//! declaration shape validation and GET-time redaction (feature 26) are
+//! pure functions with no external policy dependency. The key-level
+//! secret-ACL "set" enforcement hook (`checkSecretSetPolicy`, issue #48) is
+//! wired via `check_secret_set_policy`/`JobApiState::secret_policy` (#144).
+//! The "reveal" hook has no Rust REST surface to hang off yet — Go's admin
+//! `POST /admin/jobs/{id}/reveal-secret` isn't ported (tracked in #144's
+//! follow-up).
 //!
 //! No `job.submit`/`job.priority_edit` audit events yet outside the
 //! env-denylist ones above (mirrors `workflow_handlers.rs`: optional
@@ -39,6 +41,7 @@ use helion_scheduler::record::{
 use helion_scheduler::retry::{Backoff, RetryPolicy};
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::{JobStore, JobStoreError};
+use helion_secretstore::{check_policy, PolicyAction, PolicyStore};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
@@ -89,6 +92,10 @@ pub struct JobApiState {
     /// `crate::env_denylist`). Empty means no per-node overrides — every
     /// denylisted key is rejected outright.
     pub env_denylist_exceptions: Vec<crate::env_denylist::EnvDenylistException>,
+    /// Key-level secret-ACL rules (#128, `helion_secretstore::policy`).
+    /// `None` mirrors Go's `s.secretPolicy == nil` — no rules configured,
+    /// every `secret_keys` declaration is allowed (#144).
+    pub secret_policy: Option<Arc<PolicyStore>>,
 }
 
 impl FromRef<JobApiState> for AuthState {
@@ -589,6 +596,51 @@ fn redact_secret_env(env: &HashMap<String, String>, secret_keys: &[String]) -> H
         .collect()
 }
 
+/// Mirrors `checkSecretSetPolicy`: every `secret_keys` entry must be
+/// permitted for the calling principal's groups by
+/// [`helion_secretstore::policy::check`] (issue #48's key-level ACL, #144).
+/// Stops at the first denied/erroring key, same fail-closed short-circuit
+/// as the Go original. `state.secret_policy: None` (no rules configured)
+/// allows everything, matching `check`'s own `store: None` semantics.
+async fn check_secret_set_policy(
+    state: &JobApiState,
+    principal: &helion_authz::Principal,
+    secret_keys: &[String],
+) -> Result<(), axum::response::Response> {
+    let Some(policy) = &state.secret_policy else {
+        return Ok(());
+    };
+    if secret_keys.is_empty() {
+        return Ok(());
+    }
+    for key in secret_keys {
+        let allowed = match check_policy(Some(policy), PolicyAction::Set, key, principal.groups()) {
+            Ok(a) => a,
+            Err(err) => {
+                tracing::error!(error = %err, key = %key, "secret policy check failed");
+                return Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, "secret policy check failed"));
+            }
+        };
+        if !allowed {
+            if let Some(audit) = &state.audit {
+                let details = serde_json::json!({
+                    "action": "set",
+                    "key": key,
+                    "reason": "principal not in a group permitted by a matching secret-policy rule",
+                });
+                if let Err(err) = audit.log(EventType::SecretPolicyDeny, &principal.id(), details, Some(principal)) {
+                    tracing::warn!(error = %err, "audit log secret_policy.deny failed");
+                }
+            }
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                format!("not permitted to set \"{key}\" as secret: a secret-policy rule restricts it to a different group"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn job_status_str(s: JobStatus) -> &'static str {
     use JobStatus::*;
     match s {
@@ -704,6 +756,9 @@ async fn submit_job(
     }
     if let Err(msg) = validate_submit_request(&req) {
         return error_response(StatusCode::BAD_REQUEST, msg);
+    }
+    if let Err(resp) = check_secret_set_policy(&state, &principal, &req.secret_keys).await {
+        return resp;
     }
 
     let max_priority = if principal.is_admin() { 100 } else { MAX_NON_ADMIN_PRIORITY };
@@ -1009,6 +1064,7 @@ mod tests {
             auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
             audit: None,
             env_denylist_exceptions: Vec::new(),
+            secret_policy: None,
         };
         (dir, state, tokens)
     }
@@ -1130,6 +1186,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_denied_by_secret_set_policy_is_403() {
+        let (dir, mut state, tokens) = open_state();
+        let policies = Arc::new(PolicyStore::open(dir.path().join("secretpolicy")).unwrap());
+        policies.create(PolicyAction::Set, "TOKEN", "sre", "user:admin").unwrap();
+        state.secret_policy = Some(policies);
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({
+                "id": "job-1",
+                "command": "echo",
+                "env": { "TOKEN": "secret-value" },
+                "secret_keys": ["TOKEN"],
+            }))
+            .send()
+            .await
+            .unwrap();
+        // The calling principal has no group membership wired (`AuthState::groups`
+        // is `None` in `open_state`), so it never satisfies the "sre"-only rule.
+        assert_eq!(resp.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn submit_allowed_when_no_secret_policy_rule_matches_key() {
+        let (dir, mut state, tokens) = open_state();
+        let policies = Arc::new(PolicyStore::open(dir.path().join("secretpolicy")).unwrap());
+        policies.create(PolicyAction::Set, "OTHER_KEY", "sre", "user:admin").unwrap();
+        state.secret_policy = Some(policies);
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({
+                "id": "job-1",
+                "command": "echo",
+                "env": { "TOKEN": "secret-value" },
+                "secret_keys": ["TOKEN"],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
     }
 
     #[tokio::test]
