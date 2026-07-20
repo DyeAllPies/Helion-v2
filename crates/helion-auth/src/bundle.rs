@@ -77,6 +77,11 @@ mod tests {
 
     #[test]
     fn coordinator_bundle_builds_tls_configs() {
+        // See helion_pqcrypto::ca::ensure_crypto_provider's doc comment:
+        // workspace-wide `cargo test` links other crates' rustls usage
+        // (aws-lc-rs) into this same process, so rustls can't auto-pick a
+        // provider without this explicit install (#105).
+        helion_pqcrypto::ca::ensure_crypto_provider();
         let bundle = Bundle::new_coordinator_bundle().unwrap();
         bundle.server_tls_config().unwrap();
         bundle.client_tls_config().unwrap();
