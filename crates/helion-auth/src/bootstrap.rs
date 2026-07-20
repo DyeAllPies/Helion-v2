@@ -34,8 +34,12 @@ pub fn new_node_bundle_from_ca_file(ca_path: impl AsRef<Path>) -> Result<Bundle>
     let ca_pem = fs::read(ca_path).map_err(|e| Error::Other(e.to_string()))?;
     let ca_pem = String::from_utf8(ca_pem).map_err(|e| Error::Other(e.to_string()))?;
 
-    // The node's own self-signed CA + cert (for client auth).
-    let mut bundle = Bundle::new_coordinator_bundle()?;
+    // The node's own self-signed CA + cert (for client auth). The identity
+    // string here is never checked by anything (it's this node's own
+    // throwaway self-signed cert, not the coordinator's — see #140/#162's
+    // `helion-node/src/main.rs` doc comments), so the coordinator default
+    // is just a convenient constant, not a meaningful identity.
+    let mut bundle = Bundle::new_coordinator_bundle(crate::bundle::DEFAULT_COORDINATOR_IDENTITY)?;
 
     // Replace the trust anchor: the node must trust the coordinator's CA,
     // not its own self-signed CA, for server certificate verification.

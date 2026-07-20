@@ -184,7 +184,7 @@ async fn main() -> Result<()> {
     workflows.restore().context("restore workflow store")?;
 
     // ── mTLS bundle (CA + coordinator cert) ─────────────────────────────
-    let bundle = Bundle::new_coordinator_bundle().context("create mTLS bundle")?;
+    let bundle = Bundle::new_coordinator_bundle(&cfg.coordinator_identity).context("create mTLS bundle")?;
     // Wires ML-DSA out-of-band verification + coordinator-signed cert
     // issuance into Register — see `NodeRegistry::set_ca`'s doc comment.
     registry.set_ca(bundle.ca.clone());

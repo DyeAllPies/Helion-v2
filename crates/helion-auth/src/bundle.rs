@@ -14,33 +14,37 @@ pub struct Bundle {
     pub key_pem: String,
 }
 
+/// Identity a coordinator uses when none is configured — a single-
+/// coordinator cluster's cert CN/SAN and the value the node side checks
+/// for (`helion-node/src/main.rs`'s `mtls_channel`) when it isn't told to
+/// expect anything else. Kept as a named constant (rather than inlined at
+/// both call sites) so the coordinator and node defaults can't drift.
+pub const DEFAULT_COORDINATOR_IDENTITY: &str = "helion-coordinator";
+
 impl Bundle {
-    /// Creates a CA and issues a coordinator certificate from it.
+    /// Creates a CA and issues a coordinator certificate from it, with the
+    /// given `identity` as the cert's CN/SAN.
     ///
-    /// The issued cert's CN/SAN is always the fixed literal
-    /// `"helion-coordinator"` — deliberately pinned, not derived from any
-    /// network address or env var (see #157's security review). The node
-    /// agent's client-side TLS config checks against that same literal
-    /// (`helion-node/src/main.rs`'s `mtls_channel`), so hostname
-    /// verification here isn't confirming "the address I dialed," it's
-    /// confirming "a cert this cluster's own private CA issued to the one
-    /// coordinator identity that's allowed to exist." That's the actual
-    /// trust boundary — the CA — for a single-coordinator cluster, and a
-    /// fixed pin removes a class of misconfiguration (a SAN list an
-    /// operator has to keep in sync with however nodes dial) at the cost of
-    /// requiring a code change, not just a new env var, to ever support
-    /// more than one coordinator identity. Go's equivalent instead used a
-    /// second hardcoded literal (`"coordinator"`, in `cmd/helion-node/
-    /// main.go`) reconciled against the CN via the `HELION_EXTRA_SANS` env
-    /// var — no more dynamic in practice, just an extra layer of
-    /// indirection between two literals that don't match. This crate's two
-    /// literals already match, so that indirection (and `HELION_EXTRA_SANS`
-    /// itself) is dropped entirely; the coordinator now fails fast at
-    /// startup if that var is set (`helion-coordinator/src/config.rs`)
-    /// rather than silently ignoring it.
-    pub fn new_coordinator_bundle() -> Result<Self> {
+    /// Prior to #162, this identity was always the fixed literal
+    /// `"helion-coordinator"` (see #157's security review) — fine for a
+    /// single-coordinator cluster, but it meant every coordinator in a
+    /// deployment shared one identity, so nothing on the node side could
+    /// distinguish which coordinator issued a cert. Callers running a
+    /// single coordinator should keep passing [`DEFAULT_COORDINATOR_IDENTITY`]
+    /// (`helion-coordinator/src/config.rs`'s `HELION_COORDINATOR_IDENTITY`
+    /// defaults to it); a deployment running more than one coordinator
+    /// (active/standby, sharded control plane) gives each one its own
+    /// `identity` here, and configures each node with the specific identity
+    /// it should trust (`helion-node`'s `--coordinator-identity` /
+    /// `HELION_COORDINATOR_IDENTITY`) rather than relying on a single
+    /// baked-in literal both sides happened to agree on. The trust boundary
+    /// is still the CA, not the hostname — `identity` only narrows "a cert
+    /// this cluster's CA issued" down to "...to the specific coordinator
+    /// this node was told to expect," which matters once more than one
+    /// coordinator identity can exist under the same CA.
+    pub fn new_coordinator_bundle(identity: &str) -> Result<Self> {
         let ca = CA::new(None)?;
-        let issued = ca.issue_node_cert("helion-coordinator", &[])?;
+        let issued = ca.issue_node_cert(identity, &[])?;
         Ok(Bundle {
             ca: Arc::new(ca),
             cert_pem: issued.cert_pem,
@@ -82,16 +86,27 @@ mod tests {
         // (aws-lc-rs) into this same process, so rustls can't auto-pick a
         // provider without this explicit install (#105).
         helion_pqcrypto::ca::ensure_crypto_provider();
-        let bundle = Bundle::new_coordinator_bundle().unwrap();
+        let bundle = Bundle::new_coordinator_bundle(DEFAULT_COORDINATOR_IDENTITY).unwrap();
         bundle.server_tls_config().unwrap();
         bundle.client_tls_config().unwrap();
     }
 
     #[test]
     fn node_bundle_shares_ca_with_coordinator() {
-        let coord = Bundle::new_coordinator_bundle().unwrap();
+        let coord = Bundle::new_coordinator_bundle(DEFAULT_COORDINATOR_IDENTITY).unwrap();
         let node = Bundle::new_node_bundle(coord.ca.clone(), "node-1").unwrap();
         assert_eq!(node.ca.cert_pem(), coord.ca.cert_pem());
         assert_ne!(node.cert_pem, coord.cert_pem);
+    }
+
+    #[test]
+    fn distinct_coordinator_identities_are_not_mutually_trusted_by_name() {
+        // #162: two coordinators sharing a CA but issued distinct
+        // identities get distinct cert CNs — a node expecting one must not
+        // silently accept the other.
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let a = Bundle::new_coordinator_bundle("coordinator-a").unwrap();
+        let b = Bundle::new_coordinator_bundle("coordinator-b").unwrap();
+        assert_ne!(a.cert_pem, b.cert_pem);
     }
 }

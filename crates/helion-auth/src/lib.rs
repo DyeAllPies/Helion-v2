@@ -10,7 +10,7 @@ mod sealed;
 mod token;
 
 pub use bootstrap::{new_node_bundle_from_ca_file, write_ca_file};
-pub use bundle::Bundle;
+pub use bundle::{Bundle, DEFAULT_COORDINATOR_IDENTITY};
 pub use claims::{Claims, TokenClaims};
 pub use error::{Error, Result};
 pub use root::write_root_token;
