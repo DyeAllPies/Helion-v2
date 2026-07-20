@@ -13,8 +13,10 @@
 //! DAG/lifecycle machinery needs (name, dependencies, condition, priority,
 //! job_id) — no `Command`/`Args`/`Env`/`Inputs`/`Outputs`/`NodeSelector`/
 //! `SecretKeys`/`Service`, and `Workflow` itself has no `Tags`/`Params`.
-//! Those land with the full job-spec proto fields a follow-up adds (the
-//! same gap blocking #77/#78/#88). This handler's request/response types
+//! Those land with the full job-spec proto fields a follow-up adds —
+//! tracked in #167 (#77/#78/#88 all closed without adding them; the
+//! pointer here was stale before #167 replaced it). This handler's
+//! request/response types
 //! are correspondingly narrower than `SubmitWorkflowRequest`/
 //! `WorkflowResponse` in the Go original — they round-trip exactly what
 //! `Workflow`/`WorkflowJob` can hold today, nothing more.
