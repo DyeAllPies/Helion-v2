@@ -226,8 +226,15 @@ async fn main() -> Result<()> {
         Arc::new(helion_webhooks::WebhookStore::open(db_root.join("webhooks")).context("open webhook store")?);
 
     // ── Operator-cert revocation store (feature 31 CRL, #130) ───────────
-    let revocation_store =
-        Arc::new(Store::open(db_root.join("revocation")).context("open revocation store")?);
+    // #152 — RevocationStore owns an Arc<Store> and is built once here,
+    // then shared as Arc<RevocationStore> (not reloaded per request): a
+    // per-request prefix-scan reload stopped being cheap once #151 wired
+    // is_revoked into the per-request mTLS hot path.
+    let revocation_db = Arc::new(Store::open(db_root.join("revocation")).context("open revocation store")?);
+    let revocation_store = Arc::new(
+        helion_pqcrypto::revocation::RevocationStore::load(revocation_db)
+            .context("load revocation store")?,
+    );
 
     // ── Artifact store (dataset upload REST surface, #126) ──────────────
     // Mirrors Go's `SetArtifactStore`: always wired, backend chosen by
@@ -391,12 +398,12 @@ async fn main() -> Result<()> {
         webauthn_tier: cfg.webauthn_tier,
     };
     // #151 — the mTLS/auth-layer revocation gate needs the same store the
-    // admin revocation routes use; cloned here since `RevocationApiState`
-    // takes ownership of `revocation_store` below.
+    // admin revocation routes use; cloned here (cheap — Arc) since
+    // `RevocationApiState` takes its own clone below.
     let revocation_check =
-        helion_api::RevocationCheck { db: revocation_store.clone(), audit: Some(audit.clone()) };
+        helion_api::RevocationCheck { store: revocation_store.clone(), audit: Some(audit.clone()) };
     let revocation_state = RevocationApiState {
-        db: revocation_store,
+        store: revocation_store,
         ca: bundle.ca.clone(),
         auth: auth_state.clone(),
         audit: Some(audit.clone()),

@@ -12,18 +12,16 @@
 //! Every route runs `Action::Admin` against `Resource::system()`, matching
 //! `secret_policy_handlers`'s handler-level-check convention.
 //!
-//! ## `RevocationStore`'s borrow vs. `Clone + 'static` state
+//! ## Shared `Arc<RevocationStore>` state (#152)
 //!
-//! `helion_pqcrypto::revocation::RevocationStore<'a>` borrows `&'a
-//! helion_persistence::Store` and caches the revoked set in memory — a
-//! shape that doesn't fit axum state directly (no self-referential struct).
-//! Unlike `job_handlers`/`secret_policy_handlers`'s stores (which own their
-//! `Store` internally), this state holds `Arc<helion_persistence::Store>`
-//! and reloads a fresh `RevocationStore` per request. Revocation traffic is
-//! rare admin activity (not a request-hot-path check — that's
-//! `RevocationStore::is_revoked`, used by mTLS middleware, out of scope
-//! here), so the extra prefix scan per request is the right trade against
-//! adding unsafe/self-referential machinery.
+//! `helion_pqcrypto::revocation::RevocationStore` owns an `Arc<
+//! helion_persistence::Store>` (not a borrow) and is built once at
+//! coordinator startup, then held as `Arc<RevocationStore>` state here —
+//! same shape `helion_secretstore::PolicyStore` already uses. An earlier
+//! version reloaded a fresh `RevocationStore` (a full prefix scan) on every
+//! request instead, a trade-off accepted when revocation admin traffic was
+//! rare; that stopped being true once #151 wired `is_revoked` into the
+//! per-request mTLS hot path, so the store is cached now.
 
 use std::sync::Arc;
 
@@ -46,7 +44,7 @@ const CRL_VALIDITY: TimeDuration = TimeDuration::hours(24);
 
 #[derive(Clone)]
 pub struct RevocationApiState {
-    pub db: Arc<helion_persistence::Store>,
+    pub store: Arc<RevocationStore>,
     pub ca: Arc<CA>,
     pub auth: AuthState,
     pub audit: Option<Arc<AuditLogger>>,
@@ -162,10 +160,7 @@ async fn revoke_operator_cert(
         return error_response(StatusCode::BAD_REQUEST, "reason is required");
     }
 
-    let store = match RevocationStore::load(&state.db) {
-        Ok(s) => s,
-        Err(err) => return pq_error_response(err),
-    };
+    let store = &state.store;
     let actor = principal.id();
     let (rec, is_new) = match store.revoke(RevocationRecord {
         serial_hex: norm,
@@ -226,10 +221,7 @@ async fn list_revocations(
     {
         return resp;
     }
-    let store = match RevocationStore::load(&state.db) {
-        Ok(s) => s,
-        Err(err) => return pq_error_response(err),
-    };
+    let store = &state.store;
     let list = store.list();
     let revocations: Vec<RevocationItem> = list.iter().map(RevocationItem::from).collect();
     Json(RevocationListResponse { total: revocations.len(), revocations }).into_response()
@@ -248,10 +240,7 @@ async fn get_crl(
     {
         return resp;
     }
-    let store = match RevocationStore::load(&state.db) {
-        Ok(s) => s,
-        Err(err) => return pq_error_response(err),
-    };
+    let store = &state.store;
     let list = store.list();
     let mut revoked = Vec::with_capacity(list.len());
     for rec in &list {
@@ -288,11 +277,12 @@ mod tests {
     fn open_state() -> (tempfile::TempDir, RevocationApiState, Arc<helion_auth::TokenManager>) {
         let dir = tempdir().unwrap();
         let db = Arc::new(helion_persistence::Store::open(dir.path().join("revocation")).unwrap());
+        let store = Arc::new(RevocationStore::load(db).unwrap());
         let auth_store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(auth_store, None).unwrap());
         let ca = Arc::new(CA::new(None).unwrap());
         let state = RevocationApiState {
-            db,
+            store,
             ca,
             auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
             audit: None,

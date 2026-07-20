@@ -4,9 +4,18 @@
 //! Mirrors the Go `BadgerRevocationStore`: an append-only revocation set with
 //! an in-memory cache for the O(1) `is_revoked` hot-path check, loaded from
 //! the store at construction and written-through on every `revoke`.
+//!
+//! `db` is an owned `Arc<Store>` rather than a borrowed `&'a Store` (#152) —
+//! matching `helion_secretstore::PolicyStore`'s shape — so one
+//! `RevocationStore` can be built once at coordinator startup and held as
+//! long-lived `Arc<RevocationStore>` state, instead of every caller
+//! reloading (a full prefix scan) on each request. That was a real cost by
+//! the time `is_revoked` became a per-request mTLS hot-path check (#151),
+//! not just the rare admin revoke/list/CRL traffic #152 originally weighed
+//! this trade-off against.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -73,17 +82,17 @@ fn revocation_key(serial_hex: &str) -> Vec<u8> {
 
 /// Persisted, cached revoked-serial set. Thread-safe: the in-memory cache is
 /// guarded by an `RwLock` and mirrors the on-disk set loaded at construction.
-pub struct RevocationStore<'a> {
-    db: &'a helion_persistence::Store,
+pub struct RevocationStore {
+    db: Arc<helion_persistence::Store>,
     cache: RwLock<HashMap<String, RevocationRecord>>,
 }
 
-impl<'a> RevocationStore<'a> {
+impl RevocationStore {
     /// Loads the persisted revocation set into an in-memory cache. Corrupt
     /// entries are skipped (logged via the returned count) rather than
     /// failing construction — a single malformed record must not prevent
     /// other revocations from being enforced.
-    pub fn load(db: &'a helion_persistence::Store) -> Result<Self> {
+    pub fn load(db: Arc<helion_persistence::Store>) -> Result<Self> {
         let raw = db.list::<RawJson>(REVOCATION_KEY_PREFIX.as_bytes())?;
         let mut cache = HashMap::new();
         for entry in raw {
@@ -185,8 +194,8 @@ mod tests {
     #[test]
     fn revoke_then_is_revoked() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Store::open(dir.path().join("revocation.redb")).unwrap();
-        let store = RevocationStore::load(&db).unwrap();
+        let db = Arc::new(Store::open(dir.path().join("revocation.redb")).unwrap());
+        let store = RevocationStore::load(db).unwrap();
 
         assert!(!store.is_revoked("abcd"));
         let (_, is_new) = store.revoke(rec("0xABCD")).unwrap();
@@ -198,8 +207,8 @@ mod tests {
     #[test]
     fn revoke_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Store::open(dir.path().join("revocation.redb")).unwrap();
-        let store = RevocationStore::load(&db).unwrap();
+        let db = Arc::new(Store::open(dir.path().join("revocation.redb")).unwrap());
+        let store = RevocationStore::load(db).unwrap();
 
         let (first, is_new1) = store.revoke(rec("abcd")).unwrap();
         let (second, is_new2) = store.revoke(rec("abcd")).unwrap();
@@ -213,13 +222,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revocation.redb");
         {
-            let db = Store::open(&path).unwrap();
-            let store = RevocationStore::load(&db).unwrap();
+            let db = Arc::new(Store::open(&path).unwrap());
+            let store = RevocationStore::load(Arc::clone(&db)).unwrap();
             store.revoke(rec("abcd")).unwrap();
             db.close().unwrap();
         }
-        let db = Store::open(&path).unwrap();
-        let store = RevocationStore::load(&db).unwrap();
+        let db = Arc::new(Store::open(&path).unwrap());
+        let store = RevocationStore::load(db).unwrap();
         assert!(store.is_revoked("abcd"));
         assert_eq!(store.list().len(), 1);
     }
@@ -227,8 +236,8 @@ mod tests {
     #[test]
     fn get_missing_returns_not_found() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Store::open(dir.path().join("revocation.redb")).unwrap();
-        let store = RevocationStore::load(&db).unwrap();
+        let db = Arc::new(Store::open(dir.path().join("revocation.redb")).unwrap());
+        let store = RevocationStore::load(db).unwrap();
         assert!(matches!(store.get("abcd"), Err(Error::RevocationNotFound)));
     }
 }

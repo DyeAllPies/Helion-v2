@@ -153,31 +153,20 @@ struct ErrorResponse {
 /// [`enforce_client_cert_tier`] itself already documents: this layer wraps
 /// the whole router, so widening a shared state struct for it would touch
 /// every one of that struct's construction sites for a feature most of them
-/// don't care about. `db` is the same `Arc<helion_persistence::Store>`
-/// `RevocationApiState::db` holds; a fresh `RevocationStore` is loaded from
-/// it per request (cheap in-memory scan, same cost model already accepted
-/// for the admin revocation routes) rather than held across requests, since
-/// `RevocationStore<'a>` borrows its `Store` and can't live in `Clone`
-/// axum state without self-referential machinery.
+/// don't care about. `store` is the same `Arc<RevocationStore>`
+/// `RevocationApiState::store` holds (#152) — built once at coordinator
+/// startup and shared, not reloaded per request: this runs on every
+/// request once `tier != Off`, so a per-request prefix-scan reload would
+/// have made revocation enforcement the single most expensive part of the
+/// request path it gates.
 #[derive(Clone)]
 pub struct RevocationCheck {
-    pub db: Arc<helion_persistence::Store>,
+    pub store: Arc<RevocationStore>,
     pub audit: Option<Arc<AuditLogger>>,
 }
 
 fn is_serial_revoked(revocation: &RevocationCheck, serial_hex: &str) -> bool {
-    match RevocationStore::load(&revocation.db) {
-        Ok(store) => store.is_revoked(serial_hex),
-        Err(err) => {
-            // Fail-open: unlike the admin revocation routes (rare, explicit
-            // calls that can afford to 500 on a store error), this runs on
-            // every request once tier != Off — a transient load error here
-            // must degrade to "not enforced this request", not "coordinator
-            // serves nothing".
-            tracing::error!(error = %err, "revocation store load failed; treating cert as not revoked");
-            false
-        }
-    }
+    revocation.store.is_revoked(serial_hex)
 }
 
 fn audit_revoked_used(revocation: &RevocationCheck, tier: ClientCertTier, path: &str, cert: &VerifiedPeerCert) {
@@ -356,19 +345,17 @@ mod tests {
     fn revocation_check(revoked_serial_hex: &str) -> (tempfile::TempDir, RevocationCheck) {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(helion_persistence::Store::open(dir.path().join("revocation.redb")).unwrap());
-        {
-            let store = RevocationStore::load(&db).unwrap();
-            store
-                .revoke(helion_pqcrypto::revocation::RevocationRecord {
-                    serial_hex: revoked_serial_hex.to_string(),
-                    common_name: "alice@ops".into(),
-                    revoked_at: time::OffsetDateTime::now_utc(),
-                    revoked_by: "admin".into(),
-                    reason: "laptop stolen".into(),
-                })
-                .unwrap();
-        }
-        (dir, RevocationCheck { db, audit: None })
+        let store = Arc::new(RevocationStore::load(db).unwrap());
+        store
+            .revoke(helion_pqcrypto::revocation::RevocationRecord {
+                serial_hex: revoked_serial_hex.to_string(),
+                common_name: "alice@ops".into(),
+                revoked_at: time::OffsetDateTime::now_utc(),
+                revoked_by: "admin".into(),
+                reason: "laptop stolen".into(),
+            })
+            .unwrap();
+        (dir, RevocationCheck { store, audit: None })
     }
 
     async fn spawn(app: Router) -> std::net::SocketAddr {
