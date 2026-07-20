@@ -99,7 +99,7 @@ use helion_api::{
     ArtifactBackend, ClusterApiState, CoordinatorServer, DispatchLoop, GroupsApiState,
     GrpcNodeDispatcher, JobApiState, RegistryApiState, RevocationApiState, SecretPolicyApiState,
     SecretStoreAdminApiState, ServiceApiState, SharesApiState, WebAuthnApiState, WebhooksApiState,
-    WorkflowApiState, WsApiState,
+    WorkflowApiState, WsApiState, RateLimiter, GLOBAL_BURST, GLOBAL_RATE,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -442,13 +442,25 @@ async fn main() -> Result<()> {
         let revocation_check = revocation_check.clone();
         async move { helion_api::enforce_client_cert_tier(client_cert_tier, Some(&revocation_check), req, next).await }
     }));
+    // #119 — router-level per-client-IP rate limiting (Go's
+    // globalRateLimitMiddleware), applied to every request regardless of
+    // auth outcome. Composed outermost (added last, so it runs first)
+    // since it's the last line of defense against a request flood that
+    // never reaches a specific handler's own gating.
+    let global_limiter = Arc::new(RateLimiter::new(GLOBAL_RATE, GLOBAL_BURST));
+    app = app.layer(axum::middleware::from_fn(move |req, next| {
+        let global_limiter = global_limiter.clone();
+        async move { helion_api::global_rate_limit(&global_limiter, req, next).await }
+    }));
     let http_task = tokio::spawn(async move {
         if client_cert_tier == helion_api::ClientCertTier::Off {
             let listener = tokio::net::TcpListener::bind(&http_addr)
                 .await
                 .with_context(|| format!("bind HTTP API listener on {http_addr}"))?;
             tracing::info!(addr = %http_addr, "HTTP API listening (plaintext)");
-            return axum::serve(listener, app).await.context("HTTP server");
+            return axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .await
+                .context("HTTP server");
         }
 
         // Feature 27 (#154) — both `warn` and `on` set the TLS layer to
@@ -468,7 +480,7 @@ async fn main() -> Result<()> {
         tracing::info!(addr = %http_addr, tier = %client_cert_tier, "HTTP API listening (TLS, client-cert tier active)");
         axum_server::bind(addr)
             .acceptor(acceptor)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await
             .context("HTTPS server")
     });
