@@ -1,90 +1,139 @@
-# Handoff — 2026-07-20 (session 2)
+# Handoff — 2026-07-20 (session 3)
 
 ## Repo state
 
-- Branch: `oxidation`, up to date with `origin/oxidation` (pushed, commit
-  `912b281`). No pending merges or unpushed work. Scratch branch
-  `rust-142-webauthn-tier-admin-coverage` was merged `--no-ff` and deleted.
+- Branch: `oxidation`, pushed to `origin/oxidation` (commit `1b98ba0` at
+  push time, plus this handoff-rotation commit on top). No pending merges
+  or unpushed work. Four scratch branches (`rust-165-reveal-secret`,
+  `rust-167-workflow-jobspec`, `rust-135-heartbeat-revocation`,
+  `rust-152-revocation-store-arc`) were each merged `--no-ff` and deleted;
+  #166's fix was small enough it was committed directly to `oxidation`
+  without a scratch branch (a deliberate one-off deviation from this
+  session's usual pattern, noted in its close comment).
 - Working tree clean.
+- Verified in Docker this session (`scripts/rust-docker-check.sh`, cached
+  named volumes, `helion-api`/`helion-coordinator`/`helion-pqcrypto`/
+  `helion-metrics`/`helion-scheduler`): build clean, `clippy -D warnings`
+  clean, tests green — `helion-scheduler` 235 passed, `helion-api` 255
+  passed, 0 failed anywhere. First session where the new work's own tests
+  (not just "nothing broke") were confirmed running and passing, not just
+  written — every prior close comment this session had said tests were
+  unrun (openssl-sys/webauthn-rs blocks native `cargo build` on this
+  Windows machine); Docker being confirmed on let that get closed out.
 
 ## What happened this session
 
-Picked up **#163**, **#164**, **#142**, and **#144** (named by the user) via
-the `rust-rewrite` skill, all on one scratch branch (the work was entangled
-across a few shared files) — all four closed and merged in one `--no-ff`
-merge, no Docker/E2E/Playwright bring-up needed beyond the per-issue
-`scripts/rust-docker-check.sh` gate.
+User named **#165, #166, #167, #144, #152, #135** directly. #144 was
+already closed from a prior session; the other five were picked up via
+the `rust-rewrite` skill, one scratch branch each, no subagent delegation
+(explicit user instruction mid-session: "don't delegate to agents").
 
-**#142** — was blocked on #127/#128/#129/#130/#131 when originally filed;
-all five closed since, so this was actionable. Extracted
-`webauthn_handlers::webauthn_tier_check` into `auth.rs` as a shared,
-state-agnostic helper (`crate::auth::webauthn_tier_check(tier, audit,
-principal, auth_method, path)`); `webauthn_handlers.rs`'s own copy now
-delegates to it. Wired it into every admin-gated route ported since #139
-that wasn't yet covered: `groups_handlers`, `secret_policy_handlers`,
-`revocation_handlers`, `secretstore_admin_handlers`, `webhook_handlers` —
-each gained `webauthn_tier`/`audit` fields on its `*ApiState`, handlers
-switched from `AuthenticatedPrincipal` to `AuthenticatedClaims`.
+**#165** — ported Go's admin `POST /admin/jobs/{id}/reveal-secret`
+(`handlers_admin.go::handleRevealSecret`) into `job_handlers.rs` as
+`reveal_secret`: admin-only, per-subject rate-limited (1/5s burst 3, new
+`JobApiState::reveal_secret_limiter`), key must be on the job's declared
+`secret_keys`, key-level secret-ACL enforced via new
+`check_secret_reveal_policy` (`PolicyAction::Reveal` — the "reveal" half
+#144 explicitly left unstarted), every reject/success audited
+(`SecretRevealReject`/`SecretRevealed`/`SecretPolicyDeny`) before
+plaintext leaves the coordinator.
 
-**#144** — wired the "set" half only. `helion_secretstore::check_policy`
-(Set action) now runs in `job_handlers::submit_job` via a new
-`JobApiState::secret_policy` field (`check_secret_set_policy`, called right
-after `validate_submit_request`, mirrors Go's `checkSecretSetPolicy`). The
-"reveal" half needs its own REST endpoint first (Go's `POST
-/admin/jobs/{id}/reveal-secret` isn't ported at all) — split to **#165**.
-Discovered along the way that `workflow_handlers.rs` has no per-child
-`secret_keys` surface at all (feature 26 never landed there) — filed
-**#167** for that (a workflow_handlers.rs doc comment pointed at #77/#78/#88
-as the tracker, but those are all closed without adding the fields; fixed
-the stale pointer too).
+**#167** — turned out narrower than its own title suggested:
+`WorkflowJob::spec`/`Workflow::{tags,params}` already existed (added
+pre-session; the module doc comment's "no Command/Args/..." claim was
+stale). The actual gap was entirely `workflow_handlers.rs`'s REST
+request/response types. `submit_workflow` now builds a real `JobSpec` per
+child job and runs a per-job validation loop mirroring Go's
+`handleSubmitWorkflow` (command/env/timeout/working_dir/artifact-bindings/
+node_selector/service-leaf-check/env-denylist/secret_keys/
+`check_secret_set_policy`), plus workflow-level `tags`/`params`
+validation. Refactored `check_secret_set_policy` to take primitives
+instead of `&JobApiState` so both handler modules share it.
 
-**#163** — ported `webauthnLoginRateLimitMiddleware`/`webauthnLoginAllow` as
-a `route_layer` on `/admin/webauthn/login-begin`/`login-finish` specifically
-(via `axum::middleware::from_fn_with_state`, so it runs before the route's
-own auth extractor — matches Go's "innermost, before auth" positioning).
-Reuses #118's `RateLimiter`, Go's exact 10-attempts/60s, burst-10 constants.
+**#135** — ported Go's `CancelStream`/`StreamRevoker`-triggered heartbeat
+teardown (new `CoordinatorServer::cancel_stream`, a generation-tagged
+`streams` registry mirroring `registerStream`/`unregisterStream`'s
+reconnect-race guard) and per-message heartbeat rate limiting (reused
+#118's `RateLimiter`, first real call site for `EventType::RateLimitHit`).
 
-**#164** — upgraded both per-IP limiters' (global + the new #163 one)
-ConnectInfo-missing fail-open log from `warn!` to `error!`. Added a
-real-listener regression test (`global_rate_limit::
-real_listener_propagates_connect_info`) that serves through the same
-`into_make_service_with_connect_info` wiring `main.rs` uses — the existing
-tests only inserted `ConnectInfo` by hand and wouldn't have caught a
-regression in the actual listener wiring. Didn't pursue a Prometheus metric
-for the fail-open path (the suggested option 2): discovered
-`helion-metrics::EventCounters` is registered but never actually
-incremented anywhere in the running coordinator — filed **#166** for that
-separately rather than building new plumbing on top of a dead one.
+**#166** — `helion-metrics::EventCounters` was registered into every
+`/metrics/prometheus` scrape's registry but the handle was discarded, so
+`helion_auth_fail_total`/`helion_submission_rejected_total` always read
+zero. Considered wiring real increments (auth failures have one choke
+point; submission rejections don't — ~20 early-return branches each in
+`submit_job`/`submit_workflow`, no Go-style single terminal checkpoint;
+`AuthState` alone has 57 construction sites). Took the issue's other
+offered resolution: `build_registry` no longer auto-creates/registers an
+`EventCounters` at all. `EventCounters` itself untouched for whenever
+real wiring is worth the cost.
 
-Docker-check gotcha this session: none new — `scripts/rust-docker-check.sh`
-worked as documented for build/clippy/test across `helion-api` +
-`helion-coordinator`. `docker builder prune -f` run at session end per the
-existing `target/`-in-named-volume gate.
+**#152** — `RevocationStore` used to borrow `&'a Store`, forcing a full
+prefix-scan reload on every call; #152 accepted that when revocation was
+rare admin traffic, but #151 (closed pre-session) had since wired
+`is_revoked` into the per-request mTLS hot path, invalidating that
+premise. `RevocationStore` now owns `Arc<Store>` (matches
+`PolicyStore`'s shape) and is built once at coordinator startup, shared
+as `Arc<RevocationStore>` into both the admin routes and the mTLS gate.
 
-Process note: started editing `auth.rs` before creating the scratch branch
-(should have branched first per the skill) — caught it a few files in and
-created the branch mid-flow before anything was committed, so no lasting
-effect, just a self-correction worth remembering to avoid next time.
+## Issues filed this session (wrap-up audit catch)
 
-## What's next
+**Process note: wrap-up wasn't run before the first "done" report this
+session — the user had to ask for it explicitly.** Running it
+retroactively surfaced three real gaps that had been enumerated in close
+comments as "deferred"/"still a follow-up" without ever getting a
+tracking issue, which is exactly the failure mode #21/#120/#147 already
+burned this repo on once each. Filed immediately on discovery rather than
+left as another repeat of that pattern:
 
-No issue explicitly named by the user for next session. Filed this session
-(new, not yet picked up): **#165** (P3, reveal-secret endpoint + hook),
-**#166** (P3, dead `EventCounters` plumbing), **#167** (P3, `WorkflowJob`
-missing job-spec fields incl. `secret_keys`).
+- **#168** (P2) — no Rust REST route calls `NodeRegistry::revoke_node` at
+  all; `cancel_stream` (#135, this session) has no live caller as a
+  result, only test coverage.
+- **#169** (P3) — `workflow_params::substitute_params*` (feature 1's
+  `{{key}}` templating) is fully implemented and tested but never called
+  from `Workflow::start`; `params` now validate and persist (#167, this
+  session) but never actually substitute into `command`/`args`/`env`.
+- **#170** (P3) — `POST /workflows` has no `?dry_run=` preflight; `POST
+  /jobs` does (feature 24).
 
-Other open `rust-rewrite`-labeled issues, roughly cheapest-first
-(cargo/Docker-check testable, no E2E):
+## Suggested next group
 
-- **#152** (P3): `RevocationStore`'s per-request reload may need
-  revisiting under load.
-- **#135** (P3): heartbeat revocation-triggered stream teardown + rate
-  limiting.
-- **#114** (P3): `helion-analytics` `pg_sink.rs` live-Postgres parity
-  pass (needs a real Postgres — likely Docker-gated).
-- **#156** (P3): Nginx loopback-proxy header path for client-cert mTLS.
+**#168, #169, #170** as one session: all three surfaced from this
+session's own work (#135 and #167 respectively), so the context is
+freshest, and all three are small, self-contained `helion-api`-crate
+changes with no new native-build surprises expected (same
+openssl-sys/webauthn-rs Docker-required situation as every other
+`helion-api` issue this session, nothing new). #168 is the only P2 of the
+three and the one with real security-surface weight — an admin can't
+actually revoke a compromised node's access via REST today, only via a
+direct library call in a test. Do that one first if the session runs
+short.
 
-Still explicitly deferred, not abandoned, per earlier sessions' steer:
-**#159** (P2, E2E verification, blocks #122), **#122** (P2, CI flip),
-**#65** (P2, Phase 6 cutover) — all Docker/E2E-heavy. Don't default back
-to these unless asked.
+Not part of that recommendation but still open and worth knowing about:
+**#114** (P3, deferred — live-Postgres parity pass on `pg_sink.rs`, no
+session has had a local DB yet), **#119** (P3, deferred — per-subject
+rate limiter gap on job/workflow REST routes), **#122** (CI flip to
+Rust-only — deliberately still blocked per #65's original gate
+sequencing, not by anything from this session; check that issue before
+assuming it's unblocked).
+
+## Conventions confirmed this session
+
+- `scripts/rust-docker-check.sh <cargo-subcommand> -p <crate> [-p
+  <crate>...]` is the right per-issue tool (cached named volumes) —
+  `scripts/test-rust-docker.sh` (uncached, whole-workspace) is the
+  end-of-rewrite gate, not a per-issue one. Confirmed again this session
+  it works exactly as documented; the script's own `tail -n 200` inside
+  the container can truncate an earlier crate's full test summary out of
+  the printed log when running several packages at once — re-run scoped
+  to one crate if you need to actually see (not just trust the exit
+  code for) a specific crate's result line.
+- When a session commits directly to `oxidation` without a scratch branch
+  for a genuinely small fix (as #166 did here), say so explicitly in the
+  close comment — don't let it read as an accidental skip of the usual
+  branch/merge/delete ceremony.
+- `cargo fmt --check` catching zero parse errors is a real (if weak)
+  signal when native `cargo build` is unavailable — but it is not a
+  substitute for the Docker check once Docker is confirmed on; run the
+  real thing when it's available, as this session eventually did, and
+  don't declare a session's work "done" before that happens if Docker is
+  or becomes available before the session ends.
