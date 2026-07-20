@@ -40,10 +40,12 @@ use helion_persistence::Store as PersistenceStore;
 use helion_secretstore::KeyRing;
 use serde_json::json;
 
+use crate::record::JobSpec;
 use crate::secret_env;
 use crate::status::JobStatus;
 use crate::store::JobStore;
 use crate::workflow::{now_nanos, Result, Workflow, WorkflowError, WorkflowStatus};
+use crate::workflow_params::{substitute_params, substitute_params_map, substitute_params_slice};
 
 /// The coordinator's in-memory index of all workflows, durable via
 /// `helion_persistence::Store`.
@@ -166,6 +168,7 @@ impl WorkflowStore {
         }
 
         let default_priority = w.priority;
+        let params = w.params.clone();
         for i in 0..w.jobs.len() {
             let name = w.jobs[i].name.clone();
             let job_id = format!("{workflow_id}/{name}");
@@ -174,26 +177,22 @@ impl WorkflowStore {
 
             let mut record = crate::record::JobRecord::new(job_id);
             record.priority = priority;
-            // Stamp `workflow_id` so dependency-aware dispatch
+            // Materializes the `WorkflowJob` template's `JobSpec`
+            // (`command`/`args`/`env`/...) into the real job, applying
+            // `Workflow::params` substitution (#169; `workflow_params`'s
+            // module doc comment already documented this as the intended
+            // `Start()`-time wiring, but no caller existed until now — a
+            // workflow submitted with `params` set and a `{{key}}`
+            // placeholder in a job's `command`/`args`/`env` previously
+            // shipped that placeholder to the node verbatim, and in fact
+            // the template's `command`/`args`/`env` weren't copied over at
+            // all pre-#169, only `workflow_id` was stamped). Also stamps
+            // `workflow_id` so dependency-aware dispatch
             // (`helion-api::dispatch`'s `dispatch_pending`) can recognise
-            // this job as workflow-gated rather than standalone-eligible.
-            // Pre-#111 this field was left unset on every materialized
-            // job, which `dispatch_pending` happened to tolerate by
-            // treating a `None` workflow_id as "no gating" — i.e. every
-            // workflow job dispatched immediately, ignoring `depends_on`
-            // entirely. Caught by #111's event-driven-retrigger test,
-            // which only exercises real gating; fixed here rather than
-            // worked around in the test, since it's the one piece of
-            // `WorkflowStore::start` this field was always meant to set
-            // (mirrors Go's `Start`, which always populates `JobSpec` from
-            // the `WorkflowJob` template — this Rust port just hadn't
-            // wired `WorkflowID` through yet, see `workflow.rs`'s
-            // "Deferred: workflow parameter substitution" doc note for the
-            // sibling gaps in this area).
-            record.spec = Some(crate::record::JobSpec {
-                workflow_id: Some(workflow_id.to_string()),
-                ..Default::default()
-            });
+            // this job as workflow-gated rather than standalone-eligible —
+            // see #111's event-driven-retrigger test for why that stamp
+            // matters on its own.
+            record.spec = Some(materialize_job_spec(w.jobs[i].spec.as_ref(), workflow_id, &params));
 
             if let Err(err) = jobs.submit_record(record) {
                 w.set_status(WorkflowStatus::Failed);
@@ -584,6 +583,24 @@ impl WorkflowStore {
     }
 }
 
+/// Mirrors `substituteParamsMap`/`substituteParamsSlice`/`substituteParams`
+/// applied to a workflow job template at `Start()` time: copies `template`
+/// (a `WorkflowJob`'s own `JobSpec`, or an empty one if the job declared
+/// none) and substitutes `Workflow::params` into `command`/`args`/`env`
+/// only — `secret_keys`/`inputs`/`outputs`/`node_selector`/etc. pass
+/// through verbatim, matching `substituteParamsMap`'s "keys are never
+/// substituted" contract (the Go original only ever substitutes into these
+/// three string-valued fields, never job metadata). `workflow_id` is
+/// stamped afterward so it wins over anything (nothing) the template set.
+fn materialize_job_spec(template: Option<&JobSpec>, workflow_id: &str, params: &HashMap<String, String>) -> JobSpec {
+    let mut spec = template.cloned().unwrap_or_default();
+    spec.command = substitute_params(&spec.command, params);
+    spec.args = substitute_params_slice(&spec.args, params);
+    spec.env = substitute_params_map(&spec.env, params);
+    spec.workflow_id = Some(workflow_id.to_string());
+    spec
+}
+
 /// Mirrors the failed-job attribution logic inlined in Go's
 /// `OnJobCompleted`: use the job that triggered this call if it was the
 /// failing one, otherwise scan for the first non-successful job.
@@ -714,6 +731,57 @@ mod tests {
 
         assert_eq!(jobs.get("wf-2/a").unwrap().status(), JobStatus::Pending);
         assert_eq!(jobs.get("wf-2/a").unwrap().priority, 50);
+    }
+
+    #[test]
+    fn start_copies_job_template_spec_onto_the_materialized_job() {
+        let (_dir, wf, jobs) = open_temp();
+        let spec = JobSpec { command: "echo".to_string(), args: vec!["hi".to_string()], ..Default::default() };
+        let w = Workflow::new("wf-spec", "x", "owner", 50, vec![WorkflowJob::new("a").with_spec(spec)]);
+        wf.submit(w).unwrap();
+        wf.start("wf-spec", &jobs).unwrap();
+
+        let job = jobs.get("wf-spec/a").unwrap();
+        let spec = job.spec.as_ref().unwrap();
+        assert_eq!(spec.command, "echo");
+        assert_eq!(spec.args, vec!["hi".to_string()]);
+        assert_eq!(spec.workflow_id.as_deref(), Some("wf-spec"));
+    }
+
+    #[test]
+    fn start_substitutes_workflow_params_into_command_args_and_env() {
+        let (_dir, wf, jobs) = open_temp();
+        let spec = JobSpec {
+            command: "{{bin}}".to_string(),
+            args: vec!["--in".to_string(), "{{dataset}}".to_string()],
+            env: HashMap::from([("DATA".to_string(), "{{dataset}}".to_string())]),
+            ..Default::default()
+        };
+        let mut w = Workflow::new("wf-params", "x", "owner", 50, vec![WorkflowJob::new("a").with_spec(spec)]);
+        w.params = HashMap::from([
+            ("bin".to_string(), "/usr/bin/train".to_string()),
+            ("dataset".to_string(), "s3://bucket/data".to_string()),
+        ]);
+        wf.submit(w).unwrap();
+        wf.start("wf-params", &jobs).unwrap();
+
+        let job = jobs.get("wf-params/a").unwrap();
+        let spec = job.spec.as_ref().unwrap();
+        assert_eq!(spec.command, "/usr/bin/train");
+        assert_eq!(spec.args, vec!["--in".to_string(), "s3://bucket/data".to_string()]);
+        assert_eq!(spec.env.get("DATA"), Some(&"s3://bucket/data".to_string()));
+    }
+
+    #[test]
+    fn start_leaves_unknown_placeholders_verbatim() {
+        let (_dir, wf, jobs) = open_temp();
+        let spec = JobSpec { command: "{{missing}}".to_string(), ..Default::default() };
+        let w = Workflow::new("wf-unknown", "x", "owner", 50, vec![WorkflowJob::new("a").with_spec(spec)]);
+        wf.submit(w).unwrap();
+        wf.start("wf-unknown", &jobs).unwrap();
+
+        let job = jobs.get("wf-unknown/a").unwrap();
+        assert_eq!(job.spec.as_ref().unwrap().command, "{{missing}}");
     }
 
     #[test]
