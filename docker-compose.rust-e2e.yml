@@ -3,10 +3,12 @@
 # Standalone (not an overlay) full-Rust cluster: Rust coordinator +
 # two Rust nodes, no Go process anywhere. This is a scoped smoke-test
 # harness for #121, not a drop-in replacement for docker-compose.e2e.yml's
-# Playwright suite — the Rust coordinator doesn't yet serve REST over TLS,
-# doesn't require client certs, and doesn't mount an artifacts/webhooks/
-# operator-groups/secret-ACL/CRL router (see #126-#131), so the existing
-# dashboard E2E specs that exercise those routes can't pass against it yet.
+# Playwright suite — it has no TLS-REST wiring, no dashboard, and doesn't
+# start MinIO/Postgres, so the existing dashboard E2E specs can't run
+# against it as-is (as opposed to lacking the routes themselves — #126-131
+# closed 2026-07, the coordinator now mounts every router those specs need;
+# see #159 for the still-open work of actually running the suite against a
+# stack shaped like this one, TLS/MinIO/Postgres included).
 # Use this to verify the core loop: nodes register, heartbeat, and run a
 # job dispatched by the Rust coordinator, entirely in Rust.
 #
