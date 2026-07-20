@@ -22,6 +22,7 @@ prometheus = "0.14"
 helion-webauthn    = { path = "../helion-webauthn" }
 helion-artifacts   = { path = "../helion-artifacts" }
 helion-webhooks    = { path = "../helion-webhooks" }
+url = "2"
 webauthn-rs = { version = "0.5", default-features = false }
 uuid = { version = "1", features = ["v5"] }
 tonic   = "0.12"
