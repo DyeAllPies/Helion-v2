@@ -460,6 +460,7 @@ impl S3Store {
             "helion-artifacts-s3-config",
         );
         let sdk_config = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
             .region(aws_config::Region::new(region))
             .endpoint_url(endpoint_url)
             .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(
