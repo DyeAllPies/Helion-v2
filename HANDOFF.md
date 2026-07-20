@@ -55,31 +55,33 @@ hard reject).
 
 Full open `rust-rewrite`-labelled backlog as of this handoff: #65, #66,
 #114, #122, #123, #159, #162. Per the `rust-rewrite` skill, #65/#66/#122/
-#123 are cutover/docs-refresh issues and always sort last.
+#123 are cutover/docs-refresh issues and always sort last. **#159 stays
+last of the non-cutover items** — its own re-sequencing comment is
+explicit that it's meant to be picked up only after every other fixable
+rust-rewrite issue is closed (needs an expensive full-stack
+`docker-compose.e2e.yml` bring-up; #161, the node-agent swap #159
+depended on, is already closed, so #159 itself is unblocked whenever it's
+its turn — just not yet).
 
-**#171/#156 were the last non-cutover, non-blocked, non-informational
-issues.** Per the fixed ordering established last session (fix everything
-fixable without a live Playwright/Docker E2E bring-up first -> **then**
-#159 -> **then** CI/cutover), **#159 is next.**
+**Next pick: #114** (P3, deferred — live-Postgres parity pass on
+`crates/helion-analytics/src/pg_sink.rs` against Go's
+`internal/analytics/{sink.go,sink_unified.go}`). **Correcting the prior
+handoff's framing: this is not actually environmentally blocked.**
+`docker-compose.yml` already defines a standalone `analytics-db` service
+(`postgres:16-alpine`, profile `analytics`) exposed on
+`127.0.0.1:5432` — `docker compose --profile analytics up -d
+analytics-db` gets a live Postgres without any full E2E/coordinator
+bring-up. Earlier handoffs assumed "no session has had a local DB yet"
+meant the DB itself was unavailable; it just meant no one had started
+the already-defined container. #114's own body has the full task list:
+run the same event fixtures through both the Go sink and
+`PgSink::flush_batch`, diff rows across all ten feature-28 tables, with
+particular attention called out for `nilIfEmpty`/`nullIfZero` NULL
+transcription slips, the `workflow_outcomes.started_at` RFC3339 parse
+path, and `auth_events.remote_ip`'s `::inet` cast.
 
-**#159** (P2 — live Playwright E2E verification, blocks #122): a real
-`docker-compose.e2e.yml` bring-up (not the smoke-only
-`docker-compose.rust-e2e.yml`) running the actual 11-spec Playwright
-list, which has never been attempted end-to-end — the one attempt so far
-found a real bug (#158, S3 `behavior_version` panic) before the
-coordinator even reached a stable running state, meaning the other 10
-specs were never reached. Treat this as **likely multi-session**: budget
-a session just for the live bring-up + first-failure triage, expect to
-file follow-up issues per spec rather than fixing everything inline
-(same split-playbook pattern #70/#72/#73/#75 established). Read #159's
-own body in full before starting — it already has a "guidance for
-whoever picks this up" section with the cheapest-check-first ordering.
-
-**#162** (P3 — multi-coordinator mTLS identity) is open but its own body
-says "not an immediate need" — informational, not an active pick.
-**#114** (P3, deferred — live-Postgres parity pass on `pg_sink.rs`) is
-environmentally blocked (no session has had a local DB yet), not just
-low-priority; pick it up only if that changes.
+**#162** (P3 — multi-coordinator mTLS identity) stays open but its own
+body says "not an immediate need" — informational, not an active pick.
 
 Only after #159 closes do #122 (CI flip)/#65 (cutover) become pickable.
 
