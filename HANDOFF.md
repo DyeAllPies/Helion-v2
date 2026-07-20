@@ -3,84 +3,97 @@
 ## Repo state
 
 - Branch: `oxidation`, up to date with `origin/oxidation` (pushed, commit
-  `fc02168`). No pending merges or unpushed work. Scratch branches
-  `rust-161-e2e-full-rust-nodes` and `rust-157-mtls-hostname-san` were
-  each merged `--no-ff` and deleted.
+  `e7e4d70`). No pending merges or unpushed work. Scratch branches
+  `rust-105-cryptoprovider-init`, `rust-160-scheduler-env`, and
+  `rust-119-global-rate-limit` were each merged `--no-ff` and deleted.
 - Working tree clean.
 
 ## What happened this session
 
-Picked up **#161** (swap E2E node1/node2 to the standalone Rust node
-agent) and **#157** (security review: mTLS identity model) via the
-`rust-rewrite` skill — both closed and merged.
+Picked up **#105**, **#160**, and **#119** in one sitting via the
+`rust-rewrite` skill (continuing last session's named follow-up list) —
+all three closed and merged, no Docker/E2E/Playwright bring-up needed.
 
-**#161** — `docker-compose.e2e.yml`'s `node1`/`node2` now both build
-from `Dockerfile.node-full-rust` (crates/helion-node) instead of
-`Dockerfile.node` (Go) / `Dockerfile.node-rust` (Go + Rust runtime).
-Added `HELION_ADVERTISE_ADDRESS`; kept `HELION_CA_CERT` /
-`HELION_ARTIFACTS_S3_*` unchanged (confirmed `helion_artifacts::
-Config::from_env` reads them straight from the process env). Verified
-only with `docker compose ... config` — no image build/live bring-up,
-by user request (no Rust source touched this issue).
+**#105** — `helion-auth`'s flaky `coordinator_bundle_builds_tls_configs`
+test now calls the existing `helion_pqcrypto::ca::ensure_crypto_provider()`
+helper (already the fix for the identical rustls-CryptoProvider race in
+`helion-coordinator`/`helion-node`, #121) before building any TLS config.
+Verified via `cargo test -p helion-auth` natively plus a workspace-wide
+`cargo test --exclude helion-runtime --exclude helion-node --exclude
+helion-coordinator --exclude helion-api` parity check (the last two are
+OpenSSL-chained, don't build natively on Windows) — no more panic.
 
-**#157** — decided (human call) to keep the Rust coordinator's pinned
-mTLS identity (fixed CN/domain_name literal `"helion-coordinator"`)
-rather than restoring Go's `HELION_EXTRA_SANS`-driven SAN-list model.
-Investigation found Go's model isn't actually more secure — it just
-reconciles two mismatched hardcoded literals via that env var; Rust's
-two literals already match, so no reconciliation is needed. Made the
-dead `HELION_EXTRA_SANS` fail loud at coordinator startup instead of
-silently doing nothing (`helion-coordinator/src/config.rs`), documented
-the design rationale on `Bundle::new_coordinator_bundle`, and dropped
-the var from `docker-compose.e2e.yml`. Verified via
-`scripts/rust-docker-check.sh clippy`/`test -p helion-coordinator -p
-helion-auth`, both green, two new tests added.
+**#160** — `HELION_SCHEDULER` is now wired: added
+`helion_scheduler::scheduler::policy_from_env_value` (`"least"` ->
+`LeastLoadedPolicy`, unset/unrecognized -> `RoundRobinPolicy`, matching
+Go's own safe-default fallback). `"resource-aware"` is a real Go policy
+this crate has no port of yet — rejected via a dedicated
+`UnsupportedPolicyError` at coordinator startup (fail-loud, same posture
+as #157's `HELION_EXTRA_SANS`) rather than silently downgraded. Kept
+`UnsupportedPolicyError` separate from `SchedulerError` — the latter is
+matched exhaustively at `helion-api`'s dispatch call sites and adding a
+startup-only variant to it broke that match on first docker-check run.
 
-User steered priority explicitly this session: **avoid Docker/E2E/
-Playwright-dependent issues for now** — focus on the ~40 open issues
-that are cargo/Docker-check testable without a full compose bring-up.
-Both issues worked this session fit that constraint.
+**#119** — added `helion_api::global_rate_limit`, a per-client-IP
+token-bucket middleware (reusing #118's `RateLimiter`, keyed by IP
+instead of subject) composed outermost around the whole router in
+`helion-coordinator`'s `main.rs`, mirroring Go's
+`globalRateLimitMiddleware` placement. Both the plaintext (`axum::serve`)
+and TLS (`axum_server`) listeners now serve via
+`into_make_service_with_connect_info::<SocketAddr>()` so `ConnectInfo`
+reaches the middleware. Filed two follow-ups rather than folding them in:
+**#163** (Go's narrower `webauthnLoginRateLimitMiddleware`, scoped to the
+WebAuthn login ceremony — flagged in #119 as "worth doing alongside" but
+not required) and **#164** (the fail-open behavior when `ConnectInfo` is
+ever missing could silently disable the limiter on a future listener
+refactor — no loud signal beyond a log line today).
 
-## What's next (explicitly named by the user)
+Docker-check gotcha this session: adding a new `SchedulerError` variant
+for the env-var-parsing error broke an *unrelated* exhaustive match in
+`helion-api/src/dispatch.rs` — that error type is also the runtime return
+type of `Scheduler::pick_for_job`, matched exhaustively at call sites
+that have nothing to do with startup config parsing. Fixed by giving the
+env-var-parsing error its own type (`UnsupportedPolicyError`) instead of
+extending `SchedulerError`. Worth remembering before reusing an existing
+error enum for a new, unrelated failure mode — check every exhaustive
+`match` on it first.
 
-Next session: **try to resolve #105, #160, and #119 in one go if
-possible** — all cargo/Docker-check testable, no E2E needed:
+## What's next
 
-- **#105** (P3): `coordinator_bundle_builds_tls_configs` flaky on
-  full-workspace test runs — rustls `CryptoProvider` global-init race.
-- **#160** (P3): `HELION_SCHEDULER` env var unused — Rust coordinator
-  always hardcodes round-robin scheduling. Same shape as #157's fix
-  (dead env var); consider whether it should also fail loud like
-  `HELION_EXTRA_SANS` now does, or just be documented/removed — worth
-  a quick judgment call at pickup time, not necessarily identical
-  treatment.
-- **#119** (P3): no Rust port of Go's router-level per-client-IP rate
-  limiter (`globalRateLimitMiddleware`) in `helion-api` — larger scope
-  than the other two (new middleware + tests), a real security gap
-  (no DoS/brute-force throttling on the Rust REST API today).
+No issue explicitly named by the user for next session. Open
+`rust-rewrite`-labeled issues, roughly cheapest-first (cargo/Docker-check
+testable, no E2E):
 
-Do **not** default back to Docker/E2E work (#159, #122, #65) unless
-the user asks — that's explicitly deprioritized for now, not
-abandoned. #159 remains unblocked and ready whenever the user wants to
-return to it.
+- **#152** (P3): `RevocationStore`'s per-request reload may need
+  revisiting under load.
+- **#144** (P3): wire secret-policy enforcement (set/reveal) into
+  `helion-api`.
+- **#142** (P3): wire `webauthn_tier_check` into future admin-surface
+  routes as they land.
+- **#135** (P3): heartbeat revocation-triggered stream teardown + rate
+  limiting.
+- **#114** (P3): `helion-analytics` `pg_sink.rs` live-Postgres parity
+  pass (needs a real Postgres — likely Docker-gated).
+- **#156** (P3): Nginx loopback-proxy header path for client-cert mTLS.
+- **#163** (P3, new this session): WebAuthn login per-IP rate limiter.
+- **#164** (P3, new this session): `global_rate_limit` fail-open risk.
 
-**#162** (P3, new this session): documents that the pinned mTLS
-identity from #157 doesn't support multi-coordinator without a code
-change. Not urgent, no current plan needs it — just a tracked note.
+Still explicitly deferred, not abandoned, per last session's steer:
+**#159** (P2, E2E verification, blocks #122), **#122** (P2, CI flip),
+**#65** (P2, Phase 6 cutover) — all Docker/E2E-heavy. Don't default back
+to these unless asked.
 
-## Conventions/lessons this session surfaced (already filed, not repeated here)
+## Conventions/lessons this session surfaced (not yet filed as skill edits)
 
-- `dyeallpies-skills-pack#50`: for compose/config-only rust-rewrite
-  issues (no Rust source touched), the cheap-first verification rung
-  is `docker compose ... config`, not an image build.
-- `dyeallpies-skills-pack#51`: the rust-rewrite skill's "cargo clean
-  hard gate" (step 8) is stale for helion-v2 — `scripts/
-  rust-docker-check.sh` now caches `target/` in a named Docker volume,
-  not a bind mount, so `cargo clean` is unnecessary (and structurally
-  fails — "device or resource busy" trying to rmdir the volume's own
-  mount point). The project's actual housekeeping is end-of-session
-  `docker builder prune -f`. A stray host-side `target/` (461M) from an
-  earlier native `cargo check` attempt (helion-coordinator is
-  OpenSSL-chained, doesn't compile natively on Windows) was `rm -rf`'d
-  this session — that one *was* a real bind-mount leftover, just not
-  from the Docker-check script.
+- Used `/tmp/*.log` for docker-check output redirection instead of this
+  repo's own `.tmp/` convention (`helion-v2-conventions`'s "stay inside
+  the repo folder" rule) — a process slip, not a codebase issue; worth
+  catching earlier next session rather than mid-flow.
+- A `Bash` backgrounded command combining a shell `&` *and*
+  `run_in_background: true` double-backgrounds: the tool call returns
+  almost immediately with a near-empty log, while the container keeps
+  running unsupervised in the background. Caught by checking `docker ps`
+  before declaring "waiting" (per `helion-v2-conventions`'s existing
+  guidance on this) — re-ran with a plain foreground-style command inside
+  `run_in_background` (no trailing `&`) the second time and it captured
+  full output correctly.
