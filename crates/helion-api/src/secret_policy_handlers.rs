@@ -14,16 +14,13 @@
 //! ## Narrower than the Go original
 //!
 //! This file only owns rule CRUD, same as the Go original (enforcement
-//! lives elsewhere in Go too — `checkSecretSetPolicy` in
-//! `handlers_secretpolicy.go`, called from `handlers_jobs.go`/
-//! `handlers_workflows.go`). Neither enforcement hook is wired on the Rust
-//! side yet: `job_handlers::validate_submit_request` has no principal in
-//! scope to check group membership against, and there is no Rust REST
-//! surface for admin reveal-secret at all yet (no
-//! `handlers_admin.go`-equivalent `reveal-secret` route has been ported).
-//! [`helion_secretstore::check_policy`] is the enforcement primitive both
-//! hooks would call once their call sites exist — see that crate's
-//! `policy` module.
+//! lives elsewhere in Go too — `checkSecretSetPolicy`/`handleRevealSecret`
+//! in `handlers_secretpolicy.go`/`handlers_admin.go`). Both enforcement
+//! hooks are now wired on the Rust side in `job_handlers.rs`:
+//! `check_secret_set_policy` (`POST /jobs`, #144) and
+//! `check_secret_reveal_policy` (`POST /admin/jobs/{id}/reveal-secret`,
+//! #165). [`helion_secretstore::check_policy`] is the shared enforcement
+//! primitive both hooks call — see that crate's `policy` module.
 
 use std::sync::Arc;
 

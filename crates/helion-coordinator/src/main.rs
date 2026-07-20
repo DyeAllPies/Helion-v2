@@ -341,6 +341,8 @@ async fn main() -> Result<()> {
         audit: Some(audit.clone()),
         env_denylist_exceptions: Vec::new(),
         secret_policy: Some(secret_policy_store.clone()),
+        // Mirrors Go's `revealSecretAllow` (1 reveal / 5s, burst 3).
+        reveal_secret_limiter: Arc::new(helion_api::RateLimiter::new(0.2, 3.0)),
     };
     let workflow_state =
         WorkflowApiState { workflows: workflows.clone(), jobs: jobs.clone(), auth: auth_state.clone() };
