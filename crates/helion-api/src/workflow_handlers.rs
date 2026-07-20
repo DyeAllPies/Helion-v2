@@ -7,19 +7,23 @@
 //! doc comment already flags `BuildWorkflowLineage` as deferred for the same
 //! reason. Tracked as a Phase-5-dependent follow-up.
 //!
-//! ## Narrower request/response shape than the Go handler
+//! ## Job-spec parity with `POST /jobs` (#167)
 //!
-//! `helion_scheduler::workflow::WorkflowJob` carries only the fields the
-//! DAG/lifecycle machinery needs (name, dependencies, condition, priority,
-//! job_id) — no `Command`/`Args`/`Env`/`Inputs`/`Outputs`/`NodeSelector`/
-//! `SecretKeys`/`Service`, and `Workflow` itself has no `Tags`/`Params`.
-//! Those land with the full job-spec proto fields a follow-up adds —
-//! tracked in #167 (#77/#78/#88 all closed without adding them; the
-//! pointer here was stale before #167 replaced it). This handler's
-//! request/response types
-//! are correspondingly narrower than `SubmitWorkflowRequest`/
-//! `WorkflowResponse` in the Go original — they round-trip exactly what
-//! `Workflow`/`WorkflowJob` can hold today, nothing more.
+//! `helion_scheduler::workflow::WorkflowJob::spec` (a full `JobSpec`, added
+//! pre-#167) and `Workflow::{tags,params}` already carried the fields —
+//! this module's request/response types were the actual gap. `submit_workflow`
+//! now builds a `JobSpec` per child job (`command`/`args`/`env`/`secret_keys`/
+//! `service`/`inputs`/`outputs`/`node_selector`/`timeout_seconds`/
+//! `working_dir`) and reuses `job_handlers`' validators (env-var shape/
+//! denylist, artifact bindings, node selector, service-leaf check,
+//! secret-key declarations, `check_secret_set_policy`'s key-level ACL) in a
+//! per-job loop mirroring `handleSubmitWorkflow`'s. Not ported: Go's
+//! per-child `runtime` field (no Rust `JobSpec` equivalent), the `?dry_run=`
+//! preflight for workflows (pre-existing gap, unrelated to #167), and
+//! `{{key}}` param-substitution at `Start()` time (still a follow-up per
+//! `helion_scheduler::workflow`'s own module doc comment — `params` is
+//! validated and persisted here but not yet substituted into `command`/
+//! `args`/`env`).
 //!
 //! ## Authn/authz (#92)
 //!
@@ -33,6 +37,7 @@
 //! `tracing::warn!`'d, not written to a durable trail (no Rust audit-log
 //! port exists; see `crate::auth`'s doc comment).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{FromRef, Path, Query, State};
@@ -40,29 +45,58 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
+use helion_audit::Logger as AuditLogger;
 use helion_authz::{Action, Resource};
 use helion_dag::DependencyCondition;
+use helion_scheduler::record::{JobSpec, ServiceSpecRecord};
 use helion_scheduler::store::JobStore;
 use helion_scheduler::workflow::{Workflow, WorkflowError, WorkflowJob};
 use helion_scheduler::workflow_store::WorkflowStore;
+use helion_secretstore::PolicyStore;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::job_handlers::{
+    check_secret_set_policy, convert_bindings, redact_secret_env, validate_artifact_bindings,
+    validate_node_selector, validate_secret_keys, validate_service_spec, ArtifactBindingRequest,
+    ServiceSpecRequest, FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS,
+    MAX_WORKING_DIR_LEN,
+};
 
 /// Mirrors `handleSubmitWorkflow`'s `maxWorkflowJobs` cap.
 const MAX_WORKFLOW_JOBS: usize = 100;
+/// Mirrors `maxWorkflowTagEntries`/`maxWorkflowParamEntries` (feature 40/1
+/// — same shape of map, same bounds).
+const MAX_WORKFLOW_TAG_ENTRIES: usize = 16;
+const MAX_WORKFLOW_TAG_BYTES: usize = 128;
+const MAX_WORKFLOW_PARAM_ENTRIES: usize = 16;
+const MAX_WORKFLOW_PARAM_BYTES: usize = 128;
 
 #[derive(Clone)]
 pub struct WorkflowApiState {
     pub workflows: Arc<WorkflowStore>,
     pub jobs: Arc<JobStore>,
     pub auth: AuthState,
+    /// Optional so tests/callers that don't care about audit trails don't
+    /// need to stand up a `Store` — mirrors `JobApiState::audit`.
+    pub audit: Option<Arc<AuditLogger>>,
+    /// Key-level secret-ACL rules (#128), reused for #167's per-child
+    /// `secret_keys` "set" enforcement the same way `job_handlers::
+    /// submit_job` uses it for `POST /jobs`.
+    pub secret_policy: Option<Arc<PolicyStore>>,
+    /// Parsed `HELION_ENV_DENYLIST_EXCEPTIONS` rules, mirrors
+    /// `JobApiState::env_denylist_exceptions`.
+    pub env_denylist_exceptions: Vec<crate::env_denylist::EnvDenylistException>,
 }
 
 impl FromRef<WorkflowApiState> for AuthState {
     fn from_ref(state: &WorkflowApiState) -> AuthState {
         state.auth.clone()
     }
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 fn workflow_resource(wf: &Workflow) -> Resource {
@@ -83,11 +117,33 @@ pub fn router(state: WorkflowApiState) -> Router {
 struct WorkflowJobRequest {
     name: String,
     #[serde(default)]
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    #[serde(default)]
+    timeout_seconds: u32,
+    #[serde(default)]
+    working_dir: String,
+    #[serde(default)]
     depends_on: Vec<String>,
     #[serde(default)]
     condition: Option<String>,
     #[serde(default)]
     priority: Option<u32>,
+    #[serde(default)]
+    inputs: Vec<ArtifactBindingRequest>,
+    #[serde(default)]
+    outputs: Vec<ArtifactBindingRequest>,
+    #[serde(default)]
+    node_selector: HashMap<String, String>,
+    /// Feature 26 — per-child secret env keys, flows onto the materialized
+    /// job's `JobSpec::secret_keys` at `Start()` time.
+    #[serde(default)]
+    secret_keys: Vec<String>,
+    #[serde(default)]
+    service: Option<ServiceSpecRequest>,
 }
 
 #[derive(Deserialize)]
@@ -99,11 +155,31 @@ struct SubmitWorkflowRequest {
     priority: Option<u32>,
     #[serde(default)]
     jobs: Vec<WorkflowJobRequest>,
+    /// Feature 40 — free-form tags propagated onto the workflow record.
+    #[serde(default)]
+    tags: HashMap<String, String>,
+    /// Feature 1 — workflow parameters substituted into each job's
+    /// `Command`/`Args`/`Env` at `Start()` time (substitution pass itself
+    /// remains a follow-up per `helion_scheduler::workflow`'s module doc).
+    #[serde(default)]
+    params: HashMap<String, String>,
 }
 
 #[derive(Serialize)]
 struct WorkflowJobResponse {
     name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    command: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    args: Vec<String>,
+    /// Redacted the same way `JobResponse::env` is — values whose key
+    /// appears in `secret_keys` render as `[REDACTED]`.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    env: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    secret_keys: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    timeout_seconds: u32,
     depends_on: Vec<String>,
     condition: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,6 +205,10 @@ struct WorkflowResponse {
     error: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     owner_principal: String,
+    /// Feature 1 — echoed back so the dashboard can show what params a
+    /// workflow was started with.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    params: HashMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -199,8 +279,14 @@ fn workflow_to_response(wf: &Workflow, jobs: &JobStore) -> WorkflowResponse {
                 .as_deref()
                 .and_then(|id| jobs.get(id).ok())
                 .map(|j| job_status_str(j.status()).to_string());
+            let spec = wj.spec.clone().unwrap_or_default();
             WorkflowJobResponse {
                 name: wj.name.clone(),
+                command: spec.command,
+                args: spec.args,
+                env: redact_secret_env(&spec.env, &spec.secret_keys),
+                secret_keys: spec.secret_keys,
+                timeout_seconds: spec.timeout_seconds,
                 depends_on: wj.depends_on.clone(),
                 condition: wj.condition_value().to_string(),
                 priority: wj.priority,
@@ -220,7 +306,74 @@ fn workflow_to_response(wf: &Workflow, jobs: &JobStore) -> WorkflowResponse {
         finished_at_nanos: wf.finished_at_nanos,
         error: wf.error.clone(),
         owner_principal: wf.owner_principal.clone(),
+        params: wf.params.clone(),
     }
+}
+
+/// Mirrors `validateWorkflowTags`: ≤16 entries, keys/values ≤128 bytes,
+/// no control bytes, reserved `system.`-prefixed keys rejected (sink-
+/// injected tags like `system.duration_ms_bucket` the operator should
+/// never overwrite from the submit surface).
+fn validate_workflow_tags(tags: &HashMap<String, String>) -> Result<(), String> {
+    if tags.is_empty() {
+        return Ok(());
+    }
+    if tags.len() > MAX_WORKFLOW_TAG_ENTRIES {
+        return Err(format!("tags: at most {MAX_WORKFLOW_TAG_ENTRIES} entries (got {})", tags.len()));
+    }
+    for (k, v) in tags {
+        if k.is_empty() {
+            return Err("tags: empty key not allowed".to_string());
+        }
+        if k.len() > MAX_WORKFLOW_TAG_BYTES {
+            return Err(format!("tags: key {k:?} > {MAX_WORKFLOW_TAG_BYTES} bytes"));
+        }
+        if v.len() > MAX_WORKFLOW_TAG_BYTES {
+            return Err(format!("tags: value for {k:?} > {MAX_WORKFLOW_TAG_BYTES} bytes"));
+        }
+        if k.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!("tags: control byte in key {k:?}"));
+        }
+        if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!("tags: control byte in value for key {k:?}"));
+        }
+        if k.starts_with("system.") {
+            return Err(format!("tags: reserved prefix 'system.' in key {k:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Mirrors `validateWorkflowParams`: same bounds as tags, plus values are
+/// rejected if they contain [`FORBIDDEN_COMMAND_CHARS`] — params are
+/// substituted verbatim into each job's `Command`/`Args` at `Start()`
+/// time, so a value containing shell metacharacters would let a submitter
+/// smuggle them past the earlier per-job `command` check.
+fn validate_workflow_params(params: &HashMap<String, String>) -> Result<(), String> {
+    if params.is_empty() {
+        return Ok(());
+    }
+    if params.len() > MAX_WORKFLOW_PARAM_ENTRIES {
+        return Err(format!("params: at most {MAX_WORKFLOW_PARAM_ENTRIES} entries (got {})", params.len()));
+    }
+    for (k, v) in params {
+        if k.is_empty() {
+            return Err("params: empty key not allowed".to_string());
+        }
+        if k.len() > MAX_WORKFLOW_PARAM_BYTES {
+            return Err(format!("params: key {k:?} > {MAX_WORKFLOW_PARAM_BYTES} bytes"));
+        }
+        if v.len() > MAX_WORKFLOW_PARAM_BYTES {
+            return Err(format!("params: value for {k:?} > {MAX_WORKFLOW_PARAM_BYTES} bytes"));
+        }
+        if k.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!("params: control byte in key {k:?}"));
+        }
+        if v.contains(FORBIDDEN_COMMAND_CHARS) {
+            return Err(format!("params: value for {k:?} must not contain path separators or shell metacharacters"));
+        }
+    }
+    Ok(())
 }
 
 fn workflow_error_response(err: WorkflowError) -> axum::response::Response {
@@ -276,10 +429,134 @@ async fn submit_workflow(
             format!("workflow must not exceed {MAX_WORKFLOW_JOBS} jobs"),
         );
     }
+    // Issue 38 — names with at least one downstream dependent, so the
+    // per-job loop below can reject a `service` block on anything that
+    // isn't a DAG leaf.
+    let mut depended_on = std::collections::HashSet::with_capacity(req.jobs.len());
+    for j in &req.jobs {
+        for dep in &j.depends_on {
+            depended_on.insert(dep.clone());
+        }
+    }
+
     for j in &req.jobs {
         if j.name.is_empty() {
             return error_response(StatusCode::BAD_REQUEST, "all jobs must have a name");
         }
+        if j.command.is_empty() {
+            return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: command is required", j.name));
+        }
+        if j.command.contains(FORBIDDEN_COMMAND_CHARS) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("job {:?}: command must not contain path separators or shell metacharacters", j.name),
+            );
+        }
+        if j.args.len() > MAX_ARGS_LEN {
+            return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: args must not exceed {MAX_ARGS_LEN} entries", j.name));
+        }
+        if j.env.len() > MAX_ENV_LEN {
+            return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: env must not exceed {MAX_ENV_LEN} entries", j.name));
+        }
+        for (k, v) in &j.env {
+            if k.is_empty() {
+                return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: env keys must not be empty", j.name));
+            }
+            if k.contains('=') || k.contains('\0') {
+                return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: env keys must not contain '=' or NUL", j.name));
+            }
+            if v.contains('\0') {
+                return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: env values must not contain NUL", j.name));
+            }
+        }
+        if j.timeout_seconds > MAX_TIMEOUT_SECONDS {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("job {:?}: timeout_seconds must be in [0, {MAX_TIMEOUT_SECONDS}]", j.name),
+            );
+        }
+        if j.working_dir.len() > MAX_WORKING_DIR_LEN || j.working_dir.contains('\0') {
+            return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: invalid working_dir", j.name));
+        }
+        if let Err(msg) = validate_artifact_bindings("inputs", &j.inputs, true) {
+            return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
+        }
+        if let Err(msg) = validate_artifact_bindings("outputs", &j.outputs, false) {
+            return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
+        }
+        if let Err(msg) = validate_node_selector(&j.node_selector) {
+            return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
+        }
+        // Issue 38 — a service job is only safe as a DAG leaf: anything
+        // depending on it would otherwise wait on a terminal state
+        // (Completed) ServeReady never produces.
+        if let Some(svc) = &j.service {
+            if depended_on.contains(&j.name) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("job {:?}: service jobs may only be workflow leaves (no downstream dependents)", j.name),
+                );
+            }
+            if let Err(msg) = validate_service_spec(svc) {
+                return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
+            }
+        }
+        // Feature 25 — env-var dynamic-loader denylist on each child job.
+        // Child-job env flows verbatim into the materialized job's
+        // JobSpec::env at Start(), so validating here is load-bearing —
+        // without it a workflow could sneak LD_PRELOAD past the same
+        // check that already guards POST /jobs.
+        let env_check =
+            crate::env_denylist::denylist_check(&j.env, &j.node_selector, &state.env_denylist_exceptions);
+        if let Some(err) = env_check.err {
+            if let (Some(blocked_key), Some(audit)) = (&env_check.blocked_key, &state.audit) {
+                let details = serde_json::json!({
+                    "workflow_id": req.id,
+                    "job_name": j.name,
+                    "blocked_key": blocked_key,
+                });
+                if let Err(e) = audit.log(helion_audit::EventType::EnvDenylistReject, &principal.id(), details, Some(&principal)) {
+                    tracing::warn!(error = %e, "audit log env_denylist_reject failed");
+                }
+            }
+            return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {err}", j.name));
+        }
+        for k in &env_check.overridden_keys {
+            if let Some(audit) = &state.audit {
+                let details = serde_json::json!({
+                    "workflow_id": req.id,
+                    "job_name": j.name,
+                    "env_key": k,
+                });
+                if let Err(e) = audit.log(helion_audit::EventType::EnvDenylistOverride, &principal.id(), details, Some(&principal)) {
+                    tracing::warn!(error = %e, "audit log env_denylist_override failed");
+                }
+            }
+        }
+        // Feature 26 — secret-key declarations on each child: every
+        // flagged key must exist in the child's env, no duplicates, no
+        // empty entries, count capped. Mirrors the POST /jobs check.
+        if let Err(msg) = validate_secret_keys(&j.env, &j.secret_keys) {
+            return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
+        }
+        // Issue #48 — key-level secret ACL, same check as POST /jobs.
+        if let Err(resp) = check_secret_set_policy(
+            state.secret_policy.as_deref(),
+            state.audit.as_deref(),
+            &principal,
+            &j.secret_keys,
+        )
+        .await
+        {
+            return resp;
+        }
+    }
+
+    if let Err(msg) = validate_workflow_tags(&req.tags) {
+        return error_response(StatusCode::BAD_REQUEST, msg);
+    }
+    if let Err(msg) = validate_workflow_params(&req.params) {
+        return error_response(StatusCode::BAD_REQUEST, msg);
     }
 
     let priority = req.priority.unwrap_or(0);
@@ -287,9 +564,31 @@ async fn submit_workflow(
         .jobs
         .into_iter()
         .map(|j| {
+            let spec = JobSpec {
+                command: j.command,
+                args: j.args,
+                env: j.env,
+                secret_keys: j.secret_keys,
+                service: j.service.map(|s| ServiceSpecRecord {
+                    port: s.port,
+                    health_path: s.health_path,
+                    health_initial_ms: s.health_initial_ms,
+                }),
+                inputs: convert_bindings(j.inputs),
+                outputs: convert_bindings(j.outputs),
+                resolved_outputs: Vec::new(),
+                resources: None,
+                node_selector: j.node_selector,
+                workflow_id: None,
+                timeout_seconds: j.timeout_seconds,
+                working_dir: j.working_dir,
+                limits: None,
+                encrypted_env: HashMap::new(),
+            };
             let mut wj = WorkflowJob::new(j.name)
                 .depends_on(j.depends_on)
-                .condition(parse_condition(j.condition.as_deref()));
+                .condition(parse_condition(j.condition.as_deref()))
+                .with_spec(spec);
             if let Some(p) = j.priority {
                 wj = wj.with_priority(p);
             }
@@ -298,7 +597,9 @@ async fn submit_workflow(
         .collect();
 
     let owner_principal = principal.id();
-    let wf = Workflow::new(req.id.clone(), req.name, owner_principal.clone(), priority, jobs);
+    let mut wf = Workflow::new(req.id.clone(), req.name, owner_principal.clone(), priority, jobs);
+    wf.tags = req.tags;
+    wf.params = req.params;
 
     if let Err(resp) = authz_check(&principal, Action::Write, &workflow_resource(&wf)) {
         return resp;
@@ -452,7 +753,14 @@ mod tests {
         let jobs = Arc::new(JobStore::open(dir.path().join("jobs")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let state = WorkflowApiState { workflows, jobs, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
+        let state = WorkflowApiState {
+            workflows,
+            jobs,
+            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            audit: None,
+            secret_policy: None,
+            env_denylist_exceptions: Vec::new(),
+        };
         (dir, state, tokens)
     }
 
@@ -489,7 +797,7 @@ mod tests {
 
         let resp = client
             .post(format!("http://{addr}/workflows"))
-            .json(&submit_body("wf-1", serde_json::json!([{"name": "a"}])))
+            .json(&submit_body("wf-1", serde_json::json!([{"name": "a", "command": "echo"}])))
             .send()
             .await
             .unwrap();
@@ -515,7 +823,7 @@ mod tests {
 
         let resp = client
             .post(format!("http://{addr}/workflows"))
-            .json(&submit_body("wf-1", serde_json::json!([{"name": "a"}])))
+            .json(&submit_body("wf-1", serde_json::json!([{"name": "a", "command": "echo"}])))
             .send()
             .await
             .unwrap();
@@ -532,7 +840,7 @@ mod tests {
         let owner_client = auth_client(&owner_token);
         let resp = owner_client
             .post(format!("http://{addr}/workflows"))
-            .json(&submit_body("wf-1", serde_json::json!([{"name": "a"}])))
+            .json(&submit_body("wf-1", serde_json::json!([{"name": "a", "command": "echo"}])))
             .send()
             .await
             .unwrap();
@@ -568,7 +876,7 @@ mod tests {
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let body = submit_body("wf-1", serde_json::json!([{"name": "a"}]));
+        let body = submit_body("wf-1", serde_json::json!([{"name": "a", "command": "echo"}]));
         client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
         let resp = client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
         assert_eq!(resp.status(), 409);
@@ -585,7 +893,7 @@ mod tests {
             .post(format!("http://{addr}/workflows"))
             .json(&submit_body(
                 "wf-1",
-                serde_json::json!([{"name": "a", "depends_on": ["missing"]}]),
+                serde_json::json!([{"name": "a", "command": "echo", "depends_on": ["missing"]}]),
             ))
             .send()
             .await
@@ -611,7 +919,7 @@ mod tests {
         let client = auth_client(&token);
 
         for i in 0..3 {
-            let body = submit_body(&format!("wf-{i}"), serde_json::json!([{"name": "a"}]));
+            let body = submit_body(&format!("wf-{i}"), serde_json::json!([{"name": "a", "command": "echo"}]));
             client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
         }
 
@@ -634,7 +942,7 @@ mod tests {
         let alice = auth_client(&alice_token);
         alice
             .post(format!("http://{addr}/workflows"))
-            .json(&submit_body("wf-alice", serde_json::json!([{"name": "a"}])))
+            .json(&submit_body("wf-alice", serde_json::json!([{"name": "a", "command": "echo"}])))
             .send()
             .await
             .unwrap();
@@ -664,7 +972,7 @@ mod tests {
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let body = submit_body("wf-1", serde_json::json!([{"name": "a"}]));
+        let body = submit_body("wf-1", serde_json::json!([{"name": "a", "command": "echo"}]));
         client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
 
         let resp = client.delete(format!("http://{addr}/workflows/wf-1")).send().await.unwrap();
@@ -692,7 +1000,7 @@ mod tests {
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let body = submit_body("wf-1", serde_json::json!([{"name": "a"}]));
+        let body = submit_body("wf-1", serde_json::json!([{"name": "a", "command": "echo"}]));
         client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
         client.delete(format!("http://{addr}/workflows/wf-1")).send().await.unwrap();
 
@@ -717,7 +1025,7 @@ mod tests {
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let body = submit_body("wf-1", serde_json::json!([{"name": "a"}]));
+        let body = submit_body("wf-1", serde_json::json!([{"name": "a", "command": "echo"}]));
         client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
 
         let resp = client
@@ -727,5 +1035,162 @@ mod tests {
             .unwrap();
         // wf-1 is Running, not Failed, after submit+start.
         assert_eq!(resp.status(), 409);
+    }
+
+    // ── #167: per-child job-spec fields ─────────────────────────────────
+
+    #[tokio::test]
+    async fn submit_without_command_is_bad_request() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body("wf-1", serde_json::json!([{"name": "a"}])))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_round_trips_command_args_env_and_redacts_secret_keys() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                "wf-1",
+                serde_json::json!([{
+                    "name": "a",
+                    "command": "echo",
+                    "args": ["hi"],
+                    "env": {"TOKEN": "sekrit", "PLAIN": "visible"},
+                    "secret_keys": ["TOKEN"],
+                }]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let job = &body["jobs"][0];
+        assert_eq!(job["command"], "echo");
+        assert_eq!(job["args"][0], "hi");
+        assert_eq!(job["env"]["TOKEN"], "[REDACTED]");
+        assert_eq!(job["env"]["PLAIN"], "visible");
+        assert_eq!(job["secret_keys"][0], "TOKEN");
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_undeclared_secret_key() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                "wf-1",
+                serde_json::json!([{
+                    "name": "a",
+                    "command": "echo",
+                    "secret_keys": ["MISSING"],
+                }]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_round_trips_tags_and_params() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client
+            .post(format!("http://{addr}/workflows"))
+            .json(&serde_json::json!({
+                "id": "wf-1",
+                "name": "wf",
+                "jobs": [{"name": "a", "command": "echo"}],
+                "tags": {"team": "sre"},
+                "params": {"greeting": "hi"},
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["params"]["greeting"], "hi");
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_reserved_tag_prefix() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/workflows"))
+            .json(&serde_json::json!({
+                "id": "wf-1",
+                "name": "wf",
+                "jobs": [{"name": "a", "command": "echo"}],
+                "tags": {"system.injected": "x"},
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_service_job_with_dependents() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                "wf-1",
+                serde_json::json!([
+                    {"name": "svc", "command": "echo", "service": {"port": 8080, "health_path": "/healthz"}},
+                    {"name": "b", "command": "echo", "depends_on": ["svc"]},
+                ]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_enforces_secret_set_policy() {
+        let (dir, mut state, tokens) = open_state();
+        let policies = Arc::new(PolicyStore::open(dir.path().join("secretpolicy")).unwrap());
+        policies.create(helion_secretstore::PolicyAction::Set, "TOKEN", "sre", "user:admin").unwrap();
+        state.secret_policy = Some(policies);
+        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                "wf-1",
+                serde_json::json!([{
+                    "name": "a",
+                    "command": "echo",
+                    "env": {"TOKEN": "sekrit"},
+                    "secret_keys": ["TOKEN"],
+                }]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
     }
 }

@@ -52,8 +52,8 @@ use crate::rate_limit::RateLimiter;
 /// `maxNodeSelectorEntries`/`maxNodeSelectorKeyLen`/`maxNodeSelectorValLen`/
 /// `maxHealthPathLen`/`maxServiceHealthInitialMs`/`maxSecretKeys`/
 /// `maxNonAdminPriority`/`forbiddenCommandChars`.
-const MAX_ARGS_LEN: usize = 512;
-const MAX_ENV_LEN: usize = 128;
+pub(crate) const MAX_ARGS_LEN: usize = 512;
+pub(crate) const MAX_ENV_LEN: usize = 128;
 const MAX_GPUS: u32 = 16;
 const MAX_ARTIFACT_BINDINGS: usize = 64;
 const MAX_ARTIFACT_NAME_LEN: usize = 64;
@@ -66,16 +66,17 @@ const MAX_HEALTH_PATH_LEN: usize = 256;
 const MAX_SERVICE_HEALTH_INITIAL_MS: u32 = 30 * 60 * 1000;
 const MAX_SECRET_KEYS: usize = 32;
 const MAX_NON_ADMIN_PRIORITY: u32 = 70;
-const FORBIDDEN_COMMAND_CHARS: &[char] = &['/', '\\', '`', '$', '|', '&', ';', '<', '>', '\0'];
+pub(crate) const FORBIDDEN_COMMAND_CHARS: &[char] =
+    &['/', '\\', '`', '$', '|', '&', ';', '<', '>', '\0'];
 const REDACTION_PLACEHOLDER: &str = "[REDACTED]";
 /// Mirrors `maxRevealSecretKeyLen`/`maxRevealSecretReasonLen`.
 const MAX_REVEAL_SECRET_KEY_LEN: usize = 256;
 const MAX_REVEAL_SECRET_REASON_LEN: usize = 512;
 
 /// Mirrors `maxTimeoutSeconds`.
-const MAX_TIMEOUT_SECONDS: u32 = 3600;
+pub(crate) const MAX_TIMEOUT_SECONDS: u32 = 3600;
 /// Mirrors `maxWorkingDirLen`.
-const MAX_WORKING_DIR_LEN: usize = 512;
+pub(crate) const MAX_WORKING_DIR_LEN: usize = 512;
 /// Mirrors `minMemoryBytes`.
 const MIN_MEMORY_BYTES: u64 = 4 << 20;
 /// Mirrors `minCPUPeriodUS`/`maxCPUPeriodUS`.
@@ -129,21 +130,21 @@ pub fn router(state: JobApiState) -> Router {
 // ── Request / response types ────────────────────────────────────────────
 
 #[derive(Deserialize, Default)]
-struct ArtifactBindingRequest {
-    name: String,
+pub(crate) struct ArtifactBindingRequest {
+    pub(crate) name: String,
     #[serde(default)]
-    uri: String,
+    pub(crate) uri: String,
     #[serde(default)]
-    local_path: String,
+    pub(crate) local_path: String,
 }
 
 #[derive(Deserialize, Default)]
-struct ServiceSpecRequest {
-    port: u32,
+pub(crate) struct ServiceSpecRequest {
+    pub(crate) port: u32,
     #[serde(default)]
-    health_path: String,
+    pub(crate) health_path: String,
     #[serde(default)]
-    health_initial_ms: u32,
+    pub(crate) health_initial_ms: u32,
 }
 
 #[derive(Deserialize, Default)]
@@ -232,19 +233,19 @@ fn parse_dry_run(q: &SubmitQuery) -> Result<bool, String> {
 }
 
 #[derive(Serialize)]
-struct ArtifactBindingResponse {
-    name: String,
+pub(crate) struct ArtifactBindingResponse {
+    pub(crate) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    uri: Option<String>,
+    pub(crate) uri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    local_path: Option<String>,
+    pub(crate) local_path: Option<String>,
 }
 
 #[derive(Serialize)]
-struct ServiceSpecResponse {
-    port: u32,
-    health_path: String,
-    health_initial_ms: u32,
+pub(crate) struct ServiceSpecResponse {
+    pub(crate) port: u32,
+    pub(crate) health_path: String,
+    pub(crate) health_initial_ms: u32,
 }
 
 #[derive(Serialize)]
@@ -323,7 +324,7 @@ struct ErrorResponse {
     error: String,
 }
 
-fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
+pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
     (status, Json(ErrorResponse { error: message.into() })).into_response()
 }
 
@@ -381,7 +382,7 @@ fn is_allowed_artifact_scheme(uri: &str) -> bool {
 
 /// Mirrors `validateArtifactBindings` (the plain-submit path — no `From`
 /// support, since that's only meaningful inside a workflow DAG).
-fn validate_artifact_bindings(
+pub(crate) fn validate_artifact_bindings(
     kind: &str,
     bindings: &[ArtifactBindingRequest],
     require_uri: bool,
@@ -423,7 +424,7 @@ fn validate_artifact_bindings(
     Ok(())
 }
 
-fn validate_node_selector(sel: &HashMap<String, String>) -> Result<(), String> {
+pub(crate) fn validate_node_selector(sel: &HashMap<String, String>) -> Result<(), String> {
     if sel.len() > MAX_NODE_SELECTOR_ENTRIES {
         return Err(format!("node_selector must not exceed {MAX_NODE_SELECTOR_ENTRIES} entries"));
     }
@@ -444,7 +445,7 @@ fn validate_node_selector(sel: &HashMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_service_spec(s: &ServiceSpecRequest) -> Result<(), String> {
+pub(crate) fn validate_service_spec(s: &ServiceSpecRequest) -> Result<(), String> {
     if s.port < 1024 {
         return Err("service.port must be \u{2265} 1024 (privileged ports are not bindable by the node agent)".into());
     }
@@ -471,7 +472,7 @@ fn validate_service_spec(s: &ServiceSpecRequest) -> Result<(), String> {
 
 /// Mirrors `validateSecretKeys`: every declared key must be a real `env`
 /// key, no duplicates, no empties, capped count.
-fn validate_secret_keys(env: &HashMap<String, String>, secret_keys: &[String]) -> Result<(), String> {
+pub(crate) fn validate_secret_keys(env: &HashMap<String, String>, secret_keys: &[String]) -> Result<(), String> {
     if secret_keys.is_empty() {
         return Ok(());
     }
@@ -565,7 +566,7 @@ fn validate_submit_request(req: &SubmitRequest) -> Result<(), String> {
 
 // ── Conversions ──────────────────────────────────────────────────────────
 
-fn convert_bindings(bindings: Vec<ArtifactBindingRequest>) -> Vec<ArtifactBindingRecord> {
+pub(crate) fn convert_bindings(bindings: Vec<ArtifactBindingRequest>) -> Vec<ArtifactBindingRecord> {
     bindings
         .into_iter()
         .map(|b| ArtifactBindingRecord {
@@ -589,7 +590,7 @@ fn parse_backoff(s: &str) -> Result<Backoff, String> {
 
 /// Mirrors `redactSecretEnv`: returns a copy with every `secret_keys`
 /// member's value replaced by [`REDACTION_PLACEHOLDER`].
-fn redact_secret_env(env: &HashMap<String, String>, secret_keys: &[String]) -> HashMap<String, String> {
+pub(crate) fn redact_secret_env(env: &HashMap<String, String>, secret_keys: &[String]) -> HashMap<String, String> {
     if secret_keys.is_empty() {
         return env.clone();
     }
@@ -609,14 +610,20 @@ fn redact_secret_env(env: &HashMap<String, String>, secret_keys: &[String]) -> H
 /// permitted for the calling principal's groups by
 /// [`helion_secretstore::policy::check`] (issue #48's key-level ACL, #144).
 /// Stops at the first denied/erroring key, same fail-closed short-circuit
-/// as the Go original. `state.secret_policy: None` (no rules configured)
-/// allows everything, matching `check`'s own `store: None` semantics.
-async fn check_secret_set_policy(
-    state: &JobApiState,
+/// as the Go original. `secret_policy: None` (no rules configured) allows
+/// everything, matching `check`'s own `store: None` semantics.
+///
+/// Takes primitives rather than `&JobApiState` so `workflow_handlers.rs`'s
+/// per-child-job loop (#167) can reuse it against `WorkflowApiState`'s own
+/// `secret_policy`/`audit` fields without needing a `JobApiState` to hang
+/// off of.
+pub(crate) async fn check_secret_set_policy(
+    secret_policy: Option<&PolicyStore>,
+    audit: Option<&AuditLogger>,
     principal: &helion_authz::Principal,
     secret_keys: &[String],
 ) -> Result<(), axum::response::Response> {
-    let Some(policy) = &state.secret_policy else {
+    let Some(policy) = secret_policy else {
         return Ok(());
     };
     if secret_keys.is_empty() {
@@ -631,7 +638,7 @@ async fn check_secret_set_policy(
             }
         };
         if !allowed {
-            if let Some(audit) = &state.audit {
+            if let Some(audit) = audit {
                 let details = serde_json::json!({
                     "action": "set",
                     "key": key,
@@ -923,11 +930,11 @@ fn limits_to_response(l: ResourceLimitsRecord) -> ResourceLimitsResponse {
     }
 }
 
-fn binding_to_response(b: ArtifactBindingRecord) -> ArtifactBindingResponse {
+pub(crate) fn binding_to_response(b: ArtifactBindingRecord) -> ArtifactBindingResponse {
     ArtifactBindingResponse { name: b.name, uri: b.uri, local_path: b.local_path }
 }
 
-fn service_to_response(s: ServiceSpecRecord) -> ServiceSpecResponse {
+pub(crate) fn service_to_response(s: ServiceSpecRecord) -> ServiceSpecResponse {
     ServiceSpecResponse { port: s.port, health_path: s.health_path, health_initial_ms: s.health_initial_ms }
 }
 
@@ -982,7 +989,14 @@ async fn submit_job(
     if let Err(msg) = validate_submit_request(&req) {
         return error_response(StatusCode::BAD_REQUEST, msg);
     }
-    if let Err(resp) = check_secret_set_policy(&state, &principal, &req.secret_keys).await {
+    if let Err(resp) = check_secret_set_policy(
+        state.secret_policy.as_deref(),
+        state.audit.as_deref(),
+        &principal,
+        &req.secret_keys,
+    )
+    .await
+    {
         return resp;
     }
 

@@ -344,8 +344,14 @@ async fn main() -> Result<()> {
         // Mirrors Go's `revealSecretAllow` (1 reveal / 5s, burst 3).
         reveal_secret_limiter: Arc::new(helion_api::RateLimiter::new(0.2, 3.0)),
     };
-    let workflow_state =
-        WorkflowApiState { workflows: workflows.clone(), jobs: jobs.clone(), auth: auth_state.clone() };
+    let workflow_state = WorkflowApiState {
+        workflows: workflows.clone(),
+        jobs: jobs.clone(),
+        auth: auth_state.clone(),
+        audit: Some(audit.clone()),
+        secret_policy: Some(secret_policy_store.clone()),
+        env_denylist_exceptions: Vec::new(),
+    };
     let service_state = ServiceApiState { services: Some(services.clone()), auth: auth_state.clone() };
     let registry_rate_limiter = Arc::new(helion_api::RateLimiter::new(2.0, 30.0));
     let registry_api_state = RegistryApiState {
