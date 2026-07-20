@@ -98,17 +98,31 @@ services:
       start_period: 3s
 
   node1:
+    # Override: standalone Rust node agent (crates/helion-node), no Go
+    # process anywhere — see #161. Both node1 and node2 now run this image;
+    # the previous Go-vs-Rust-runtime split (node1 = Go, node2 = Go+Rust
+    # runtime via Dockerfile.node-rust) is gone now that the full stack is
+    # Rust-only per #122.
+    build:
+      context: .
+      dockerfile: Dockerfile.node-full-rust
     environment:
       - PORT=8080
       - HELION_NODE_ID=e2e-node-1
       - HELION_COORDINATOR=coordinator:9090
-      - HELION_ALLOW_ISOLATION=false
+      - HELION_ADVERTISE_ADDRESS=node1:8080
       - HELION_CA_CERT=/app/state/ca.pem
+      - RUST_LOG=info
       # Feature 11 — Stager uses the same S3 backend as the coordinator,
       # so node-side VerifyStore at startup talks to the compose MinIO
       # and output uploads land in the same bucket the coordinator reads
       # from. Missing this causes the node to fall back to LocalStore
       # and break every artifact-bearing workflow silently.
+      #
+      # NOT setting HELION_NO_STAGING here: helion-node's Stager (and thus
+      # this artifact-store wiring) is skipped entirely when that flag is
+      # set (see crates/helion-node/src/main.rs), which would silently
+      # break the same artifact-bearing workflows.
       - HELION_ARTIFACTS_BACKEND=s3
       - HELION_ARTIFACTS_S3_ENDPOINT=minio:9000
       - HELION_ARTIFACTS_S3_BUCKET=helion
@@ -122,19 +136,15 @@ services:
         condition: service_completed_successfully
 
   node2:
-    # Override: use Rust runtime image so E2E tests exercise both runtimes.
-    # node1 = Go runtime, node2 = Rust runtime (cgroup v2 + seccomp).
     build:
       context: .
-      dockerfile: Dockerfile.node-rust
+      dockerfile: Dockerfile.node-full-rust
     environment:
       - PORT=8081
       - HELION_NODE_ID=e2e-node-2
       - HELION_COORDINATOR=coordinator:9090
-      - HELION_ALLOW_ISOLATION=false
+      - HELION_ADVERTISE_ADDRESS=node2:8081
       - HELION_CA_CERT=/app/state/ca.pem
-      - HELION_RUNTIME=rust
-      - HELION_RUNTIME_SOCKET=/run/helion/runtime.sock
       - RUST_LOG=info
       # Feature 11 — same S3 backend as node1; see the node1 env block
       # for the rationale. Both nodes share one bucket so an artifact
