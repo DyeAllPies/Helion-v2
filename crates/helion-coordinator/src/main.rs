@@ -93,13 +93,14 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
-    artifact_router, build_webauthn, cluster_router, groups_router, job_router, registry_router,
-    revocation_router, secret_policy_router, secretstore_admin_router, service_router,
-    shares_router, webauthn_router, webhook_router, workflow_router, ws_router, ArtifactApiState,
-    ArtifactBackend, ClusterApiState, CoordinatorServer, DispatchLoop, GroupsApiState,
-    GrpcNodeDispatcher, JobApiState, RegistryApiState, RevocationApiState, SecretPolicyApiState,
-    SecretStoreAdminApiState, ServiceApiState, SharesApiState, WebAuthnApiState, WebhooksApiState,
-    WorkflowApiState, WsApiState, RateLimiter, GLOBAL_BURST, GLOBAL_RATE,
+    admin_router, artifact_router, build_webauthn, cluster_router, groups_router, job_router,
+    registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
+    service_router, shares_router, webauthn_router, webhook_router, workflow_router, ws_router,
+    AdminApiState, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
+    DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState, RegistryApiState,
+    RevocationApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
+    SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState, RateLimiter,
+    GLOBAL_BURST, GLOBAL_RATE,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -313,6 +314,12 @@ async fn main() -> Result<()> {
         // = 10 rps, burst == rate).
         .with_heartbeat_rate_limiter(Arc::new(helion_api::RateLimiter::new(10.0, 10.0)));
 
+    // Cloned out before `coordinator_server` moves into the gRPC service
+    // wrapper below — the REST admin revoke route (#168) needs to trigger
+    // the same stream teardown `CoordinatorServer::cancel_stream` does,
+    // but never holds `&CoordinatorServer` itself.
+    let stream_registry = coordinator_server.stream_registry();
+
     let grpc_addr = cfg.grpc_addr.parse().context("parse HELION_GRPC_ADDR")?;
     let grpc_task = tokio::spawn(async move {
         tracing::info!(addr = %grpc_addr, "gRPC server listening (mTLS)");
@@ -415,6 +422,12 @@ async fn main() -> Result<()> {
         registry: registry_store.clone(),
         auth: auth_state.clone(),
     };
+    let admin_state = AdminApiState {
+        registry: registry.clone(),
+        streams: Some(stream_registry),
+        auth: auth_state.clone(),
+        audit: Some(audit.clone()),
+    };
 
     let mut app = axum::Router::new()
         .merge(cluster_router(cluster_state))
@@ -428,6 +441,7 @@ async fn main() -> Result<()> {
         .merge(secret_policy_router(secret_policy_state))
         .merge(revocation_router(revocation_state))
         .merge(shares_router(shares_state))
+        .merge(admin_router(admin_state))
         .merge(ws_router(ws_state));
 
     // Secretstore admin routes (rotate/status, feature 30, #149) — only
