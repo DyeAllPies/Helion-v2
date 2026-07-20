@@ -53,6 +53,12 @@ pub struct Config {
     /// not an opt-in env var. The dataset-upload routes are always
     /// mounted; what varies is which backend answers them.
     pub artifacts: helion_artifacts::Config,
+    /// Raw `HELION_SCHEDULER` value, validated at startup and re-parsed via
+    /// `helion_scheduler::scheduler::policy_from_env_value` at each policy
+    /// construction site (`main.rs`'s crash-recovery and dispatch-loop
+    /// scheduler setup) since `Policy` trait objects aren't cloneable
+    /// (#160). `None` means unset — round-robin.
+    pub scheduler_policy: Option<String>,
 }
 
 pub struct WebauthnConfig {
@@ -190,6 +196,9 @@ impl Config {
 
         let artifacts = helion_artifacts::Config::from_env();
 
+        let scheduler_policy = env::var("HELION_SCHEDULER").ok().filter(|v| !v.is_empty());
+        helion_scheduler::scheduler::policy_from_env_value(scheduler_policy.as_deref())?;
+
         let client_cert_tier: helion_api::ClientCertTier = env::var("HELION_REST_CLIENT_CERT_REQUIRED")
             .ok()
             .filter(|v| !v.is_empty())
@@ -212,6 +221,7 @@ impl Config {
             webauthn,
             artifacts,
             client_cert_tier,
+            scheduler_policy,
         })
     }
 }

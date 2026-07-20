@@ -108,7 +108,7 @@ use helion_persistence::Store;
 use helion_scheduler::certpin::CertPinner;
 use helion_scheduler::recovery;
 use helion_scheduler::registry::NodeRegistry;
-use helion_scheduler::scheduler::{RoundRobinPolicy, Scheduler};
+use helion_scheduler::scheduler::{policy_from_env_value, Scheduler};
 use helion_scheduler::service_registry::ServiceRegistry;
 use helion_scheduler::store::JobStore;
 use helion_scheduler::workflow_store::WorkflowStore;
@@ -268,7 +268,9 @@ async fn main() -> Result<()> {
 
     // ── Crash recovery: redispatch or mark-lost every non-terminal job ──
     {
-        let policy = Box::new(RoundRobinPolicy::new());
+        // Validated in Config::from_env — resource-aware is rejected there.
+        let policy = policy_from_env_value(cfg.scheduler_policy.as_deref())
+            .expect("HELION_SCHEDULER already validated by Config::from_env");
         let scheduler = Scheduler::new(registry.clone(), policy);
         let dispatcher = GrpcNodeDispatcher::new(tokio::runtime::Handle::current());
         let outcome = tokio::task::spawn_blocking({
@@ -472,7 +474,9 @@ async fn main() -> Result<()> {
     });
 
     // ── Job dispatch loop ─────────────────────────────────────────────
-    let dispatch_policy = Box::new(RoundRobinPolicy::new());
+    // Validated in Config::from_env — resource-aware is rejected there.
+    let dispatch_policy = policy_from_env_value(cfg.scheduler_policy.as_deref())
+        .expect("HELION_SCHEDULER already validated by Config::from_env");
     let dispatch_scheduler = Arc::new(Scheduler::new(registry.clone(), dispatch_policy));
     let node_dispatcher = Arc::new(GrpcNodeDispatcher::new(tokio::runtime::Handle::current()));
     let dispatch_loop = Arc::new(
