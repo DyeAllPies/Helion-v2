@@ -24,12 +24,15 @@
 //! triggered stream teardown ([`CoordinatorServer::cancel_stream`]) and
 //! per-message heartbeat rate limiting
 //! ([`CoordinatorServer::with_heartbeat_rate_limiter`]) are ported (#135).
-//! Not ported from #135's scope: `NodeRegistry::revoke_node` itself has no
-//! caller in this crate yet (no Rust REST admin route exists to trigger a
-//! revoke — see that method's own module doc comment), so `cancel_stream`
-//! has no live production call site today, only test coverage; and the
-//! per-message node-principal `ctx` stamping (feature 35) the Go handler
-//! does doesn't have an equivalent consumer in this crate's streaming path.
+//! [`CoordinatorServer::stream_registry`] hands out a cloneable
+//! [`StreamRegistry`] handle so a REST admin route (`cluster_handlers`'s
+//! `revoke_node`, #168) can trigger the same teardown `cancel_stream` does
+//! without holding `&CoordinatorServer` itself: the gRPC server owns the
+//! only `CoordinatorServer` value and moves it into `tonic`'s service
+//! wrapper at startup, so the REST side needs an independent handle cloned
+//! out beforehand. Not ported from #135's scope: the per-message
+//! node-principal `ctx` stamping (feature 35) the Go handler does doesn't
+//! have an equivalent consumer in this crate's streaming path.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,6 +65,24 @@ use crate::rate_limit::RateLimiter;
 struct StreamHandle {
     generation: u64,
     cancel: tokio::sync::watch::Sender<bool>,
+}
+
+/// Cloneable handle onto [`CoordinatorServer`]'s stream-cancellation map,
+/// independent of `&CoordinatorServer` itself (see this module's doc
+/// comment for why that independence is needed). Obtained via
+/// [`CoordinatorServer::stream_registry`].
+#[derive(Clone, Default)]
+pub struct StreamRegistry {
+    streams: Arc<Mutex<HashMap<String, StreamHandle>>>,
+}
+
+impl StreamRegistry {
+    /// Same effect as [`CoordinatorServer::cancel_stream`] — forcibly
+    /// terminates `node_id`'s active heartbeat stream, a no-op if it has
+    /// none.
+    pub fn cancel(&self, node_id: &str) {
+        cancel_stream_in(&self.streams, node_id);
+    }
 }
 
 pub struct CoordinatorServer {
@@ -151,11 +172,17 @@ impl CoordinatorServer {
     /// active heartbeat stream by tripping its watch channel, same as
     /// closing the Go `chan struct{}`. A no-op if the node has no active
     /// stream. The natural caller is wherever `NodeRegistry::revoke_node`
-    /// gets invoked (that REST admin route doesn't exist in this crate yet
-    /// — see #135's tracking notes — so this is exercised directly by
-    /// tests today).
+    /// gets invoked — `cluster_handlers::revoke_node` (#168) calls this via
+    /// [`Self::stream_registry`]'s cloned handle rather than through this
+    /// method directly, since the REST route never holds `&CoordinatorServer`.
     pub fn cancel_stream(&self, node_id: &str) {
         cancel_stream_in(&self.streams, node_id);
+    }
+
+    /// Clones out a [`StreamRegistry`] handle sharing this server's stream
+    /// map — call before `self` is moved into `tonic`'s service wrapper.
+    pub fn stream_registry(&self) -> StreamRegistry {
+        StreamRegistry { streams: Arc::clone(&self.streams) }
     }
 }
 
