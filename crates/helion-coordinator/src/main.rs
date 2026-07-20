@@ -105,6 +105,7 @@ use helion_api::{
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
 use helion_events::EventBus;
+use helion_metrics::EventCounters;
 use helion_persistence::Store;
 use helion_scheduler::certpin::CertPinner;
 use helion_scheduler::recovery;
@@ -352,6 +353,13 @@ async fn main() -> Result<()> {
         audit: Some(audit.clone()),
         jobs: Some(jobs.clone()),
     };
+    // Feature 28 (#171) — shared push counters for `record_submission`'s
+    // `helion_submission_rejected_total`. Not yet threaded into the
+    // `/metrics/prometheus` scrape (that endpoint builds a fresh
+    // `ClusterCollector`-backed `Registry` per request today; wiring a
+    // persistent `CounterVec` into it is a separate, pre-existing gap
+    // this issue doesn't widen into).
+    let event_counters = Arc::new(EventCounters::new().expect("static counter definitions are well-formed"));
     let job_state = JobApiState {
         jobs: jobs.clone(),
         auth: auth_state.clone(),
@@ -360,6 +368,8 @@ async fn main() -> Result<()> {
         secret_policy: Some(secret_policy_store.clone()),
         // Mirrors Go's `revealSecretAllow` (1 reveal / 5s, burst 3).
         reveal_secret_limiter: Arc::new(helion_api::RateLimiter::new(0.2, 3.0)),
+        events: Some(Arc::new(event_bus.clone())),
+        event_counters: Some(event_counters.clone()),
     };
     let workflow_state = WorkflowApiState {
         workflows: workflows.clone(),
@@ -368,6 +378,8 @@ async fn main() -> Result<()> {
         audit: Some(audit.clone()),
         secret_policy: Some(secret_policy_store.clone()),
         env_denylist_exceptions: Vec::new(),
+        events: Some(Arc::new(event_bus.clone())),
+        event_counters: Some(event_counters.clone()),
     };
     let service_state = ServiceApiState { services: Some(services.clone()), auth: auth_state.clone() };
     let registry_rate_limiter = Arc::new(helion_api::RateLimiter::new(2.0, 30.0));
