@@ -14,9 +14,9 @@
 //! pure functions with no external policy dependency. The key-level
 //! secret-ACL "set" enforcement hook (`checkSecretSetPolicy`, issue #48) is
 //! wired via `check_secret_set_policy`/`JobApiState::secret_policy` (#144).
-//! The "reveal" hook has no Rust REST surface to hang off yet — Go's admin
-//! `POST /admin/jobs/{id}/reveal-secret` isn't ported (tracked in #144's
-//! follow-up).
+//! The "reveal" hook (`POST /admin/jobs/{id}/reveal-secret`, feature 26) is
+//! ported as `reveal_secret`/`check_secret_reveal_policy` (#165), mirroring
+//! Go's `handlers_admin.go::handleRevealSecret`.
 //!
 //! No `job.submit`/`job.priority_edit` audit events yet outside the
 //! env-denylist ones above (mirrors `workflow_handlers.rs`: optional
@@ -45,6 +45,7 @@ use helion_secretstore::{check_policy, PolicyAction, PolicyStore};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::rate_limit::RateLimiter;
 
 /// Mirrors `maxArgsLen`/`maxEnvLen`/`maxGPUs`/`maxArtifactBindings`/
 /// `maxArtifactNameLen`/`maxArtifactLocalPath`/`maxArtifactURILen`/
@@ -67,6 +68,9 @@ const MAX_SECRET_KEYS: usize = 32;
 const MAX_NON_ADMIN_PRIORITY: u32 = 70;
 const FORBIDDEN_COMMAND_CHARS: &[char] = &['/', '\\', '`', '$', '|', '&', ';', '<', '>', '\0'];
 const REDACTION_PLACEHOLDER: &str = "[REDACTED]";
+/// Mirrors `maxRevealSecretKeyLen`/`maxRevealSecretReasonLen`.
+const MAX_REVEAL_SECRET_KEY_LEN: usize = 256;
+const MAX_REVEAL_SECRET_REASON_LEN: usize = 512;
 
 /// Mirrors `maxTimeoutSeconds`.
 const MAX_TIMEOUT_SECONDS: u32 = 3600;
@@ -96,6 +100,10 @@ pub struct JobApiState {
     /// `None` mirrors Go's `s.secretPolicy == nil` — no rules configured,
     /// every `secret_keys` declaration is allowed (#144).
     pub secret_policy: Option<Arc<PolicyStore>>,
+    /// Per-subject rate limiter for `POST /admin/jobs/{id}/reveal-secret`
+    /// (#165). Mirrors Go's `revealSecretAllow` (1 reveal / 5s, burst 3) —
+    /// a compromised admin token cannot dump bulk secrets quickly.
+    pub reveal_secret_limiter: Arc<RateLimiter>,
 }
 
 impl FromRef<JobApiState> for AuthState {
@@ -114,6 +122,7 @@ pub fn router(state: JobApiState) -> Router {
         .route("/jobs", post(submit_job).get(list_jobs))
         .route("/jobs/{id}", get(get_job).patch(patch_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
+        .route("/admin/jobs/{id}/reveal-secret", post(reveal_secret))
         .with_state(state)
 }
 
@@ -641,6 +650,222 @@ async fn check_secret_set_policy(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct RevealSecretRequest {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Serialize)]
+struct RevealSecretResponse {
+    job_id: String,
+    key: String,
+    value: String,
+    revealed_at: String,
+    revealed_by: String,
+    audit_notice: String,
+}
+
+/// Mirrors `validateRevealSecretRequest`: the reason field is mandatory so
+/// the audit record always carries a human-readable justification.
+fn validate_reveal_secret_request(req: &RevealSecretRequest) -> Option<String> {
+    if req.key.is_empty() {
+        return Some("key is required".to_string());
+    }
+    if req.key.contains(['=', '\0']) {
+        return Some("key must not contain '=' or NUL".to_string());
+    }
+    if req.key.len() > MAX_REVEAL_SECRET_KEY_LEN {
+        return Some(format!("key must not exceed {MAX_REVEAL_SECRET_KEY_LEN} bytes"));
+    }
+    if req.reason.trim().is_empty() {
+        return Some(
+            "reason is required — include a short human-readable justification; it is audited"
+                .to_string(),
+        );
+    }
+    if req.reason.len() > MAX_REVEAL_SECRET_REASON_LEN {
+        return Some(format!("reason must not exceed {MAX_REVEAL_SECRET_REASON_LEN} bytes"));
+    }
+    if req.reason.contains('\0') {
+        return Some("reason must not contain NUL".to_string());
+    }
+    None
+}
+
+/// Mirrors `auditRevealReject`: records a failed reveal-secret attempt so
+/// an attacker probing for which keys are flagged secret on which jobs
+/// shows up in the audit stream.
+fn audit_reveal_reject(
+    state: &JobApiState,
+    actor: &str,
+    principal: Option<&helion_authz::Principal>,
+    job_id: &str,
+    key: &str,
+    reason: &str,
+) {
+    let Some(audit) = &state.audit else {
+        return;
+    };
+    let mut details = serde_json::json!({ "reason": reason });
+    if !job_id.is_empty() {
+        details["job_id"] = serde_json::Value::String(job_id.to_string());
+    }
+    if !key.is_empty() {
+        details["key"] = serde_json::Value::String(key.to_string());
+    }
+    if let Err(err) = audit.log(EventType::SecretRevealReject, actor, details, principal) {
+        tracing::warn!(error = %err, "audit log secret.reveal_reject failed");
+    }
+}
+
+/// Mirrors `handleRevealSecret`'s issue-#48 key-level-ACL check: a matching
+/// secret-policy rule narrows who among admins may reveal this specific
+/// key. Distinct from `check_secret_set_policy` — checks `PolicyAction::
+/// Reveal` for a single key and emits `SecretPolicyDeny` with the job ID in
+/// its audit details, mirroring Go's `auditSecretPolicyDeny` "reveal" call
+/// sites.
+async fn check_secret_reveal_policy(
+    state: &JobApiState,
+    principal: &helion_authz::Principal,
+    job_id: &str,
+    key: &str,
+) -> Result<(), axum::response::Response> {
+    let allowed = match check_policy(state.secret_policy.as_deref(), PolicyAction::Reveal, key, principal.groups()) {
+        Ok(a) => a,
+        Err(err) => {
+            tracing::error!(error = %err, key = %key, "secret policy check failed");
+            return Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, "secret policy check failed"));
+        }
+    };
+    if !allowed {
+        if let Some(audit) = &state.audit {
+            let details = serde_json::json!({
+                "action": "reveal",
+                "key": key,
+                "job_id": job_id,
+                "reason": "principal not in a group permitted by a matching secret-policy rule",
+            });
+            if let Err(err) = audit.log(EventType::SecretPolicyDeny, &principal.id(), details, Some(principal)) {
+                tracing::warn!(error = %err, "audit log secret_policy.deny failed");
+            }
+        }
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "not permitted to reveal this key: a secret-policy rule restricts it to a different group",
+        ));
+    }
+    Ok(())
+}
+
+/// Ports `handlers_admin.go::handleRevealSecret` (`POST
+/// /admin/jobs/{id}/reveal-secret`, feature 26). Admin-only (enforced by
+/// the caller's role via `authz_check`); every success AND every reject is
+/// audited; per-subject rate-limited; the body requires a non-empty
+/// `reason` field that goes into the audit record.
+///
+/// Safety properties mirror the Go original: the key must be on the job's
+/// declared `secret_keys` (otherwise this becomes a generic env reader,
+/// bypassing feature-24 redaction on `GET /jobs/{id}`), and the audit
+/// event is written BEFORE the plaintext appears in the response — a
+/// downed audit sink fails the reveal closed rather than leaking the
+/// value with no record.
+async fn reveal_secret(
+    State(state): State<JobApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Path(id): Path<String>,
+    Json(req): Json<RevealSecretRequest>,
+) -> axum::response::Response {
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+
+    let actor = principal.id();
+
+    // Rate limit per subject. Rejections here are NOT audited individually
+    // — 429 floods would fill the audit log with noise, same as Go.
+    if !state.reveal_secret_limiter.allow(&actor) {
+        return error_response(StatusCode::TOO_MANY_REQUESTS, "reveal-secret rate limit exceeded");
+    }
+
+    if id.is_empty() {
+        audit_reveal_reject(&state, &actor, Some(&principal), "", "", "missing job id in path");
+        return error_response(StatusCode::BAD_REQUEST, "job id required");
+    }
+
+    if let Some(msg) = validate_reveal_secret_request(&req) {
+        audit_reveal_reject(&state, &actor, Some(&principal), &id, &req.key, &msg);
+        return error_response(StatusCode::BAD_REQUEST, msg);
+    }
+
+    let job = match state.jobs.get(&id) {
+        Ok(job) => job,
+        Err(_) => {
+            audit_reveal_reject(&state, &actor, Some(&principal), &id, &req.key, "job not found");
+            return error_response(StatusCode::NOT_FOUND, "job not found");
+        }
+    };
+    let spec = job.spec.clone().unwrap_or_default();
+
+    // The key must be on this job's declared secret_keys list — otherwise
+    // the endpoint becomes a generic env reader, bypassing feature-24
+    // redaction. A legit operator who needs a non-secret value already
+    // has GET /jobs/{id}.
+    if !spec.secret_keys.iter().any(|k| k == &req.key) {
+        audit_reveal_reject(&state, &actor, Some(&principal), &id, &req.key, "key not declared secret on this job");
+        return error_response(StatusCode::NOT_FOUND, "no such secret key on this job");
+    }
+
+    if let Err(resp) = check_secret_reveal_policy(&state, &principal, &id, &req.key).await {
+        audit_reveal_reject(&state, &actor, Some(&principal), &id, &req.key, "denied by secret-policy rule");
+        return resp;
+    }
+
+    let Some(value) = spec.env.get(&req.key) else {
+        // secret_keys named a key that isn't in env — the submit
+        // validator rejects this case, so reaching here means a stored
+        // record was mutated by something other than submit. Fail closed.
+        audit_reveal_reject(&state, &actor, Some(&principal), &id, &req.key, "declared secret but missing from env map");
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "secret declared but not present");
+    };
+
+    let now = time::OffsetDateTime::now_utc();
+    let revealed_at = now
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| now.unix_timestamp().to_string());
+
+    // Audit FIRST, then respond. If the audit sink is down, fail the
+    // reveal closed so no plaintext leaves the coordinator without a
+    // durable record of who asked and why.
+    if let Some(audit) = &state.audit {
+        let details = serde_json::json!({
+            "job_id": id,
+            "key": req.key,
+            "reason": req.reason.trim(),
+            "revealed_at": revealed_at,
+        });
+        if let Err(err) = audit.log(EventType::SecretRevealed, &actor, details, Some(&principal)) {
+            tracing::error!(error = %err, "audit log secret.revealed failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "audit log unavailable; reveal refused");
+        }
+    }
+
+    Json(RevealSecretResponse {
+        job_id: id,
+        key: req.key.clone(),
+        value: value.clone(),
+        revealed_at: revealed_at.clone(),
+        revealed_by: actor,
+        audit_notice: format!(
+            "This reveal was recorded in the audit log (event type: secret_revealed). Reason recorded: {}",
+            req.reason.trim()
+        ),
+    })
+    .into_response()
+}
+
 fn job_status_str(s: JobStatus) -> &'static str {
     use JobStatus::*;
     match s {
@@ -1065,6 +1290,7 @@ mod tests {
             audit: None,
             env_denylist_exceptions: Vec::new(),
             secret_policy: None,
+            reveal_secret_limiter: Arc::new(RateLimiter::new(1.0, 3.0)),
         };
         (dir, state, tokens)
     }
