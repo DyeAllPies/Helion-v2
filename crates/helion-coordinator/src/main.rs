@@ -352,6 +352,10 @@ async fn main() -> Result<()> {
         auth: auth_state.clone(),
         audit: Some(audit.clone()),
         jobs: Some(jobs.clone()),
+        // #147: unset by default — see docs/security/prometheus-scrape-auth.md
+        // for the reviewed decision. Set HELION_PROMETHEUS_SCRAPE_TOKEN to
+        // require scrapers to send X-Prometheus-Scrape-Token.
+        prometheus_scrape_token: std::env::var("HELION_PROMETHEUS_SCRAPE_TOKEN").ok(),
     };
     // Feature 28 (#171) — shared push counters for `record_submission`'s
     // `helion_submission_rejected_total`. Not yet threaded into the

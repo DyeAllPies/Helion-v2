@@ -45,6 +45,16 @@ pub struct ClusterApiState {
     /// `None` mirrors the Go original's `s.metrics != nil` guard — `/metrics`
     /// 501s rather than panicking when no job store is wired.
     pub jobs: Option<Arc<JobStore>>,
+    /// Optional shared-secret gate for `/metrics/prometheus` (#147). `None`
+    /// (the default) keeps the route open with no auth at all, same as the
+    /// Go original's `promHandler` — see `docs/security/prometheus-scrape-auth.md`
+    /// for the reviewed decision and the network-topology assumption that
+    /// makes leaving it unset acceptable. When set, a scrape request must
+    /// send `X-Prometheus-Scrape-Token: <token>` or the route 401s; this is
+    /// deliberately lighter than the bearer-token `authMiddleware` gate on
+    /// `/metrics` so a scrape config only needs one static header, not a
+    /// full principal/token lifecycle.
+    pub prometheus_scrape_token: Option<String>,
 }
 
 /// Adapts [`JobStore`] to [`JobCounter`] so `helion-metrics::Provider` (which
@@ -373,11 +383,22 @@ async fn get_metrics(
 /// [`get_metrics`]'s JSON snapshot — mirrors Go's `s.promHandler` branch,
 /// except kept as its own route rather than replacing `/metrics`, since
 /// the JSON route already has consumers (dashboard) and this crate has no
-/// equivalent of the Go side's build-time choice between the two. No auth,
-/// same as the Go original ("scrapers work without tokens").
+/// equivalent of the Go side's build-time choice between the two. No auth
+/// by default, same as the Go original ("scrapers work without tokens") —
+/// see [`ClusterApiState::prometheus_scrape_token`] for the opt-in guard
+/// and #147 for the reviewed decision behind the default.
 ///
 /// 501s when no job store is wired, same guard as [`get_metrics`].
-async fn get_metrics_prometheus(State(state): State<ClusterApiState>) -> axum::response::Response {
+async fn get_metrics_prometheus(
+    State(state): State<ClusterApiState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let Some(expected) = &state.prometheus_scrape_token {
+        let supplied = headers.get("X-Prometheus-Scrape-Token").and_then(|v| v.to_str().ok());
+        if supplied != Some(expected.as_str()) {
+            return audit_error(StatusCode::UNAUTHORIZED, "missing or invalid scrape token").into_response();
+        }
+    }
     let Some(jobs) = &state.jobs else {
         return audit_error(StatusCode::NOT_IMPLEMENTED, "metrics provider not configured").into_response();
     };
@@ -426,7 +447,7 @@ mod tests {
         let store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
-        (auth_dir, ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: None, jobs: None }, token)
+        (auth_dir, ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: None, jobs: None, prometheus_scrape_token: None }, token)
     }
 
     /// Like [`auth_state`] but with an audit logger wired, for `/audit` tests.
@@ -441,7 +462,7 @@ mod tests {
         let audit = Arc::new(AuditLogger::new(audit_store, None));
         (
             auth_dir,
-            ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: Some(audit.clone()), jobs: None },
+            ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: Some(audit.clone()), jobs: None, prometheus_scrape_token: None },
             token,
             audit,
         )
@@ -458,7 +479,7 @@ mod tests {
         let jobs = Arc::new(JobStore::open(auth_dir.path().join("jobs")).unwrap());
         (
             auth_dir,
-            ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: None, jobs: Some(jobs.clone()) },
+            ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: None, jobs: Some(jobs.clone()), prometheus_scrape_token: None },
             token,
             jobs,
         )
@@ -767,5 +788,33 @@ mod tests {
         let body = resp.text().await.unwrap();
         assert!(body.contains("helion_total_nodes"));
         assert!(body.contains("helion_pending_jobs"));
+    }
+
+    #[tokio::test]
+    async fn prometheus_metrics_with_scrape_token_configured_requires_matching_header() {
+        let dir = tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, mut state, _token, _jobs) = auth_state_with_jobs(registry);
+        state.prometheus_scrape_token = Some("shh-scrape-secret".to_string());
+        let addr = spawn(state).await;
+
+        let no_header = reqwest::get(format!("http://{addr}/metrics/prometheus")).await.unwrap();
+        assert_eq!(no_header.status(), 401);
+
+        let wrong_header = reqwest::Client::new()
+            .get(format!("http://{addr}/metrics/prometheus"))
+            .header("X-Prometheus-Scrape-Token", "nope")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_header.status(), 401);
+
+        let correct_header = reqwest::Client::new()
+            .get(format!("http://{addr}/metrics/prometheus"))
+            .header("X-Prometheus-Scrape-Token", "shh-scrape-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(correct_header.status(), 200);
     }
 }
