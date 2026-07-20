@@ -1,99 +1,90 @@
-# Handoff — 2026-07-20
+# Handoff — 2026-07-20 (session 2)
 
 ## Repo state
 
 - Branch: `oxidation`, up to date with `origin/oxidation` (pushed, commit
-  `e7e4d70`). No pending merges or unpushed work. Scratch branches
-  `rust-105-cryptoprovider-init`, `rust-160-scheduler-env`, and
-  `rust-119-global-rate-limit` were each merged `--no-ff` and deleted.
+  `912b281`). No pending merges or unpushed work. Scratch branch
+  `rust-142-webauthn-tier-admin-coverage` was merged `--no-ff` and deleted.
 - Working tree clean.
 
 ## What happened this session
 
-Picked up **#105**, **#160**, and **#119** in one sitting via the
-`rust-rewrite` skill (continuing last session's named follow-up list) —
-all three closed and merged, no Docker/E2E/Playwright bring-up needed.
+Picked up **#163**, **#164**, **#142**, and **#144** (named by the user) via
+the `rust-rewrite` skill, all on one scratch branch (the work was entangled
+across a few shared files) — all four closed and merged in one `--no-ff`
+merge, no Docker/E2E/Playwright bring-up needed beyond the per-issue
+`scripts/rust-docker-check.sh` gate.
 
-**#105** — `helion-auth`'s flaky `coordinator_bundle_builds_tls_configs`
-test now calls the existing `helion_pqcrypto::ca::ensure_crypto_provider()`
-helper (already the fix for the identical rustls-CryptoProvider race in
-`helion-coordinator`/`helion-node`, #121) before building any TLS config.
-Verified via `cargo test -p helion-auth` natively plus a workspace-wide
-`cargo test --exclude helion-runtime --exclude helion-node --exclude
-helion-coordinator --exclude helion-api` parity check (the last two are
-OpenSSL-chained, don't build natively on Windows) — no more panic.
+**#142** — was blocked on #127/#128/#129/#130/#131 when originally filed;
+all five closed since, so this was actionable. Extracted
+`webauthn_handlers::webauthn_tier_check` into `auth.rs` as a shared,
+state-agnostic helper (`crate::auth::webauthn_tier_check(tier, audit,
+principal, auth_method, path)`); `webauthn_handlers.rs`'s own copy now
+delegates to it. Wired it into every admin-gated route ported since #139
+that wasn't yet covered: `groups_handlers`, `secret_policy_handlers`,
+`revocation_handlers`, `secretstore_admin_handlers`, `webhook_handlers` —
+each gained `webauthn_tier`/`audit` fields on its `*ApiState`, handlers
+switched from `AuthenticatedPrincipal` to `AuthenticatedClaims`.
 
-**#160** — `HELION_SCHEDULER` is now wired: added
-`helion_scheduler::scheduler::policy_from_env_value` (`"least"` ->
-`LeastLoadedPolicy`, unset/unrecognized -> `RoundRobinPolicy`, matching
-Go's own safe-default fallback). `"resource-aware"` is a real Go policy
-this crate has no port of yet — rejected via a dedicated
-`UnsupportedPolicyError` at coordinator startup (fail-loud, same posture
-as #157's `HELION_EXTRA_SANS`) rather than silently downgraded. Kept
-`UnsupportedPolicyError` separate from `SchedulerError` — the latter is
-matched exhaustively at `helion-api`'s dispatch call sites and adding a
-startup-only variant to it broke that match on first docker-check run.
+**#144** — wired the "set" half only. `helion_secretstore::check_policy`
+(Set action) now runs in `job_handlers::submit_job` via a new
+`JobApiState::secret_policy` field (`check_secret_set_policy`, called right
+after `validate_submit_request`, mirrors Go's `checkSecretSetPolicy`). The
+"reveal" half needs its own REST endpoint first (Go's `POST
+/admin/jobs/{id}/reveal-secret` isn't ported at all) — split to **#165**.
+Discovered along the way that `workflow_handlers.rs` has no per-child
+`secret_keys` surface at all (feature 26 never landed there) — filed
+**#167** for that (a workflow_handlers.rs doc comment pointed at #77/#78/#88
+as the tracker, but those are all closed without adding the fields; fixed
+the stale pointer too).
 
-**#119** — added `helion_api::global_rate_limit`, a per-client-IP
-token-bucket middleware (reusing #118's `RateLimiter`, keyed by IP
-instead of subject) composed outermost around the whole router in
-`helion-coordinator`'s `main.rs`, mirroring Go's
-`globalRateLimitMiddleware` placement. Both the plaintext (`axum::serve`)
-and TLS (`axum_server`) listeners now serve via
-`into_make_service_with_connect_info::<SocketAddr>()` so `ConnectInfo`
-reaches the middleware. Filed two follow-ups rather than folding them in:
-**#163** (Go's narrower `webauthnLoginRateLimitMiddleware`, scoped to the
-WebAuthn login ceremony — flagged in #119 as "worth doing alongside" but
-not required) and **#164** (the fail-open behavior when `ConnectInfo` is
-ever missing could silently disable the limiter on a future listener
-refactor — no loud signal beyond a log line today).
+**#163** — ported `webauthnLoginRateLimitMiddleware`/`webauthnLoginAllow` as
+a `route_layer` on `/admin/webauthn/login-begin`/`login-finish` specifically
+(via `axum::middleware::from_fn_with_state`, so it runs before the route's
+own auth extractor — matches Go's "innermost, before auth" positioning).
+Reuses #118's `RateLimiter`, Go's exact 10-attempts/60s, burst-10 constants.
 
-Docker-check gotcha this session: adding a new `SchedulerError` variant
-for the env-var-parsing error broke an *unrelated* exhaustive match in
-`helion-api/src/dispatch.rs` — that error type is also the runtime return
-type of `Scheduler::pick_for_job`, matched exhaustively at call sites
-that have nothing to do with startup config parsing. Fixed by giving the
-env-var-parsing error its own type (`UnsupportedPolicyError`) instead of
-extending `SchedulerError`. Worth remembering before reusing an existing
-error enum for a new, unrelated failure mode — check every exhaustive
-`match` on it first.
+**#164** — upgraded both per-IP limiters' (global + the new #163 one)
+ConnectInfo-missing fail-open log from `warn!` to `error!`. Added a
+real-listener regression test (`global_rate_limit::
+real_listener_propagates_connect_info`) that serves through the same
+`into_make_service_with_connect_info` wiring `main.rs` uses — the existing
+tests only inserted `ConnectInfo` by hand and wouldn't have caught a
+regression in the actual listener wiring. Didn't pursue a Prometheus metric
+for the fail-open path (the suggested option 2): discovered
+`helion-metrics::EventCounters` is registered but never actually
+incremented anywhere in the running coordinator — filed **#166** for that
+separately rather than building new plumbing on top of a dead one.
+
+Docker-check gotcha this session: none new — `scripts/rust-docker-check.sh`
+worked as documented for build/clippy/test across `helion-api` +
+`helion-coordinator`. `docker builder prune -f` run at session end per the
+existing `target/`-in-named-volume gate.
+
+Process note: started editing `auth.rs` before creating the scratch branch
+(should have branched first per the skill) — caught it a few files in and
+created the branch mid-flow before anything was committed, so no lasting
+effect, just a self-correction worth remembering to avoid next time.
 
 ## What's next
 
-No issue explicitly named by the user for next session. Open
-`rust-rewrite`-labeled issues, roughly cheapest-first (cargo/Docker-check
-testable, no E2E):
+No issue explicitly named by the user for next session. Filed this session
+(new, not yet picked up): **#165** (P3, reveal-secret endpoint + hook),
+**#166** (P3, dead `EventCounters` plumbing), **#167** (P3, `WorkflowJob`
+missing job-spec fields incl. `secret_keys`).
+
+Other open `rust-rewrite`-labeled issues, roughly cheapest-first
+(cargo/Docker-check testable, no E2E):
 
 - **#152** (P3): `RevocationStore`'s per-request reload may need
   revisiting under load.
-- **#144** (P3): wire secret-policy enforcement (set/reveal) into
-  `helion-api`.
-- **#142** (P3): wire `webauthn_tier_check` into future admin-surface
-  routes as they land.
 - **#135** (P3): heartbeat revocation-triggered stream teardown + rate
   limiting.
 - **#114** (P3): `helion-analytics` `pg_sink.rs` live-Postgres parity
   pass (needs a real Postgres — likely Docker-gated).
 - **#156** (P3): Nginx loopback-proxy header path for client-cert mTLS.
-- **#163** (P3, new this session): WebAuthn login per-IP rate limiter.
-- **#164** (P3, new this session): `global_rate_limit` fail-open risk.
 
-Still explicitly deferred, not abandoned, per last session's steer:
+Still explicitly deferred, not abandoned, per earlier sessions' steer:
 **#159** (P2, E2E verification, blocks #122), **#122** (P2, CI flip),
 **#65** (P2, Phase 6 cutover) — all Docker/E2E-heavy. Don't default back
 to these unless asked.
-
-## Conventions/lessons this session surfaced (not yet filed as skill edits)
-
-- Used `/tmp/*.log` for docker-check output redirection instead of this
-  repo's own `.tmp/` convention (`helion-v2-conventions`'s "stay inside
-  the repo folder" rule) — a process slip, not a codebase issue; worth
-  catching earlier next session rather than mid-flow.
-- A `Bash` backgrounded command combining a shell `&` *and*
-  `run_in_background: true` double-backgrounds: the tool call returns
-  almost immediately with a near-empty log, while the container keeps
-  running unsupervised in the background. Caught by checking `docker ps`
-  before declaring "waiting" (per `helion-v2-conventions`'s existing
-  guidance on this) — re-ran with a plain foreground-style command inside
-  `run_in_background` (no trailing `&`) the second time and it captured
-  full output correctly.
