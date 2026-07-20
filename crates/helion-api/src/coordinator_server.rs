@@ -21,12 +21,22 @@
 //! (#134) now happen inside `NodeRegistry::register` when a `CA` is wired
 //! via `NodeRegistry::set_ca` — this method only forwards
 //! `outcome.signed_certificate` into `RegisterResponse`. Revocation-
-//! triggered stream teardown and per-message heartbeat rate limiting
-//! remain deferred (#135).
+//! triggered stream teardown ([`CoordinatorServer::cancel_stream`]) and
+//! per-message heartbeat rate limiting
+//! ([`CoordinatorServer::with_heartbeat_rate_limiter`]) are ported (#135).
+//! Not ported from #135's scope: `NodeRegistry::revoke_node` itself has no
+//! caller in this crate yet (no Rust REST admin route exists to trigger a
+//! revoke — see that method's own module doc comment), so `cancel_stream`
+//! has no live production call site today, only test coverage; and the
+//! per-message node-principal `ctx` stamping (feature 35) the Go handler
+//! does doesn't have an equivalent consumer in this crate's streaming path.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use helion_audit::Logger as AuditLogger;
+use helion_audit::{EventType, Logger as AuditLogger};
+use helion_authz::Principal;
 use helion_proto::coordinator_service_server::CoordinatorService;
 use helion_proto::{
     Ack, HeartbeatAck, HeartbeatMessage, JobResult, LogChunk, NodeCommand, RegisterRequest,
@@ -38,6 +48,21 @@ use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::{JobStore, JobStoreError, TransitionOptions};
 use helion_scheduler::workflow_store::WorkflowStore;
 use tonic::{Request, Response, Status, Streaming};
+
+use crate::rate_limit::RateLimiter;
+
+/// A registered heartbeat stream's cancellation handle plus a generation
+/// tag. Mirrors Go's `streams map[string]chan struct{}`: `watch::Sender`
+/// stands in for the closable `chan struct{}` (`send(true)` == `close`).
+/// `generation` guards `unregister_stream`'s cleanup against the same race
+/// `unregisterStream`'s doc comment flags — a reconnect can register a new
+/// stream for the same node ID before the old stream's deferred cleanup
+/// runs; without the generation check that cleanup would delete the NEW
+/// stream's live entry instead of a no-op.
+struct StreamHandle {
+    generation: u64,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
 
 pub struct CoordinatorServer {
     jobs: Arc<JobStore>,
@@ -62,6 +87,15 @@ pub struct CoordinatorServer {
     /// original's 10s default when no registry (and thus no coordinator
     /// config) is wired.
     heartbeat_interval_seconds: i64,
+    /// Active heartbeat streams by node ID (#135). Mirrors Go's
+    /// `Server.streams`/`streamsMu` in `internal/grpcserver/streams.go`.
+    streams: Arc<Mutex<HashMap<String, StreamHandle>>>,
+    next_generation: Arc<AtomicU64>,
+    /// Per-node-id heartbeat message rate limiter (#135). `None` mirrors
+    /// `s.rateLimiter == nil` — no cap applied. Streaming RPCs bypass unary
+    /// interceptors, so this is checked per-message inside the loop, same
+    /// as the Go original.
+    heartbeat_rate_limiter: Option<Arc<RateLimiter>>,
 }
 
 impl CoordinatorServer {
@@ -73,6 +107,9 @@ impl CoordinatorServer {
             services: None,
             registry: None,
             heartbeat_interval_seconds: 10,
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            next_generation: Arc::new(AtomicU64::new(0)),
+            heartbeat_rate_limiter: None,
         }
     }
 
@@ -99,6 +136,65 @@ impl CoordinatorServer {
         self.registry = Some(registry);
         self.heartbeat_interval_seconds = heartbeat_interval_seconds;
         self
+    }
+
+    /// Mirrors `rateLimiter.Allow` wiring in `internal/grpcserver`'s
+    /// `Server` — a per-node-id token bucket checked on every heartbeat
+    /// message (#135, related to #118/#119's REST-route limiters but
+    /// distinct since this is a streaming RPC).
+    pub fn with_heartbeat_rate_limiter(mut self, limiter: Arc<RateLimiter>) -> Self {
+        self.heartbeat_rate_limiter = Some(limiter);
+        self
+    }
+
+    /// Mirrors `Server.CancelStream`: forcibly terminates `node_id`'s
+    /// active heartbeat stream by tripping its watch channel, same as
+    /// closing the Go `chan struct{}`. A no-op if the node has no active
+    /// stream. The natural caller is wherever `NodeRegistry::revoke_node`
+    /// gets invoked (that REST admin route doesn't exist in this crate yet
+    /// — see #135's tracking notes — so this is exercised directly by
+    /// tests today).
+    pub fn cancel_stream(&self, node_id: &str) {
+        cancel_stream_in(&self.streams, node_id);
+    }
+}
+
+/// Mirrors `Server.CancelStream`. Free function (rather than a
+/// `CoordinatorServer` method) so the spawned per-stream task in
+/// `heartbeat` — which only holds cloned `Arc`s, not `&self` — can share
+/// the exact same cleanup path `CoordinatorServer::cancel_stream` uses.
+fn cancel_stream_in(streams: &Mutex<HashMap<String, StreamHandle>>, node_id: &str) {
+    if let Some(handle) = streams.lock().expect("streams lock poisoned").remove(node_id) {
+        let _ = handle.cancel.send(true);
+    }
+}
+
+/// Mirrors `Server.registerStream`: stores a cancellation handle for
+/// `node_id`'s stream, closing (tripping) any prior one first — a
+/// reconnect under the same node ID kicks out the stale stream. Returns
+/// the generation tag [`unregister_stream_in`] needs to safely clean up
+/// only its own entry.
+fn register_stream_in(
+    streams: &Mutex<HashMap<String, StreamHandle>>,
+    next_generation: &AtomicU64,
+    node_id: &str,
+) -> (u64, tokio::sync::watch::Receiver<bool>) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let generation = next_generation.fetch_add(1, Ordering::Relaxed);
+    let mut guard = streams.lock().expect("streams lock poisoned");
+    if let Some(old) = guard.insert(node_id.to_string(), StreamHandle { generation, cancel: tx }) {
+        let _ = old.cancel.send(true);
+    }
+    (generation, rx)
+}
+
+/// Mirrors `Server.unregisterStream`: removes `node_id`'s entry only if it
+/// still belongs to `generation` — guards against deleting a newer
+/// stream's live entry after a same-node-id reconnect race.
+fn unregister_stream_in(streams: &Mutex<HashMap<String, StreamHandle>>, node_id: &str, generation: u64) {
+    let mut guard = streams.lock().expect("streams lock poisoned");
+    if guard.get(node_id).is_some_and(|h| h.generation == generation) {
+        guard.remove(node_id);
     }
 }
 
@@ -151,33 +247,79 @@ impl CoordinatorService for CoordinatorServer {
         std::pin::Pin<Box<dyn tonic::codegen::tokio_stream::Stream<Item = Result<HeartbeatAck, Status>> + Send>>;
 
     /// Mirrors `Server.Heartbeat`'s bidi-stream loop: for each inbound
-    /// `HeartbeatMessage`, delegates to `NodeRegistry::handle_heartbeat`
-    /// and sends back an ack. A heartbeat from a node that never called
-    /// `register` terminates the stream with `NotFound`, same as the Go
-    /// original's `ErrNodeNotRegistered` handling — the node must call
-    /// `Register` before sending heartbeats.
-    ///
-    /// Deferred from the Go original: `CancelStream`/revocation-triggered
-    /// stream teardown (needs `StreamRevoker`, not ported — see
-    /// `NodeRegistry`'s module doc comment) and the node-principal /
-    /// rate-limiter stamping the Go handler does per-message (no
-    /// `principal`/streaming-rate-limiter equivalent exists in this crate
-    /// yet).
+    /// `HeartbeatMessage`, checks the per-node-id rate limiter and the
+    /// stream's revocation channel, delegates to
+    /// `NodeRegistry::handle_heartbeat`, and sends back an ack. A heartbeat
+    /// from a node that never called `register` terminates the stream with
+    /// `NotFound`, same as the Go original's `ErrNodeNotRegistered`
+    /// handling — the node must call `Register` before sending heartbeats.
     async fn heartbeat(
         &self,
         request: Request<Streaming<HeartbeatMessage>>,
     ) -> Result<Response<Self::HeartbeatStream>, Status> {
         let mut inbound = request.into_inner();
         let registry = self.registry.clone();
+        let rate_limiter = self.heartbeat_rate_limiter.clone();
+        let audit = self.audit.clone();
+        let streams = Arc::clone(&self.streams);
+        let next_generation = Arc::clone(&self.next_generation);
         let (tx, rx) = tokio::sync::mpsc::channel(16);
 
         tokio::spawn(async move {
+            // Registered on the first message that carries a node_id —
+            // mirrors Go's `doneCh`/`streamNodeID`, deferred registration.
+            let mut cancel_rx: Option<(String, u64, tokio::sync::watch::Receiver<bool>)> = None;
+
             loop {
                 let msg = match inbound.message().await {
                     Ok(Some(msg)) => msg,
-                    Ok(None) => return, // client closed the send side
-                    Err(_) => return,   // context cancelled / network error
+                    Ok(None) => break, // client closed the send side
+                    Err(_) => break,   // context cancelled / network error
                 };
+
+                if cancel_rx.is_none() && !msg.node_id.is_empty() {
+                    let (generation, rx_cancel) = register_stream_in(&streams, &next_generation, &msg.node_id);
+                    cancel_rx = Some((msg.node_id.clone(), generation, rx_cancel));
+                }
+
+                // Check whether this stream has been revoked via
+                // cancel_stream. Non-blocking — mirrors Go's `select {
+                // case <-doneCh: ...; default: }`.
+                if let Some((node_id, _, rx_cancel)) = &cancel_rx {
+                    if *rx_cancel.borrow() {
+                        let _ = tx
+                            .send(Err(Status::unauthenticated(format!(
+                                "node {node_id} has been revoked — stream terminated"
+                            ))))
+                            .await;
+                        break;
+                    }
+                }
+
+                // Rate-limit per heartbeat message; streaming RPCs bypass
+                // unary interceptors.
+                if let Some(limiter) = &rate_limiter {
+                    if !msg.node_id.is_empty() && !limiter.allow(&msg.node_id) {
+                        if let Some(audit) = &audit {
+                            let details = serde_json::json!({ "node_id": msg.node_id });
+                            if let Err(err) = audit.log(
+                                EventType::RateLimitHit,
+                                &msg.node_id,
+                                details,
+                                Some(&Principal::node(msg.node_id.clone())),
+                            ) {
+                                tracing::warn!(node_id = %msg.node_id, error = %err, "audit log rate_limit_hit failed");
+                            }
+                        }
+                        let _ = tx
+                            .send(Err(Status::resource_exhausted(format!(
+                                "heartbeat rate limit exceeded for node {}",
+                                msg.node_id
+                            ))))
+                            .await;
+                        break;
+                    }
+                }
 
                 if let Some(registry) = &registry {
                     let capacity = HeartbeatCapacity {
@@ -195,7 +337,7 @@ impl CoordinatorService for CoordinatorServer {
                                     "node not registered: call Register before sending heartbeats: {node_id}"
                                 ))))
                                 .await;
-                            return;
+                            break;
                         }
                         Err(err) => {
                             tracing::error!(node_id = %msg.node_id, %err, "heartbeat handler error");
@@ -207,8 +349,15 @@ impl CoordinatorService for CoordinatorServer {
 
                 let ack = HeartbeatAck { seq: msg.seq, command: NodeCommand::None as i32 };
                 if tx.send(Ok(ack)).await.is_err() {
-                    return; // receiver dropped
+                    break; // receiver dropped
                 }
+            }
+
+            // Mirrors `unregisterStream`'s deferred cleanup: only remove
+            // this stream's own entry, guarded by generation so a
+            // same-node-id reconnect's newer entry survives.
+            if let Some((node_id, generation, _)) = cancel_rx {
+                unregister_stream_in(&streams, &node_id, generation);
             }
         });
 
@@ -669,6 +818,122 @@ mod tests {
 
         let err = stream.message().await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    // ── #135: revocation-triggered stream teardown + rate limiting ─────
+
+    #[test]
+    fn register_stream_in_closes_prior_stream_on_reconnect() {
+        let streams = Mutex::new(HashMap::new());
+        let next_generation = AtomicU64::new(0);
+        let (gen1, mut rx1) = register_stream_in(&streams, &next_generation, "node-1");
+        let (gen2, _rx2) = register_stream_in(&streams, &next_generation, "node-1");
+        assert_ne!(gen1, gen2);
+        // The reconnect tripped the first stream's cancel channel.
+        assert!(*rx1.borrow_and_update());
+    }
+
+    #[test]
+    fn cancel_stream_in_trips_channel_and_removes_entry() {
+        let streams = Mutex::new(HashMap::new());
+        let next_generation = AtomicU64::new(0);
+        let (_gen, mut rx) = register_stream_in(&streams, &next_generation, "node-1");
+        assert!(!*rx.borrow());
+        cancel_stream_in(&streams, "node-1");
+        assert!(*rx.borrow_and_update());
+        assert!(streams.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancel_stream_in_is_noop_for_unknown_node() {
+        let streams: Mutex<HashMap<String, StreamHandle>> = Mutex::new(HashMap::new());
+        cancel_stream_in(&streams, "nope"); // must not panic
+        assert!(streams.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unregister_stream_in_respects_generation_guard() {
+        let streams = Mutex::new(HashMap::new());
+        let next_generation = AtomicU64::new(0);
+        let (gen1, _rx1) = register_stream_in(&streams, &next_generation, "node-1");
+        // A stale generation (as if the old stream's deferred cleanup ran
+        // after a reconnect already registered a newer one) must not
+        // remove the live entry.
+        let (gen2, _rx2) = register_stream_in(&streams, &next_generation, "node-1");
+        unregister_stream_in(&streams, "node-1", gen1);
+        assert!(streams.lock().unwrap().contains_key("node-1"));
+        unregister_stream_in(&streams, "node-1", gen2);
+        assert!(streams.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_revoked_via_cancel_stream_terminates_with_unauthenticated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_jdir, jobs) = open_store();
+        let registry = open_registry(dir.path());
+        registry.register("node-1", "10.0.0.1:9090", Default::default(), None).unwrap();
+        let server = CoordinatorServer::new(jobs).with_registry(registry, 10);
+        // Grab a handle to the same stream registry the spawned heartbeat
+        // task will use, before `server` moves into the gRPC service —
+        // `cancel_stream_in`/`streams` are visible here since `tests` is a
+        // descendant module of `coordinator_server`, same as any other
+        // private-item access from a `#[cfg(test)]` submodule.
+        let streams = Arc::clone(&server.streams);
+        let mut client = serve_heartbeat(server).await;
+
+        // Bidi-stream via an mpsc-backed sender so the test controls when
+        // each message goes out, instead of a fixed `tokio_stream::iter`.
+        let (msg_tx, msg_rx) = tokio::sync::mpsc::channel(4);
+        let mut stream = client
+            .heartbeat(tokio_stream::wrappers::ReceiverStream::new(msg_rx))
+            .await
+            .unwrap()
+            .into_inner();
+
+        msg_tx
+            .send(HeartbeatMessage { node_id: "node-1".into(), seq: 1, ..Default::default() })
+            .await
+            .unwrap();
+        let ack = stream.message().await.unwrap().unwrap();
+        assert_eq!(ack.seq, 1);
+
+        // Revoke node-1's stream out-of-band, same as an admin-triggered
+        // NodeRegistry::revoke_node would (once a Rust REST route exists).
+        cancel_stream_in(&streams, "node-1");
+
+        msg_tx
+            .send(HeartbeatMessage { node_id: "node-1".into(), seq: 2, ..Default::default() })
+            .await
+            .unwrap();
+        let err = stream.message().await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_rate_limit_terminates_stream_with_resource_exhausted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_jdir, jobs) = open_store();
+        let registry = open_registry(dir.path());
+        registry.register("node-1", "10.0.0.1:9090", Default::default(), None).unwrap();
+        // burst 1: the second message in the same instant exceeds it.
+        let limiter = Arc::new(RateLimiter::new(0.001, 1.0));
+        let server = CoordinatorServer::new(jobs).with_registry(registry, 10).with_heartbeat_rate_limiter(limiter);
+        let mut client = serve_heartbeat(server).await;
+
+        let msgs = vec![
+            HeartbeatMessage { node_id: "node-1".into(), seq: 1, ..Default::default() },
+            HeartbeatMessage { node_id: "node-1".into(), seq: 2, ..Default::default() },
+        ];
+        let mut stream = client
+            .heartbeat(tokio_stream::iter(msgs))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let ack = stream.message().await.unwrap().unwrap();
+        assert_eq!(ack.seq, 1);
+        let err = stream.message().await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
     }
 
     #[tokio::test]

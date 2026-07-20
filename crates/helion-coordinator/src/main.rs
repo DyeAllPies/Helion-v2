@@ -301,7 +301,10 @@ async fn main() -> Result<()> {
         .with_audit(audit.clone())
         .with_workflows(workflows.clone())
         .with_services(services.clone())
-        .with_registry(registry.clone(), cfg.heartbeat_interval.as_secs() as i64);
+        .with_registry(registry.clone(), cfg.heartbeat_interval.as_secs() as i64)
+        // Mirrors Go's ratelimit.NewNodeLimiter() default (DefaultRateLimit
+        // = 10 rps, burst == rate).
+        .with_heartbeat_rate_limiter(Arc::new(helion_api::RateLimiter::new(10.0, 10.0)));
 
     let grpc_addr = cfg.grpc_addr.parse().context("parse HELION_GRPC_ADDR")?;
     let grpc_task = tokio::spawn(async move {
