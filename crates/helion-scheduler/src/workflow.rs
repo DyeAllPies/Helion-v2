@@ -302,6 +302,16 @@ impl Workflow {
         self.jobs.iter().map(WorkflowJob::to_dag).collect()
     }
 
+    /// Runs the same DAG validation [`crate::workflow_store::WorkflowStore::submit`]
+    /// performs internally (cycles, unknown `depends_on` names), without
+    /// persisting anything. Exposed publicly (unlike [`Self::dag_jobs`])
+    /// for the `?dry_run=` preflight (#170, `helion-api::workflow_handlers`),
+    /// which needs to confirm a workflow would be accepted without ever
+    /// calling `submit`.
+    pub fn validate_dag(&self) -> std::result::Result<(), helion_dag::DagError> {
+        helion_dag::validate_dag(&self.dag_jobs())
+    }
+
     /// Decodes [`Self::shares`] back into [`helion_authz::Share`]s.
     pub fn shares(&self) -> Vec<helion_authz::Share> {
         self.shares.iter().map(helion_authz::Share::from).collect()

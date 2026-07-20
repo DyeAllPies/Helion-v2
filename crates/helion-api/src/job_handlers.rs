@@ -215,15 +215,17 @@ struct SubmitRequest {
     limits: Option<ResourceLimitsRequest>,
 }
 
+/// Shared with `workflow_handlers::submit_workflow` (#170) — both routes
+/// mirror the same `ParseDryRunParam`.
 #[derive(Deserialize, Default)]
-struct SubmitQuery {
+pub(crate) struct SubmitQuery {
     #[serde(default)]
     dry_run: Option<String>,
 }
 
 /// Mirrors `ParseDryRunParam`: accepts `?dry_run=true|1` (case-insensitive),
 /// rejects any other non-empty value.
-fn parse_dry_run(q: &SubmitQuery) -> Result<bool, String> {
+pub(crate) fn parse_dry_run(q: &SubmitQuery) -> Result<bool, String> {
     match q.dry_run.as_deref() {
         None => Ok(false),
         Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => Ok(true),
