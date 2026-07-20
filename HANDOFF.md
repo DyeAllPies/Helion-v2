@@ -82,10 +82,16 @@ This group was chosen because it's the only fully-dependency-unblocked
 multi-issue chain visible in the open backlog (checked #41's state
 directly rather than assuming from the parent issue's text) and sits
 thematically closest to the analytics parity work just finished. It has
-**not** been scoped or started this session — next session should read
-#29/#42 in full before beginning, and confirm whether #42's work belongs
-on `oxidation` (Rust) or `dev` (Go) given the ongoing rewrite — the issues
-predate the rewrite and don't say which side to build on.
+**not** been scoped or started this session.
+
+**User instruction, this session: all fixes for #29/#42/#43 (and any
+other picked-up work) are to be implemented onto `oxidation` only — not
+`dev`.** This resolves the open question from the previous revision of
+this handoff (the issues predate the rewrite and don't say which side to
+build on). Do not port to or touch `dev`/`internal/...` (Go) for this
+group; build `#42`'s aggregator service and `#43`'s dashboard filters as
+new Rust/Angular work on `oxidation`, following the same rewrite
+conventions (`rust-rewrite` skill) used for #114 and prior sessions.
 
 No issue was explicitly named by the user for the next session beyond
 this — the above is this session's read of the backlog, not a promise of
