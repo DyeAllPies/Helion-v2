@@ -132,6 +132,35 @@ On missing or invalid token: `401 Unauthorized`.
 | `GET /audit` | Required | Query audit log |
 | `GET /healthz` | None | Liveness probe |
 | `GET /readyz` | None | Readiness probe — 200 after BadgerDB open + node registered |
+| `GET /metrics` | Required | JSON cluster-metrics snapshot |
+| `GET /metrics/prometheus` | None by default (opt-in token) | Prometheus text-exposition scrape endpoint — see below |
+
+### `GET /metrics/prometheus` auth decision (#147)
+
+Reviewed 2026-07-20. `/metrics/prometheus` (Rust `helion-api::cluster_handlers`,
+mirrors Go's `promHandler`) serves the same lower-sensitivity data as
+`GET /metrics` (job/node counts, health) but ships unauthenticated by
+default, matching most Prometheus exporters — scrape configs don't manage a
+JWT lifecycle.
+
+**Decision:** acceptable as an unauthenticated default under the assumed
+network topology — the scrape endpoint is never exposed to the public
+internet; it's reachable only from the coordinator's own network
+(loopback, a private subnet, or a Prometheus instance inside the same
+cluster/VPC). This is a personal-project deployment with no current
+multi-tenant or internet-facing posture, so a network-topology trust
+boundary is treated as sufficient rather than requiring app-layer auth.
+
+**Guard added, opt-in:** the Rust route (`ClusterApiState::prometheus_scrape_token`)
+supports an optional shared-secret header, `X-Prometheus-Scrape-Token`, set
+via `HELION_PROMETHEUS_SCRAPE_TOKEN` on the coordinator. When set, scrape
+requests must send the matching header or get `401`. Left unset by
+default so existing deployments and the assumed topology above are
+unaffected. If the network-topology assumption ever stops holding (e.g.
+this exporter becomes reachable from an untrusted network), set this env
+var rather than relying on topology alone. The Go `promHandler` route is
+unchanged — same accepted-default decision applies there, no code change
+made per this session's Rust-only scope.
 
 ## 4. Principal model (feature 35)
 
