@@ -17,13 +17,13 @@
 //! `working_dir`) and reuses `job_handlers`' validators (env-var shape/
 //! denylist, artifact bindings, node selector, service-leaf check,
 //! secret-key declarations, `check_secret_set_policy`'s key-level ACL) in a
-//! per-job loop mirroring `handleSubmitWorkflow`'s. Not ported: Go's
-//! per-child `runtime` field (no Rust `JobSpec` equivalent), the `?dry_run=`
-//! preflight for workflows (pre-existing gap, unrelated to #167), and
-//! `{{key}}` param-substitution at `Start()` time (still a follow-up per
-//! `helion_scheduler::workflow`'s own module doc comment — `params` is
-//! validated and persisted here but not yet substituted into `command`/
-//! `args`/`env`).
+//! per-job loop mirroring `handleSubmitWorkflow`'s. `?dry_run=` (#170) reuses
+//! `job_handlers::parse_dry_run`/`SubmitQuery` — every per-job validator
+//! above still runs, then `helion_dag::validate_dag` (the same DAG check
+//! `WorkflowStore::submit` runs internally) confirms the workflow itself
+//! would be accepted, without calling `submit`/`start` or persisting
+//! anything. Not ported: Go's per-child `runtime` field (no Rust `JobSpec`
+//! equivalent).
 //!
 //! ## Authn/authz (#92)
 //!
@@ -57,10 +57,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
 use crate::job_handlers::{
-    check_secret_set_policy, convert_bindings, redact_secret_env, validate_artifact_bindings,
-    validate_node_selector, validate_secret_keys, validate_service_spec, ArtifactBindingRequest,
-    ServiceSpecRequest, FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS,
-    MAX_WORKING_DIR_LEN,
+    check_secret_set_policy, convert_bindings, parse_dry_run, redact_secret_env,
+    validate_artifact_bindings, validate_node_selector, validate_secret_keys,
+    validate_service_spec, ArtifactBindingRequest, ServiceSpecRequest, SubmitQuery,
+    FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS, MAX_WORKING_DIR_LEN,
 };
 
 /// Mirrors `handleSubmitWorkflow`'s `maxWorkflowJobs` cap.
@@ -415,8 +415,16 @@ fn workflow_error_response(err: WorkflowError) -> axum::response::Response {
 async fn submit_workflow(
     State(state): State<WorkflowApiState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(q): Query<SubmitQuery>,
     Json(req): Json<SubmitWorkflowRequest>,
 ) -> axum::response::Response {
+    // Feature 24 — parsed before any other validation so an obvious typo
+    // (?dry_run=maybe) rejects cheap, mirroring `job_handlers::submit_job`.
+    let dry_run = match parse_dry_run(&q) {
+        Ok(d) => d,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+    };
+
     if req.id.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "id is required");
     }
@@ -603,6 +611,38 @@ async fn submit_workflow(
 
     if let Err(resp) = authz_check(&principal, Action::Write, &workflow_resource(&wf)) {
         return resp;
+    }
+
+    // Feature 24 — dry-run short-circuit. Every validator above (including
+    // the authz check) has already run; DAG validation is the one thing
+    // `submit` would still catch, so run it directly (the same validator
+    // `submit` uses internally) without persisting or materializing jobs.
+    // Mirrors `handleSubmitWorkflow`'s dry-run branch: unlike the real
+    // path, duplicate-ID conflicts are deliberately not checked here — a
+    // dry-run doesn't reserve the ID, so surfacing 409 would only leak
+    // whether an ID exists without giving the caller anything actionable.
+    if dry_run {
+        if let Err(e) = wf.validate_dag() {
+            return error_response(StatusCode::BAD_REQUEST, e.to_string());
+        }
+        if let Some(audit) = &state.audit {
+            let mut details = serde_json::json!({
+                "workflow_id": wf.id,
+                "name": wf.name,
+                "job_count": wf.jobs.len(),
+            });
+            if !wf.owner_principal.is_empty() {
+                details["resource_owner"] = serde_json::Value::String(wf.owner_principal.clone());
+            }
+            if let Err(e) =
+                audit.log(helion_audit::EventType::WorkflowDryRun, &principal.id(), details, Some(&principal))
+            {
+                tracing::warn!(error = %e, "audit log workflow_dry_run failed");
+            }
+        }
+        let mut body = serde_json::to_value(workflow_to_response(&wf, &state.jobs)).expect("WorkflowResponse serializes");
+        body["dry_run"] = serde_json::Value::Bool(true);
+        return (StatusCode::OK, Json(body)).into_response();
     }
 
     if let Err(err) = state.workflows.submit(wf) {
@@ -880,6 +920,90 @@ mod tests {
         client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
         let resp = client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
         assert_eq!(resp.status(), 409);
+    }
+
+    #[tokio::test]
+    async fn submit_dry_run_does_not_persist() {
+        let (_dir, state, tokens) = open_state();
+        let workflows = state.workflows.clone();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client
+            .post(format!("http://{addr}/workflows?dry_run=true"))
+            .json(&submit_body("wf-dry", serde_json::json!([{"name": "a", "command": "echo"}])))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["dry_run"], true);
+        assert_eq!(body["id"], "wf-dry");
+        assert!(workflows.get("wf-dry").is_err(), "dry run must not persist the workflow");
+    }
+
+    #[tokio::test]
+    async fn submit_dry_run_still_validates_the_dag() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client
+            .post(format!("http://{addr}/workflows?dry_run=true"))
+            .json(&submit_body(
+                "wf-dry-cycle",
+                serde_json::json!([
+                    {"name": "a", "command": "echo", "depends_on": ["b"]},
+                    {"name": "b", "command": "echo", "depends_on": ["a"]},
+                ]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn submit_dry_run_permits_a_repeat_id_since_it_never_reserved_one() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        let body = submit_body("wf-dry-repeat", serde_json::json!([{"name": "a", "command": "echo"}]));
+
+        let first = client
+            .post(format!("http://{addr}/workflows?dry_run=true"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+
+        let second = client
+            .post(format!("http://{addr}/workflows?dry_run=true"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_invalid_dry_run_value() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client
+            .post(format!("http://{addr}/workflows?dry_run=maybe"))
+            .json(&submit_body("wf-1", serde_json::json!([{"name": "a", "command": "echo"}])))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
     }
 
     #[tokio::test]

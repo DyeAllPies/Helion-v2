@@ -136,8 +136,7 @@ impl WorkflowStore {
         if w.jobs.is_empty() {
             return Err(WorkflowError::Empty);
         }
-        helion_dag::validate_dag(&w.dag_jobs())
-            .map_err(|e| WorkflowError::InvalidDag(w.id.clone(), e))?;
+        w.validate_dag().map_err(|e| WorkflowError::InvalidDag(w.id.clone(), e))?;
 
         let mut workflows = self.workflows.write().expect("workflows lock poisoned");
         if workflows.contains_key(&w.id) {
