@@ -28,6 +28,14 @@ pub struct Config {
     /// node agents can trust it (mirrors Go's `HELION_CA_FILE`). Empty
     /// (the default) skips the export.
     pub ca_file: String,
+    /// `HELION_COORDINATOR_IDENTITY` (#162) — this coordinator's mTLS cert
+    /// CN/SAN. Defaults to [`helion_auth::DEFAULT_COORDINATOR_IDENTITY`],
+    /// matching the node side's default expectation
+    /// (`helion-node`'s `--coordinator-identity` /
+    /// `HELION_COORDINATOR_IDENTITY`) — only needs setting when more than
+    /// one coordinator identity exists under the same CA and nodes must be
+    /// told apart which one they're dialing.
+    pub coordinator_identity: String,
     /// WebAuthn ceremony config, gated on `HELION_WEBAUTHN_RP_ORIGIN` —
     /// `None` skips mounting the `/admin/webauthn/*` routes entirely,
     /// same "unset means disabled" shape as `analytics`.
@@ -146,6 +154,8 @@ impl Config {
         let token_file = env_or("HELION_TOKEN_FILE", "/var/lib/helion/root-token");
         let node_pins = parse_node_pins(&env::var("HELION_NODE_PINS").unwrap_or_default())?;
         let ca_file = env_or("HELION_CA_FILE", "");
+        let coordinator_identity =
+            env_or("HELION_COORDINATOR_IDENTITY", helion_auth::DEFAULT_COORDINATOR_IDENTITY);
 
         // #157: Go's coordinator cert carries a fixed CN ("helion-coordinator")
         // but nodes dial with a *different* hardcoded server-name expectation
@@ -217,6 +227,7 @@ impl Config {
             node_pins,
             analytics,
             ca_file,
+            coordinator_identity,
             webauthn_tier,
             webauthn,
             artifacts,
@@ -327,6 +338,27 @@ mod tests {
         let _guard = EXTRA_SANS_ENV_LOCK.lock().unwrap();
         std::env::remove_var("HELION_EXTRA_SANS");
         assert!(Config::from_env().is_ok());
+    }
+
+    /// Serializes tests that set `HELION_COORDINATOR_IDENTITY` — same
+    /// process-global-env concern as `EXTRA_SANS_ENV_LOCK`.
+    static COORDINATOR_IDENTITY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn coordinator_identity_defaults_to_helion_coordinator() {
+        let _guard = COORDINATOR_IDENTITY_ENV_LOCK.lock().unwrap();
+        std::env::remove_var("HELION_COORDINATOR_IDENTITY");
+        let cfg = Config::from_env().unwrap();
+        assert_eq!(cfg.coordinator_identity, helion_auth::DEFAULT_COORDINATOR_IDENTITY);
+    }
+
+    #[test]
+    fn coordinator_identity_is_overridable() {
+        let _guard = COORDINATOR_IDENTITY_ENV_LOCK.lock().unwrap();
+        std::env::set_var("HELION_COORDINATOR_IDENTITY", "coordinator-b");
+        let cfg = Config::from_env().unwrap();
+        std::env::remove_var("HELION_COORDINATOR_IDENTITY");
+        assert_eq!(cfg.coordinator_identity, "coordinator-b");
     }
 
     #[test]

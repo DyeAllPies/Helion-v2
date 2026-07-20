@@ -94,6 +94,19 @@ struct Args {
     /// starting up).
     #[arg(long, env = "HELION_CA_CERT")]
     ca_cert: Option<String>,
+
+    /// The coordinator identity (cert CN/SAN) this node expects when
+    /// dialing over mTLS — must match whatever `HELION_COORDINATOR_IDENTITY`
+    /// the target coordinator was started with (#162). Defaults to the
+    /// literal `helion_auth::DEFAULT_COORDINATOR_IDENTITY` names (clap's
+    /// `default_value` needs a string literal, not a const path — kept in
+    /// sync by hand; see that constant's doc comment), the single-
+    /// coordinator default both sides use when neither is configured
+    /// otherwise. Only needs setting when more than one coordinator
+    /// identity exists (e.g. this node dials a non-default coordinator in
+    /// an active/standby or sharded-control-plane deployment).
+    #[arg(long, env = "HELION_COORDINATOR_IDENTITY", default_value = "helion-coordinator")]
+    coordinator_identity: String,
 }
 
 /// Mirrors `cmd/helion-node/main.go`'s CA-file wait loop: the coordinator
@@ -118,10 +131,13 @@ async fn wait_for_node_bundle(ca_path: &str) -> Result<Bundle> {
 }
 
 /// Builds an mTLS-configured coordinator channel trusting `ca_cert`, and
-/// presenting `identity` when given. `domain_name` must match a SAN on the
-/// coordinator's cert — `helion_auth::Bundle::new_coordinator_bundle` always
-/// issues it for "helion-coordinator" (see
-/// `helion-pqcrypto::CA::issue_node_cert`).
+/// presenting `identity` when given. `expected_coordinator_identity` must
+/// match the SAN the target coordinator was issued (#162:
+/// `helion_auth::Bundle::new_coordinator_bundle`'s `identity` param,
+/// `helion-coordinator`'s `HELION_COORDINATOR_IDENTITY`) — this node's own
+/// `--coordinator-identity`/`HELION_COORDINATOR_IDENTITY` is how it's told
+/// which one to trust, rather than both sides sharing one hardcoded
+/// literal.
 ///
 /// `identity: None` is the bootstrap case: the coordinator's gRPC listener
 /// requires `client_auth_optional` (see #140) precisely because a joining
@@ -130,7 +146,12 @@ async fn wait_for_node_bundle(ca_path: &str) -> Result<Bundle> {
 /// unverifiable self-signed one. Once `Register` returns a
 /// coordinator-issued cert, the channel is rebuilt with `identity: Some(..)`
 /// for `Heartbeat` and callbacks, which then authenticates normally.
-fn mtls_channel(endpoint: &str, ca_cert: Certificate, identity: Option<Identity>) -> Result<Channel> {
+fn mtls_channel(
+    endpoint: &str,
+    ca_cert: Certificate,
+    identity: Option<Identity>,
+    expected_coordinator_identity: &str,
+) -> Result<Channel> {
     // Cargo unifies rustls's `ring`/`aws-lc-rs` features across this
     // binary's dependency graph (aws-sdk-s3 pulls aws-lc-rs), so rustls
     // refuses to auto-select a process-level CryptoProvider and panics on
@@ -143,7 +164,7 @@ fn mtls_channel(endpoint: &str, ca_cert: Certificate, identity: Option<Identity>
     INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    let mut tls = ClientTlsConfig::new().domain_name("helion-coordinator").ca_certificate(ca_cert);
+    let mut tls = ClientTlsConfig::new().domain_name(expected_coordinator_identity).ca_certificate(ca_cert);
     if let Some(identity) = identity {
         tls = tls.identity(identity);
     }
@@ -183,6 +204,7 @@ fn normalize_endpoint(addr: &str, tls: bool) -> String {
 struct ReconnectCtx {
     endpoint: String,
     ca_cert_pem: String,
+    coordinator_identity: String,
 }
 
 /// Registers with the coordinator, then spawns a background heartbeat
@@ -229,7 +251,7 @@ async fn register_and_start_heartbeat(
             let (cert_pem, key_pem) = split_signed_certificate(&register_resp.signed_certificate)?;
             let identity = Identity::from_pem(cert_pem.as_bytes(), key_pem.as_bytes());
             let ca_cert = Certificate::from_pem(ctx.ca_cert_pem.as_bytes());
-            let channel = mtls_channel(&ctx.endpoint, ca_cert, Some(identity))?;
+            let channel = mtls_channel(&ctx.endpoint, ca_cert, Some(identity), &ctx.coordinator_identity)?;
             client = CoordinatorServiceClient::new(channel);
             tracing::info!("reconnected to coordinator with issued certificate");
         } else {
@@ -361,8 +383,15 @@ async fn main() -> Result<()> {
                 // coordinator can't verify this node's throwaway self-signed
                 // cert against its own CA, so it presents none at all and
                 // relies on client_auth_optional + app-level pinning).
-                let channel = mtls_channel(&endpoint, ca_cert, None)?;
-                (channel, Some(ReconnectCtx { endpoint: endpoint.clone(), ca_cert_pem }))
+                let channel = mtls_channel(&endpoint, ca_cert, None, &args.coordinator_identity)?;
+                (
+                    channel,
+                    Some(ReconnectCtx {
+                        endpoint: endpoint.clone(),
+                        ca_cert_pem,
+                        coordinator_identity: args.coordinator_identity.clone(),
+                    }),
+                )
             }
             None => (Channel::from_shared(endpoint)?.connect_lazy(), None),
         };
@@ -399,4 +428,20 @@ async fn main() -> Result<()> {
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinator_identity_default_matches_helion_auth_constant() {
+        // Args::coordinator_identity's default_value is a string literal
+        // (clap needs a literal there, not a const path) — this guards
+        // against it silently drifting from helion_auth's constant, which
+        // helion-coordinator's own default (`HELION_COORDINATOR_IDENTITY`
+        // unset) actually issues certs for.
+        let args = Args::parse_from(["helion-node", "--node-id", "n1"]);
+        assert_eq!(args.coordinator_identity, helion_auth::DEFAULT_COORDINATOR_IDENTITY);
+    }
 }
