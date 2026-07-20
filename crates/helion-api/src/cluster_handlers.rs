@@ -388,7 +388,7 @@ async fn get_metrics_prometheus(State(state): State<ClusterApiState>) -> axum::r
     let gpu_usage: Arc<dyn GpuUsageSource> = Arc::new(NodeRegistryGpuUsage(state.registry.clone()));
     let collector = ClusterCollector::new(jobs_counter, extra, nodes_counter).with_gpu_usage_source(gpu_usage);
 
-    let (registry, _event_counters) = match build_registry(collector) {
+    let registry = match build_registry(collector) {
         Ok(built) => built,
         Err(err) => {
             tracing::error!(error = %err, "build prometheus registry failed");
