@@ -36,18 +36,27 @@
 //! serves the request as cert-less (so downstream `AuthenticatedPrincipal`
 //! never stamps an Operator principal for it).
 //!
-//! It does **not** yet:
-//! - support the Nginx loopback-proxy header path (`X-SSL-Client-*`) — only
-//!   direct TLS termination by the coordinator itself (tracked as #156)
+//! #156 adds the last piece: the Nginx loopback-proxy header path
+//! ([`extract_loopback_proxy_cert`]) — `enforce_client_cert_tier` falls back
+//! to it when the TLS acceptor extension is absent, mirroring Go's
+//! `extractVerifiedPeer`'s two-way (direct-TLS OR loopback-proxy-header)
+//! resolution. Trusted only when [`ConnectInfo`]'s peer address is loopback
+//! (127.0.0.1/::1) — a direct-from-internet request carrying forged
+//! `X-SSL-Client-*` headers would otherwise be a header-smuggling bypass
+//! (same threat model Go's `isLoopbackRemote` guards against). Serial-less
+//! by default (`X-SSL-Client-Serial` is optional defence in depth over the
+//! proxy's own `ssl_crl`) — matches `enforce_client_cert_tier`'s existing
+//! "serial-less certs skip the revocation check" comment, written for this
+//! path before it existed.
 //!
-//! Tracked as a follow-up; see #154's/#155's/#151's close comments.
+//! Tracked history: see #154's/#155's/#151's close comments.
 
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use axum::extract::{Extension, FromRequestParts, Request};
-use axum::http::{request::Parts, StatusCode};
+use axum::extract::{ConnectInfo, Extension, FromRequestParts, Request};
+use axum::http::{request::Parts, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Json};
 use helion_audit::{EventType, Logger as AuditLogger};
@@ -192,6 +201,71 @@ fn audit_missing(revocation: &RevocationCheck, path: &str, actor: &str, reason: 
     }
 }
 
+/// Mirrors `isLoopbackRemote`: true iff `addr`'s IP is loopback
+/// (127.0.0.0/8 or ::1). Any non-loopback peer sending `X-SSL-Client-*`
+/// headers is treated as if those headers weren't present — Nginx is
+/// expected to run on the same host as the coordinator.
+fn is_loopback_remote(addr: &std::net::SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+/// Mirrors `cnFromDN`: extracts the `CN` attribute from an RFC 2253 /
+/// OpenSSL-style Distinguished Name string like `"CN=alice@ops,O=Helion"`.
+/// Returns `None` if no `CN` attribute is present. Defensive, not a full DN
+/// parser — same scope as the Go original (Nginx doesn't emit unescaped
+/// commas inside a CN it forwards).
+fn cn_from_dn(dn: &str) -> Option<&str> {
+    for part in dn.split(',') {
+        let part = part.trim();
+        if let Some(eq) = part.find('=') {
+            if part[..eq].trim().eq_ignore_ascii_case("cn") {
+                let cn = part[eq + 1..].trim();
+                if !cn.is_empty() {
+                    return Some(cn);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Mirrors `extractVerifiedPeer`'s Nginx-proxy branch — the loopback-only
+/// half `extractVerifiedPeer`'s direct-TLS branch doesn't need (that's
+/// [`VerifiedPeerCert`], already stamped into the request extension by
+/// `helion-coordinator`'s TLS acceptor before this ever runs). Returns
+/// `None` unless every one of these holds: the immediate peer (per
+/// [`ConnectInfo`]) is loopback, `X-SSL-Client-Verify: SUCCESS` is present,
+/// and `X-SSL-Client-S-DN` yields a non-empty CN. `X-SSL-Client-Serial` is
+/// optional — when present and it fails to normalise
+/// ([`helion_pqcrypto::revocation::normalize_serial_hex`]), the whole
+/// header set is trusted anyway with an empty serial, matching Go's
+/// `extractVerifiedPeer` (a malformed serial header degrades to
+/// serial-less trust, not a hard reject — the CN/Verify pair is Nginx's
+/// actual verification result).
+fn extract_loopback_proxy_cert(headers: &HeaderMap, peer: Option<&std::net::SocketAddr>) -> Option<VerifiedPeerCert> {
+    let peer = peer?;
+    if !is_loopback_remote(peer) {
+        return None;
+    }
+    let verified = headers
+        .get("X-SSL-Client-Verify")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("SUCCESS"));
+    if !verified {
+        return None;
+    }
+    let dn = headers.get("X-SSL-Client-S-DN").and_then(|v| v.to_str().ok())?;
+    let cn = cn_from_dn(dn)?;
+    let serial_hex = headers
+        .get("X-SSL-Client-Serial")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| helion_pqcrypto::revocation::normalize_serial_hex(raw).ok())
+        .unwrap_or_default();
+    Some(VerifiedPeerCert { cn: cn.to_string(), serial_hex })
+}
+
 fn revoked_response() -> axum::response::Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -240,12 +314,26 @@ pub async fn enforce_client_cert_tier(
         return next.run(req).await;
     }
 
-    let cert = req.extensions().get::<Option<VerifiedPeerCert>>().cloned().flatten();
+    let mut cert = req.extensions().get::<Option<VerifiedPeerCert>>().cloned().flatten();
+    // #156 — Nginx loopback-proxy header path. Only consulted when the TLS
+    // acceptor didn't already resolve a direct cert; mirrors Go's
+    // `extractVerifiedPeer` trying the direct-TLS branch first.
+    if cert.is_none() {
+        let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|ConnectInfo(addr)| addr);
+        cert = extract_loopback_proxy_cert(req.headers(), peer);
+    }
 
     if let Some(cert) = cert {
-        // Serial-less certs (the not-yet-ported Nginx loopback-proxy path,
-        // #156) skip the revocation check entirely, matching Go: that
-        // deployment shape relies on the proxy's own `ssl_crl`.
+        // Stamp the resolved cert into the extension so downstream
+        // extractors (`MaybeVerifiedPeerCert`, `AuthenticatedPrincipal`)
+        // see it too — load-bearing for #156's loopback-proxy path, which
+        // has no extension until this middleware resolves one from
+        // headers. A no-op when the TLS acceptor already set it.
+        req.extensions_mut().insert::<Option<VerifiedPeerCert>>(Some(cert.clone()));
+        // Serial-less certs (the Nginx loopback-proxy path, #156, or a
+        // proxy header set with no `X-SSL-Client-Serial`) skip the
+        // revocation check entirely, matching Go: that deployment shape
+        // relies on the proxy's own `ssl_crl`.
         let revoked = !cert.serial_hex.is_empty()
             && revocation.is_some_and(|r| is_serial_revoked(r, &cert.serial_hex));
         if revoked {
@@ -367,6 +455,18 @@ mod tests {
         addr
     }
 
+    /// Like [`spawn`], but serves with real `ConnectInfo` — #156's
+    /// loopback-proxy path reads the peer address from it, same reasoning
+    /// as `webauthn_handlers::tests::spawn_with_connect_info`.
+    async fn spawn_with_connect_info(app: Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        });
+        addr
+    }
+
     #[tokio::test]
     async fn off_tier_serves_cert_less_requests() {
         let addr = spawn(router(ClientCertTier::Off, None, None)).await;
@@ -451,5 +551,108 @@ mod tests {
         let addr = spawn(router(ClientCertTier::On, Some(cert), Some(revocation))).await;
         let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
         assert_eq!(resp.status(), 200);
+    }
+
+    // ── #156 loopback-proxy header path ──────────────────────────────────
+
+    #[test]
+    fn cn_from_dn_extracts_common_name() {
+        assert_eq!(cn_from_dn("CN=alice@ops,O=Helion"), Some("alice@ops"));
+        assert_eq!(cn_from_dn("O=Helion,CN=alice@ops"), Some("alice@ops"));
+        assert_eq!(cn_from_dn("cn=bob@ops"), Some("bob@ops"));
+        assert_eq!(cn_from_dn("O=Helion"), None);
+        assert_eq!(cn_from_dn(""), None);
+        assert_eq!(cn_from_dn("CN="), None);
+    }
+
+    #[test]
+    fn is_loopback_remote_true_for_v4_and_v6() {
+        assert!(is_loopback_remote(&"127.0.0.1:1234".parse().unwrap()));
+        assert!(is_loopback_remote(&"[::1]:1234".parse().unwrap()));
+        assert!(!is_loopback_remote(&"10.0.0.5:1234".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn on_tier_serves_loopback_proxy_header_request_as_verified() {
+        let addr = spawn_with_connect_info(router(ClientCertTier::On, None, None)).await;
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/whoami"))
+            .header("X-SSL-Client-Verify", "SUCCESS")
+            .header("X-SSL-Client-S-DN", "CN=alice@ops,O=Helion")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "alice@ops");
+    }
+
+    #[tokio::test]
+    async fn on_tier_rejects_loopback_proxy_header_request_missing_verify() {
+        let addr = spawn_with_connect_info(router(ClientCertTier::On, None, None)).await;
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/foo"))
+            .header("X-SSL-Client-S-DN", "CN=alice@ops,O=Helion")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401, "no X-SSL-Client-Verify header must not be trusted");
+    }
+
+    #[tokio::test]
+    async fn on_tier_rejects_loopback_proxy_headers_with_failed_verify() {
+        let addr = spawn_with_connect_info(router(ClientCertTier::On, None, None)).await;
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/foo"))
+            .header("X-SSL-Client-Verify", "FAILED")
+            .header("X-SSL-Client-S-DN", "CN=alice@ops,O=Helion")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn direct_tls_extension_takes_precedence_over_loopback_proxy_headers() {
+        let cert = VerifiedPeerCert { cn: "direct-tls-cn".into(), serial_hex: String::new() };
+        let addr = spawn_with_connect_info(router(ClientCertTier::On, Some(cert), None)).await;
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/whoami"))
+            .header("X-SSL-Client-Verify", "SUCCESS")
+            .header("X-SSL-Client-S-DN", "CN=header-cn,O=Helion")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "direct-tls-cn");
+    }
+
+    #[tokio::test]
+    async fn loopback_proxy_serial_header_feeds_the_revocation_check() {
+        let (_dir, revocation) = revocation_check("beef");
+        let addr = spawn_with_connect_info(router(ClientCertTier::On, None, Some(revocation))).await;
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/foo"))
+            .header("X-SSL-Client-Verify", "SUCCESS")
+            .header("X-SSL-Client-S-DN", "CN=alice@ops,O=Helion")
+            .header("X-SSL-Client-Serial", "BEEF")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401, "a revoked serial forwarded via X-SSL-Client-Serial must be rejected too");
+    }
+
+    #[tokio::test]
+    async fn loopback_proxy_malformed_serial_header_degrades_to_serial_less_trust() {
+        let addr = spawn_with_connect_info(router(ClientCertTier::On, None, None)).await;
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/whoami"))
+            .header("X-SSL-Client-Verify", "SUCCESS")
+            .header("X-SSL-Client-S-DN", "CN=alice@ops,O=Helion")
+            .header("X-SSL-Client-Serial", "not-hex!!")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "a malformed serial header must not hard-reject the CN/Verify pair");
+        assert_eq!(resp.text().await.unwrap(), "alice@ops");
     }
 }

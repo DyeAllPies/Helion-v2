@@ -57,7 +57,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
 use crate::job_handlers::{
-    check_secret_set_policy, convert_bindings, parse_dry_run, redact_secret_env,
+    check_secret_set_policy, convert_bindings, parse_dry_run, record_submission, redact_secret_env,
     validate_artifact_bindings, validate_node_selector, validate_secret_keys,
     validate_service_spec, ArtifactBindingRequest, ServiceSpecRequest, SubmitQuery,
     FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS, MAX_WORKING_DIR_LEN,
@@ -87,6 +87,12 @@ pub struct WorkflowApiState {
     /// Parsed `HELION_ENV_DENYLIST_EXCEPTIONS` rules, mirrors
     /// `JobApiState::env_denylist_exceptions`.
     pub env_denylist_exceptions: Vec<crate::env_denylist::EnvDenylistException>,
+    /// `None` mirrors `s.eventBus == nil`, same as `JobApiState::events`
+    /// (#171).
+    pub events: Option<Arc<helion_events::EventBus>>,
+    /// `None` mirrors `s.metrics == nil`, same as
+    /// `JobApiState::event_counters` (#171).
+    pub event_counters: Option<Arc<helion_metrics::EventCounters>>,
 }
 
 impl FromRef<WorkflowApiState> for AuthState {
@@ -415,9 +421,17 @@ fn workflow_error_response(err: WorkflowError) -> axum::response::Response {
 async fn submit_workflow(
     State(state): State<WorkflowApiState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    crate::mtls::MaybeVerifiedPeerCert(peer_cert): crate::mtls::MaybeVerifiedPeerCert,
+    headers: axum::http::HeaderMap,
     Query(q): Query<SubmitQuery>,
     Json(req): Json<SubmitWorkflowRequest>,
 ) -> axum::response::Response {
+    let operator_cn = peer_cert.as_ref().map(|c| c.cn.as_str());
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
     // Feature 24 — parsed before any other validation so an obvious typo
     // (?dry_run=maybe) rejects cheap, mirroring `job_handlers::submit_job`.
     let dry_run = match parse_dry_run(&q) {
@@ -640,6 +654,18 @@ async fn submit_workflow(
                 tracing::warn!(error = %e, "audit log workflow_dry_run failed");
             }
         }
+        record_submission(
+            state.events.as_ref(),
+            state.event_counters.as_ref(),
+            &principal,
+            operator_cn,
+            user_agent,
+            "workflow",
+            &wf.id,
+            true,
+            true,
+            "",
+        );
         let mut body = serde_json::to_value(workflow_to_response(&wf, &state.jobs)).expect("WorkflowResponse serializes");
         body["dry_run"] = serde_json::Value::Bool(true);
         return (StatusCode::OK, Json(body)).into_response();
@@ -653,6 +679,18 @@ async fn submit_workflow(
     }
 
     let wf = state.workflows.get(&req.id).expect("just submitted and started");
+    record_submission(
+        state.events.as_ref(),
+        state.event_counters.as_ref(),
+        &principal,
+        operator_cn,
+        user_agent,
+        "workflow",
+        &wf.id,
+        false,
+        true,
+        "",
+    );
     (StatusCode::CREATED, Json(workflow_to_response(&wf, &state.jobs))).into_response()
 }
 
@@ -800,6 +838,8 @@ mod tests {
             audit: None,
             secret_policy: None,
             env_denylist_exceptions: Vec::new(),
+            events: None,
+            event_counters: None,
         };
         (dir, state, tokens)
     }
@@ -920,6 +960,43 @@ mod tests {
         client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
         let resp = client.post(format!("http://{addr}/workflows")).json(&body).send().await.unwrap();
         assert_eq!(resp.status(), 409);
+    }
+
+    #[tokio::test]
+    async fn submit_publishes_submission_recorded_on_dry_run_and_accept() {
+        let (_dir, mut state, tokens) = open_state();
+        let bus = helion_events::EventBus::new(16);
+        state.events = Some(Arc::new(bus.clone()));
+        let mut sub = bus.subscribe([helion_events::topics::SUBMISSION_RECORDED]);
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client
+            .post(format!("http://{addr}/workflows?dry_run=true"))
+            .json(&submit_body("wf-events", serde_json::json!([{"name": "a", "command": "echo"}])))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let evt = sub.recv().await.expect("submission.recorded published on dry-run accept");
+        assert_eq!(evt.data["kind"], "workflow");
+        assert_eq!(evt.data["resource_id"], "wf-events");
+        assert_eq!(evt.data["dry_run"], true);
+        assert_eq!(evt.data["accepted"], true);
+
+        let resp = client
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body("wf-events", serde_json::json!([{"name": "a", "command": "echo"}])))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let evt = sub.recv().await.expect("submission.recorded published on real accept");
+        assert_eq!(evt.data["kind"], "workflow");
+        assert_eq!(evt.data["resource_id"], "wf-events");
+        assert_eq!(evt.data["dry_run"], false);
+        assert_eq!(evt.data["accepted"], true);
     }
 
     #[tokio::test]

@@ -105,6 +105,12 @@ pub struct JobApiState {
     /// (#165). Mirrors Go's `revealSecretAllow` (1 reveal / 5s, burst 3) —
     /// a compromised admin token cannot dump bulk secrets quickly.
     pub reveal_secret_limiter: Arc<RateLimiter>,
+    /// `None` mirrors `s.eventBus == nil` — `record_submission` (#171) is a
+    /// no-op without it.
+    pub events: Option<Arc<helion_events::EventBus>>,
+    /// `None` mirrors `s.metrics == nil`. `record_submission` (#171) skips
+    /// `inc_submission_rejected` without it.
+    pub event_counters: Option<Arc<helion_metrics::EventCounters>>,
 }
 
 impl FromRef<JobApiState> for AuthState {
@@ -232,6 +238,88 @@ pub(crate) fn parse_dry_run(q: &SubmitQuery) -> Result<bool, String> {
         Some(v) if v.eq_ignore_ascii_case("false") || v == "0" || v.is_empty() => Ok(false),
         Some(_) => Err("dry_run must be true or false".into()),
     }
+}
+
+/// Mirrors `submissionSourceFromUA`: classifies the submitter from the
+/// `User-Agent` header so the analytics dashboard can break out
+/// dashboard/CLI/CI submission volume.
+fn submission_source_from_ua(ua: &str) -> &'static str {
+    let ua = ua.trim().to_ascii_lowercase();
+    if ua.is_empty() {
+        helion_events::topics::submission_source::UNKNOWN
+    } else if ua.contains("helion-dashboard") || ua.contains("mozilla") {
+        helion_events::topics::submission_source::DASHBOARD
+    } else if ua.starts_with("helion-") {
+        helion_events::topics::submission_source::CLI
+    } else if ua.contains("github-actions")
+        || ua.contains("gitlab-runner")
+        || ua.contains("jenkins")
+        || ua.contains("buildkite")
+    {
+        helion_events::topics::submission_source::CI
+    } else {
+        helion_events::topics::submission_source::UNKNOWN
+    }
+}
+
+/// Mirrors `truncateUA`: caps the `User-Agent` at 256 bytes before it enters
+/// the analytics pipeline (defence in depth — the sink truncates too).
+/// Truncates on a char boundary since Go's byte-slice truncation has no
+/// UTF-8 equivalent risk in Rust's `String`.
+fn truncate_ua(ua: &str) -> String {
+    const MAX: usize = 256;
+    if ua.len() <= MAX {
+        return ua.to_string();
+    }
+    let mut end = MAX;
+    while end > 0 && !ua.is_char_boundary(end) {
+        end -= 1;
+    }
+    ua[..end].to_string()
+}
+
+/// Mirrors `recordSubmission`: publishes `submission.recorded` onto the
+/// event bus and increments `helion_submission_rejected_total` on
+/// rejection. Called from every terminal outcome of `POST /jobs` and
+/// `POST /workflows` (accept, reject, dry-run) — a no-op when the caller
+/// has no event bus wired, same as Go's `s.eventBus == nil` guard.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_submission(
+    events: Option<&Arc<helion_events::EventBus>>,
+    event_counters: Option<&Arc<helion_metrics::EventCounters>>,
+    principal: &helion_authz::Principal,
+    operator_cn: Option<&str>,
+    user_agent: &str,
+    kind: &str,
+    resource_id: &str,
+    dry_run: bool,
+    accepted: bool,
+    reject_reason: &str,
+) {
+    if !accepted {
+        if let Some(counters) = event_counters {
+            counters.inc_submission_rejected(kind);
+        }
+    }
+    let Some(bus) = events else {
+        return;
+    };
+    let source = submission_source_from_ua(user_agent);
+    let ua = truncate_ua(user_agent);
+    bus.publish(helion_events::Event::new(
+        helion_events::topics::SUBMISSION_RECORDED,
+        serde_json::json!({
+            "actor": principal.id(),
+            "operator_cn": operator_cn.unwrap_or(""),
+            "source": source,
+            "kind": kind,
+            "resource_id": resource_id,
+            "dry_run": dry_run,
+            "accepted": accepted,
+            "reject_reason": reject_reason,
+            "user_agent": ua,
+        }),
+    ));
 }
 
 #[derive(Serialize)]
@@ -972,9 +1060,17 @@ fn job_store_error_response(err: JobStoreError) -> axum::response::Response {
 async fn submit_job(
     State(state): State<JobApiState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    crate::mtls::MaybeVerifiedPeerCert(peer_cert): crate::mtls::MaybeVerifiedPeerCert,
+    headers: axum::http::HeaderMap,
     Query(q): Query<SubmitQuery>,
     Json(req): Json<SubmitRequest>,
 ) -> axum::response::Response {
+    let operator_cn = peer_cert.as_ref().map(|c| c.cn.as_str());
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
     // Feature 24 — parsed before any other validation so an obvious typo
     // (?dry_run=maybe) rejects cheap.
     let dry_run = match parse_dry_run(&q) {
@@ -989,6 +1085,18 @@ async fn submit_job(
         return error_response(StatusCode::BAD_REQUEST, "command is required");
     }
     if let Err(msg) = validate_submit_request(&req) {
+        record_submission(
+            state.events.as_ref(),
+            state.event_counters.as_ref(),
+            &principal,
+            operator_cn,
+            user_agent,
+            "job",
+            &req.id,
+            dry_run,
+            false,
+            &msg,
+        );
         return error_response(StatusCode::BAD_REQUEST, msg);
     }
     if let Err(resp) = check_secret_set_policy(
@@ -1119,6 +1227,18 @@ async fn submit_job(
     // and respond with the would-be record so the caller can diff
     // against the real response without any state change.
     if dry_run {
+        record_submission(
+            state.events.as_ref(),
+            state.event_counters.as_ref(),
+            &principal,
+            operator_cn,
+            user_agent,
+            "job",
+            &record.id,
+            true,
+            true,
+            "",
+        );
         let mut body = serde_json::to_value(job_to_response(&record)).expect("JobResponse serializes");
         body["dry_run"] = serde_json::Value::Bool(true);
         return (StatusCode::OK, Json(body)).into_response();
@@ -1129,6 +1249,18 @@ async fn submit_job(
     }
 
     let job = state.jobs.get(&req.id).expect("just submitted");
+    record_submission(
+        state.events.as_ref(),
+        state.event_counters.as_ref(),
+        &principal,
+        operator_cn,
+        user_agent,
+        "job",
+        &job.id,
+        false,
+        true,
+        "",
+    );
     (StatusCode::CREATED, Json(job_to_response(&job))).into_response()
 }
 
@@ -1307,6 +1439,8 @@ mod tests {
             env_denylist_exceptions: Vec::new(),
             secret_policy: None,
             reveal_secret_limiter: Arc::new(RateLimiter::new(1.0, 3.0)),
+            events: None,
+            event_counters: None,
         };
         (dir, state, tokens)
     }
@@ -1655,6 +1789,42 @@ mod tests {
         assert_eq!(body["working_dir"], "/work");
         assert_eq!(body["limits"]["memory_bytes"], 536870912);
         assert_eq!(body["limits"]["cpu_quota_us"], 50000);
+    }
+
+    #[tokio::test]
+    async fn submit_publishes_submission_recorded_on_accept_and_reject() {
+        let (_dir, mut state, tokens) = open_state();
+        let bus = helion_events::EventBus::new(16);
+        state.events = Some(Arc::new(bus.clone()));
+        state.event_counters = Some(Arc::new(helion_metrics::EventCounters::new().unwrap()));
+        let mut sub = bus.subscribe([helion_events::topics::SUBMISSION_RECORDED]);
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        // Accepted, real path.
+        let resp = client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        assert_eq!(resp.status(), 201);
+        let evt = sub.recv().await.expect("submission.recorded published on accept");
+        assert_eq!(evt.data["kind"], "job");
+        assert_eq!(evt.data["resource_id"], "job-1");
+        assert_eq!(evt.data["dry_run"], false);
+        assert_eq!(evt.data["accepted"], true);
+        assert_eq!(evt.data["reject_reason"], "");
+
+        // Rejected — command has a forbidden shell metacharacter.
+        let resp = client
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({ "id": "job-2", "command": "echo;rm" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let evt = sub.recv().await.expect("submission.recorded published on reject");
+        assert_eq!(evt.data["kind"], "job");
+        assert_eq!(evt.data["resource_id"], "job-2");
+        assert_eq!(evt.data["accepted"], false);
+        assert!(evt.data["reject_reason"].as_str().unwrap().contains("command"));
     }
 
     #[tokio::test]
