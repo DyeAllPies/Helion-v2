@@ -71,14 +71,45 @@ host.
 
 ## Suggested next group
 
-**Nothing queued** — user hasn't named a next pick. The `rust-rewrite`
-open-issue list is now: **#173** (extend federation to remaining
-panels, no urgency stated), **#174** (security review, not urgent, same
-tempo as #172), and the cutover chain (**#159 → #122 → #65 → #66 →
-#123**), where **#159 remains off-limits per the user's standing
-instruction** (full E2E docker-compose bring-up, deferred until every
-other fixable rust-rewrite issue is closed) — #173/#174 being open
-means that condition isn't met yet.
+User asked this session to scan the broader backlog (beyond
+`rust-rewrite`-labeled issues) for the next group, with **#159
+explicitly reserved for later** (off-limits per the standing
+instruction regardless of what else is open).
+
+Surveyed all open `deferred`-labeled issues. Two stand out as a
+coherent next pair — both security-flavored gaps in code that's
+**already ported to Rust**, both P3/no-urgency, both self-contained
+(no `Depends on:` blockers), and one is freshly relevant to this
+session's own work:
+
+- **#150** — Webhook URL validation (`helion-webhooks::validate_url`,
+  #129) has no SSRF guard: an admin-registered webhook can point
+  coordinator-initiated delivery at loopback/link-local/private/cloud-
+  metadata destinations, on both the Go original and the Rust port.
+  **Directly relevant to this session**: #42's `fetch_cluster_rows`
+  (`crates/helion-api/src/analytics_handlers.rs`) added the *same*
+  class of admin-controlled outbound HTTP call (URL + bearer token,
+  server-initiated) that #150 already flagged for webhooks — worth
+  deciding the SSRF-guard policy once and applying it to both call
+  sites rather than solving it twice. The issue's own "Ask" is still
+  open: decide fix-vs-accept-as-trust-boundary, and if fixing, do both
+  Go and Rust sides.
+- **#147** — `GET /metrics/prometheus` (Rust, #132) and Go's
+  `promHandler` route are both unauthenticated with no documented
+  decision or network-topology assumption backing that. Ask is
+  decide-and-document (or add a lighter-weight guard), not a rewrite —
+  smallest of the group.
+
+Neither is `rust-rewrite`-labeled today (both are Go-era `deferred`
+findings that happened to surface *while* porting to Rust — #129 and
+#132 respectively) — same shape as #29/#42/#43 before this session, so
+apply the same un-defer-on-request pattern rather than auto-picking.
+
+Also present but not recommended as urgent: #173/#174 (this session's
+own filings, no urgency stated), the cutover chain **#159 → #122 → #65
+→ #66 → #123** (#159 reserved per above), and a long tail of P3
+`deferred` feature requests (#5, #8, #11-19, #27, #28, #31-33, #58,
+#59, #67) with no session-specific relevance surfaced.
 
 ## Conventions confirmed / friction this session
 
