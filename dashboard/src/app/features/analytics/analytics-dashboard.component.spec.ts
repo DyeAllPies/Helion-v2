@@ -56,6 +56,9 @@ function mkApiSpy(): jasmine.SpyObj<ApiService> {
     // feature 28
     'getAnalyticsSubmissionHistory',
     'getAnalyticsAuthEvents',
+    // #42/#43 — federated analytics
+    'getFederationClusters',
+    'getFederationAggregate',
   ]);
   spy.getAnalyticsThroughput.and.returnValue(of(emptyThroughput()));
   spy.getAnalyticsNodeReliability.and.returnValue(of({ data: [] }));
@@ -64,6 +67,8 @@ function mkApiSpy(): jasmine.SpyObj<ApiService> {
   spy.getAnalyticsWorkflowOutcomes.and.returnValue(of(emptyWorkflow()));
   spy.getAnalyticsSubmissionHistory.and.returnValue(of({ rows: [], total: 0 }));
   spy.getAnalyticsAuthEvents.and.returnValue(of({ rows: [], total: 0 }));
+  spy.getFederationClusters.and.returnValue(of({ clusters: [] }));
+  spy.getFederationAggregate.and.returnValue(of({ rows: [], total: 0 }));
   return spy;
 }
 
@@ -405,6 +410,13 @@ describe('AnalyticsDashboardComponent', () => {
     expect(apiSpy.getAnalyticsRetryEffectiveness).toHaveBeenCalledWith();
   });
 
+  // ── Federated analytics (#42/#43) ───────────────────────────────────────
+
+  it('does not poll federation-aggregate when no clusters are enrolled', () => {
+    expect(component.availableClusters).toEqual([]);
+    expect(apiSpy.getFederationAggregate).not.toHaveBeenCalled();
+  });
+
   // ── Chart data getters ────────────────────────────────────────────────
 
   it('throughputChartData exposes completed + failed series', () => {
@@ -531,6 +543,70 @@ describe('AnalyticsDashboardComponent', () => {
 // bucketing, the chart collapses to a single bar and the walkthrough
 // loses its narrative beat. These tests pin each quick-range to
 // the bucket + window width it currently produces.
+
+describe('AnalyticsDashboardComponent federated cluster toggles (#42/#43)', () => {
+  let fixture:   ComponentFixture<AnalyticsDashboardComponent>;
+  let component: AnalyticsDashboardComponent;
+  let apiSpy:    jasmine.SpyObj<ApiService>;
+
+  const taggedRow = (cluster: string) => ({
+    cluster,
+    job_id: `job-${cluster}`,
+    command: 'echo',
+    priority: 0,
+    workflow_id: '',
+    node_id: '',
+    final_status: 'completed',
+    submitted_at: new Date().toISOString(),
+    attempts: 1,
+    last_error: '',
+  });
+
+  beforeEach(async () => {
+    apiSpy = mkApiSpy();
+    apiSpy.getFederationClusters.and.returnValue(of({ clusters: ['us', 'eu'] }));
+    apiSpy.getFederationAggregate.and.returnValue(of({
+      rows: [taggedRow('us'), taggedRow('eu')], total: 2,
+    }));
+    await TestBed.configureTestingModule({
+      imports: [AnalyticsDashboardComponent],
+      providers: [
+        provideAnimations(),
+        { provide: ApiService, useValue: apiSpy },
+      ],
+    }).compileComponents();
+    fixture   = TestBed.createComponent(AnalyticsDashboardComponent);
+    component = fixture.componentInstance;
+    fixture.detectChanges();
+  });
+
+  afterEach(() => fixture.destroy());
+
+  it('starts with every enrolled cluster toggled on', () => {
+    expect(component.availableClusters).toEqual(['us', 'eu']);
+    expect(component.activeClusters.size).toBe(2);
+    expect(apiSpy.getFederationAggregate).toHaveBeenCalled();
+  });
+
+  it('filteredFederatedRows includes every cluster while all are active', () => {
+    expect(component.filteredFederatedRows.length).toBe(2);
+  });
+
+  it('toggling a cluster off removes its rows from the filtered view without refetching', () => {
+    apiSpy.getFederationAggregate.calls.reset();
+    component.toggleCluster('eu');
+    expect(component.activeClusters.has('eu')).toBeFalse();
+    expect(component.filteredFederatedRows.map(r => r.cluster)).toEqual(['us']);
+    expect(apiSpy.getFederationAggregate).not.toHaveBeenCalled();
+  });
+
+  it('toggling a cluster back on restores it', () => {
+    component.toggleCluster('us');
+    component.toggleCluster('us');
+    expect(component.activeClusters.has('us')).toBeTrue();
+    expect(component.filteredFederatedRows.length).toBe(2);
+  });
+});
 
 describe('AnalyticsDashboardComponent quick-range → bucket mapping', () => {
   let fixture:   ComponentFixture<AnalyticsDashboardComponent>;
