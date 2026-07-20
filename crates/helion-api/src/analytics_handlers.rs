@@ -1146,6 +1146,19 @@ async fn fetch_cluster_rows(
     limit: i64,
     cursor: Option<&str>,
 ) -> Result<Vec<FederationExportRow>, String> {
+    // #150: same SSRF guard as webhook delivery — enrollment is admin-gated
+    // but this is a coordinator-initiated outbound call to an admin-supplied
+    // URL, so it gets the same defense-in-depth check.
+    if let Ok(url) = url::Url::parse(&cluster.base_url) {
+        let blocked = match url.host() {
+            Some(url::Host::Ipv4(v4)) => helion_webhooks::is_blocked_target(v4.into()),
+            Some(url::Host::Ipv6(v6)) => helion_webhooks::is_blocked_target(v6.into()),
+            _ => false,
+        };
+        if blocked {
+            return Err("cluster base_url resolves to a blocked network target".to_string());
+        }
+    }
     let mut req = http
         .get(format!("{}/api/analytics/federation-export", cluster.base_url.trim_end_matches('/')))
         .bearer_auth(&cluster.bearer_token)
@@ -1332,5 +1345,24 @@ mod tests {
     #[test]
     fn merge_cluster_rows_empty_batches_yields_empty() {
         assert!(merge_cluster_rows(vec![]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_cluster_rows_rejects_loopback_and_private_targets() {
+        let http = reqwest::Client::new();
+        for base_url in [
+            "http://127.0.0.1:9999",
+            "http://169.254.169.254",
+            "http://10.0.0.5:8080",
+            "http://[::1]:8080",
+        ] {
+            let cluster =
+                ClusterConfig { name: "evil".into(), base_url: base_url.into(), bearer_token: "t".into() };
+            let err = match fetch_cluster_rows(&http, &cluster, 10, None).await {
+                Ok(_) => panic!("{base_url}: expected blocked-target error, got Ok"),
+                Err(e) => e,
+            };
+            assert!(err.contains("blocked network target"), "{base_url}: unexpected error {err}");
+        }
     }
 }
