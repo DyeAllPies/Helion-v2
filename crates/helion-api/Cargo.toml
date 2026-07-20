@@ -45,4 +45,5 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tokio-tungstenite = "0.24"
+tower = { version = "0.5", features = ["util"] }
 futures-util = "0.3"
