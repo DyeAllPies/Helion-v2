@@ -34,9 +34,11 @@ use crate::mtls::{MaybeVerifiedPeerCert, VerifiedPeerCert};
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::{header, request::Parts, StatusCode};
 use axum::response::{IntoResponse, Json};
+use helion_audit::{EventType, Logger as AuditLogger};
 use helion_authz::{Action, DenyError, Principal, Resource};
 use helion_groups::GroupStore;
 use serde::Serialize;
+use serde_json::json;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -132,6 +134,46 @@ where
             auth_method: claims.auth_method.clone(),
         })
     }
+}
+
+/// Mirrors Go's `adminMiddleware`'s feature-34 block: when `tier` isn't
+/// `Off`, a caller whose token wasn't minted via a WebAuthn ceremony
+/// (`auth_method != "webauthn"`) is audited (`EventType::WebauthnRequired`)
+/// and, in `Tier::On`, rejected with 401. `Tier::Warn` audits and falls
+/// through. Shared by every admin-gated route across the crate (#142) —
+/// `webauthn_handlers`' own routes call it via [`AuthenticatedClaims`] the
+/// same way. Bootstrap ceremony routes (register/login-begin/finish) must
+/// never call this — those are the paths a bearer-only operator needs to
+/// reach in order to ever get a WebAuthn credential in the first place
+/// (mirrors `isWebAuthnBootstrapPath`).
+#[allow(clippy::result_large_err)]
+pub async fn webauthn_tier_check(
+    tier: helion_webauthn::Tier,
+    audit: Option<&Arc<AuditLogger>>,
+    principal: &Principal,
+    auth_method: &str,
+    path: &str,
+) -> Result<(), axum::response::Response> {
+    if tier == helion_webauthn::Tier::Off || auth_method == "webauthn" {
+        return Ok(());
+    }
+
+    let subject = principal.display_name().to_string();
+    if let Some(audit) = audit {
+        let details = json!({
+            "subject": subject,
+            "path": path,
+            "enforced": tier == helion_webauthn::Tier::On,
+        });
+        if let Err(err) = audit.log(EventType::WebauthnRequired, &subject, details, Some(principal)) {
+            tracing::warn!(error = %err, "audit log webauthn event failed");
+        }
+    }
+
+    if tier == helion_webauthn::Tier::On {
+        return Err(unauthorized("WebAuthn-backed JWT required (HELION_AUTH_WEBAUTHN_REQUIRED=on)"));
+    }
+    Ok(())
 }
 
 /// Mirrors `resolvePrincipalFromClaims`'s role→kind table, extended for

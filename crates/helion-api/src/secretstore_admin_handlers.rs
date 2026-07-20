@@ -37,7 +37,7 @@ use helion_scheduler::workflow_store::WorkflowStore;
 use helion_secretstore::KeyRing;
 use serde::Serialize;
 
-use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::auth::{authz_check, webauthn_tier_check, AuthState, AuthenticatedClaims};
 
 #[derive(Clone)]
 pub struct SecretStoreAdminApiState {
@@ -47,6 +47,8 @@ pub struct SecretStoreAdminApiState {
     /// `None` mirrors the Go original's `s.audit != nil` guard.
     pub audit: Option<Arc<AuditLogger>>,
     pub auth: AuthState,
+    /// `HELION_AUTH_WEBAUTHN_REQUIRED` enforcement posture (feature 34, #142).
+    pub webauthn_tier: helion_webauthn::Tier,
 }
 
 impl FromRef<SecretStoreAdminApiState> for AuthState {
@@ -91,9 +93,20 @@ struct StatusResponse {
 /// triggered.
 async fn rotate(
     State(state): State<SecretStoreAdminApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/admin/secretstore/rotate",
+    )
+    .await
+    {
         return resp;
     }
 
@@ -149,9 +162,20 @@ async fn rotate(
 /// entry (mirrors Go's `handleSecretStoreStatus`).
 async fn status(
     State(state): State<SecretStoreAdminApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/admin/secretstore/status",
+    )
+    .await
+    {
         return resp;
     }
     Json(StatusResponse {
@@ -189,6 +213,7 @@ mod tests {
             keyring,
             audit: None,
             auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         (dir, state, tokens)
     }

@@ -54,7 +54,10 @@ pub async fn global_rate_limit(limiter: &RateLimiter, req: Request, next: Next) 
         }
         Some(_) => next.run(req).await,
         None => {
-            tracing::warn!("global_rate_limit: no ConnectInfo on request — router not served with connect info; limiter not applied");
+            // #164 — loud on purpose: this means the whole-router DoS
+            // backstop is silently inert (e.g. a listener regressed back
+            // to plain `into_make_service()`), not a per-request hiccup.
+            tracing::error!("global_rate_limit: no ConnectInfo on request — router not served with connect info; limiter not applied");
             next.run(req).await
         }
     }
@@ -122,5 +125,34 @@ mod tests {
         let req = Request::builder().uri("/").body(Body::empty()).unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// #164 — a regression guard for the actual failure mode the issue
+    /// flags: a future refactor of `helion-coordinator`'s listener setup
+    /// reverting `into_make_service_with_connect_info::<SocketAddr>()` back
+    /// to plain `into_make_service()`. Unlike the `oneshot`-based tests
+    /// above (which insert `ConnectInfo` by hand and only exercise the
+    /// middleware's own logic), this binds a real `TcpListener` and serves
+    /// through `axum::serve` + `into_make_service_with_connect_info`, the
+    /// exact wiring `main.rs` uses for both its plaintext and TLS
+    /// listeners — so it fails loudly (burst never exhausts, no 429) if
+    /// that wiring ever regresses.
+    #[tokio::test]
+    async fn real_listener_propagates_connect_info() {
+        let limiter: &'static RateLimiter = Box::leak(Box::new(RateLimiter::new(0.001, 1.0)));
+        let app = Router::new().route("/", get(handler)).layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| async move { global_rate_limit(limiter, req, next).await },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let first = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(first.status(), reqwest::StatusCode::OK);
+        let second = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(second.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
     }
 }

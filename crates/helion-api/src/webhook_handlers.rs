@@ -17,10 +17,10 @@
 //! actual Go route and this crate's rewrite otherwise preserves route
 //! paths byte-for-byte for Playwright E2E parity.
 //!
-//! Per-route `webauthn_tier_check` wiring is tracked separately (#142) —
-//! consistent with every other admin-surface handler ported so far
-//! (`groups_handlers`, `secret_policy_handlers`, `secretstore_admin_handlers`),
-//! none of which call it either.
+//! Per-route `webauthn_tier_check` wiring (#142) — same shared gate every
+//! other admin-surface handler ported so far uses (`groups_handlers`,
+//! `secret_policy_handlers`, `secretstore_admin_handlers`,
+//! `revocation_handlers`).
 
 use std::sync::Arc;
 
@@ -29,16 +29,21 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use axum::routing::post;
 use axum::Router;
+use helion_audit::Logger as AuditLogger;
 use helion_authz::{Action, Resource};
 use helion_webhooks::{Webhook, WebhookError, WebhookStore};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::auth::{authz_check, webauthn_tier_check, AuthState, AuthenticatedClaims};
 
 #[derive(Clone)]
 pub struct WebhooksApiState {
     pub webhooks: Arc<WebhookStore>,
     pub auth: AuthState,
+    /// `None` mirrors the Go original's `s.audit != nil` guard.
+    pub audit: Option<Arc<AuditLogger>>,
+    /// `HELION_AUTH_WEBAUTHN_REQUIRED` enforcement posture (feature 34, #142).
+    pub webauthn_tier: helion_webauthn::Tier,
 }
 
 impl FromRef<WebhooksApiState> for AuthState {
@@ -131,10 +136,15 @@ struct WebhookCreateRequest {
 
 async fn create_webhook(
     State(state): State<WebhooksApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Json(req): Json<WebhookCreateRequest>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) =
+        webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), &principal, &auth_method, "/webhooks").await
+    {
         return resp;
     }
     match state.webhooks.create(&req.url, &req.topics, &req.secret, &principal.id()) {
@@ -145,9 +155,14 @@ async fn create_webhook(
 
 async fn list_webhooks(
     State(state): State<WebhooksApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) =
+        webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), &principal, &auth_method, "/webhooks").await
+    {
         return resp;
     }
     match state.webhooks.list() {
@@ -161,10 +176,21 @@ async fn list_webhooks(
 
 async fn delete_webhook(
     State(state): State<WebhooksApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Path(id): Path<String>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        &format!("/webhooks/{id}"),
+    )
+    .await
+    {
         return resp;
     }
     match state.webhooks.delete(&id) {
@@ -184,7 +210,12 @@ mod tests {
         let webhooks = Arc::new(WebhookStore::open(dir.path().join("webhooks")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let state = WebhooksApiState { webhooks, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
+        let state = WebhooksApiState {
+            webhooks,
+            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
+        };
         (dir, state, tokens)
     }
 

@@ -36,12 +36,18 @@ use helion_authz::{Action, Resource};
 use helion_secretstore::{PolicyAction, PolicyError, PolicyRule, PolicyStore};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use helion_audit::Logger as AuditLogger;
+
+use crate::auth::{authz_check, webauthn_tier_check, AuthState, AuthenticatedClaims};
 
 #[derive(Clone)]
 pub struct SecretPolicyApiState {
     pub policies: Arc<PolicyStore>,
     pub auth: AuthState,
+    /// `None` mirrors the Go original's `s.audit != nil` guard.
+    pub audit: Option<Arc<AuditLogger>>,
+    /// `HELION_AUTH_WEBAUTHN_REQUIRED` enforcement posture (feature 34, #142).
+    pub webauthn_tier: helion_webauthn::Tier,
 }
 
 impl FromRef<SecretPolicyApiState> for AuthState {
@@ -140,10 +146,21 @@ struct SecretPolicyCreateRequest {
 
 async fn create_policy(
     State(state): State<SecretPolicyApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Json(req): Json<SecretPolicyCreateRequest>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/admin/secret-policies",
+    )
+    .await
+    {
         return resp;
     }
     let action = match parse_action(&req.action) {
@@ -158,9 +175,20 @@ async fn create_policy(
 
 async fn list_policies(
     State(state): State<SecretPolicyApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/admin/secret-policies",
+    )
+    .await
+    {
         return resp;
     }
     match state.policies.list() {
@@ -174,10 +202,21 @@ async fn list_policies(
 
 async fn delete_policy(
     State(state): State<SecretPolicyApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Path(id): Path<String>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        &format!("/admin/secret-policies/{id}"),
+    )
+    .await
+    {
         return resp;
     }
     match state.policies.delete(&id) {
@@ -197,7 +236,12 @@ mod tests {
         let policies = Arc::new(PolicyStore::open(dir.path().join("secretpolicy")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let state = SecretPolicyApiState { policies, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
+        let state = SecretPolicyApiState {
+            policies,
+            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
+        };
         (dir, state, tokens)
     }
 

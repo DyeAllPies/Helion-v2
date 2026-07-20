@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration as TimeDuration, OffsetDateTime};
 
-use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::auth::{authz_check, webauthn_tier_check, AuthState, AuthenticatedClaims};
 
 const CRL_VALIDITY: TimeDuration = TimeDuration::hours(24);
 
@@ -50,6 +50,8 @@ pub struct RevocationApiState {
     pub ca: Arc<CA>,
     pub auth: AuthState,
     pub audit: Option<Arc<AuditLogger>>,
+    /// `HELION_AUTH_WEBAUTHN_REQUIRED` enforcement posture (feature 34, #142).
+    pub webauthn_tier: helion_webauthn::Tier,
 }
 
 impl FromRef<RevocationApiState> for AuthState {
@@ -134,11 +136,22 @@ struct RevokeOperatorCertResponse {
 
 async fn revoke_operator_cert(
     State(state): State<RevocationApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
     Path(serial): Path<String>,
     Json(req): Json<RevokeOperatorCertRequest>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        &format!("/admin/operator-certs/{serial}/revoke"),
+    )
+    .await
+    {
         return resp;
     }
     let norm = match normalize_serial_hex(&serial) {
@@ -197,9 +210,20 @@ struct RevocationListResponse {
 
 async fn list_revocations(
     State(state): State<RevocationApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/admin/operator-certs/revocations",
+    )
+    .await
+    {
         return resp;
     }
     let store = match RevocationStore::load(&state.db) {
@@ -213,9 +237,15 @@ async fn list_revocations(
 
 async fn get_crl(
     State(state): State<RevocationApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
+        return resp;
+    }
+    if let Err(resp) =
+        webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), &principal, &auth_method, "/admin/ca/crl")
+            .await
+    {
         return resp;
     }
     let store = match RevocationStore::load(&state.db) {
@@ -266,6 +296,7 @@ mod tests {
             ca,
             auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
             audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         (dir, state, tokens)
     }

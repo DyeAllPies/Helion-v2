@@ -340,6 +340,7 @@ async fn main() -> Result<()> {
         auth: auth_state.clone(),
         audit: Some(audit.clone()),
         env_denylist_exceptions: Vec::new(),
+        secret_policy: Some(secret_policy_store.clone()),
     };
     let workflow_state =
         WorkflowApiState { workflows: workflows.clone(), jobs: jobs.clone(), auth: auth_state.clone() };
@@ -360,9 +361,24 @@ async fn main() -> Result<()> {
         auth: auth_state.clone(),
         audit: Some(audit.clone()),
     };
-    let groups_state = GroupsApiState { groups: group_store, auth: auth_state.clone() };
-    let webhooks_state = WebhooksApiState { webhooks: webhook_store.clone(), auth: auth_state.clone() };
-    let secret_policy_state = SecretPolicyApiState { policies: secret_policy_store, auth: auth_state.clone() };
+    let groups_state = GroupsApiState {
+        groups: group_store,
+        auth: auth_state.clone(),
+        audit: Some(audit.clone()),
+        webauthn_tier: cfg.webauthn_tier,
+    };
+    let webhooks_state = WebhooksApiState {
+        webhooks: webhook_store.clone(),
+        auth: auth_state.clone(),
+        audit: Some(audit.clone()),
+        webauthn_tier: cfg.webauthn_tier,
+    };
+    let secret_policy_state = SecretPolicyApiState {
+        policies: secret_policy_store,
+        auth: auth_state.clone(),
+        audit: Some(audit.clone()),
+        webauthn_tier: cfg.webauthn_tier,
+    };
     // #151 — the mTLS/auth-layer revocation gate needs the same store the
     // admin revocation routes use; cloned here since `RevocationApiState`
     // takes ownership of `revocation_store` below.
@@ -373,6 +389,7 @@ async fn main() -> Result<()> {
         ca: bundle.ca.clone(),
         auth: auth_state.clone(),
         audit: Some(audit.clone()),
+        webauthn_tier: cfg.webauthn_tier,
     };
     let shares_state = SharesApiState {
         jobs: jobs.clone(),
@@ -406,6 +423,7 @@ async fn main() -> Result<()> {
             keyring,
             audit: Some(audit.clone()),
             auth: auth_state.clone(),
+            webauthn_tier: cfg.webauthn_tier,
         };
         app = app.merge(secretstore_admin_router(secretstore_admin_state));
     }
