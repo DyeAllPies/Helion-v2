@@ -45,24 +45,51 @@ changes were needed.
 
 ## Suggested next group
 
-Full open `rust-rewrite`-labelled backlog as of this handoff: #65, #66,
-#122, #123, #159, #162.
+**The `rust-rewrite`-labelled backlog is exhausted for now.** Full list as
+of this handoff: #65, #66, #122, #123, #159, #162.
 
 - #65/#66/#122/#123 are cutover/docs-refresh issues — always sort last,
   per the `rust-rewrite` skill.
-- **#159 stays last of the non-cutover items** — needs a full-stack
-  `docker-compose.e2e.yml` bring-up; its own body says pick it up only
-  after every other fixable rust-rewrite issue is closed. With #114 now
-  closed, **#159 is the only non-cutover, non-informational item left** —
-  it becomes the next real pick once a session is ready for the expensive
-  E2E bring-up.
-- **#162** (P3 — multi-coordinator mTLS identity) stays open but its own
-  body says "not an immediate need" — informational, not an active pick.
+- **#159** needs a full-stack `docker-compose.e2e.yml` bring-up; its own
+  body says pick it up only after every other fixable rust-rewrite issue
+  is closed. With #114 now closed, #159 is the only non-cutover item
+  left, but **the user explicitly confirmed this session that #159 is
+  for later only, per its own comments** — do not pick it up next.
+- #162 (P3 — multi-coordinator mTLS identity) stays open but its own body
+  says "not an immediate need" — informational, not an active pick either.
 
-No issue was explicitly named by the user for the next session — the
-above is this session's read of the backlog, not a confirmed queue.
+So there is no actionable `rust-rewrite` pick right now. Per the user's
+explicit ask this session ("pick a next group of issues... something must
+be groupable" out of the 36 open issues), the next group comes from the
+general deferred backlog instead:
 
-Only after #159 closes do #122 (CI flip)/#65 (cutover) become pickable.
+**Next group: #29 → #42 → #43 (federated analytics across clusters).**
+This is a 3-part design breakdown (#29 is the parent/tracking issue,
+#41/#42/#43 are its parts) that chains cleanly:
+- **#41** (federation read endpoint per coordinator) is **already closed**
+  — the dependency #42 lists is satisfied.
+- **#42** (aggregator service — enroll coordinators, concurrent fan-out
+  query + merge, backend-only, no dashboard UI) is next: unblocked, scoped,
+  no known blockers.
+- **#43** (dashboard cluster-scoped filters) depends on #42 and finishes
+  the chain — Angular Analytics-tab cluster toggle, wiring the existing
+  charts to the aggregator when filters are active.
+- **#29** itself is the parent tracking issue; likely closes once #42/#43
+  both land (confirm against its own body when picked up — not verified
+  this session beyond checking the dependency chain).
+
+This group was chosen because it's the only fully-dependency-unblocked
+multi-issue chain visible in the open backlog (checked #41's state
+directly rather than assuming from the parent issue's text) and sits
+thematically closest to the analytics parity work just finished. It has
+**not** been scoped or started this session — next session should read
+#29/#42 in full before beginning, and confirm whether #42's work belongs
+on `oxidation` (Rust) or `dev` (Go) given the ongoing rewrite — the issues
+predate the rewrite and don't say which side to build on.
+
+No issue was explicitly named by the user for the next session beyond
+this — the above is this session's read of the backlog, not a promise of
+scope once picked up.
 
 ## Conventions confirmed / friction this session
 
