@@ -582,6 +582,38 @@ export interface AuthEventsResponse {
   total: number;
 }
 
+// ── Federated analytics (#42/#43) ───────────────────────────────────────────
+
+export interface FederationExportRow {
+  job_id:          string;
+  command:         string;
+  priority:        number;
+  workflow_id:     string;
+  node_id:         string;
+  final_status:    string;
+  submitted_at:    string;
+  started_at?:     string;
+  completed_at?:   string;
+  duration_ms?:    number;
+  attempts:        number;
+  last_error:      string;
+  last_exit_code?: number;
+}
+
+export interface ClusterTaggedRow extends FederationExportRow {
+  cluster: string;
+}
+
+export interface FederationAggregateResponse {
+  rows:            ClusterTaggedRow[];
+  total:           number;
+  cluster_errors?: string[];
+}
+
+export interface FederationClustersResponse {
+  clusters: string[];
+}
+
 // ── ML Registry (features 16 + 17) ───────────────────────────────────────────
 
 export interface Dataset {

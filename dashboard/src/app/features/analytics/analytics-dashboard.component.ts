@@ -29,6 +29,7 @@ import {
   AnalyticsWorkflowOutcomeRow,
   SubmissionHistoryRow,
   AuthEventRow,
+  ClusterTaggedRow,
 } from '../../shared/models';
 import { environment } from '../../../environments/environment';
 
@@ -93,6 +94,14 @@ Chart.register(
       </label>
     </div>
   </header>
+
+  <!-- ── Federated analytics (#42/#43): cluster toggles ── -->
+  <div class="cluster-toggles" *ngIf="availableClusters.length > 0" role="group" aria-label="Clusters">
+    <span class="cluster-toggles__label">CLUSTERS</span>
+    <button type="button" class="cluster-toggle" *ngFor="let c of availableClusters"
+            [class.cluster-toggle--active]="activeClusters.has(c)"
+            (click)="toggleCluster(c)">{{ c }}</button>
+  </div>
 
   <!-- Error -->
   <div class="error-banner" *ngIf="error">
@@ -283,6 +292,45 @@ Chart.register(
       </div>
     </div>
 
+    <!-- ── Federated submission history — merged across active clusters ── -->
+    <div class="chart-panel" *ngIf="availableClusters.length > 0 && filteredFederatedRows.length > 0">
+      <div class="chart-panel__header">
+        <span class="material-icons" style="font-size:16px;color:var(--color-accent-dim)">hub</span>
+        FEDERATED SUBMISSION HISTORY — {{ activeClusters.size }} / {{ availableClusters.length }} CLUSTERS
+      </div>
+      <div class="error-banner" *ngIf="federationClusterErrors.length > 0">
+        <span class="material-icons">warning_amber</span>
+        {{ federationClusterErrors.join('; ') }}
+      </div>
+      <div class="table-scroll">
+        <table class="compact-table">
+          <thead>
+            <tr>
+              <th>CLUSTER</th>
+              <th>WHEN</th>
+              <th>JOB</th>
+              <th>WORKFLOW</th>
+              <th>NODE</th>
+              <th>STATUS</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr *ngFor="let r of filteredFederatedRows">
+              <td>{{ r.cluster }}</td>
+              <td class="mono">{{ r.submitted_at | date:'yyyy-MM-dd HH:mm:ss' }}</td>
+              <td class="mono">{{ r.job_id }}</td>
+              <td class="mono">{{ r.workflow_id || '—' }}</td>
+              <td class="mono">{{ r.node_id || '—' }}</td>
+              <td>
+                <span class="pill" [class.pill--ok]="r.final_status === 'completed'"
+                                    [class.pill--bad]="r.final_status === 'failed'">{{ r.final_status || '—' }}</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
   </div>
 </div>
   `,
@@ -347,6 +395,31 @@ Chart.register(
       background: rgba(192, 132, 252, 0.12);
       border-color: var(--color-accent);
       color: var(--color-accent);
+    }
+
+    .cluster-toggles {
+      display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+    .cluster-toggles__label {
+      font-size: 9px; letter-spacing: 0.1em; color: var(--color-muted);
+      margin-right: 4px;
+    }
+    .cluster-toggle {
+      background: var(--color-surface); border: 1px solid var(--color-border);
+      border-radius: var(--radius-sm); color: var(--color-muted);
+      font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.05em;
+      padding: 5px 10px;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s, color 0.12s;
+    }
+    .cluster-toggle:hover {
+      color: #e8edf2; border-color: var(--color-accent-dim);
+    }
+    .cluster-toggle--active {
+      background: rgba(126, 182, 240, 0.12);
+      border-color: #7eb6f0;
+      color: #7eb6f0;
     }
 
     .error-banner {
@@ -499,6 +572,13 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
   lastUpdated: Date | null = null;
 
   private pollSub?: Subscription;
+  private federationPollSub?: Subscription;
+
+  // Federated analytics (#42/#43)
+  availableClusters:      string[] = [];
+  activeClusters:         Set<string> = new Set();
+  federatedRows:          ClusterTaggedRow[] = [];
+  federationClusterErrors: string[] = [];
 
   // Throughput
   throughputLabels:  string[] = [];
@@ -540,10 +620,59 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
     this.fromDate = this.toDateStr(weekAgo);
     this.toDate   = this.toDateStr(now);
     this.startPolling();
+    this.loadFederationClusters();
   }
 
   ngOnDestroy(): void {
     this.pollSub?.unsubscribe();
+    this.federationPollSub?.unsubscribe();
+  }
+
+  /**
+   * Discover enrolled clusters once at load — the enrollment list is
+   * operator config, not something that changes mid-session, so this
+   * isn't part of the regular reload() poll. Every cluster starts toggled
+   * on (matches #29's "total submission history across all our clusters
+   * in one dashboard" framing) — an operator narrows from there.
+   *
+   * A 404/501 here means federation isn't wired up on this coordinator
+   * (Phase 6, or a non-admin caller) — that's the common case today, so
+   * it fails silently rather than surfacing an error banner for a feature
+   * most deployments haven't enrolled anything into.
+   */
+  private loadFederationClusters(): void {
+    this.api.getFederationClusters().subscribe({
+      next: resp => {
+        this.availableClusters = resp.clusters ?? [];
+        this.activeClusters    = new Set(this.availableClusters);
+        if (this.availableClusters.length > 0) this.startFederationPolling();
+      },
+      error: () => { /* federation not wired / not admin — no clusters to show */ },
+    });
+  }
+
+  private startFederationPolling(): void {
+    this.federationPollSub?.unsubscribe();
+    this.federationPollSub = interval(environment.analyticsRefreshMs).pipe(
+      startWith(0),
+    ).subscribe(() => {
+      this.api.getFederationAggregate().subscribe({
+        next: resp => {
+          this.federatedRows           = resp.rows ?? [];
+          this.federationClusterErrors = resp.cluster_errors ?? [];
+        },
+        error: () => { /* transient — next poll tick retries, same as the main panels' 429 handling */ },
+      });
+    });
+  }
+
+  toggleCluster(name: string): void {
+    if (this.activeClusters.has(name)) this.activeClusters.delete(name);
+    else                                this.activeClusters.add(name);
+  }
+
+  get filteredFederatedRows(): ClusterTaggedRow[] {
+    return this.federatedRows.filter(r => this.activeClusters.has(r.cluster));
   }
 
   /**

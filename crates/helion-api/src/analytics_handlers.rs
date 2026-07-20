@@ -108,6 +108,7 @@ pub fn router(state: AnalyticsApiState) -> Router {
         .route("/api/analytics/ml-runs", get(ml_runs))
         .route("/api/analytics/federation-export", get(federation_export))
         .route("/api/analytics/federation-aggregate", get(federation_aggregate))
+        .route("/api/analytics/federation-clusters", get(federation_clusters))
         .with_state(state)
 }
 
@@ -1173,8 +1174,9 @@ fn merge_cluster_rows(batches: Vec<(String, Vec<FederationExportRow>)>) -> Vec<C
 }
 
 /// Mirrors #41's `federation_export` but fans the same query out to every
-/// enrolled cluster concurrently and merges the results (#42). No
-/// dashboard consumes this yet — #43 wires it into the Analytics tab.
+/// enrolled cluster concurrently and merges the results (#42). #43's
+/// dashboard cluster toggles call this when one or more clusters are
+/// active.
 async fn federation_aggregate(
     State(state): State<AnalyticsApiState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -1225,6 +1227,25 @@ async fn federation_aggregate(
     rows.truncate(limit as usize);
     let total = rows.len();
     ok_json(FederationAggregateResponse { rows, total, cluster_errors })
+}
+
+#[derive(Serialize)]
+struct FederationClustersResponse {
+    clusters: Vec<String>,
+}
+
+/// Lists enrolled cluster names so the dashboard (#43) can render an
+/// on/off toggle per cluster without hardcoding the enrollment list
+/// client-side. Same admin gate as the other federation routes; no
+/// `base_url`/`bearer_token` in the response — those stay server-side.
+async fn federation_clusters(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+) -> axum::response::Response {
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+    ok_json(FederationClustersResponse { clusters: state.clusters.iter().map(|c| c.name.clone()).collect() })
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ import {
   AnalyticsThroughputResponse, AnalyticsNodeReliabilityRow, AnalyticsRetryRow,
   AnalyticsQueueWaitResponse, AnalyticsWorkflowOutcomesResponse,
   SubmissionHistoryResponse, AuthEventsResponse,
+  FederationAggregateResponse, FederationClustersResponse,
   Dataset, DatasetListResponse, DatasetRegisterRequest,
   DatasetUploadURLRequest, DatasetUploadURLResponse,
   DatasetMultipartInitRequest, DatasetMultipartInitResponse,
@@ -392,6 +393,26 @@ export class ApiService {
     if (opts.limit) params = params.set('limit', String(opts.limit));
     return this.http.get<AuthEventsResponse>(
       `${this.base}/api/analytics/auth-events`, { params });
+  }
+
+  // ── Federated analytics (#42/#43) ────────────────────────────────────────
+
+  /** Enrolled clusters available for the Analytics tab's cluster toggles. */
+  getFederationClusters(): Observable<FederationClustersResponse> {
+    return this.http.get<FederationClustersResponse>(`${this.base}/api/analytics/federation-clusters`);
+  }
+
+  /**
+   * Merged submission history across every currently-toggled-on cluster.
+   * `clusters` is a client-side filter applied after the fact — the
+   * backend aggregate always queries every enrolled cluster (dropping a
+   * cluster from the merge is cheap and doesn't require a second round
+   * trip when a toggle changes).
+   */
+  getFederationAggregate(limit = 100): Observable<FederationAggregateResponse> {
+    const params = new HttpParams().set('limit', String(limit));
+    return this.http.get<FederationAggregateResponse>(
+      `${this.base}/api/analytics/federation-aggregate`, { params });
   }
 
   // ── ML registry: datasets ───────────────────────────────────────────────────
