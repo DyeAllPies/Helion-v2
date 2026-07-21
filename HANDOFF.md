@@ -49,79 +49,59 @@ crate-wide" safeguard has effectively never run on this project).
 after the merge (`target/` lives in the Docker-managed named volume, not
 the Windows host).
 
-## Next session: start with Group B
+## Next session: start with #173, #174, #175
 
-**Group A is closed. Group B — Registry hardening (#17, #18, #19) is
-next. This is the explicit instruction for the next session — do not
-re-triage or substitute another group without checking with the user
-first.**
+**Suggested next group is #173, #174, #175 — all Rust-native and not
+part of the deferred Go backlog. This is the explicit instruction for
+the next session; the old "Group B/C/D/..." list below is the deferred
+backlog survey, not a queue — see the note under it.**
 
-- #17: lineage enforcement
-- #18: indexed listing
-- #19: integration test through a real coordinator (may be easiest to
-  scope once #17/#18 land or are ruled out)
+- **#173** — federate the remaining Analytics-tab panels (throughput,
+  queue-wait, node-reliability, retry effectiveness, workflow-outcomes)
+  across clusters, extending #42's aggregator
+  (`crates/helion-api/src/analytics_handlers.rs`,
+  `ClusterConfig`/`fetch_cluster_rows`). #42/#43 only wired submission
+  history; the other panels return grouped/bucketed shapes that the
+  existing per-row `federation-export` endpoint doesn't produce, so each
+  needs its own federation story (raw-row export + a merge function that
+  sums bucketed per-cluster results rather than concatenating rows).
+  This is the substantive implementation work — start here.
+- **#174** — security review of cluster-enrollment credential storage
+  for federated analytics (`ClusterConfig.bearer_token`/`base_url`).
+  Scoped as "when enrollment wiring lands" — `AnalyticsApiState.clusters`
+  is still unpopulated, so check whether this is actually actionable yet
+  or whether it should wait until #173 (or a follow-up) actually wires
+  enrollment config. If it's not yet actionable, say so rather than
+  forcing a review of code that doesn't exist.
+- **#175** — add the `rustfmt` rustup component to
+  `Dockerfile.rust-dev-base` (only `clippy` is installed today, so
+  `rustfmt --check` can't run via `scripts/rust-docker-check.sh` on
+  Windows sessions). Small, concrete, no design questions — good filler
+  if #173 gets blocked or as a quick close before/after it. **If a full
+  image rebuild ends up needed to pick up the new component (as opposed
+  to Docker layer-caching the added `rustup component add` line), delete
+  the old `helion-rust-dev-base` image/cache first rather than building
+  alongside it** — don't let a stale image linger and get picked up by
+  a later `docker compose` run instead of the rebuilt one.
 
-**Known friction, read before picking this up:** #17/#18/#19 are
-Go-side issues (registry lives in `internal/api`, not yet ported to
-Rust) and are all labeled `P3`/`deferred` with revisit triggers that
-have not fired (e.g. #18 says "revisit if registry size passes 10k
-entries"). A prior session under "Go is unsupported today" guidance
-treated this as a contradiction and stalled asking the user to
-re-confirm scope instead of proceeding. If a similar Go-unsupported
-constraint is in effect, resolve the conflict with the user up front
-this time rather than mid-session — either the constraint doesn't
-apply to Group B, or Group B needs a Rust-side reframing (e.g. port
-the registry lineage/indexing logic as new Rust work), or the deferred
-status stands and a different group should run instead. Don't treat
-"deferred, P3, unmet trigger" as silent permission to skip — confirm
-explicitly.
-
-Also newly opened this session and not yet triaged into a group:
-**#173** (federate remaining analytics panels — throughput, queue-wait,
-node-reliability, retry, workflow-outcomes — across clusters, extends
-#42's aggregator) and **#174** (security review: cluster enrollment
-credential storage for federated analytics, blocks on enrollment wiring
-landing first). Both are `rust-rewrite`-labeled and Rust-native, unlike
-Group B. If Group B turns out to be blocked/out of scope, these are the
-fallback.
-
-Then **Group C — Ownership & scoping** (#32, #33 — same access-control
-surface):
-- #32: resource ownership transfer (`/chown`-style endpoint)
-- #33: scope push-down (store-level owner filter) for list endpoints
-
-**Group D — Observability chain** (#11, #12, #13, #14, #28 — likely
-dependent: tracing → per-job metrics → alerting/SLOs → dashboards, with
-#28 GPU rollup as a metrics-source dependency)
-- #11: OpenTelemetry distributed tracing
-- #12: per-job resource utilisation tracking
-- #28: GPU time-series (sample-per-minute rollup)
-- #13: alerting rules and SLO definitions
-- #14: Grafana dashboard templates
-
-**Group E — Scheduler features** (#5, #8 — both scheduler-internal, no
-ported Rust surface yet)
-- #5: affinity/anti-affinity scheduling
-- #8: starvation reserve percentage
-
-**Group F — Large green-field architecture** (#58, #59 — need
-design-first treatment, not incremental pickup)
-- #58: polyglot persistence (route data by shape)
-- #59: self-healing retry queue with saga compensation
-
-**Group G — Misc security/ops** (#16, #27, #31 — unrelated to each
-other, bundled only for survey convenience)
-- #16: hardware attestation of node labels
-- #27: key-level ACL on secrets
-- #31: cost attribution
-
-**Group H — Repo hygiene** (#67, #34 — process, not feature work)
-- #67: branch-protect main on CI passing
-- #34: merge dev branch into main (#3, #9, #10)
-
-**New this session:** #175 (P3, deferred — add `rustfmt` component to
-`Dockerfile.rust-dev-base`; low urgency, bundle with other Docker-image
-housekeeping if any comes up).
+**Deferred Go backlog — not a task queue.** The previous
+"Group A–H" list (originally: A=#172 done, B=#17/#18/#19,
+C=#32/#33, D=#11/#12/#13/#14/#28, E=#5/#8, F=#58/#59, G=#16/#27/#31,
+H=#67/#34) was reviewed this session and found to be almost entirely
+`P3`/`deferred`-labeled Go-side issues with unmet revisit triggers —
+i.e. deliberate design decisions to not build something yet, not a
+backlog of things simply waiting their turn. Confirmed for B (#17/#18/#19)
+and C (#32/#33) by reading each issue's "Why deferred"/"Revisit trigger"
+text; D–H share the same `deferred`/`dev` labels per `gh issue list` and
+were not individually re-read, but the pattern held for every group
+checked. Combined with a same-session "Go is unsupported today"
+constraint, none of A–H (past the already-closed #172) is currently
+actionable without either lifting that constraint or reframing the work
+as new Rust implementation — which changes the scope described in the
+issue text. **Do not pick a letter group as "next" without confirming
+with the user first** — that's what caused this session to stall
+mid-task. If #173/#174/#175 are exhausted and more work is wanted,
+survey fresh rather than defaulting back into this list.
 
 ## Conventions confirmed / friction this session
 
