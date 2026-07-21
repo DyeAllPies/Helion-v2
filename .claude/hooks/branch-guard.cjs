@@ -8,11 +8,17 @@
 //
 // This is deliberately NOT the same shape as bioavanced-v2's branch-guard,
 // which filters checkout/push *destinations* against an allowlist. helion-v2
-// has two integration branches (`dev` for the Go backlog, `oxidation` for the
-// Rust rewrite) and both are legitimate checkout targets — work *lands* on
-// them. What is illegitimate is *editing while standing on one*. So the guard
-// keys on the branch at HEAD, not on where a git command points, and the
-// matcher is Edit|Write|NotebookEdit rather than Bash.
+// has integration branches that are legitimate checkout targets — work
+// *lands* on them. What is illegitimate is *editing while standing on one*.
+// So the guard keys on the branch at HEAD, not on where a git command points,
+// and the matcher is Edit|Write|NotebookEdit rather than Bash.
+//
+// `oxidation` is deliberately NOT protected (issue #86). The first deployed
+// version blocked it, which contradicted the standing instruction that
+// oxidation is the branch helion-v2 work happens *on* — the Rust rewrite
+// treats it as the workspace, not as a landing zone, and the #70/#73 harness
+// commit was made there on purpose. Protecting it would have blocked the
+// workflow that was just directed. `main` and `dev` keep the rule.
 //
 // Work branches are unrestricted by design. helion-v2-conventions allows
 // `issue-<N>-<slug>`, `rust-<N>-<slug>`, and an otherwise-descriptive
@@ -35,7 +41,8 @@ const { execSync } = require('child_process');
 const path = require('path');
 
 // The branches changes land on, never in. `main` included: pushing it ships.
-const PROTECTED = new Set(['main', 'dev', 'oxidation']);
+// `oxidation` is intentionally absent — see the header note on #86.
+const PROTECTED = new Set(['main', 'dev']);
 
 let raw = '';
 process.stdin.on('data', (chunk) => (raw += chunk));
