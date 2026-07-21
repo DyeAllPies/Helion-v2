@@ -21,6 +21,12 @@ volumes:
 
 services:
   coordinator:
+    # Override the base compose's Go image (Dockerfile.coordinator) with the
+    # Rust coordinator, matching node1/node2's Dockerfile.node-full-rust
+    # override below — see #181.
+    build:
+      context: .
+      dockerfile: Dockerfile.coordinator-rust
     # NOTE: compose merge REPLACES the ports array, so we must list ALL
     # ports here — not just the ones being added.  Base has 9090 (gRPC);
     # this overlay adds 8080 (HTTP API for the dashboard).
