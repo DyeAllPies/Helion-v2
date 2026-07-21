@@ -481,8 +481,8 @@ describe('AnalyticsDashboardComponent', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: '2026-04-18T14:00:00Z', final_status: 'completed', job_count: 3 },
-        { hour: '2026-04-18T15:00:00Z', final_status: 'completed', job_count: 5 },
+        { hour: hoursAgoISO(3), final_status: 'completed', job_count: 3 },
+        { hour: hoursAgoISO(2), final_status: 'completed', job_count: 5 },
       ],
     } as AnalyticsThroughputResponse));
     component.reload();
@@ -512,17 +512,17 @@ describe('AnalyticsDashboardComponent', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: '2026-04-18T16:00:00Z', final_status: 'completed', job_count: 2 },
-        { hour: '2026-04-18T14:00:00Z', final_status: 'completed', job_count: 7 },
-        { hour: '2026-04-18T15:00:00Z', final_status: 'completed', job_count: 4 },
+        { hour: hoursAgoISO(2), final_status: 'completed', job_count: 2 },
+        { hour: hoursAgoISO(4), final_status: 'completed', job_count: 7 },
+        { hour: hoursAgoISO(3), final_status: 'completed', job_count: 4 },
       ],
     } as AnalyticsThroughputResponse));
     component.reload();
     // Under zero-fill the labels array spans the whole window,
     // but the non-zero entries must still land in chronological
     // order. Extract only the non-zero counts and check that
-    // they appear earliest-to-latest (7 @ 14:00, 4 @ 15:00, 2
-    // @ 16:00) — not the input order (2, 7, 4).
+    // they appear earliest-to-latest (7 @ 4h ago, 4 @ 3h ago, 2
+    // @ 2h ago) — not the input order (2, 7, 4).
     const nonZeros = component.completedData.filter(v => v !== 0);
     expect(nonZeros).toEqual([7, 4, 2]);
   });
@@ -531,8 +531,8 @@ describe('AnalyticsDashboardComponent', () => {
     apiSpy.getAnalyticsQueueWait.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: '2026-04-18T14:00:00Z', avg_wait_ms: 120, p95_wait_ms: 340 },
-        { hour: '2026-04-18T15:00:00Z', avg_wait_ms: 200, p95_wait_ms: 500 },
+        { hour: hoursAgoISO(3), avg_wait_ms: 120, p95_wait_ms: 340 },
+        { hour: hoursAgoISO(2), avg_wait_ms: 200, p95_wait_ms: 500 },
       ],
     } as AnalyticsQueueWaitResponse));
     component.reload();
