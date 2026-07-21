@@ -149,9 +149,9 @@ describe('AnalyticsDashboardComponent', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: hourA, status: 'completed', job_count: 5, avg_duration_ms: 100, p95_duration_ms: 200 },
-        { hour: hourA, status: 'failed',    job_count: 2, avg_duration_ms: 50,  p95_duration_ms: 80 },
-        { hour: hourB, status: 'completed', job_count: 7, avg_duration_ms: 120, p95_duration_ms: 220 },
+        { hour: hourA, final_status: 'completed', job_count: 5, avg_duration_ms: 100, p95_duration_ms: 200 },
+        { hour: hourA, final_status: 'failed',    job_count: 2, avg_duration_ms: 50,  p95_duration_ms: 80 },
+        { hour: hourB, final_status: 'completed', job_count: 7, avg_duration_ms: 120, p95_duration_ms: 220 },
       ],
     }));
     component.reload();
@@ -175,7 +175,7 @@ describe('AnalyticsDashboardComponent', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: hoursAgoISO(2), status: 'completed', job_count: 5, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: hoursAgoISO(2), final_status: 'completed', job_count: 5, avg_duration_ms: 0, p95_duration_ms: 0 },
       ],
     }));
     component.reload();
@@ -270,8 +270,8 @@ describe('AnalyticsDashboardComponent', () => {
 
   it('passes retry rows through unchanged', () => {
     const rows: AnalyticsRetryRow[] = [
-      { category: 'retried',       status: 'completed', job_count: 3, avg_duration_ms: 200 },
-      { category: 'first_attempt', status: 'completed', job_count: 15, avg_duration_ms: 100 },
+      { category: 'retried',       final_status: 'completed', job_count: 3, avg_duration_ms: 200 },
+      { category: 'first_attempt', final_status: 'completed', job_count: 15, avg_duration_ms: 100 },
     ];
     apiSpy.getAnalyticsRetryEffectiveness.and.returnValue(of({ data: rows }));
     component.reload();
@@ -335,8 +335,8 @@ describe('AnalyticsDashboardComponent', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: '2026-04-13T10:00:00Z', status: 'failed',    job_count: 3, avg_duration_ms: 0, p95_duration_ms: 0 },
-        { hour: '2026-04-13T11:00:00Z', status: 'completed', job_count: 8, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: '2026-04-13T10:00:00Z', final_status: 'failed',    job_count: 3, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: '2026-04-13T11:00:00Z', final_status: 'completed', job_count: 8, avg_duration_ms: 0, p95_duration_ms: 0 },
       ],
     }));
     component.reload();
@@ -481,8 +481,8 @@ describe('AnalyticsDashboardComponent', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: '2026-04-18T14:00:00Z', status: 'completed', job_count: 3 },
-        { hour: '2026-04-18T15:00:00Z', status: 'completed', job_count: 5 },
+        { hour: '2026-04-18T14:00:00Z', final_status: 'completed', job_count: 3 },
+        { hour: '2026-04-18T15:00:00Z', final_status: 'completed', job_count: 5 },
       ],
     } as AnalyticsThroughputResponse));
     component.reload();
@@ -512,9 +512,9 @@ describe('AnalyticsDashboardComponent', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: '2026-04-18T16:00:00Z', status: 'completed', job_count: 2 },
-        { hour: '2026-04-18T14:00:00Z', status: 'completed', job_count: 7 },
-        { hour: '2026-04-18T15:00:00Z', status: 'completed', job_count: 4 },
+        { hour: '2026-04-18T16:00:00Z', final_status: 'completed', job_count: 2 },
+        { hour: '2026-04-18T14:00:00Z', final_status: 'completed', job_count: 7 },
+        { hour: '2026-04-18T15:00:00Z', final_status: 'completed', job_count: 4 },
       ],
     } as AnalyticsThroughputResponse));
     component.reload();
@@ -789,7 +789,7 @@ describe('AnalyticsDashboardComponent quick-range → bucket mapping', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: bucketMinute, status: 'completed', job_count: 1, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: bucketMinute, final_status: 'completed', job_count: 1, avg_duration_ms: 0, p95_duration_ms: 0 },
       ],
     }));
     component.setQuickRange('10m'); // triggers one reload
@@ -803,7 +803,7 @@ describe('AnalyticsDashboardComponent quick-range → bucket mapping', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: bucketMinute, status: 'completed', job_count: 4, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: bucketMinute, final_status: 'completed', job_count: 4, avg_duration_ms: 0, p95_duration_ms: 0 },
       ],
     }));
     component.reload();
@@ -818,8 +818,8 @@ describe('AnalyticsDashboardComponent quick-range → bucket mapping', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: bucketMinute, status: 'completed', job_count: 4, avg_duration_ms: 0, p95_duration_ms: 0 },
-        { hour: secondMinute, status: 'completed', job_count: 2, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: bucketMinute, final_status: 'completed', job_count: 4, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: secondMinute, final_status: 'completed', job_count: 2, avg_duration_ms: 0, p95_duration_ms: 0 },
       ],
     }));
     component.reload();
@@ -891,8 +891,8 @@ describe('AnalyticsDashboardComponent zero-fill', () => {
       data: [
         // Two distant seconds so the chart shows two separate
         // spikes rather than one blob.
-        { hour: bucketAt(420), status: 'completed', job_count: 1, avg_duration_ms: 0, p95_duration_ms: 0 },
-        { hour: bucketAt(180), status: 'completed', job_count: 2, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: bucketAt(420), final_status: 'completed', job_count: 1, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: bucketAt(180), final_status: 'completed', job_count: 2, avg_duration_ms: 0, p95_duration_ms: 0 },
       ],
     }));
 
@@ -930,7 +930,7 @@ describe('AnalyticsDashboardComponent zero-fill', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: justNow, status: 'completed', job_count: 1, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: justNow, final_status: 'completed', job_count: 1, avg_duration_ms: 0, p95_duration_ms: 0 },
       ],
     }));
     component.setQuickRange('1m');

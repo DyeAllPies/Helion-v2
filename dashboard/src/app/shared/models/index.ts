@@ -492,7 +492,7 @@ export interface SubmitWorkflowRequest {
 
 export interface AnalyticsThroughputRow {
   hour:            string;
-  status:          string;
+  final_status:    string;
   job_count:       number;
   avg_duration_ms: number;
   p95_duration_ms: number;
@@ -516,7 +516,7 @@ export interface AnalyticsNodeReliabilityRow {
 
 export interface AnalyticsRetryRow {
   category:       string;   // "retried" | "first_attempt"
-  status:         string;
+  final_status:   string;
   job_count:      number;
   avg_duration_ms: number;
 }

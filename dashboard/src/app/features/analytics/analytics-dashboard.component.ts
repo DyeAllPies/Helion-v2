@@ -260,8 +260,8 @@ Chart.register(
       <div class="retry-grid">
         <div class="retry-card" *ngFor="let r of retryRows">
           <span class="retry-category">{{ r.category | uppercase }}</span>
-          <span class="retry-status" [class.text-completed]="r.status === 'completed'"
-                                     [class.text-error]="r.status === 'failed'">{{ r.status }}</span>
+          <span class="retry-status" [class.text-completed]="r.final_status === 'completed'"
+                                     [class.text-error]="r.final_status === 'failed'">{{ r.final_status }}</span>
           <span class="retry-count">{{ r.job_count }} jobs</span>
           <span class="retry-duration">avg {{ r.avg_duration_ms | number:'1.0-0' }} ms</span>
         </div>
@@ -277,8 +277,8 @@ Chart.register(
       <div class="retry-grid">
         <div class="retry-card" *ngFor="let r of federatedRetryRows">
           <span class="retry-category">{{ r.category | uppercase }}</span>
-          <span class="retry-status" [class.text-completed]="r.status === 'completed'"
-                                     [class.text-error]="r.status === 'failed'">{{ r.status }}</span>
+          <span class="retry-status" [class.text-completed]="r.final_status === 'completed'"
+                                     [class.text-error]="r.final_status === 'failed'">{{ r.final_status }}</span>
           <span class="retry-count">{{ r.job_count }} jobs</span>
           <span class="retry-duration">avg {{ r.avg_duration_ms | number:'1.0-0' }} ms</span>
         </div>
@@ -991,8 +991,8 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
     const failed    = new Map<string, number>();
     for (const r of rows) {
       const key = bucketKey(r.hour, bucket);
-      if (r.status === 'completed') completed.set(key, r.job_count);
-      if (r.status === 'failed')    failed.set(key, r.job_count);
+      if (r.final_status === 'completed') completed.set(key, r.job_count);
+      if (r.final_status === 'failed')    failed.set(key, r.job_count);
     }
     const allBuckets = enumerateBuckets(from, to, bucket);
     this.throughputLabels = allBuckets.map(k => formatBucketLabel(k, bucket));
@@ -1032,8 +1032,8 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
     const failed    = new Map<string, number>();
     for (const r of rows) {
       const key = bucketKey(r.hour, bucket);
-      if (r.status === 'completed') completed.set(key, r.job_count);
-      if (r.status === 'failed')    failed.set(key, r.job_count);
+      if (r.final_status === 'completed') completed.set(key, r.job_count);
+      if (r.final_status === 'failed')    failed.set(key, r.job_count);
     }
     const allBuckets = enumerateBuckets(from, to, bucket);
     this.federatedThroughputLabels = allBuckets.map(k => formatBucketLabel(k, bucket));
