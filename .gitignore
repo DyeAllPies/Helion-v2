@@ -42,6 +42,16 @@ CLAUDE.local.md
 !.claude/skills/
 !.claude/skills/**
 !.claude/skills-manifest.txt
+# Harness assets deployed by the pack's install-assets.ps1. Unlike skills
+# (which are junctions into the pack clone), these are real copies and are
+# meant to be committed here — a hook that isn't committed protects only
+# the machine it was deployed on. Without these negations the `.claude/*`
+# above swallowed them silently: the deploy reported success and
+# `git status` showed nothing (pack #73).
+!.claude/hooks/
+!.claude/hooks/**
+!.claude/settings.json
+!.claude/.gitignore
 
 # Local coverage output directory (profiles + HTML reports)
 .coverage/
