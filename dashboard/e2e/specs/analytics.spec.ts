@@ -717,19 +717,20 @@ test.describe('Analytics REST API', () => {
   });
 
   test('backfill CLI subcommand is dispatched when invoked', () => {
-    // The backfill CLI is designed to run against a BadgerDB that is NOT
-    // being actively written — one-shot post-migration imports or
-    // maintenance-window runs. Running it against a live coordinator
-    // fails at BadgerDB open because read-only + concurrent-writer
-    // combination requires a clean WAL (a BadgerDB limitation).
+    // The backfill CLI is designed to run against a db that is NOT being
+    // actively written — one-shot post-migration imports or
+    // maintenance-window runs. Running it against a live coordinator fails
+    // fast at the audit store open because redb's own file lock refuses a
+    // second writer (see the doc comment atop maintenance.rs — this
+    // replaces the Go original's BadgerDB read-only-open-vs-WAL
+    // limitation with the same fail-fast property for a different reason).
     //
     // This test does not verify the full backfill path — that's covered
-    // by TestBackfill_* unit tests with a mock AuditScanner. Instead we
-    // verify the subcommand is wired: running the coordinator binary
-    // with `analytics backfill` reaches our subcommand handler (as
-    // evidenced by a backfill-specific log line) rather than falling
-    // through to the long-running server path or failing with an
-    // "unknown command" error.
+    // by maintenance.rs's own unit tests. Instead we verify the
+    // subcommand is wired: running the coordinator binary with `analytics
+    // backfill` reaches our subcommand handler (as evidenced by a
+    // backfill-specific log line) rather than falling through to the
+    // long-running server path or failing with an "unknown command" error.
     let output = '';
     try {
       execSync(
@@ -737,15 +738,15 @@ test.describe('Analytics REST API', () => {
         { encoding: 'utf-8', timeout: 15_000, stdio: ['pipe', 'pipe', 'pipe'] },
       );
     } catch (e) {
-      // Non-zero exit is expected: BadgerDB won't open against a live
-      // writer. The error/log output is what we assert on.
+      // Non-zero exit is expected: the audit store won't open against a
+      // live writer. The error/log output is what we assert on.
       const err = e as { stderr?: string; stdout?: string };
       output = (err.stderr ?? '') + (err.stdout ?? '');
     }
 
     // The subcommand handler emits this exact log line before any
     // database work. Its presence proves dispatch worked.
-    expect(output).toMatch(/analytics backfill: opening BadgerDB/);
+    expect(output).toMatch(/analytics backfill: opening audit store/);
   });
 });
 
