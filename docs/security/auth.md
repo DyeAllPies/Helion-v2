@@ -197,6 +197,50 @@ surfaces at the same point (first RPC over the mTLS channel), just with
 enough context in both processes' logs to diagnose it without reading
 `bundle.rs`'s doc comments first.
 
+### Cluster enrollment credential storage (#174) — binding constraint, not yet a code review
+
+`crates/helion-api/src/analytics_handlers.rs`'s `ClusterConfig` (#42)
+holds a long-lived bearer token used for outbound, admin-scoped
+cross-cluster API calls (`federation-aggregate` and #173's per-panel
+`federation/*` endpoints). `AnalyticsApiState.clusters` is still `Arc<Vec<ClusterConfig>>::default()` —
+empty, unwired — every federation route 501s until Phase 6 enrollment
+config lands, so there is no enrollment-storage implementation to
+review yet. #172's precedent doesn't apply directly (that review had
+concrete code, deliberately reintroducing a known-accepted risk shape);
+this is instead a **binding requirement for whoever writes the Phase 6
+wiring**, decided ahead of time so "plaintext env var" isn't the path of
+least resistance when that session picks it up under time pressure.
+
+**Requirement:** whatever mechanism resolves `ClusterConfig.bearer_token`
+into `AnalyticsApiState.clusters` MUST source it through
+`helion-secretstore`'s KEK-wrapped-at-rest storage (`KeyRing`/
+`EncryptedEnvValue`, `crates/helion-secretstore/src/keyring.rs`) or an
+equivalent encrypted-at-rest path — not a plaintext env var or config
+file. Rationale:
+
+- These are cross-cluster admin-scoped bearer tokens, not the
+  job/workflow secrets `helion-secretstore` was originally built for,
+  but the secret class (long-lived credential, operator-set, high
+  blast radius if leaked — grants `federation-export`'s raw
+  `job_summary` row dump on the remote cluster) is materially the same,
+  and the codebase already has the KEK-wrapped-at-rest mechanism built
+  and tested for exactly this shape.
+- `ClusterConfig.base_url` is lower sensitivity (not a secret) but
+  should still come from the same operator-controlled config surface as
+  `bearer_token`, not a separately-trusted input — the SSRF guard in
+  `fetch_cluster_rows`/`fetch_cluster_json` (#150) assumes `base_url` is
+  admin-set, not attacker-influenced.
+- Same "resolve before Phase 6 lands" tempo as #172 — not urgent (no
+  multi-cluster deployment exists or is planned for this personal
+  project), but a design gap worth closing by decision now rather than
+  as an afterthought once the wiring is mid-review.
+
+**Out of scope here, tracked separately:** reviewing the actual
+enrollment-config implementation (how `ClusterConfig` values reach
+`AnalyticsApiState.clusters` at startup) once Phase 6 wiring writes it —
+that needs real code to review, which doesn't exist yet. See the
+follow-up issue filed alongside this doc update.
+
 ## 4. Principal model (feature 35)
 
 Every authenticated request, every gRPC call from a registered node, and
