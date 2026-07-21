@@ -237,7 +237,11 @@ async fn register_and_start_heartbeat(
             labels: labels::gather_node_labels().into_iter().collect(),
         })
         .await
-        .context("register with coordinator")?
+        .context(
+            "register with coordinator (if this is a TLS handshake failure, check that \
+             --coordinator-identity/HELION_COORDINATOR_IDENTITY matches the coordinator's own \
+             HELION_COORDINATOR_IDENTITY — see #172)",
+        )?
         .into_inner();
 
     tracing::info!(
@@ -366,6 +370,10 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    // Logged at info so a node/coordinator identity mismatch (#162/#172)
+    // shows up as an obvious comparison point in both processes' logs
+    // instead of only surfacing as an opaque TLS handshake failure below.
+    tracing::info!(identity = %args.coordinator_identity, "expected coordinator mTLS identity");
     let addr = args.listen.parse()?;
     let advertise_address = args.advertise_address.clone().unwrap_or_else(|| args.listen.clone());
     let node_id = args.node_id.clone();

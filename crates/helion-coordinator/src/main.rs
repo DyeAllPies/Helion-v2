@@ -184,6 +184,10 @@ async fn main() -> Result<()> {
     workflows.restore().context("restore workflow store")?;
 
     // ── mTLS bundle (CA + coordinator cert) ─────────────────────────────
+    // Logged at info so a node/coordinator identity mismatch (#172) shows up
+    // as an obvious comparison point in both processes' logs instead of only
+    // surfacing as an opaque TLS handshake failure on the node's first RPC.
+    tracing::info!(identity = %cfg.coordinator_identity, "mTLS coordinator identity");
     let bundle = Bundle::new_coordinator_bundle(&cfg.coordinator_identity).context("create mTLS bundle")?;
     // Wires ML-DSA out-of-band verification + coordinator-signed cert
     // issuance into Register — see `NodeRegistry::set_ca`'s doc comment.
