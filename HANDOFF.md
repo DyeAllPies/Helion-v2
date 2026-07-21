@@ -2,11 +2,10 @@
 
 ## Repo state
 
-- Branch: `oxidation`, working tree clean, 12 commits ahead of
-  `origin/oxidation` (not pushed this session — confirm before pushing).
-  Merged `--no-ff` this session: `rust-173-federate-analytics-panels`,
-  `rust-175-add-rustfmt-component`, `rust-174-cluster-credential-review`
-  (all branches deleted post-merge).
+- Branch: `oxidation`, working tree clean, pushed to `origin/oxidation`
+  at `efbc811` — local and remote match. Merged `--no-ff` this session:
+  `rust-173-federate-analytics-panels`, `rust-175-add-rustfmt-component`,
+  `rust-174-cluster-credential-review` (all branches deleted post-merge).
 
 ## What happened this session
 
@@ -57,16 +56,40 @@ Mirrors the #42/#43 backend/frontend split.
 credential-storage implementation, once Phase 6 wiring exists — follow-
 up to #174's ahead-of-code documented requirement.
 
-## Next session
+## Next session: start with #177
 
-**No explicit next-group instruction from the user this session** —
-write "none queued" per wrap-up convention rather than guessing off the
-backlog. Open rewrite-labeled issues as of this session's end: **#176**
-(blocked on Phase 6 enrollment wiring, not yet filed/scheduled — not
-actionable), **#177** (frontend wiring for #173's endpoints — actionable
-now, real implementation work). The old "Group A–H" deferred-Go-backlog
-survey from two sessions ago still applies unchanged (see prior
-handoffs' reasoning if picking that up is considered) — don't default
+**Explicit instruction, given after this session's own review of the
+open `rust-rewrite` backlog** (`gh issue list --state open --label
+rust-rewrite`):
+
+- **#177** — wire `analytics-dashboard.component.ts` to #173's five new
+  `federation/*` panel endpoints, mirroring #43's existing
+  `federation-aggregate`/cluster-toggle mechanism. Real, unblocked
+  implementation work — start here.
+- **#176** — still not actionable. Blocked on Phase 6 cluster-enrollment
+  wiring, which isn't filed/scheduled as its own issue yet (it's part of
+  the not-yet-filed Phase 6 cutover work, #65's territory — see the
+  conflict noted below). Don't pick this up next; it has nothing to
+  review until that wiring exists.
+- **Cutover issues (#65 Phase 6, #66 Phase 7, #122 CI flip, #123
+  post-cutover cleanup, #159 blocking #122) are always last per the
+  `rust-rewrite` skill** — don't start any of them until every other
+  open rewrite issue is closed. As of this session's end that means
+  #177 (and #176, once it's unblocked) must close first.
+- **Unresolved tension worth flagging, not silently deciding**: #176 is
+  blocked on "Phase 6 enrollment wiring," but Phase 6 is itself #65 (a
+  cutover issue) — and the skill says cutover issues wait until every
+  other rewrite issue (including #176) is closed. That's circular as
+  currently filed. Next session (or whoever picks up #65) should
+  resolve this explicitly — e.g. scope enrollment wiring as its own
+  pre-Phase-6 issue with `Depends on:` #176:none/#176:blocks, or accept
+  #176 stays open through the Phase 6 work and gets closed as part of
+  it — rather than the skill's ordering rule and #176's own scope
+  quietly contradicting each other.
+
+The old "Group A–H" deferred-Go-backlog survey from two sessions ago
+still applies unchanged (see prior handoffs' reasoning if picking that
+up is considered instead) — don't default
 into it without confirming with the user first.
 
 ## Conventions confirmed / friction this session
