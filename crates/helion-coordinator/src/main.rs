@@ -447,6 +447,8 @@ async fn main() -> Result<()> {
         streams: Some(stream_registry),
         auth: auth_state.clone(),
         audit: Some(audit.clone()),
+        // Go's tokenIssueRate/tokenIssueBurst (middleware.go): 1/sec, burst 5.
+        token_issue_limiter: Arc::new(RateLimiter::new(1.0, 5.0)),
     };
 
     let mut app = axum::Router::new()

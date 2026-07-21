@@ -1,10 +1,16 @@
-//! Node-revocation admin REST handler — ports `internal/api/handlers_admin.go`'s
-//! `handleRevokeNode` (`POST /admin/nodes/{id}/revoke`). #168's gap: prior to
-//! this, `helion_scheduler::registry::NodeRegistry::revoke_node` and
+//! Admin REST handlers — ports `internal/api/handlers_admin.go`'s
+//! `handleRevokeNode` (`POST /admin/nodes/{id}/revoke`), `handleIssueToken`
+//! (`POST /admin/tokens`) and `handleRevokeToken` (`DELETE
+//! /admin/tokens/{jti}`). #168's gap: prior to `handleRevokeNode`,
+//! `helion_scheduler::registry::NodeRegistry::revoke_node` and
 //! `helion_api::CoordinatorServer::cancel_stream` (#135) both existed and
 //! were tested, but nothing in the REST surface called either — an admin had
 //! no way to actually revoke a compromised node's access outside a direct
-//! library call in a test.
+//! library call in a test. #179 is the same shape of gap for token
+//! minting/revocation: `helion_auth::TokenManager::generate_token_with_cn`
+//! and `::revoke_token` existed and were unit-tested, but no REST route
+//! called either, which 404s every E2E authz-deny test that mints a scoped
+//! token before asserting the *next* request is denied.
 //!
 //! Kept as its own module (mirroring the Go original's own `handlers_admin.go`
 //! file) rather than folded into `cluster_handlers`, whose module doc comment
@@ -16,11 +22,12 @@
 //! is only wired for the cert-admin routes in `revocation_handlers`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{FromRef, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
-use axum::routing::post;
+use axum::routing::{delete, post};
 use axum::Router;
 use helion_audit::{EventType, Logger as AuditLogger};
 use helion_authz::{Action, Resource};
@@ -29,6 +36,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedClaims};
 use crate::coordinator_server::StreamRegistry;
+use crate::rate_limit::RateLimiter;
+
+/// Mirrors Go's `validRoles` map (`internal/api/middleware.go`) — the roles
+/// `POST /admin/tokens` will mint. What each role can then DO is enforced
+/// by the authz layer on every subsequent request, not here.
+const VALID_ROLES: &[&str] = &["admin", "node", "job"];
+/// Go's `defaultTokenTTLHours`/`maxTokenTTLHours` (`middleware.go`).
+const DEFAULT_TOKEN_TTL_HOURS: u64 = 8;
+const MAX_TOKEN_TTL_HOURS: u64 = 720;
 
 #[derive(Clone)]
 pub struct AdminApiState {
@@ -41,6 +57,11 @@ pub struct AdminApiState {
     pub auth: AuthState,
     /// `None` mirrors the Go original's `s.audit != nil` guard.
     pub audit: Option<Arc<AuditLogger>>,
+    /// Per-subject token-bucket for `POST /admin/tokens` (#179), mirroring
+    /// Go's `tokenIssueAllow`. Always present — matches
+    /// `job_handlers::JobApiState::reveal_secret_limiter`'s convention of an
+    /// always-constructed limiter rather than an optional one.
+    pub token_issue_limiter: Arc<RateLimiter>,
 }
 
 impl FromRef<AdminApiState> for AuthState {
@@ -52,6 +73,8 @@ impl FromRef<AdminApiState> for AuthState {
 pub fn router(state: AdminApiState) -> Router {
     Router::new()
         .route("/admin/nodes/{id}/revoke", post(revoke_node))
+        .route("/admin/tokens", post(issue_token))
+        .route("/admin/tokens/{jti}", delete(revoke_token))
         .with_state(state)
 }
 
@@ -133,6 +156,169 @@ async fn revoke_node(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct IssueTokenRequest {
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    ttl_hours: u64,
+    /// Feature 33 — optional CN binding, echoed back trimmed. Absent/empty
+    /// means "legacy unbound behaviour", matching the Go original.
+    #[serde(default)]
+    bind_to_cert_cn: String,
+}
+
+#[derive(Serialize)]
+struct IssueTokenResponse {
+    token: String,
+    subject: String,
+    role: String,
+    ttl_hours: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    bound_to_cert_cn: String,
+}
+
+#[derive(Serialize)]
+struct RevokeTokenResponse {
+    revoked: bool,
+    jti: String,
+}
+
+/// Mirrors `handleIssueToken`: mints a short-lived scoped JWT for the given
+/// subject/role, rate-limited per calling subject.
+async fn issue_token(
+    State(state): State<AdminApiState>,
+    AuthenticatedClaims { principal, .. }: AuthenticatedClaims,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+
+    let actor = principal.id();
+    if !state.token_issue_limiter.allow(&actor) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "token issuance rate limit exceeded",
+        );
+    }
+
+    let req: IssueTokenRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid request body"),
+    };
+
+    if req.subject.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "subject is required");
+    }
+    if !VALID_ROLES.contains(&req.role.as_str()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "role must be 'admin', 'node', or 'job'",
+        );
+    }
+
+    let ttl_hours = if req.ttl_hours == 0 {
+        DEFAULT_TOKEN_TTL_HOURS
+    } else {
+        req.ttl_hours
+    };
+    if ttl_hours > MAX_TOKEN_TTL_HOURS {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "ttl_hours must not exceed 720 (30 days)",
+        );
+    }
+
+    let bound_cn = req.bind_to_cert_cn.trim().to_string();
+    let ttl = Duration::from_secs(ttl_hours * 3600);
+    let token = if bound_cn.is_empty() {
+        state
+            .auth
+            .tokens
+            .generate_token(&req.subject, &req.role, ttl)
+    } else {
+        state
+            .auth
+            .tokens
+            .generate_token_with_cn(&req.subject, &req.role, &bound_cn, ttl)
+    };
+    let token = match token {
+        Ok(token) => token,
+        Err(err) => {
+            tracing::error!(error = %err, subject = %req.subject, "issue token failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "token generation failed");
+        }
+    };
+
+    if let Some(audit) = &state.audit {
+        let mut details = serde_json::json!({
+            "subject": req.subject,
+            "role": req.role,
+            "ttl_hours": ttl_hours,
+        });
+        if !bound_cn.is_empty() {
+            details["bound_to_cert_cn"] = serde_json::Value::String(bound_cn.clone());
+        }
+        if let Err(err) = audit.log(EventType::TokenIssued, &actor, details, Some(&principal)) {
+            tracing::error!(error = %err, "token issuance audit write failed");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "audit persist failed; token not issued",
+            );
+        }
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(IssueTokenResponse {
+            token,
+            subject: req.subject,
+            role: req.role,
+            ttl_hours,
+            bound_to_cert_cn: bound_cn,
+        }),
+    )
+        .into_response()
+}
+
+/// Mirrors `handleRevokeToken`: immediately invalidates a token by deleting
+/// its JTI record.
+async fn revoke_token(
+    State(state): State<AdminApiState>,
+    AuthenticatedClaims { principal, .. }: AuthenticatedClaims,
+    Path(jti): Path<String>,
+) -> axum::response::Response {
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+
+    if jti.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "jti is required");
+    }
+
+    if let Err(err) = state.auth.tokens.revoke_token(&jti) {
+        tracing::error!(error = %err, jti = %jti, "revoke token failed");
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revocation failed");
+    }
+
+    if let Some(audit) = &state.audit {
+        let actor = principal.id();
+        let details = serde_json::json!({ "jti": jti, "reason": "explicit revocation" });
+        if let Err(err) = audit.log(EventType::TokenRevoked, &actor, details, Some(&principal)) {
+            tracing::error!(error = %err, "token revocation audit write failed");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "audit persist failed; revocation not surfaced",
+            );
+        }
+    }
+
+    Json(RevokeTokenResponse { revoked: true, jti }).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +346,7 @@ mod tests {
                 groups: None,
             },
             audit: None,
+            token_issue_limiter: Arc::new(RateLimiter::new(1.0, 5.0)),
         };
         (dir, state, tokens, registry)
     }
@@ -286,5 +473,221 @@ mod tests {
             .unwrap();
         // axum matches "//revoke" against the literal empty-segment id.
         assert!(resp.status() == 400 || resp.status() == 404);
+    }
+
+    #[tokio::test]
+    async fn issue_token_mints_a_usable_token() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let root = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&root)
+            .post(format!("http://{addr}/admin/tokens"))
+            .json(&serde_json::json!({"subject": "e2e-node", "role": "node", "ttl_hours": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let minted = body["token"].as_str().unwrap().to_string();
+        assert_eq!(body["subject"], "e2e-node");
+        assert_eq!(body["role"], "node");
+        assert_eq!(body["ttl_hours"], 1);
+
+        // The minted token validates and carries the requested role.
+        let claims = tokens.validate_token(&minted).unwrap();
+        assert_eq!(claims.role, "node");
+    }
+
+    #[tokio::test]
+    async fn issue_token_trims_and_echoes_bind_to_cert_cn() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let root = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&root)
+            .post(format!("http://{addr}/admin/tokens"))
+            .json(&serde_json::json!({
+                "subject": "e2e-bound",
+                "role": "node",
+                "ttl_hours": 1,
+                "bind_to_cert_cn": "  alice@ops  ",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["bound_to_cert_cn"], "alice@ops");
+    }
+
+    #[tokio::test]
+    async fn issue_token_legacy_unbound_omits_bound_to_cert_cn() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let root = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&root)
+            .post(format!("http://{addr}/admin/tokens"))
+            .json(&serde_json::json!({"subject": "e2e-unbound", "role": "node", "ttl_hours": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body.get("bound_to_cert_cn"), None);
+    }
+
+    #[tokio::test]
+    async fn issue_token_rejects_invalid_role() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let root = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&root)
+            .post(format!("http://{addr}/admin/tokens"))
+            .json(&serde_json::json!({"subject": "eve", "role": "superadmin", "ttl_hours": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn issue_token_rejects_missing_subject() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let root = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&root)
+            .post(format!("http://{addr}/admin/tokens"))
+            .json(&serde_json::json!({"role": "admin", "ttl_hours": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn issue_token_rejects_ttl_over_720_hours() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let root = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&root)
+            .post(format!("http://{addr}/admin/tokens"))
+            .json(&serde_json::json!({"subject": "x", "role": "admin", "ttl_hours": 721}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn issue_token_non_admin_is_forbidden() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/admin/tokens"))
+            .json(&serde_json::json!({"subject": "eve", "role": "admin", "ttl_hours": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn issue_token_unauthenticated_is_rejected() {
+        let (_dir, state, _tokens, _registry) = open_state();
+        let addr = spawn(state).await;
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/admin/tokens"))
+            .json(&serde_json::json!({"subject": "x", "role": "admin", "ttl_hours": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn issue_token_rate_limits_repeated_mints_from_same_subject() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let root = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&root);
+
+        // Burst is 5 — the 6th immediate mint from the same subject (root)
+        // should be rate-limited.
+        let mut last_status = StatusCode::OK;
+        for _ in 0..6 {
+            let resp = client
+                .post(format!("http://{addr}/admin/tokens"))
+                .json(&serde_json::json!({"subject": "x", "role": "node", "ttl_hours": 1}))
+                .send()
+                .await
+                .unwrap();
+            last_status = resp.status();
+        }
+        assert_eq!(last_status.as_u16(), 429);
+    }
+
+    #[tokio::test]
+    async fn revoke_token_invalidates_it_immediately() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let root = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let minted = tokens
+            .generate_token("e2e-node", "node", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let claims = tokens.validate_token(&minted).unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&root)
+            .delete(format!("http://{addr}/admin/tokens/{}", claims.jti))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["revoked"], true);
+        assert_eq!(body["jti"], claims.jti);
+
+        assert!(tokens.validate_token(&minted).is_err());
+    }
+
+    #[tokio::test]
+    async fn revoke_token_non_admin_is_forbidden() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .delete(format!("http://{addr}/admin/tokens/some-jti"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
     }
 }
