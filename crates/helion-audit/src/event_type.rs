@@ -58,6 +58,10 @@ pub enum EventType {
     WebhookDeleted,
     SecretstoreRotate,
     TokenCertCnMismatch,
+    #[serde(rename = "token.issued")]
+    TokenIssued,
+    #[serde(rename = "token.revoked")]
+    TokenRevoked,
     WebauthnRegistered,
     WebauthnRegisterReject,
     WebauthnAuthenticated,
@@ -130,6 +134,8 @@ impl EventType {
             Self::WebhookDeleted => "webhook_deleted",
             Self::SecretstoreRotate => "secretstore_rotate",
             Self::TokenCertCnMismatch => "token_cert_cn_mismatch",
+            Self::TokenIssued => "token.issued",
+            Self::TokenRevoked => "token.revoked",
             Self::WebauthnRegistered => "webauthn_registered",
             Self::WebauthnRegisterReject => "webauthn_register_reject",
             Self::WebauthnAuthenticated => "webauthn_authenticated",
