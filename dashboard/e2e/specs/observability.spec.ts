@@ -17,9 +17,10 @@ test.describe('Readiness Probe', () => {
     const body = await res.json();
     expect(body.status).toBe('ready');
     expect(body.checks).toBeDefined();
-    expect(body.checks.badgerdb).toBe('ok');
-    expect(body.checks.scheduler).toBe('ok');
-    expect(body.checks.grpc_server).toBe('ok');
+    // Rust coordinator's ReadyzChecks only has `persistence` and `nodes`
+    // (cluster_handlers.rs) — the Go-era badgerdb/scheduler/grpc_server
+    // fields don't exist post-rewrite (redb, one file per subsystem).
+    expect(body.checks.persistence).toBe('ok');
     // Nodes check should show registered count.
     expect(body.checks.nodes).toContain('registered');
   });
@@ -65,8 +66,13 @@ test.describe('Job Logs', () => {
 
 test.describe('Prometheus Metrics', () => {
 
-  test('/metrics endpoint returns Prometheus text format', async ({}) => {
-    const res = await fetch(`${API_URL}/metrics`);
+  // The Rust coordinator keeps /metrics as its existing JSON route (it
+  // already has consumers) and exposes the Prometheus exposition format on
+  // the separate /metrics/prometheus route instead — a deliberate split,
+  // see the doc comment at cluster_handlers.rs above get_metrics_prometheus.
+
+  test('/metrics/prometheus endpoint returns Prometheus text format', async ({}) => {
+    const res = await fetch(`${API_URL}/metrics/prometheus`);
     expect(res.ok).toBe(true);
     const text = await res.text();
     // Should contain Helion-specific metrics.
@@ -75,8 +81,8 @@ test.describe('Prometheus Metrics', () => {
     expect(text).toContain('helion_healthy_nodes');
   });
 
-  test('/metrics includes retrying and scheduled gauges', async ({}) => {
-    const res = await fetch(`${API_URL}/metrics`);
+  test('/metrics/prometheus includes retrying and scheduled gauges', async ({}) => {
+    const res = await fetch(`${API_URL}/metrics/prometheus`);
     const text = await res.text();
     expect(text).toContain('helion_retrying_jobs');
     expect(text).toContain('helion_scheduled_jobs');
