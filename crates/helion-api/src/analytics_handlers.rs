@@ -109,6 +109,11 @@ pub fn router(state: AnalyticsApiState) -> Router {
         .route("/api/analytics/federation-export", get(federation_export))
         .route("/api/analytics/federation-aggregate", get(federation_aggregate))
         .route("/api/analytics/federation-clusters", get(federation_clusters))
+        .route("/api/analytics/federation/throughput", get(throughput_federation_aggregate))
+        .route("/api/analytics/federation/queue-wait", get(queue_wait_federation_aggregate))
+        .route("/api/analytics/federation/node-reliability", get(node_reliability_federation_aggregate))
+        .route("/api/analytics/federation/retry-effectiveness", get(retry_effectiveness_federation_aggregate))
+        .route("/api/analytics/federation/workflow-outcomes", get(workflow_outcomes_federation_aggregate))
         .with_state(state)
 }
 
@@ -221,7 +226,7 @@ async fn audit_query(state: &AnalyticsApiState, principal: &Principal, event: Ev
 
 // ── throughput ───────────────────────────────────────────────────────────────
 
-#[derive(FromRow, Serialize)]
+#[derive(FromRow, Serialize, serde::Deserialize)]
 struct ThroughputRow {
     hour: OffsetDateTime,
     final_status: String,
@@ -270,7 +275,7 @@ async fn throughput(
 
 // ── node-reliability ─────────────────────────────────────────────────────────
 
-#[derive(FromRow, Serialize)]
+#[derive(FromRow, Serialize, serde::Deserialize)]
 struct NodeReliabilityRow {
     node_id: String,
     address: String,
@@ -317,7 +322,7 @@ async fn node_reliability(
 
 // ── retry-effectiveness ───────────────────────────────────────────────────────
 
-#[derive(FromRow, Serialize)]
+#[derive(FromRow, Serialize, serde::Deserialize)]
 struct RetryEffectivenessRow {
     category: String,
     final_status: String,
@@ -357,7 +362,7 @@ async fn retry_effectiveness(
 
 // ── queue-wait ────────────────────────────────────────────────────────────────
 
-#[derive(FromRow, Serialize)]
+#[derive(FromRow, Serialize, serde::Deserialize)]
 struct QueueWaitRow {
     hour: OffsetDateTime,
     avg_wait_ms: f64,
@@ -406,7 +411,7 @@ async fn queue_wait(
 
 // ── workflow-outcomes ─────────────────────────────────────────────────────────
 
-#[derive(FromRow, Serialize)]
+#[derive(FromRow, Serialize, serde::Deserialize)]
 struct WorkflowOutcomeRow {
     event_type: String,
     day: OffsetDateTime,
@@ -1137,15 +1142,16 @@ struct FederationAggregateResponse {
     cluster_errors: Vec<String>,
 }
 
-/// Fetches one cluster's `federation-export` page. Networking is isolated
-/// here so [`merge_cluster_rows`] — the part with actual logic — stays a
-/// pure, unit-testable function with no HTTP/tokio in the test path.
-async fn fetch_cluster_rows(
+/// Fetches one cluster's own (non-federated) analytics endpoint and decodes
+/// its JSON body. Shared by every `federation/*` aggregate handler (#173)
+/// and by [`fetch_cluster_rows`] below, so the SSRF guard and error shaping
+/// live in exactly one place.
+async fn fetch_cluster_json<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     cluster: &ClusterConfig,
-    limit: i64,
-    cursor: Option<&str>,
-) -> Result<Vec<FederationExportRow>, String> {
+    path: &str,
+    query: &[(&str, String)],
+) -> Result<T, String> {
     // #150: same SSRF guard as webhook delivery — enrollment is admin-gated
     // but this is a coordinator-initiated outbound call to an admin-supplied
     // URL, so it gets the same defense-in-depth check.
@@ -1159,18 +1165,35 @@ async fn fetch_cluster_rows(
             return Err("cluster base_url resolves to a blocked network target".to_string());
         }
     }
-    let mut req = http
-        .get(format!("{}/api/analytics/federation-export", cluster.base_url.trim_end_matches('/')))
+    let resp = http
+        .get(format!("{}{path}", cluster.base_url.trim_end_matches('/')))
         .bearer_auth(&cluster.bearer_token)
-        .query(&[("limit", limit.to_string())]);
-    if let Some(c) = cursor {
-        req = req.query(&[("cursor", c)]);
-    }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
+        .query(query)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<RemoteFederationExportResponse>().await.map(|r| r.rows).map_err(|e| e.to_string())
+    resp.json::<T>().await.map_err(|e| e.to_string())
+}
+
+/// Fetches one cluster's `federation-export` page. Networking is isolated
+/// here so [`merge_cluster_rows`] — the part with actual logic — stays a
+/// pure, unit-testable function with no HTTP/tokio in the test path.
+async fn fetch_cluster_rows(
+    http: &reqwest::Client,
+    cluster: &ClusterConfig,
+    limit: i64,
+    cursor: Option<&str>,
+) -> Result<Vec<FederationExportRow>, String> {
+    let mut query = vec![("limit", limit.to_string())];
+    if let Some(c) = cursor {
+        query.push(("cursor", c.to_string()));
+    }
+    fetch_cluster_json::<RemoteFederationExportResponse>(http, cluster, "/api/analytics/federation-export", &query)
+        .await
+        .map(|r| r.rows)
 }
 
 /// Merges per-cluster row batches into one list, sorted ascending by
@@ -1259,6 +1282,422 @@ async fn federation_clusters(
         return resp;
     }
     ok_json(FederationClustersResponse { clusters: state.clusters.iter().map(|c| c.name.clone()).collect() })
+}
+
+// ── federation: bucketed panels (#173) ───────────────────────────────────────
+//
+// #42/#43 only federated `job_summary` raw rows (`federation-export`),
+// concatenated and sorted post-merge with no arithmetic. The five panels
+// below (`throughput`, `queue-wait`, `node-reliability`,
+// `retry-effectiveness`, `workflow-outcomes`) each return already
+// grouped/bucketed rows from their single-cluster query, so a per-cluster
+// concatenation would double-count instead of aggregating — each panel's
+// merge function groups by the same key its own SQL `GROUP BY` uses and
+// re-derives the aggregate across clusters (sum counts, weight averages by
+// count). `node-reliability` is the one panel with no time/status bucket at
+// all — it merges by concatenation-with-cluster-tag, the same shape as #42,
+// because a node only ever reports into the one cluster it belongs to.
+//
+// Every handler here shares `federation_aggregate`'s admin gate and
+// "empty cluster list -> 501" convention, and reuses each panel's own
+// single-cluster route + query-param parsing so the aggregated result stays
+// byte-for-byte comparable to a single-coordinator response shape.
+
+#[derive(serde::Deserialize)]
+struct RemoteThroughputResponse {
+    data: Vec<ThroughputRow>,
+}
+
+/// Sums `job_count` and recomputes `avg_duration_ms` as a count-weighted
+/// average across clusters for the same `(hour, final_status)` bucket.
+/// `p95_duration_ms` can't be merged exactly from already-aggregated
+/// percentiles (the underlying samples aren't available here) — this takes
+/// the max per-cluster p95 as a conservative, never-understates
+/// approximation.
+fn merge_throughput_rows(batches: Vec<(String, Vec<ThroughputRow>)>) -> Vec<ThroughputRow> {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Acc {
+        job_count: i64,
+        weighted_duration: f64,
+        p95: f64,
+    }
+    let mut groups: BTreeMap<(i64, String), Acc> = BTreeMap::new();
+    for (_cluster, rows) in batches {
+        for row in rows {
+            let acc = groups.entry((row.hour.unix_timestamp(), row.final_status.clone())).or_default();
+            acc.weighted_duration += row.avg_duration_ms * row.job_count as f64;
+            acc.job_count += row.job_count;
+            acc.p95 = acc.p95.max(row.p95_duration_ms);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((ts, final_status), acc)| ThroughputRow {
+            hour: OffsetDateTime::from_unix_timestamp(ts).unwrap_or(OffsetDateTime::UNIX_EPOCH),
+            final_status,
+            job_count: acc.job_count,
+            avg_duration_ms: if acc.job_count > 0 { acc.weighted_duration / acc.job_count as f64 } else { 0.0 },
+            p95_duration_ms: acc.p95,
+        })
+        .collect()
+}
+
+async fn throughput_federation_aggregate(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+    if state.clusters.is_empty() {
+        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+    }
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsFederationExport,
+        &principal.id(),
+        json!({"endpoint": "federation/throughput", "clusters": state.clusters.len().to_string()}),
+    )
+    .await;
+
+    let query = [
+        ("from", from.format(&Rfc3339).unwrap_or_default()),
+        ("to", to.format(&Rfc3339).unwrap_or_default()),
+        ("bucket", Bucket::from_query(&params, Bucket::Hour).as_sql().to_string()),
+    ];
+    let fetches = state.clusters.iter().map(|cluster| {
+        let cluster = cluster.clone();
+        let http = state.http.clone();
+        let query = query.clone();
+        async move {
+            let result = fetch_cluster_json::<RemoteThroughputResponse>(&http, &cluster, "/api/analytics/throughput", &query).await;
+            (cluster.name, result.map(|r| r.data))
+        }
+    });
+    let results = futures_util::future::join_all(fetches).await;
+    let mut batches = Vec::with_capacity(results.len());
+    let mut cluster_errors = Vec::new();
+    for (name, result) in results {
+        match result {
+            Ok(rows) => batches.push((name, rows)),
+            Err(e) => cluster_errors.push(format!("{name}: {e}")),
+        }
+    }
+    ok_json(json!({"from": from, "to": to, "data": merge_throughput_rows(batches), "cluster_errors": cluster_errors}))
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteQueueWaitResponse {
+    data: Vec<QueueWaitRow>,
+}
+
+/// Sums `job_count` and recomputes `avg_wait_ms` as a count-weighted average
+/// across clusters for the same `hour` bucket; `p95_wait_ms` takes the max
+/// per-cluster p95, same approximation as [`merge_throughput_rows`].
+fn merge_queue_wait_rows(batches: Vec<(String, Vec<QueueWaitRow>)>) -> Vec<QueueWaitRow> {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Acc {
+        job_count: i64,
+        weighted_wait: f64,
+        p95: f64,
+    }
+    let mut groups: BTreeMap<i64, Acc> = BTreeMap::new();
+    for (_cluster, rows) in batches {
+        for row in rows {
+            let acc = groups.entry(row.hour.unix_timestamp()).or_default();
+            acc.weighted_wait += row.avg_wait_ms * row.job_count as f64;
+            acc.job_count += row.job_count;
+            acc.p95 = acc.p95.max(row.p95_wait_ms);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(ts, acc)| QueueWaitRow {
+            hour: OffsetDateTime::from_unix_timestamp(ts).unwrap_or(OffsetDateTime::UNIX_EPOCH),
+            avg_wait_ms: if acc.job_count > 0 { acc.weighted_wait / acc.job_count as f64 } else { 0.0 },
+            p95_wait_ms: acc.p95,
+            job_count: acc.job_count,
+        })
+        .collect()
+}
+
+async fn queue_wait_federation_aggregate(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+    if state.clusters.is_empty() {
+        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+    }
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsFederationExport,
+        &principal.id(),
+        json!({"endpoint": "federation/queue-wait", "clusters": state.clusters.len().to_string()}),
+    )
+    .await;
+
+    let query = [
+        ("from", from.format(&Rfc3339).unwrap_or_default()),
+        ("to", to.format(&Rfc3339).unwrap_or_default()),
+        ("bucket", Bucket::from_query(&params, Bucket::Hour).as_sql().to_string()),
+    ];
+    let fetches = state.clusters.iter().map(|cluster| {
+        let cluster = cluster.clone();
+        let http = state.http.clone();
+        let query = query.clone();
+        async move {
+            let result = fetch_cluster_json::<RemoteQueueWaitResponse>(&http, &cluster, "/api/analytics/queue-wait", &query).await;
+            (cluster.name, result.map(|r| r.data))
+        }
+    });
+    let results = futures_util::future::join_all(fetches).await;
+    let mut batches = Vec::with_capacity(results.len());
+    let mut cluster_errors = Vec::new();
+    for (name, result) in results {
+        match result {
+            Ok(rows) => batches.push((name, rows)),
+            Err(e) => cluster_errors.push(format!("{name}: {e}")),
+        }
+    }
+    ok_json(json!({"from": from, "to": to, "data": merge_queue_wait_rows(batches), "cluster_errors": cluster_errors}))
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteWorkflowOutcomeResponse {
+    data: Vec<WorkflowOutcomeRow>,
+}
+
+/// Sums `count` across clusters for the same `(day, event_type)` bucket —
+/// no averaged field on this row, so there's nothing to weight.
+fn merge_workflow_outcome_rows(batches: Vec<(String, Vec<WorkflowOutcomeRow>)>) -> Vec<WorkflowOutcomeRow> {
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<(i64, String), i64> = BTreeMap::new();
+    for (_cluster, rows) in batches {
+        for row in rows {
+            *groups.entry((row.day.unix_timestamp(), row.event_type.clone())).or_insert(0) += row.count;
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((ts, event_type), count)| WorkflowOutcomeRow {
+            event_type,
+            day: OffsetDateTime::from_unix_timestamp(ts).unwrap_or(OffsetDateTime::UNIX_EPOCH),
+            count,
+        })
+        .collect()
+}
+
+async fn workflow_outcomes_federation_aggregate(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+    if state.clusters.is_empty() {
+        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+    }
+    let (from, to) = match parse_time_range(&params) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsFederationExport,
+        &principal.id(),
+        json!({"endpoint": "federation/workflow-outcomes", "clusters": state.clusters.len().to_string()}),
+    )
+    .await;
+
+    let query = [("from", from.format(&Rfc3339).unwrap_or_default()), ("to", to.format(&Rfc3339).unwrap_or_default())];
+    let fetches = state.clusters.iter().map(|cluster| {
+        let cluster = cluster.clone();
+        let http = state.http.clone();
+        let query = query.clone();
+        async move {
+            let result =
+                fetch_cluster_json::<RemoteWorkflowOutcomeResponse>(&http, &cluster, "/api/analytics/workflow-outcomes", &query).await;
+            (cluster.name, result.map(|r| r.data))
+        }
+    });
+    let results = futures_util::future::join_all(fetches).await;
+    let mut batches = Vec::with_capacity(results.len());
+    let mut cluster_errors = Vec::new();
+    for (name, result) in results {
+        match result {
+            Ok(rows) => batches.push((name, rows)),
+            Err(e) => cluster_errors.push(format!("{name}: {e}")),
+        }
+    }
+    ok_json(json!({"from": from, "to": to, "data": merge_workflow_outcome_rows(batches), "cluster_errors": cluster_errors}))
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteRetryEffectivenessResponse {
+    data: Vec<RetryEffectivenessRow>,
+}
+
+/// Sums `job_count` and recomputes `avg_duration_ms` as a count-weighted
+/// average across clusters for the same `(category, final_status)` group —
+/// no time bucket on this row, just the retry/first-attempt split.
+fn merge_retry_effectiveness_rows(batches: Vec<(String, Vec<RetryEffectivenessRow>)>) -> Vec<RetryEffectivenessRow> {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Acc {
+        job_count: i64,
+        weighted_duration: f64,
+    }
+    let mut groups: BTreeMap<(String, String), Acc> = BTreeMap::new();
+    for (_cluster, rows) in batches {
+        for row in rows {
+            let acc = groups.entry((row.category.clone(), row.final_status.clone())).or_default();
+            acc.weighted_duration += row.avg_duration_ms * row.job_count as f64;
+            acc.job_count += row.job_count;
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((category, final_status), acc)| RetryEffectivenessRow {
+            category,
+            final_status,
+            job_count: acc.job_count,
+            avg_duration_ms: if acc.job_count > 0 { acc.weighted_duration / acc.job_count as f64 } else { 0.0 },
+        })
+        .collect()
+}
+
+async fn retry_effectiveness_federation_aggregate(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+    if state.clusters.is_empty() {
+        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+    }
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsFederationExport,
+        &principal.id(),
+        json!({"endpoint": "federation/retry-effectiveness", "clusters": state.clusters.len().to_string()}),
+    )
+    .await;
+
+    let fetches = state.clusters.iter().map(|cluster| {
+        let cluster = cluster.clone();
+        let http = state.http.clone();
+        async move {
+            let result =
+                fetch_cluster_json::<RemoteRetryEffectivenessResponse>(&http, &cluster, "/api/analytics/retry-effectiveness", &[]).await;
+            (cluster.name, result.map(|r| r.data))
+        }
+    });
+    let results = futures_util::future::join_all(fetches).await;
+    let mut batches = Vec::with_capacity(results.len());
+    let mut cluster_errors = Vec::new();
+    for (name, result) in results {
+        match result {
+            Ok(rows) => batches.push((name, rows)),
+            Err(e) => cluster_errors.push(format!("{name}: {e}")),
+        }
+    }
+    ok_json(json!({"data": merge_retry_effectiveness_rows(batches), "cluster_errors": cluster_errors}))
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteNodeReliabilityResponse {
+    data: Vec<NodeReliabilityRow>,
+}
+
+/// A [`NodeReliabilityRow`] tagged with the cluster it came from. Unlike the
+/// other panels here, node reliability has no time/status bucket to merge
+/// arithmetically — a node belongs to exactly one cluster, so per-cluster
+/// rows are concatenated and tagged rather than summed, the same shape
+/// `merge_cluster_rows` uses for `federation-export`.
+#[derive(Serialize)]
+struct ClusterTaggedNodeReliabilityRow {
+    cluster: String,
+    #[serde(flatten)]
+    row: NodeReliabilityRow,
+}
+
+async fn node_reliability_federation_aggregate(
+    State(state): State<AnalyticsApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+) -> axum::response::Response {
+    if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+    if state.clusters.is_empty() {
+        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+    }
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsFederationExport,
+        &principal.id(),
+        json!({"endpoint": "federation/node-reliability", "clusters": state.clusters.len().to_string()}),
+    )
+    .await;
+
+    let fetches = state.clusters.iter().map(|cluster| {
+        let cluster = cluster.clone();
+        let http = state.http.clone();
+        async move {
+            let result =
+                fetch_cluster_json::<RemoteNodeReliabilityResponse>(&http, &cluster, "/api/analytics/node-reliability", &[]).await;
+            (cluster.name, result.map(|r| r.data))
+        }
+    });
+    let results = futures_util::future::join_all(fetches).await;
+    let mut rows = Vec::new();
+    let mut cluster_errors = Vec::new();
+    for (name, result) in results {
+        match result {
+            Ok(cluster_rows) => {
+                rows.extend(cluster_rows.into_iter().map(|row| ClusterTaggedNodeReliabilityRow { cluster: name.clone(), row }))
+            }
+            Err(e) => cluster_errors.push(format!("{name}: {e}")),
+        }
+    }
+    rows.sort_by(|a, b| b.row.failure_rate_pct.total_cmp(&a.row.failure_rate_pct));
+    ok_json(json!({"data": rows, "cluster_errors": cluster_errors}))
 }
 
 #[cfg(test)]
@@ -1364,5 +1803,132 @@ mod tests {
             };
             assert!(err.contains("blocked network target"), "{base_url}: unexpected error {err}");
         }
+    }
+
+    #[test]
+    fn merge_throughput_rows_sums_counts_and_weighs_average_by_count() {
+        let hour = OffsetDateTime::UNIX_EPOCH + Duration::hours(3);
+        let batches = vec![
+            (
+                "us".to_string(),
+                vec![ThroughputRow {
+                    hour,
+                    final_status: "completed".into(),
+                    job_count: 3,
+                    avg_duration_ms: 100.0,
+                    p95_duration_ms: 150.0,
+                }],
+            ),
+            (
+                "eu".to_string(),
+                vec![ThroughputRow {
+                    hour,
+                    final_status: "completed".into(),
+                    job_count: 1,
+                    avg_duration_ms: 300.0,
+                    p95_duration_ms: 120.0,
+                }],
+            ),
+        ];
+        let merged = merge_throughput_rows(batches);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].job_count, 4);
+        // (3*100 + 1*300) / 4 = 150
+        assert!((merged[0].avg_duration_ms - 150.0).abs() < 1e-9);
+        assert_eq!(merged[0].p95_duration_ms, 150.0, "p95 takes the max across clusters");
+    }
+
+    #[test]
+    fn merge_throughput_rows_keeps_distinct_status_buckets_separate() {
+        let hour = OffsetDateTime::UNIX_EPOCH;
+        let batches = vec![(
+            "us".to_string(),
+            vec![
+                ThroughputRow { hour, final_status: "completed".into(), job_count: 1, avg_duration_ms: 10.0, p95_duration_ms: 10.0 },
+                ThroughputRow { hour, final_status: "failed".into(), job_count: 1, avg_duration_ms: 20.0, p95_duration_ms: 20.0 },
+            ],
+        )];
+        assert_eq!(merge_throughput_rows(batches).len(), 2);
+    }
+
+    #[test]
+    fn merge_queue_wait_rows_sums_counts_and_weighs_average_by_count() {
+        let hour = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
+        let batches = vec![
+            ("us".to_string(), vec![QueueWaitRow { hour, avg_wait_ms: 100.0, p95_wait_ms: 200.0, job_count: 2 }]),
+            ("eu".to_string(), vec![QueueWaitRow { hour, avg_wait_ms: 400.0, p95_wait_ms: 150.0, job_count: 2 }]),
+        ];
+        let merged = merge_queue_wait_rows(batches);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].job_count, 4);
+        assert!((merged[0].avg_wait_ms - 250.0).abs() < 1e-9);
+        assert_eq!(merged[0].p95_wait_ms, 200.0);
+    }
+
+    #[test]
+    fn merge_queue_wait_rows_empty_batches_yields_empty() {
+        assert!(merge_queue_wait_rows(vec![]).is_empty());
+    }
+
+    #[test]
+    fn merge_workflow_outcome_rows_sums_counts_per_bucket() {
+        let day = OffsetDateTime::UNIX_EPOCH + Duration::days(2);
+        let batches = vec![
+            ("us".to_string(), vec![WorkflowOutcomeRow { event_type: "workflow.completed".into(), day, count: 5 }]),
+            ("eu".to_string(), vec![WorkflowOutcomeRow { event_type: "workflow.completed".into(), day, count: 7 }]),
+            ("apac".to_string(), vec![WorkflowOutcomeRow { event_type: "workflow.failed".into(), day, count: 1 }]),
+        ];
+        let merged = merge_workflow_outcome_rows(batches);
+        assert_eq!(merged.len(), 2, "distinct event_type buckets stay separate");
+        let completed = merged.iter().find(|r| r.event_type == "workflow.completed").unwrap();
+        assert_eq!(completed.count, 12);
+        let failed = merged.iter().find(|r| r.event_type == "workflow.failed").unwrap();
+        assert_eq!(failed.count, 1);
+    }
+
+    #[test]
+    fn merge_retry_effectiveness_rows_sums_counts_and_weighs_average_by_count() {
+        let batches = vec![
+            (
+                "us".to_string(),
+                vec![RetryEffectivenessRow {
+                    category: "retried".into(),
+                    final_status: "completed".into(),
+                    job_count: 1,
+                    avg_duration_ms: 500.0,
+                }],
+            ),
+            (
+                "eu".to_string(),
+                vec![RetryEffectivenessRow {
+                    category: "retried".into(),
+                    final_status: "completed".into(),
+                    job_count: 3,
+                    avg_duration_ms: 100.0,
+                }],
+            ),
+        ];
+        let merged = merge_retry_effectiveness_rows(batches);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].job_count, 4);
+        // (1*500 + 3*100) / 4 = 200
+        assert!((merged[0].avg_duration_ms - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn merge_retry_effectiveness_rows_keeps_distinct_category_status_pairs_separate() {
+        let batches = vec![(
+            "us".to_string(),
+            vec![
+                RetryEffectivenessRow { category: "retried".into(), final_status: "completed".into(), job_count: 1, avg_duration_ms: 1.0 },
+                RetryEffectivenessRow {
+                    category: "first_attempt".into(),
+                    final_status: "completed".into(),
+                    job_count: 1,
+                    avg_duration_ms: 1.0,
+                },
+            ],
+        )];
+        assert_eq!(merge_retry_effectiveness_rows(batches).len(), 2);
     }
 }
