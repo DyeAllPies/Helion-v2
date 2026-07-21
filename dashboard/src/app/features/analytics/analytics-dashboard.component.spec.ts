@@ -59,6 +59,12 @@ function mkApiSpy(): jasmine.SpyObj<ApiService> {
     // #42/#43 — federated analytics
     'getFederationClusters',
     'getFederationAggregate',
+    // #173/#177 — federated bucketed panels
+    'getFederationThroughput',
+    'getFederationQueueWait',
+    'getFederationNodeReliability',
+    'getFederationRetryEffectiveness',
+    'getFederationWorkflowOutcomes',
   ]);
   spy.getAnalyticsThroughput.and.returnValue(of(emptyThroughput()));
   spy.getAnalyticsNodeReliability.and.returnValue(of({ data: [] }));
@@ -69,6 +75,11 @@ function mkApiSpy(): jasmine.SpyObj<ApiService> {
   spy.getAnalyticsAuthEvents.and.returnValue(of({ rows: [], total: 0 }));
   spy.getFederationClusters.and.returnValue(of({ clusters: [] }));
   spy.getFederationAggregate.and.returnValue(of({ rows: [], total: 0 }));
+  spy.getFederationThroughput.and.returnValue(of(emptyThroughput()));
+  spy.getFederationQueueWait.and.returnValue(of(emptyQueueWait()));
+  spy.getFederationNodeReliability.and.returnValue(of({ data: [] }));
+  spy.getFederationRetryEffectiveness.and.returnValue(of({ data: [] }));
+  spy.getFederationWorkflowOutcomes.and.returnValue(of(emptyWorkflow()));
   return spy;
 }
 
@@ -605,6 +616,58 @@ describe('AnalyticsDashboardComponent federated cluster toggles (#42/#43)', () =
     component.toggleCluster('us');
     expect(component.activeClusters.has('us')).toBeTrue();
     expect(component.filteredFederatedRows.length).toBe(2);
+  });
+});
+
+// #177 — the five federation/* bucketed-panel endpoints should be polled
+// alongside federation-aggregate once clusters are enrolled, and the
+// tagged node-reliability rows should filter the same way federatedRows
+// does.
+describe('AnalyticsDashboardComponent federated bucketed panels (#173/#177)', () => {
+  let fixture:   ComponentFixture<AnalyticsDashboardComponent>;
+  let component: AnalyticsDashboardComponent;
+  let apiSpy:    jasmine.SpyObj<ApiService>;
+
+  const taggedNodeRow = (cluster: string) => ({
+    cluster, node_id: `node-${cluster}`, address: '', jobs_completed: 1, jobs_failed: 0,
+    failure_rate_pct: 0, times_stale: 0, times_revoked: 0,
+  });
+
+  beforeEach(async () => {
+    apiSpy = mkApiSpy();
+    apiSpy.getFederationClusters.and.returnValue(of({ clusters: ['us', 'eu'] }));
+    apiSpy.getFederationNodeReliability.and.returnValue(of({
+      data: [taggedNodeRow('us'), taggedNodeRow('eu')],
+    }));
+    await TestBed.configureTestingModule({
+      imports: [AnalyticsDashboardComponent],
+      providers: [
+        provideAnimations(),
+        { provide: ApiService, useValue: apiSpy },
+      ],
+    }).compileComponents();
+    fixture   = TestBed.createComponent(AnalyticsDashboardComponent);
+    component = fixture.componentInstance;
+    fixture.detectChanges();
+  });
+
+  afterEach(() => fixture.destroy());
+
+  it('polls all five federation/* bucketed endpoints once clusters are enrolled', () => {
+    expect(apiSpy.getFederationThroughput).toHaveBeenCalled();
+    expect(apiSpy.getFederationQueueWait).toHaveBeenCalled();
+    expect(apiSpy.getFederationNodeReliability).toHaveBeenCalled();
+    expect(apiSpy.getFederationRetryEffectiveness).toHaveBeenCalled();
+    expect(apiSpy.getFederationWorkflowOutcomes).toHaveBeenCalled();
+  });
+
+  it('filteredFederatedNodeRows includes every cluster while all are active', () => {
+    expect(component.filteredFederatedNodeRows.length).toBe(2);
+  });
+
+  it('toggling a cluster off removes its node-reliability rows from the filtered view', () => {
+    component.toggleCluster('eu');
+    expect(component.filteredFederatedNodeRows.map(r => r.cluster)).toEqual(['us']);
   });
 });
 

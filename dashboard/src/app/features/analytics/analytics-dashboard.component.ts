@@ -30,6 +30,7 @@ import {
   SubmissionHistoryRow,
   AuthEventRow,
   ClusterTaggedRow,
+  ClusterTaggedNodeReliabilityRow,
 } from '../../shared/models';
 import { environment } from '../../../environments/environment';
 
@@ -130,6 +131,17 @@ Chart.register(
       No throughput data for the selected range.
     </div>
 
+    <!-- ── Federated throughput chart (#173/#177) ── -->
+    <div class="chart-panel" *ngIf="availableClusters.length > 0 && federatedThroughputLabels.length > 0">
+      <div class="chart-panel__header">
+        <span class="material-icons" style="font-size:16px;color:var(--color-accent-dim)">hub</span>
+        FEDERATED JOB THROUGHPUT — ALL ENROLLED CLUSTERS
+      </div>
+      <div class="chart-wrap">
+        <canvas baseChart [data]="federatedThroughputChartData" [options]="lineChartOptions" type="line"></canvas>
+      </div>
+    </div>
+
     <!-- ── Queue wait chart ── -->
     <div class="chart-panel" *ngIf="queueWaitLabels.length > 0">
       <div class="chart-panel__header">
@@ -138,6 +150,17 @@ Chart.register(
       </div>
       <div class="chart-wrap">
         <canvas baseChart [data]="queueWaitChartData" [options]="lineChartOptions" type="line"></canvas>
+      </div>
+    </div>
+
+    <!-- ── Federated queue wait chart (#173/#177) ── -->
+    <div class="chart-panel" *ngIf="availableClusters.length > 0 && federatedQueueWaitLabels.length > 0">
+      <div class="chart-panel__header">
+        <span class="material-icons" style="font-size:16px;color:var(--color-accent-dim)">hub</span>
+        FEDERATED QUEUE WAIT TIME — ALL ENROLLED CLUSTERS
+      </div>
+      <div class="chart-wrap">
+        <canvas baseChart [data]="federatedQueueWaitChartData" [options]="lineChartOptions" type="line"></canvas>
       </div>
     </div>
 
@@ -190,6 +213,44 @@ Chart.register(
       </table>
     </div>
 
+    <!-- ── Federated node reliability table (#173/#177) — tagged per cluster, ── -->
+    <!-- ── the one federated panel the cluster toggle can filter client-side ── -->
+    <div class="table-panel" *ngIf="availableClusters.length > 0 && filteredFederatedNodeRows.length > 0">
+      <div class="chart-panel__header">
+        <span class="material-icons" style="font-size:16px;color:var(--color-accent-dim)">hub</span>
+        FEDERATED NODE RELIABILITY — {{ activeClusters.size }} / {{ availableClusters.length }} CLUSTERS
+      </div>
+      <table mat-table [dataSource]="filteredFederatedNodeRows" class="analytics-table">
+        <ng-container matColumnDef="cluster">
+          <th mat-header-cell *matHeaderCellDef>CLUSTER</th>
+          <td mat-cell *matCellDef="let r">{{ r.cluster }}</td>
+        </ng-container>
+        <ng-container matColumnDef="node_id">
+          <th mat-header-cell *matHeaderCellDef>NODE</th>
+          <td mat-cell *matCellDef="let r">{{ r.node_id }}</td>
+        </ng-container>
+        <ng-container matColumnDef="jobs_completed">
+          <th mat-header-cell *matHeaderCellDef class="num">COMPLETED</th>
+          <td mat-cell *matCellDef="let r" class="num">{{ r.jobs_completed }}</td>
+        </ng-container>
+        <ng-container matColumnDef="jobs_failed">
+          <th mat-header-cell *matHeaderCellDef class="num">FAILED</th>
+          <td mat-cell *matCellDef="let r" class="num text-error">{{ r.jobs_failed }}</td>
+        </ng-container>
+        <ng-container matColumnDef="failure_rate_pct">
+          <th mat-header-cell *matHeaderCellDef class="num">FAILURE %</th>
+          <td mat-cell *matCellDef="let r" class="num"
+              [class.text-error]="r.failure_rate_pct > 10">{{ r.failure_rate_pct }}%</td>
+        </ng-container>
+        <ng-container matColumnDef="times_stale">
+          <th mat-header-cell *matHeaderCellDef class="num">STALE</th>
+          <td mat-cell *matCellDef="let r" class="num">{{ r.times_stale }}</td>
+        </ng-container>
+        <tr mat-header-row *matHeaderRowDef="federatedNodeColumns"></tr>
+        <tr mat-row *matRowDef="let row; columns: federatedNodeColumns;"></tr>
+      </table>
+    </div>
+
     <!-- ── Retry effectiveness ── -->
     <div class="chart-panel" *ngIf="retryRows.length > 0">
       <div class="chart-panel__header">
@@ -207,6 +268,23 @@ Chart.register(
       </div>
     </div>
 
+    <!-- ── Federated retry effectiveness (#173/#177) ── -->
+    <div class="chart-panel" *ngIf="availableClusters.length > 0 && federatedRetryRows.length > 0">
+      <div class="chart-panel__header">
+        <span class="material-icons" style="font-size:16px;color:var(--color-accent-dim)">hub</span>
+        FEDERATED RETRY EFFECTIVENESS — ALL ENROLLED CLUSTERS
+      </div>
+      <div class="retry-grid">
+        <div class="retry-card" *ngFor="let r of federatedRetryRows">
+          <span class="retry-category">{{ r.category | uppercase }}</span>
+          <span class="retry-status" [class.text-completed]="r.status === 'completed'"
+                                     [class.text-error]="r.status === 'failed'">{{ r.status }}</span>
+          <span class="retry-count">{{ r.job_count }} jobs</span>
+          <span class="retry-duration">avg {{ r.avg_duration_ms | number:'1.0-0' }} ms</span>
+        </div>
+      </div>
+    </div>
+
     <!-- ── Workflow outcomes ── -->
     <div class="chart-panel" *ngIf="workflowLabels.length > 0">
       <div class="chart-panel__header">
@@ -215,6 +293,17 @@ Chart.register(
       </div>
       <div class="chart-wrap">
         <canvas baseChart [data]="workflowChartData" [options]="barChartOptions" type="bar"></canvas>
+      </div>
+    </div>
+
+    <!-- ── Federated workflow outcomes (#173/#177) ── -->
+    <div class="chart-panel" *ngIf="availableClusters.length > 0 && federatedWorkflowLabels.length > 0">
+      <div class="chart-panel__header">
+        <span class="material-icons" style="font-size:16px;color:var(--color-accent-dim)">hub</span>
+        FEDERATED WORKFLOW OUTCOMES — DAILY, ALL ENROLLED CLUSTERS
+      </div>
+      <div class="chart-wrap">
+        <canvas baseChart [data]="federatedWorkflowChartData" [options]="barChartOptions" type="bar"></canvas>
       </div>
     </div>
 
@@ -580,6 +669,24 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
   federatedRows:          ClusterTaggedRow[] = [];
   federationClusterErrors: string[] = [];
 
+  // Federated bucketed panels (#173/#177)
+  federatedThroughputLabels: string[] = [];
+  federatedCompletedData:    number[] = [];
+  federatedFailedData:       number[] = [];
+
+  federatedQueueWaitLabels: string[] = [];
+  federatedAvgWaitData:     number[] = [];
+  federatedP95WaitData:     number[] = [];
+
+  federatedNodeRows: ClusterTaggedNodeReliabilityRow[] = [];
+  federatedNodeColumns = ['cluster', 'node_id', 'jobs_completed', 'jobs_failed', 'failure_rate_pct', 'times_stale'];
+
+  federatedRetryRows: AnalyticsRetryRow[] = [];
+
+  federatedWorkflowLabels:  string[] = [];
+  federatedWfCompletedData: number[] = [];
+  federatedWfFailedData:    number[] = [];
+
   // Throughput
   throughputLabels:  string[] = [];
   completedData:     number[] = [];
@@ -656,12 +763,38 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
     this.federationPollSub = interval(environment.analyticsRefreshMs).pipe(
       startWith(0),
     ).subscribe(() => {
+      const { from, to, bucket } = this.currentRange();
+      const errors: string[] = [];
+      const collectErrors = (e?: string[]) => { if (e) errors.push(...e); this.federationClusterErrors = errors; };
+
       this.api.getFederationAggregate().subscribe({
-        next: resp => {
-          this.federatedRows           = resp.rows ?? [];
-          this.federationClusterErrors = resp.cluster_errors ?? [];
-        },
+        next: resp => { this.federatedRows = resp.rows ?? []; collectErrors(resp.cluster_errors); },
         error: () => { /* transient — next poll tick retries, same as the main panels' 429 handling */ },
+      });
+
+      this.api.getFederationThroughput(from, to, bucket).subscribe({
+        next: resp => { this.processFederatedThroughput(resp.data ?? [], from, to, bucket); collectErrors(resp.cluster_errors); },
+        error: () => { /* transient — next poll tick retries */ },
+      });
+
+      this.api.getFederationQueueWait(from, to, bucket).subscribe({
+        next: resp => { this.processFederatedQueueWait(resp.data ?? [], from, to, bucket); collectErrors(resp.cluster_errors); },
+        error: () => { /* transient — next poll tick retries */ },
+      });
+
+      this.api.getFederationNodeReliability().subscribe({
+        next: resp => { this.federatedNodeRows = resp.data ?? []; collectErrors(resp.cluster_errors); },
+        error: () => { /* transient — next poll tick retries */ },
+      });
+
+      this.api.getFederationRetryEffectiveness().subscribe({
+        next: resp => { this.federatedRetryRows = resp.data ?? []; collectErrors(resp.cluster_errors); },
+        error: () => { /* transient — next poll tick retries */ },
+      });
+
+      this.api.getFederationWorkflowOutcomes(from, to).subscribe({
+        next: resp => { this.processFederatedWorkflowOutcomes(resp.data ?? []); collectErrors(resp.cluster_errors); },
+        error: () => { /* transient — next poll tick retries */ },
       });
     });
   }
@@ -673,6 +806,10 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
 
   get filteredFederatedRows(): ClusterTaggedRow[] {
     return this.federatedRows.filter(r => this.activeClusters.has(r.cluster));
+  }
+
+  get filteredFederatedNodeRows(): ClusterTaggedNodeReliabilityRow[] {
+    return this.federatedNodeRows.filter(r => this.activeClusters.has(r.cluster));
   }
 
   /**
@@ -751,17 +888,14 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
     this.startPolling();
   }
 
-  reload(): void {
-    this.loading = true;
-    this.error   = '';
-
-    // Prefer the ISO instants a quick-range button set (minute
-    // granularity); fall back to the day inputs otherwise.
-    // Re-compute the "to" end each reload so polling keeps the
-    // right edge of the window rolling with wall-clock time —
-    // otherwise a sub-day window stays pinned to the moment the
-    // user clicked the quick-range button and never shows new
-    // data again.
+  /**
+   * Resolve the active {from, to, bucket} window the same way reload()
+   * does — preferring a quick-range's rolling ISO instants over the day
+   * inputs, re-computed each call so polling keeps the right edge rolling
+   * with wall-clock time. Shared by reload() and the federated poll
+   * (#173/#177) so both sets of panels stay on the same window.
+   */
+  private currentRange(): { from: string; to: string; bucket: 'hour' | 'minute' | 'second' } {
     if (this.rangeFromISO && this.activeQuickRange !== '') {
       const deltaMs: Record<'1m' | '10m' | '1h' | '24h', number> = {
         '1m':  60_000,
@@ -775,7 +909,14 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
     }
     const from = this.rangeFromISO || this.fromDate + 'T00:00:00Z';
     const to   = this.rangeToISO   || this.toDate   + 'T23:59:59Z';
-    const bucket = this.activeBucket;
+    return { from, to, bucket: this.activeBucket };
+  }
+
+  reload(): void {
+    this.loading = true;
+    this.error   = '';
+
+    const { from, to, bucket } = this.currentRange();
 
     let pending = 7;
     const done = () => {
@@ -877,6 +1018,60 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
     this.queueWaitLabels = allBuckets.map(k => formatBucketLabel(k, bucket));
     this.avgWaitData     = allBuckets.map(k => avg.get(k) ?? 0);
     this.p95WaitData     = allBuckets.map(k => p95.get(k) ?? 0);
+  }
+
+  // ── Federated data processors (#173/#177) — same zero-fill/grouping ────
+  // logic as the single-cluster processors above, writing to the
+  // federated* fields instead so both sets of panels can render side by
+  // side without one clobbering the other.
+
+  private processFederatedThroughput(
+    rows: AnalyticsThroughputRow[], from: string, to: string, bucket: 'hour' | 'minute' | 'second',
+  ): void {
+    const completed = new Map<string, number>();
+    const failed    = new Map<string, number>();
+    for (const r of rows) {
+      const key = bucketKey(r.hour, bucket);
+      if (r.status === 'completed') completed.set(key, r.job_count);
+      if (r.status === 'failed')    failed.set(key, r.job_count);
+    }
+    const allBuckets = enumerateBuckets(from, to, bucket);
+    this.federatedThroughputLabels = allBuckets.map(k => formatBucketLabel(k, bucket));
+    this.federatedCompletedData    = allBuckets.map(k => completed.get(k) ?? 0);
+    this.federatedFailedData       = allBuckets.map(k => failed.get(k) ?? 0);
+  }
+
+  private processFederatedQueueWait(
+    rows: AnalyticsQueueWaitRow[], from: string, to: string, bucket: 'hour' | 'minute' | 'second',
+  ): void {
+    const avg = new Map<string, number>();
+    const p95 = new Map<string, number>();
+    for (const r of rows) {
+      const key = bucketKey(r.hour, bucket);
+      avg.set(key, r.avg_wait_ms);
+      p95.set(key, r.p95_wait_ms);
+    }
+    const allBuckets = enumerateBuckets(from, to, bucket);
+    this.federatedQueueWaitLabels = allBuckets.map(k => formatBucketLabel(k, bucket));
+    this.federatedAvgWaitData     = allBuckets.map(k => avg.get(k) ?? 0);
+    this.federatedP95WaitData     = allBuckets.map(k => p95.get(k) ?? 0);
+  }
+
+  private processFederatedWorkflowOutcomes(rows: AnalyticsWorkflowOutcomeRow[]): void {
+    const daySet = new Set<string>();
+    const comp   = new Map<string, number>();
+    const fail   = new Map<string, number>();
+
+    for (const r of rows) {
+      const d = new Date(r.day).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+      daySet.add(d);
+      if (r.event_type === 'workflow.completed') comp.set(d, r.count);
+      if (r.event_type === 'workflow.failed')    fail.set(d, r.count);
+    }
+
+    this.federatedWorkflowLabels  = [...daySet].sort();
+    this.federatedWfCompletedData = this.federatedWorkflowLabels.map(d => comp.get(d) ?? 0);
+    this.federatedWfFailedData    = this.federatedWorkflowLabels.map(d => fail.get(d) ?? 0);
   }
 
   private processWorkflowOutcomes(rows: AnalyticsWorkflowOutcomeRow[]): void {
@@ -1003,6 +1198,59 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
         },
         {
           label: 'Failed', data: this.wfFailedData,
+          backgroundColor: 'rgba(255,82,82,0.7)', borderColor: '#ff5252', borderWidth: 1,
+        },
+      ]
+    };
+  }
+
+  get federatedThroughputChartData(): ChartData<'line'> {
+    return {
+      labels: this.federatedThroughputLabels,
+      datasets: [
+        {
+          label: 'Completed', data: this.federatedCompletedData,
+          borderColor: '#66bb6a', backgroundColor: 'rgba(102,187,106,0.08)',
+          fill: true, tension: 0, pointRadius: 0, pointHoverRadius: 3,
+          stepped: false,
+        },
+        {
+          label: 'Failed', data: this.federatedFailedData,
+          borderColor: '#ff5252', backgroundColor: 'rgba(255,82,82,0.08)',
+          fill: true, tension: 0, pointRadius: 0, pointHoverRadius: 3,
+        },
+      ]
+    };
+  }
+
+  get federatedQueueWaitChartData(): ChartData<'line'> {
+    return {
+      labels: this.federatedQueueWaitLabels,
+      datasets: [
+        {
+          label: 'Avg Wait (ms)', data: this.federatedAvgWaitData,
+          borderColor: '#c084fc', backgroundColor: 'rgba(192,132,252,0.08)',
+          fill: true, tension: 0, pointRadius: 0, pointHoverRadius: 3,
+        },
+        {
+          label: 'P95 Wait (ms)', data: this.federatedP95WaitData,
+          borderColor: '#ffab40', backgroundColor: 'rgba(255,171,64,0.06)',
+          fill: true, tension: 0, pointRadius: 0, pointHoverRadius: 3,
+        },
+      ]
+    };
+  }
+
+  get federatedWorkflowChartData(): ChartData<'bar'> {
+    return {
+      labels: this.federatedWorkflowLabels,
+      datasets: [
+        {
+          label: 'Completed', data: this.federatedWfCompletedData,
+          backgroundColor: 'rgba(102,187,106,0.7)', borderColor: '#66bb6a', borderWidth: 1,
+        },
+        {
+          label: 'Failed', data: this.federatedWfFailedData,
           backgroundColor: 'rgba(255,82,82,0.7)', borderColor: '#ff5252', borderWidth: 1,
         },
       ]

@@ -16,6 +16,9 @@ import {
   AnalyticsQueueWaitResponse, AnalyticsWorkflowOutcomesResponse,
   SubmissionHistoryResponse, AuthEventsResponse,
   FederationAggregateResponse, FederationClustersResponse,
+  FederationThroughputResponse, FederationQueueWaitResponse,
+  FederationNodeReliabilityResponse, FederationRetryEffectivenessResponse,
+  FederationWorkflowOutcomesResponse,
   Dataset, DatasetListResponse, DatasetRegisterRequest,
   DatasetUploadURLRequest, DatasetUploadURLResponse,
   DatasetMultipartInitRequest, DatasetMultipartInitResponse,
@@ -413,6 +416,40 @@ export class ApiService {
     const params = new HttpParams().set('limit', String(limit));
     return this.http.get<FederationAggregateResponse>(
       `${this.base}/api/analytics/federation-aggregate`, { params });
+  }
+
+  // ── Federated bucketed panels (#173/#177) ──────────────────────────────────
+
+  getFederationThroughput(
+    from: string, to: string, bucket: 'hour' | 'minute' | 'second' = 'hour',
+  ): Observable<FederationThroughputResponse> {
+    const params = new HttpParams().set('from', from).set('to', to).set('bucket', bucket);
+    return this.http.get<FederationThroughputResponse>(
+      `${this.base}/api/analytics/federation/throughput`, { params });
+  }
+
+  getFederationQueueWait(
+    from: string, to: string, bucket: 'hour' | 'minute' | 'second' = 'hour',
+  ): Observable<FederationQueueWaitResponse> {
+    const params = new HttpParams().set('from', from).set('to', to).set('bucket', bucket);
+    return this.http.get<FederationQueueWaitResponse>(
+      `${this.base}/api/analytics/federation/queue-wait`, { params });
+  }
+
+  getFederationNodeReliability(): Observable<FederationNodeReliabilityResponse> {
+    return this.http.get<FederationNodeReliabilityResponse>(
+      `${this.base}/api/analytics/federation/node-reliability`);
+  }
+
+  getFederationRetryEffectiveness(): Observable<FederationRetryEffectivenessResponse> {
+    return this.http.get<FederationRetryEffectivenessResponse>(
+      `${this.base}/api/analytics/federation/retry-effectiveness`);
+  }
+
+  getFederationWorkflowOutcomes(from: string, to: string): Observable<FederationWorkflowOutcomesResponse> {
+    const params = new HttpParams().set('from', from).set('to', to);
+    return this.http.get<FederationWorkflowOutcomesResponse>(
+      `${this.base}/api/analytics/federation/workflow-outcomes`, { params });
   }
 
   // ── ML registry: datasets ───────────────────────────────────────────────────

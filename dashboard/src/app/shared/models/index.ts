@@ -614,6 +614,49 @@ export interface FederationClustersResponse {
   clusters: string[];
 }
 
+// ── Federated bucketed panels (#173/#177) ───────────────────────────────────
+// Each merges the same shape its single-cluster counterpart returns —
+// `throughput`/`queue-wait`/`retry-effectiveness`/`workflow-outcomes` are
+// fully re-aggregated server-side (no per-row cluster tag, since the
+// buckets are already summed across every enrolled cluster). Only
+// `node-reliability` tags each row with its source cluster, so it's the
+// one federated panel the cluster toggle can filter client-side.
+
+export interface FederationThroughputResponse {
+  from:            string;
+  to:              string;
+  data:            AnalyticsThroughputRow[];
+  cluster_errors?: string[];
+}
+
+export interface FederationQueueWaitResponse {
+  from:            string;
+  to:              string;
+  data:            AnalyticsQueueWaitRow[];
+  cluster_errors?: string[];
+}
+
+export interface FederationWorkflowOutcomesResponse {
+  from:            string;
+  to:              string;
+  data:            AnalyticsWorkflowOutcomeRow[];
+  cluster_errors?: string[];
+}
+
+export interface FederationRetryEffectivenessResponse {
+  data:            AnalyticsRetryRow[];
+  cluster_errors?: string[];
+}
+
+export interface ClusterTaggedNodeReliabilityRow extends AnalyticsNodeReliabilityRow {
+  cluster: string;
+}
+
+export interface FederationNodeReliabilityResponse {
+  data:            ClusterTaggedNodeReliabilityRow[];
+  cluster_errors?: string[];
+}
+
 // ── ML Registry (features 16 + 17) ───────────────────────────────────────────
 
 export interface Dataset {
