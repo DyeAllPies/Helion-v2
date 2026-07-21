@@ -49,15 +49,41 @@ crate-wide" safeguard has effectively never run on this project).
 after the merge (`target/` lives in the Docker-managed named volume, not
 the Windows host).
 
-## Suggested next group
+## Next session: start with Group B
 
-Group A is now closed. Continuing the previous session's order —
-**Group B — Registry hardening** (#17, #18, #19 — same subsystem, likely
-sequential):
+**Group A is closed. Group B — Registry hardening (#17, #18, #19) is
+next. This is the explicit instruction for the next session — do not
+re-triage or substitute another group without checking with the user
+first.**
+
 - #17: lineage enforcement
 - #18: indexed listing
 - #19: integration test through a real coordinator (may be easiest to
   scope once #17/#18 land or are ruled out)
+
+**Known friction, read before picking this up:** #17/#18/#19 are
+Go-side issues (registry lives in `internal/api`, not yet ported to
+Rust) and are all labeled `P3`/`deferred` with revisit triggers that
+have not fired (e.g. #18 says "revisit if registry size passes 10k
+entries"). A prior session under "Go is unsupported today" guidance
+treated this as a contradiction and stalled asking the user to
+re-confirm scope instead of proceeding. If a similar Go-unsupported
+constraint is in effect, resolve the conflict with the user up front
+this time rather than mid-session — either the constraint doesn't
+apply to Group B, or Group B needs a Rust-side reframing (e.g. port
+the registry lineage/indexing logic as new Rust work), or the deferred
+status stands and a different group should run instead. Don't treat
+"deferred, P3, unmet trigger" as silent permission to skip — confirm
+explicitly.
+
+Also newly opened this session and not yet triaged into a group:
+**#173** (federate remaining analytics panels — throughput, queue-wait,
+node-reliability, retry, workflow-outcomes — across clusters, extends
+#42's aggregator) and **#174** (security review: cluster enrollment
+credential storage for federated analytics, blocks on enrollment wiring
+landing first). Both are `rust-rewrite`-labeled and Rust-native, unlike
+Group B. If Group B turns out to be blocked/out of scope, these are the
+fallback.
 
 Then **Group C — Ownership & scoping** (#32, #33 — same access-control
 surface):
