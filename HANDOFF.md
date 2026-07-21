@@ -66,11 +66,59 @@ Windows host.
 
 ## Suggested next group
 
-Not surveyed this session — the previous handoff's pair (#150, #147) is
-now closed. **#159 stays reserved** per the standing instruction. No
-other candidates were evaluated; the next session should re-run the
-broader-backlog survey (deferred-labeled issues beyond `rust-rewrite`)
-before picking up work, same as the process that produced #150/#147.
+Surveyed all open `deferred`-labeled issues this session (excluding
+`#159`/Playwright, reserved per standing instruction) and grouped by
+theme for next session. Recommended order: **A → B → C**, then
+re-evaluate — D/E/F are bigger and want a design/scoping pass rather
+than a straight pickup.
+
+**Group A — mTLS identity follow-up (pick this first)**
+- #172: security-review pass on #162's per-coordinator identity scheme —
+  allowlist on startup, pre-connection mismatch detection vs. the #140
+  opaque-TLS-failure trap, or accept doc-comment-level sync as
+  sufficient. Standalone, high-signal, same "already-ported Rust code"
+  shape as #150/#147.
+
+**Group B — Registry hardening** (#17, #18, #19 — same subsystem,
+likely sequential)
+- #17: lineage enforcement
+- #18: indexed listing
+- #19: integration test through a real coordinator (may be easiest to
+  scope once #17/#18 land or are ruled out)
+
+**Group C — Ownership & scoping** (#32, #33 — same access-control
+surface)
+- #32: resource ownership transfer (`/chown`-style endpoint)
+- #33: scope push-down (store-level owner filter) for list endpoints
+
+**Group D — Observability chain** (#11, #12, #13, #14, #28 — likely
+dependent: tracing → per-job metrics → alerting/SLOs → dashboards,
+with #28 GPU rollup as a metrics-source dependency)
+- #11: OpenTelemetry distributed tracing
+- #12: per-job resource utilisation tracking
+- #28: GPU time-series (sample-per-minute rollup)
+- #13: alerting rules and SLO definitions
+- #14: Grafana dashboard templates
+
+**Group E — Scheduler features** (#5, #8 — both scheduler-internal, no
+ported Rust surface yet)
+- #5: affinity/anti-affinity scheduling
+- #8: starvation reserve percentage
+
+**Group F — Large green-field architecture** (#58, #59 — need
+design-first treatment, not incremental pickup)
+- #58: polyglot persistence (route data by shape)
+- #59: self-healing retry queue with saga compensation
+
+**Group G — Misc security/ops** (#16, #27, #31 — unrelated to each
+other, bundled only for survey convenience)
+- #16: hardware attestation of node labels
+- #27: key-level ACL on secrets
+- #31: cost attribution
+
+**Group H — Repo hygiene** (#67, #34 — process, not feature work)
+- #67: branch-protect main on CI passing
+- #34: merge dev branch into main (#3, #9, #10)
 
 ## Conventions confirmed / friction this session
 
