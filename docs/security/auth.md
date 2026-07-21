@@ -162,6 +162,41 @@ var rather than relying on topology alone. The Go `promHandler` route is
 unchanged — same accepted-default decision applies there, no code change
 made per this session's Rust-only scope.
 
+### Per-coordinator mTLS identity security review (#172)
+
+Reviewed 2026-07-20. #157's original review pinned the coordinator's mTLS
+identity (cert CN/SAN) to a fixed compile-time literal specifically to
+remove the class of operator misconfiguration Go's `HELION_EXTRA_SANS`
+design had: two independently-set values (one per side) that have to stay
+in sync with nothing but convention enforcing it. #162 reintroduced that
+same shape on purpose, because supporting more than one coordinator
+identity (active/standby, sharded control plane) has no solution that
+doesn't involve *some* operator-set value on each side —
+`HELION_COORDINATOR_IDENTITY` on the coordinator,
+`--coordinator-identity`/`HELION_COORDINATOR_IDENTITY` on the node.
+
+**Decision:** a doc-comment/log-level "keep these in sync" is acceptable
+for this project's threat model — no multi-coordinator deployment exists
+or is planned, and misconfiguring the identity fails closed (mTLS refuses
+the connection) rather than silently trusting the wrong coordinator. An
+allowlist-on-startup or a pre-connection handshake-and-compare step would
+add real complexity (a second round trip, or a coordinator-side config
+list to keep current) for a threat this project doesn't have yet — worth
+revisiting if a real multi-coordinator deployment is ever planned, not
+before.
+
+**Diagnostics added** so a mismatch doesn't stay an opaque TLS failure
+(the #140 "broken pipe" class of trap): both `helion-coordinator` and
+`helion-node` now log their configured identity at `info` on startup
+(`mTLS coordinator identity` / `expected coordinator mTLS identity`), and
+the node's `Register` call wraps a handshake failure with a hint to check
+`--coordinator-identity`/`HELION_COORDINATOR_IDENTITY` against the
+coordinator's `HELION_COORDINATOR_IDENTITY` before treating it as an
+unrelated connectivity problem. No protocol change — the mismatch still
+surfaces at the same point (first RPC over the mTLS channel), just with
+enough context in both processes' logs to diagnose it without reading
+`bundle.rs`'s doc comments first.
+
 ## 4. Principal model (feature 35)
 
 Every authenticated request, every gRPC call from a registered node, and
