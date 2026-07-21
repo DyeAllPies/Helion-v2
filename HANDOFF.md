@@ -1,99 +1,72 @@
-# Handoff — 2026-07-20 (session 10)
+# Handoff — 2026-07-20 (session 11)
 
 ## Repo state
 
-- Branch: `oxidation`, working tree clean, merged `rust-150-webhook-ssrf-guard`
-  and `rust-147-prometheus-auth-decision` (both `--no-ff`) into `oxidation`;
-  both branches deleted. Not pushed to `origin/oxidation` this session (14
-  commits ahead) — confirm before pushing.
+- Branch: `oxidation`, working tree clean, merged
+  `rust-172-coordinator-identity-review` (`--no-ff`) into `oxidation`;
+  branch deleted. Not pushed to `origin/oxidation` this session (2 commits
+  ahead now — the prior session's #150/#147 rotation commit plus this
+  session's merge) — confirm before pushing.
 
 ## What happened this session
 
-Picked up the pair flagged as "suggested next group" in the previous
-handoff: **#150** (webhook SSRF guard) and **#147** (unauthenticated
-Prometheus scrape endpoint) — both Go-era `deferred` findings that
-surfaced while porting to Rust, neither `rust-rewrite`-labeled, resolved
-via the same un-defer-on-request pattern as last session's #29/#42/#43.
-User confirmed via AskUserQuestion before starting, and gave two scoping
-instructions mid-session: **Go gets no implementation, Rust-only** — and
-later clarified why: **Go is not supported anymore.**
+Picked up Group A from the previous handoff's "suggested next group":
+**#172** (security-review pass on #162's per-coordinator mTLS identity
+scheme, deliberately reintroducing the operator-misconfiguration class
+#157 had removed). Closed via `rust-172-coordinator-identity-review`,
+merged to `oxidation` (commit d5482a0).
 
-**Closed #150** (SSRF guard): `helion-webhooks::validate_url`
-(`crates/helion-webhooks/src/validate.rs`) now rejects loopback/link-local/
-private/multicast/unspecified IP-literal hosts, including
-`169.254.169.254` and IPv4-mapped IPv6 bypasses (`::ffff:127.0.0.1`).
-`is_blocked_target` is exported from `helion-webhooks` and reused in
-`crates/helion-api/src/analytics_handlers.rs`'s `fetch_cluster_rows`
-(#42's cluster-fetch call — same admin-controlled-outbound-HTTP shape,
-same guard). `validate_url`'s IP check is skipped under `cfg(test)` so
-`helion-webhooks`'s own dispatch tests can keep pointing at a loopback
-test receiver; `fetch_cluster_rows`'s guard has no such bypass (nothing
-in-repo needs it to accept private targets). Go's `ValidateURL`
-(`internal/webhooks/webhooks.go`) intentionally left unchanged.
+**Decision, documented in `docs/security/auth.md`** ("Per-coordinator
+mTLS identity security review (#172)"): a doc-comment/log-level "keep
+these in sync" is acceptable for this project's threat model — no
+multi-coordinator deployment exists or is planned, and a mismatch fails
+closed (mTLS refuses the connection) rather than silently trusting the
+wrong coordinator. An allowlist-on-startup or pre-connection
+handshake-and-compare step would add real complexity for a threat that
+doesn't exist yet.
 
-**Closed #147** (Prometheus auth): decided-and-documented in
-`docs/security/auth.md` ("`GET /metrics/prometheus` auth decision
-(#147)" section) — unauthenticated-by-default is acceptable given the
-assumed network topology (personal-project deployment, scrape endpoint
-never internet-facing). Added an opt-in guard,
-`ClusterApiState::prometheus_scrape_token` (wired from
-`HELION_PROMETHEUS_SCRAPE_TOKEN` in `crates/helion-coordinator/src/main.rs`)
-— when set, `/metrics/prometheus` requires a matching
-`X-Prometheus-Scrape-Token` header or 401s; unset by default so current
-behavior is unaffected. Go's `promHandler` route left unchanged (Go
-unsupported).
+**Diagnostics added** (no protocol change): `helion-coordinator` and
+`helion-node` now log their configured mTLS identity at `info` on
+startup (`mTLS coordinator identity` / `expected coordinator mTLS
+identity`); `helion-node`'s `Register` call wraps a handshake failure
+with a hint to check `--coordinator-identity`/
+`HELION_COORDINATOR_IDENTITY` against the coordinator's
+`HELION_COORDINATOR_IDENTITY` — so a mismatch surfaces with enough
+context in both processes' logs to diagnose instead of only as an opaque
+TLS handshake failure (the #140 "broken pipe" class of trap).
 
-**Bug caught and fixed along the way**: `url::Url::host_str()` keeps the
-`[...]` brackets around IPv6 literals (`"[::1]"`, not `"::1"`), so
-`host_str().parse::<IpAddr>()` silently fails and any guard gated on it
-no-ops for every IPv6 host. Caught by a docker-run test with a bracketed
-IPv6 case in `fetch_cluster_rows`'s test suite. Fixed by matching
-`url::Url::host()`'s typed `Host::Ipv4`/`Host::Ipv6` instead, in both
-`validate.rs` and `analytics_handlers.rs`.
-
-**Filed in the skills-pack repo** (not this repo — see below): issue #55,
-documenting the `url` crate bracket trap for the `helion-v2-gotchas.md`
-register.
+**Filed #175** (P3, deferred): `Dockerfile.rust-dev-base` only installs
+the `clippy` rustup component, not `rustfmt` — `rustfmt --check` can't
+run at all via `scripts/rust-docker-check.sh` on Windows sessions. Hit
+while trying to run the per-issue fmt-check step this session; skipped
+it and proceeded (edits were small, hand-formatted to match surrounding
+style, so low risk, but the skill's "check before ever running fmt
+crate-wide" safeguard has effectively never run on this project).
 
 **Tested:** `cargo clippy -D warnings` and `cargo test` via
-`scripts/rust-docker-check.sh` for `helion-webhooks`, `helion-api`,
-`helion-coordinator` — 278 passed total (277 pre-existing + 1 new
-prometheus-scrape-token test; #150's own branch ran 297 including
-`helion-webhooks`'s 20). Re-ran clippy after each `--no-ff` merge into
-`oxidation`, both clean. `docker builder prune -f` run after the session's
-merges — `target/` lives in the Docker-managed named volume, not the
-Windows host.
+`scripts/rust-docker-check.sh` for `helion-coordinator`/`helion-node` —
+61/61 passing (18 + 43), clippy clean. `docker builder prune -f` run
+after the merge (`target/` lives in the Docker-managed named volume, not
+the Windows host).
 
 ## Suggested next group
 
-Surveyed all open `deferred`-labeled issues this session (excluding
-`#159`/Playwright, reserved per standing instruction) and grouped by
-theme for next session. Recommended order: **A → B → C**, then
-re-evaluate — D/E/F are bigger and want a design/scoping pass rather
-than a straight pickup.
-
-**Group A — mTLS identity follow-up (pick this first)**
-- #172: security-review pass on #162's per-coordinator identity scheme —
-  allowlist on startup, pre-connection mismatch detection vs. the #140
-  opaque-TLS-failure trap, or accept doc-comment-level sync as
-  sufficient. Standalone, high-signal, same "already-ported Rust code"
-  shape as #150/#147.
-
-**Group B — Registry hardening** (#17, #18, #19 — same subsystem,
-likely sequential)
+Group A is now closed. Continuing the previous session's order —
+**Group B — Registry hardening** (#17, #18, #19 — same subsystem, likely
+sequential):
 - #17: lineage enforcement
 - #18: indexed listing
 - #19: integration test through a real coordinator (may be easiest to
   scope once #17/#18 land or are ruled out)
 
-**Group C — Ownership & scoping** (#32, #33 — same access-control
-surface)
+Then **Group C — Ownership & scoping** (#32, #33 — same access-control
+surface):
 - #32: resource ownership transfer (`/chown`-style endpoint)
 - #33: scope push-down (store-level owner filter) for list endpoints
 
 **Group D — Observability chain** (#11, #12, #13, #14, #28 — likely
-dependent: tracing → per-job metrics → alerting/SLOs → dashboards,
-with #28 GPU rollup as a metrics-source dependency)
+dependent: tracing → per-job metrics → alerting/SLOs → dashboards, with
+#28 GPU rollup as a metrics-source dependency)
 - #11: OpenTelemetry distributed tracing
 - #12: per-job resource utilisation tracking
 - #28: GPU time-series (sample-per-minute rollup)
@@ -120,21 +93,25 @@ other, bundled only for survey convenience)
 - #67: branch-protect main on CI passing
 - #34: merge dev branch into main (#3, #9, #10)
 
+**New this session:** #175 (P3, deferred — add `rustfmt` component to
+`Dockerfile.rust-dev-base`; low urgency, bundle with other Docker-image
+housekeeping if any comes up).
+
 ## Conventions confirmed / friction this session
 
-- **Go is no longer a target for fixes** — confirmed explicitly by the
-  user this session ("Go doesn't need any implementation, only rust
-  version" / "Go is not supported anymore"). Previous sessions treated
-  Go-side parity as part of resolving a Go-era `deferred` issue; that's
-  no longer the expectation. Don't file Go-side follow-ups for gaps left
-  unfixed on the Go path — it's an accepted, permanent gap, not a tracked
-  deferral.
-- Confirmed again: a non-`rust-rewrite`-labeled Go-era `deferred` issue
-  that touches already-ported Rust code gets worked via the
-  `rust-rewrite` skill (branch/gate/docker conventions), not
-  `resolve-issue` — same as #29/#42/#43 last session. Mid-session
-  correction this time: started on `resolve-issue`, redirected by the
-  user to `rust-rewrite` after picking up #150/#147.
-- `url::Url::host_str()` bracket-keeps IPv6 literals — see the skills-pack
-  filing above. Use `Url::host()`'s typed `Host::Ipv4`/`Host::Ipv6` for any
-  future IP-literal parsing/allow-deny-list logic.
+- No new redirection this session — #172 fit cleanly into the
+  `rust-rewrite` skill's normal pickup/branch/merge loop (already-ported
+  Rust code + doc-only decision + small diagnostics, same shape as
+  #150/#147).
+- Confirmed again: "Go doesn't need any implementation, only rust
+  version" — #172's review touched only the Rust `bundle.rs`/`main.rs`
+  files, no Go-side changes considered or needed.
+- `Dockerfile.rust-dev-base` is missing the `rustfmt` component (only
+  `clippy` is installed) — see #175. Until that's fixed, the per-issue
+  `rustfmt --check <files>` step in the rust-rewrite skill can't actually
+  run on Windows sessions; skip it and say so rather than silently
+  treating small hand-formatted edits as "checked."
+- `url::Url::host_str()` bracket-keeps IPv6 literals — from the prior
+  session, still relevant: use `Url::host()`'s typed
+  `Host::Ipv4`/`Host::Ipv6` for any future IP-literal parsing/allow-deny-
+  list logic.
