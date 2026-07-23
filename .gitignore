@@ -42,15 +42,12 @@ CLAUDE.local.md
 !.claude/skills/
 !.claude/skills/**
 !.claude/skills-manifest.txt
-# Harness assets deployed by the pack's install-assets.ps1. Unlike skills
-# (which are junctions into the pack clone), these are real copies and are
-# meant to be committed here — a hook that isn't committed protects only
-# the machine it was deployed on. Without these negations the `.claude/*`
-# above swallowed them silently: the deploy reported success and
-# `git status` showed nothing (pack #73).
-!.claude/hooks/
-!.claude/hooks/**
-!.claude/settings.json
+# Harness assets deployed by the pack's install-assets.ps1 (hooks, agents,
+# settings.json) are gitignored here on purpose (pack #104) — the pack is
+# their source of truth and re-copies them wholesale on every deploy, so a
+# committed copy just forks and drifts. .claude/.gitignore (kept tracked,
+# see the negation below) carries the specific hooks/agents/settings.json
+# rules; .claude/* here still needs the skills negations.
 !.claude/.gitignore
 
 # Local coverage output directory (profiles + HTML reports)
