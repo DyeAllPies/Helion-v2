@@ -42,12 +42,15 @@ CLAUDE.local.md
 !.claude/skills/
 !.claude/skills/**
 !.claude/skills-manifest.txt
+!.claude/assets-manifest.txt
 # Harness assets deployed by the pack's install-assets.ps1 (hooks, agents,
 # settings.json) are gitignored here on purpose (pack #104) — the pack is
 # their source of truth and re-copies them wholesale on every deploy, so a
 # committed copy just forks and drifts. .claude/.gitignore (kept tracked,
 # see the negation below) carries the specific hooks/agents/settings.json
-# rules; .claude/* here still needs the skills negations.
+# rules; .claude/* here still needs the skills negations. assets-manifest.txt
+# (pack #199) is deliberately NOT gitignored, same as skills-manifest.txt
+# above — it's this repo's own record of what pack commit it deployed from.
 !.claude/.gitignore
 
 # Local coverage output directory (profiles + HTML reports)
