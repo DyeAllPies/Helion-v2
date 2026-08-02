@@ -12,6 +12,7 @@ playwright-specs
 merge-from-main
 verify-intent
 wrap-up
+handoff
 # Authoring law and scope-splitting, extracted out of 17 SKILL.md files by
 # pack #65/#66. Without these installed this repo lost the prose without
 # gaining the skills that replaced it (pack #70).
