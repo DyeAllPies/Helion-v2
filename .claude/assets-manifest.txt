@@ -1,2 +1,2 @@
 ﻿# assets installed from dyeallpies-skills-pack -- commit this file (#199)
-helion-v2 82db781711c44a797150e473d5138a06639cfb56 2026-08-20T19:53:19Z
+helion-v2 5d7274089f569dda51b3fd0635b547dfad3a5028 2026-08-21T21:20:37Z
