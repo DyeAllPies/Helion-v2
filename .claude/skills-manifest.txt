@@ -1,6 +1,7 @@
 # generic workflow skills
 work-issue
 resolve-issue
+github-issues
 issue-loop
 rust-rewrite
 ship-integration-branch
