@@ -69,7 +69,7 @@ Per the existing (unresolved, carried forward again) backlog notes:
 - **#176** — still blocked on Phase 6 cluster-enrollment wiring, not its
   own issue yet. Don't pick up.
 - **Cutover issues (#65 Phase 6, #66 Phase 7, #122 CI flip, #123
-  post-cutover cleanup) are always last** per the `rust-rewrite` skill.
+  post-cutover cleanup) are always last** per the rewrite workflow.
   #159 being unblocked does NOT make it a cutover issue — it's still an
   ordinary rewrite-adjacent issue, just no longer gated.
 - **Unresolved tension (carried from prior sessions)**: #176 is blocked on

@@ -77,7 +77,7 @@ blocked by Rust phase work.
    `main` is Rust (see `ship-oxidation`'s "Merging" section).
 
 We are *not* doing a clean-slate new repo. The in-place approach keeps one
-git history, lets `helion-conventions`/`testing-conventions`/`resolve-issue`
+git history, lets the existing conventions, testing rules and issue workflow
 keep working with minimal changes throughout, and matches how every other
 piece of work in this repo has shipped so far (issue → branch → integration
 branch → eventually main). A new repo would only pay off if we needed Go
@@ -224,18 +224,17 @@ Phase 0 lands and the workspace exists to issue them against (filing crate
 issues against a workspace that doesn't exist yet just produces stale
 scope). Phase 6 and 7 are each a single issue, filed now as forward-looking
 trackers with `Depends on:` the relevant phases, same pattern
-`resolve-issue` already uses for multi-step breakdowns.
+the issue workflow already uses for multi-step breakdowns.
 
 ## The self-improving workflow
 
 Phases 1-5 get worked the same way the existing backlog does: pick up an
-issue, implement, test, close, merge to `oxidation` — see the new
-`helion-rust-rewrite` skill (`.claude/skills/helion-rust-rewrite/SKILL.md`).
-It mirrors `resolve-issue`'s loop but adds rewrite-specific steps (parity
+issue, implement, test, close, merge to `oxidation`. The rewrite workflow
+mirrors the standard issue loop but adds rewrite-specific steps (parity
 check against the frozen `v2` Go reference, an idiomatic-Rust review pass,
-and feeding session learnings back into its own SKILL.md) — see that file
-for the actual workflow; this doc stays the architectural plan, not the
-process doc, so the two don't drift out of sync with each other.
+and feeding session learnings back into the workflow itself). This doc
+stays the architectural plan, not the process doc, so the two don't drift
+out of sync with each other.
 
 **Gate sequencing is fixed and end-loaded, not per-issue**: each
 phase/crate issue merges to `oxidation` on `cargo build/clippy/test` alone
