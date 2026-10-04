@@ -19,13 +19,14 @@ test.describe('Sidebar Navigation', () => {
   });
 
   test('all nav items are present for an admin session', async ({ authedPage: page }) => {
-    // Admin sees 13 nav items total:
+    // Admin sees 14 nav items total:
     //   8 core (Nodes/Jobs/Submit/Workflows/Events/Metrics/Audit/Analytics)
     //   4 ML   (Datasets/Models/Services/Pipelines — feature 18)
-    //   1 admin (Operator Certs — feature 32, shown only when isAdmin$)
-    // A non-admin session gets 12 (admin link omitted by *ngIf).
+    //   2 admin (Operator Certs — feature 32; Secret Policies — #49),
+    //     shown only when isAdmin$
+    // A non-admin session gets 12 (admin links omitted by *ngIf).
     const navLinks = page.locator('a.nav-link');
-    await expect(navLinks).toHaveCount(13);
+    await expect(navLinks).toHaveCount(14);
 
     const labels = await navLinks.allTextContents();
     const joined = labels.map(l => l.trim().toUpperCase()).join(' ');
@@ -43,8 +44,9 @@ test.describe('Sidebar Navigation', () => {
     expect(joined).toContain('MODELS');
     expect(joined).toContain('SERVICES');
     expect(joined).toContain('PIPELINES');
-    // Feature-32 admin link (only visible to admins).
+    // Admin links (only visible to admins).
     expect(joined).toContain('OPERATOR CERTS');
+    expect(joined).toContain('SECRET POLICIES');
   });
 
   test('nodes link is active when on /nodes', async ({ authedPage: page }) => {
