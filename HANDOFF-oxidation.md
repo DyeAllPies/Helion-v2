@@ -1,101 +1,97 @@
-# Handoff — 2026-07-20 (session 16)
+# Handoff: oxidation track (2026-10-04, session 17, cloud)
+
+Workflow mode: `full` on `cloud container (no pack-machine.txt)`
 
 ## Repo state
 
-- Branch: `oxidation`, working tree clean except this file. 4 commits
-  ahead of `origin/oxidation` (not pushed) at `f04a447` — three `--no-ff`
-  merges this session (`rust-181-e2e-coordinator-rust-image`,
-  `rust-179-admin-tokens-endpoint`, `issue-180-e2e-spec-mismatches`), all
-  three source branches deleted post-merge.
+- `origin/oxidation` is **unchanged** this sitting. Every fix is on a
+  pushed branch, because the `--no-ff` merge of #182 into `oxidation`
+  (and its push) was **denied by the auto-mode permission classifier**
+  ("Git Destructive", then "Merge Without Review"). Dennis was asked
+  whether to merge or review first. **No answer yet; that gate is open.**
+- Pushed branches, each off `origin/oxidation`:
+  - `rust-182-commit-cargo-lock`: #182, un-ignores and commits `Cargo.lock`.
+  - `rust-184-mount-analytics-router` → `rust-189-keep-analytics-sink-alive`
+    → `rust-190-stores-event-bus` → `rust-192-analytics-decode-and-rfc3339`:
+    **stacked**, each branched off the one before. The #192 tip carries
+    #184, #189, #190 (two commits) and #192 (three commits).
+  - `rust-159-live-e2e`: the nav-count spec fix, plus this note.
+- **Merge order:** #182 first, then the #192 tip, then `rust-159-live-e2e`.
+  #192 adds `base64 = "0.22"` to `crates/helion-api/Cargo.toml` (already
+  in the lock graph), so after both are in, a `cargo build` rewrites the
+  committed `Cargo.lock` once. Commit that.
+- None of #182, #184, #189, #190 or #192 is closed. Close each with its
+  merge.
 
-## What happened this session
+## What happened
 
-Picked up all three blockers filed last session against #159 (verify
-non-ML Playwright E2E suite against all-Rust coordinator), in the
-recommended order:
+Picked #159, the live non-ML Playwright run against the all-Rust stack.
+It was unblocked, and #176 is still blocked. The run surfaced and filed:
+#182, #183, #184, #185, #186, #187, #188, #189, #190, #191, #192, #193
+and #194. Fixed: #182, #184, #189, #190, #192 and the nav spec (#159's own).
+The full tally, with each remaining failure mapped to its issue, is in the
+2026-10-04 comment on #159.
 
-- **#181** (closed) — `docker-compose.e2e.yml`'s `coordinator` service now
-  overrides `build.dockerfile: Dockerfile.coordinator-rust`, matching
-  node1/node2's existing Rust build. Scanned `config.rs` for other
-  startup-fatal Go-era env vars under the e2e overlay's variable set —
-  none found beyond the already-removed `HELION_EXTRA_SANS`. Verified with
-  `COMPOSE_PROFILES=analytics,ml docker compose ... config` (static
-  validation only, no image build — compose-only diff).
-- **#179** (closed) — Ported Go's `handleIssueToken`/`handleRevokeToken`
-  to the Rust coordinator: `POST /admin/tokens` and `DELETE
-  /admin/tokens/{jti}` now exist in
-  `crates/helion-api/src/admin_handlers.rs`. `helion_auth::TokenManager`
-  already had `generate_token_with_cn`/`revoke_token` (unit-tested, unused
-  from REST) — this was the missing REST surface, same shape of gap #168
-  fixed for node revocation. Added `EventType::TokenIssued`/`TokenRevoked`
-  (no existing variant covered "token.issued"/"token.revoked"). Ported:
-  role validation (admin/node/job), TTL default-8/cap-720, `bind_to_cert_cn`
-  trim+echo (feature 33), per-subject rate limit (1/sec burst 5, matching
-  Go's `tokenIssueRate`/`tokenIssueBurst`). 16 new tests, all passing via
-  `scripts/rust-docker-check.sh` (this crate chain pulls in `openssl-sys`
-  transitively — doesn't build natively on Windows). `docker builder
-  prune -f` run after, satisfying the target/-growth gate.
-- **#180** (closed) — Fixed the three E2E spec/Rust mismatches:
-  `observability.spec.ts`'s `/readyz` check now asserts `persistence`
-  instead of the removed `badgerdb`/`scheduler`/`grpc_server` fields; both
-  Prometheus-format assertions now hit `/metrics/prometheus` (verified all
-  5 metric names against `helion-metrics/src/collector.rs`); the backfill
-  CLI log-line assertion in `analytics.spec.ts` now expects "opening audit
-  store" instead of "opening BadgerDB". Spec-only, no Rust source touched;
-  verified with `npx tsc --noEmit -p e2e/tsconfig.json` (clean).
+Issues touched and still open:
 
-Left a comment on #159 confirming all three blockers are closed and that
-its own scope (an actual live Playwright run against a live all-Rust
-cluster) hasn't been attempted by any of this — none of the three issues
-included a docker-compose bring-up.
+- #159: open until #185–#188 land and a clean run is green.
+- #182, #184, #189, #190, #192: fixed on branches, waiting on the merge.
+- #183: `minio/minio` and `minio/mc` are gone from Docker Hub. Image
+  choice is the owner's call; `pgsty/*` was verified.
+- #185 (audit trail), #186 (**P1**: cert-CN binding unenforced, an auth
+  bypass), #187 (`/jobs/{id}/logs` and `/nodes` shape): root causes and
+  Go references are in each body, ready to pick up.
+- #188: the global per-IP limiter vs the E2E harness. The owner picks
+  the option.
+- #191 (no `node.*` events), #193 (a coordinator restart strands nodes;
+  inherited from Go, deferred).
+- #194: **suite-red**, the coordinator config-test env race. The fix is
+  in the body.
+- Hub #1356 (pack repo): commented. The study saw 0 routed invocations
+  here, so it still waits on a `Skill`-routed helion-v2 session in the
+  local corpus.
 
-## Next session
+## Test runs this sitting
 
-**#159 is now unblocked** — its three filed blockers are all closed. Next
-pickup can go straight to the live E2E run: `docker compose -f
-docker-compose.yml -f docker-compose.e2e.yml up -d` (with
-`COMPOSE_PROFILES=analytics,ml`, per `scripts/run-e2e.sh`), then run the
-non-ML Playwright suite and see what — if anything — still doesn't match
-between the Rust coordinator and the specs. Per the split-playbook
-guidance, expect this to surface new issues rather than go green in one
-pass; file each narrowly rather than bundling.
+Unless stated otherwise, E2E runs used a sandbox stand-in stack: binaries
+built in `rust:1-bookworm`, apt-free runtime images, `pgsty/minio`, and
+Chromium 1194 via a wrapper config. `deb.debian.org` is outside this
+sandbox's egress policy and the Playwright 1.59 browser is not installed.
+**The committed Dockerfiles were never exercised.**
 
-This session's local commits are **not pushed** — push `oxidation` (or
-whatever the user wants) before starting #159's live run, since the merge
-commits exist only locally right now.
+| Command / scope | Commit | Result | Duration |
+|---|---|---|---|
+| `docker compose ... build` (e2e overlay) | oxidation e29ea32 | failed at `COPY Cargo.lock` → #182 | <1 min |
+| same, with the lockfile | rust-182 | failed at the apt layer (sandbox egress) | ~1 min |
+| `cargo build --release -p helion-coordinator -p helion-node -p helion-runtime` in `rust:1-bookworm` | rust-182 07f3007 | ok | 7m49s |
+| Playwright, 12 non-ML specs, default cap | oxidation + rust-182 lock | stopped at the 17-failure cap: 11 passed, 17 failed (all analytics), 151 did not run | 4.0 min |
+| same, `--max-failures=0` | same | 137 passed, 41 failed, 2 skipped | 8.5 min |
+| `cargo clippy -p helion-api -p helion-coordinator --all-targets -D warnings` | rust-184 e114116 | ok | 3m30s |
+| `analytics.spec.ts` (uncapped), once per fix | #184 / #189 / #190 / #192 a / #192 b | 27/35, 17/35, 25/35, 32/35 | 1–5 min each |
+| `cargo test -p helion-scheduler` | rust-192 stack | 238/238 | ~2 min |
+| Playwright, 12 non-ML specs, `--max-failures=0` | rust-192 tip 0089b17 | **160 passed, 18 failed, 2 skipped** | 3.5 min |
+| `jobs.spec` + `workflows.spec`, fresh stack | 0089b17 | 44/44 | 30.5 s |
+| `navigation.spec.ts` | rust-159 846c38e | 8/8 | 4 s |
+| **End-of-sitting suite:** clippy `-D warnings` + `cargo test -p helion-api -p helion-coordinator -p helion-scheduler` | 0089b17 | clippy ok; api 298/298, scheduler 238/238, coordinator 17/18 (**#194**, a pre-existing race) | 136 s |
 
-Per the existing (unresolved, carried forward again) backlog notes:
+**Suite scope:** the three crates the diff touches, plus the live
+Playwright run. Skipped: Go and Angular (`make check`), because this
+sitting's diff touched no Go and no dashboard source (only an E2E spec).
+Also skipped: the remaining Rust crates (not in the diff) and the ML specs
+(out of #159's scope).
 
-- **#176** — still blocked on Phase 6 cluster-enrollment wiring, not its
-  own issue yet. Don't pick up.
-- **Cutover issues (#65 Phase 6, #66 Phase 7, #122 CI flip, #123
-  post-cutover cleanup) are always last** per the rewrite workflow.
-  #159 being unblocked does NOT make it a cutover issue — it's still an
-  ordinary rewrite-adjacent issue, just no longer gated.
-- **Unresolved tension (carried from prior sessions)**: #176 is blocked on
-  "Phase 6 enrollment wiring," but Phase 6 is itself #65 (a cutover issue)
-  — and cutover issues wait until every other rewrite issue (including
-  #176) is closed. Still circular as filed. Whoever picks up #65 next
-  should resolve this explicitly.
+## Next
 
-The old "Group A–H" deferred-Go-backlog survey from several sessions ago
-still applies unchanged — don't default into it without confirming with
-the user first.
+None queued: Dennis has not named one. Pending first: his answer on
+the merge gate above.
 
-## Conventions confirmed / friction this session
+## Conventions confirmed / friction
 
-- Confirmed: the OpenSSL-transitive-dependency gotcha for
-  `helion-api`/`helion-coordinator` (native `cargo check` fails with
-  `openssl-sys` "Could not find directory of OpenSSL installation" on
-  Windows) — `scripts/rust-docker-check.sh` is the correct fallback and
-  worked cleanly for both clippy and test on the first try.
-- Friction (self-caused, not the skill's fault): on both #181 and #179 I
-  made the Edit/Write calls before creating the `rust-<N>-<slug>` branch,
-  then created the branch retroactively before committing. No actual harm
-  (nothing was lost, the branch captured the right diff), but it's the
-  same "branch before first edit" ordering rule the skill already states
-  and a prior session (#87) already flagged as a precedent gotcha —
-  repeating it means I skipped re-reading that checklist item before
-  diving into the Read/Grep exploration phase. Worth deliberately pausing
-  to create the branch immediately after deciding which issue to pick up
-  next time, before any exploratory Read calls that might turn into edits.
+- Branch before the first Helion read held for every issue (#1356 note).
+- The `oxidation` merge can be classifier-blocked in cloud sessions.
+  Leave fixes on pushed branches and ask, rather than retrying.
+- Restarting only the coordinator strands the nodes (#193). Use
+  `compose down -v` / `up` between runs.
+- With one Docker-gateway IP, the global limiter (#188) makes a full
+  E2E run's late specs order-dependent. Judge them per spec on a fresh
+  stack until #188 lands.
