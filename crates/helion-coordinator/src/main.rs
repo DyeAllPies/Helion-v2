@@ -452,11 +452,14 @@ async fn main() -> Result<()> {
     };
 
     // ── Optional analytics pipeline ─────────────────────────────────────
-    // `Sink::start` spawns a detached background task subscribed to the
-    // event bus; dropping the `Sink` handle here does not cancel it (its
-    // `JoinHandle` is only used to check completion, not abort on drop),
-    // so we don't need to keep the handle alive past this block.
+    // `Sink::start` spawns a background task subscribed to the event bus.
+    // The `Sink` handle must outlive it: the task stops when the handle's
+    // oneshot cancel sender is sent *or dropped*, so letting the handle
+    // fall out of scope here stopped the sink before its first event
+    // (#189). Kept alive and stopped explicitly at shutdown, which also
+    // runs its final flush.
     let mut analytics_pool: Option<sqlx::PgPool> = None;
+    let mut analytics_sink: Option<helion_analytics::Sink<helion_analytics::PgSink>> = None;
     // Unlike `Sink`, dropping a `ReconcilerHandle` without `stop()` aborts
     // its background task (see that type's doc comment) — kept alive here
     // and stopped explicitly alongside the other background tasks below.
@@ -483,6 +486,7 @@ async fn main() -> Result<()> {
         let pg_sink = helion_analytics::PgSink::new(pool.clone(), helion_analytics::PiiConfig::default());
         let mut sink = helion_analytics::Sink::new(pg_sink, sink_cfg);
         sink.start(&event_bus);
+        analytics_sink = Some(sink);
 
         tracing::info!(
             batch_size = sink_cfg.batch_size,
@@ -704,6 +708,9 @@ async fn main() -> Result<()> {
     webhook_task.abort();
     if let Some(handle) = reconciler_handle {
         handle.stop().await;
+    }
+    if let Some(mut sink) = analytics_sink {
+        sink.stop().await;
     }
     if let Some(pool) = analytics_pool {
         pool.close().await;
