@@ -47,9 +47,7 @@ const MAX_EVENTS_LIMIT: i64 = 1000;
 /// `pub` + `#[allow(dead_code)]`: no live-Postgres test in this session
 /// constructs `AnalyticsApiState` (same #114 gap), and the binary that
 /// assembles it for real is Phase 6 wiring, not yet in this crate.
-#[allow(dead_code)]
 pub const ANALYTICS_QUERY_RATE: f64 = 5.0;
-#[allow(dead_code)]
 pub const ANALYTICS_QUERY_BURST: f64 = 60.0;
 
 #[derive(Clone)]
@@ -72,6 +70,20 @@ pub struct AnalyticsApiState {
 }
 
 impl AnalyticsApiState {
+    /// The coordinator's wiring: Go's `analyticsQueryAllow` bucket
+    /// (`ANALYTICS_QUERY_RATE`/`ANALYTICS_QUERY_BURST`) and no enrolled
+    /// clusters, so `federation-aggregate` 501s until Phase 6 (#184).
+    pub fn new(db: PgPool, auth: AuthState, audit: Option<Arc<AuditLogger>>) -> Self {
+        Self {
+            db,
+            auth,
+            audit,
+            rate_limiter: Arc::new(RateLimiter::new(ANALYTICS_QUERY_RATE, ANALYTICS_QUERY_BURST)),
+            clusters: Arc::new(Vec::new()),
+            http: reqwest::Client::new(),
+        }
+    }
+
     /// Runs the `analyticsQueryAllow` preflight for `principal`. Returns a
     /// 429 response if the caller's bucket is empty.
     #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
