@@ -47,9 +47,7 @@ const MAX_EVENTS_LIMIT: i64 = 1000;
 /// `pub` + `#[allow(dead_code)]`: no live-Postgres test in this session
 /// constructs `AnalyticsApiState` (same #114 gap), and the binary that
 /// assembles it for real is Phase 6 wiring, not yet in this crate.
-#[allow(dead_code)]
 pub const ANALYTICS_QUERY_RATE: f64 = 5.0;
-#[allow(dead_code)]
 pub const ANALYTICS_QUERY_BURST: f64 = 60.0;
 
 #[derive(Clone)]
@@ -72,6 +70,20 @@ pub struct AnalyticsApiState {
 }
 
 impl AnalyticsApiState {
+    /// The coordinator's wiring: Go's `analyticsQueryAllow` bucket
+    /// (`ANALYTICS_QUERY_RATE`/`ANALYTICS_QUERY_BURST`) and no enrolled
+    /// clusters, so `federation-aggregate` 501s until Phase 6 (#184).
+    pub fn new(db: PgPool, auth: AuthState, audit: Option<Arc<AuditLogger>>) -> Self {
+        Self {
+            db,
+            auth,
+            audit,
+            rate_limiter: Arc::new(RateLimiter::new(ANALYTICS_QUERY_RATE, ANALYTICS_QUERY_BURST)),
+            clusters: Arc::new(Vec::new()),
+            http: reqwest::Client::new(),
+        }
+    }
+
     /// Runs the `analyticsQueryAllow` preflight for `principal`. Returns a
     /// 429 response if the caller's bucket is empty.
     #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
@@ -178,6 +190,12 @@ impl Bucket {
 
 // ── Time range parsing ───────────────────────────────────────────────────────
 
+/// Formats an envelope timestamp as RFC 3339, the shape Go's `time.Time`
+/// marshalled and the dashboard parses (#192).
+fn rfc3339(t: OffsetDateTime) -> String {
+    t.format(&Rfc3339).unwrap_or_default()
+}
+
 /// Mirrors `parseTimeRange`: defaults to the last 7 days, rejects malformed/
 /// inverted ranges or ranges wider than [`MAX_RANGE_DAYS`].
 #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
@@ -228,6 +246,7 @@ async fn audit_query(state: &AnalyticsApiState, principal: &Principal, event: Ev
 
 #[derive(FromRow, Serialize, serde::Deserialize)]
 struct ThroughputRow {
+    #[serde(with = "time::serde::rfc3339")]
     hour: OffsetDateTime,
     final_status: String,
     job_count: i64,
@@ -256,8 +275,8 @@ async fn throughput(
             date_trunc('{bucket}', completed_at) AS hour,
             final_status,
             COUNT(*)                         AS job_count,
-            COALESCE(AVG(duration_ms), 0)    AS avg_duration_ms,
-            COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms), 0) AS p95_duration_ms
+            COALESCE(AVG(duration_ms), 0)::float8    AS avg_duration_ms,
+            COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms), 0)::float8 AS p95_duration_ms
         FROM job_summary
         WHERE completed_at IS NOT NULL
           AND completed_at >= $1
@@ -270,7 +289,7 @@ async fn throughput(
         Ok(r) => r,
         Err(e) => return internal_error("throughput", e),
     };
-    ok_json(json!({"from": from, "to": to, "data": rows}))
+    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "data": rows}))
 }
 
 // ── node-reliability ─────────────────────────────────────────────────────────
@@ -304,7 +323,7 @@ async fn node_reliability(
             jobs_failed,
             COALESCE(ROUND(
                 jobs_failed::numeric / NULLIF(jobs_completed + jobs_failed, 0) * 100, 2
-            ), 0)                         AS failure_rate_pct,
+            ), 0)::float8                         AS failure_rate_pct,
             times_stale,
             times_revoked
         FROM node_summary
@@ -345,7 +364,7 @@ async fn retry_effectiveness(
             CASE WHEN attempts > 1 THEN 'retried' ELSE 'first_attempt' END AS category,
             final_status,
             COUNT(*)            AS job_count,
-            COALESCE(AVG(duration_ms), 0) AS avg_duration_ms
+            COALESCE(AVG(duration_ms), 0)::float8 AS avg_duration_ms
         FROM job_summary
         WHERE final_status IN ('completed', 'failed')
         GROUP BY 1, 2
@@ -364,6 +383,7 @@ async fn retry_effectiveness(
 
 #[derive(FromRow, Serialize, serde::Deserialize)]
 struct QueueWaitRow {
+    #[serde(with = "time::serde::rfc3339")]
     hour: OffsetDateTime,
     avg_wait_ms: f64,
     p95_wait_ms: f64,
@@ -389,10 +409,10 @@ async fn queue_wait(
         r#"
         SELECT
             date_trunc('{bucket}', started_at) AS hour,
-            COALESCE(AVG(EXTRACT(EPOCH FROM (started_at - submitted_at)) * 1000), 0) AS avg_wait_ms,
+            COALESCE(AVG(EXTRACT(EPOCH FROM (started_at - submitted_at)) * 1000), 0)::float8 AS avg_wait_ms,
             COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (
                 ORDER BY EXTRACT(EPOCH FROM (started_at - submitted_at)) * 1000
-            ), 0) AS p95_wait_ms,
+            ), 0)::float8 AS p95_wait_ms,
             COUNT(*) AS job_count
         FROM job_summary
         WHERE started_at IS NOT NULL
@@ -406,7 +426,7 @@ async fn queue_wait(
         Ok(r) => r,
         Err(e) => return internal_error("queue-wait", e),
     };
-    ok_json(json!({"from": from, "to": to, "data": rows}))
+    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "data": rows}))
 }
 
 // ── workflow-outcomes ─────────────────────────────────────────────────────────
@@ -414,6 +434,7 @@ async fn queue_wait(
 #[derive(FromRow, Serialize, serde::Deserialize)]
 struct WorkflowOutcomeRow {
     event_type: String,
+    #[serde(with = "time::serde::rfc3339")]
     day: OffsetDateTime,
     count: i64,
 }
@@ -454,16 +475,27 @@ async fn workflow_outcomes(
         Ok(r) => r,
         Err(e) => return internal_error("workflow-outcomes", e),
     };
-    ok_json(json!({"from": from, "to": to, "data": rows}))
+    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "data": rows}))
 }
 
 // ── events ────────────────────────────────────────────────────────────────────
+
+/// Go's `analyticsEvent.Data` is a `[]byte` of the raw JSONB, which
+/// `encoding/json` emits as a base64 string; the dashboard and specs decode
+/// it with `atob` + `JSON.parse`, so keep that wire shape (#192).
+fn json_as_base64<S: serde::Serializer>(v: &serde_json::Value, ser: S) -> Result<S::Ok, S::Error> {
+    use base64::Engine as _;
+    let bytes = serde_json::to_vec(v).map_err(serde::ser::Error::custom)?;
+    ser.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+}
 
 #[derive(FromRow, Serialize)]
 struct EventRow {
     id: String,
     event_type: String,
+    #[serde(with = "time::serde::rfc3339")]
     timestamp: OffsetDateTime,
+    #[serde(serialize_with = "json_as_base64")]
     data: serde_json::Value,
     job_id: Option<String>,
     node_id: Option<String>,
@@ -491,7 +523,7 @@ async fn events(
     let query = if let Some(event_type) = event_type {
         sqlx::query_as(
             r#"
-            SELECT id, event_type, timestamp, data, job_id, node_id, workflow_id
+            SELECT id::text AS id, event_type, timestamp, data, job_id, node_id, workflow_id
             FROM events
             WHERE event_type = $1
               AND timestamp >= $2
@@ -508,7 +540,7 @@ async fn events(
     } else {
         sqlx::query_as(
             r#"
-            SELECT id, event_type, timestamp, data, job_id, node_id, workflow_id
+            SELECT id::text AS id, event_type, timestamp, data, job_id, node_id, workflow_id
             FROM events
             WHERE timestamp >= $1
               AND timestamp < $2
@@ -526,7 +558,7 @@ async fn events(
         Ok(r) => r,
         Err(e) => return internal_error("events", e),
     };
-    ok_json(json!({"from": from, "to": to, "limit": limit, "offset": offset, "data": rows}))
+    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "limit": limit, "offset": offset, "data": rows}))
 }
 
 // ── submission-history ───────────────────────────────────────────────────────
@@ -534,6 +566,7 @@ async fn events(
 #[derive(FromRow, Serialize)]
 struct SubmissionHistoryRow {
     id: String,
+    #[serde(with = "time::serde::rfc3339")]
     submitted_at: OffsetDateTime,
     actor: String,
     operator_cn: String,
@@ -581,8 +614,8 @@ async fn submission_history(
     // per active filter) — each clause still binds through `$n`, never
     // string-interpolates a caller value.
     let mut sql = String::from(
-        "SELECT id, submitted_at, actor, COALESCE(operator_cn, ''), source, kind, resource_id, \
-         dry_run, accepted, COALESCE(reject_reason, ''), COALESCE(user_agent, '') \
+        "SELECT id::text AS id, submitted_at, actor, COALESCE(operator_cn, '') AS operator_cn, source, kind, resource_id, \
+         dry_run, accepted, COALESCE(reject_reason, '') AS reject_reason, COALESCE(user_agent, '') AS user_agent \
          FROM submission_history WHERE submitted_at >= $1 AND submitted_at < $2",
     );
     let mut idx = 3;
@@ -631,6 +664,7 @@ async fn submission_history(
 
 #[derive(FromRow, Serialize)]
 struct AuthEventRow {
+    #[serde(with = "time::serde::rfc3339")]
     occurred_at: OffsetDateTime,
     event_type: String,
     actor: String,
@@ -659,8 +693,8 @@ async fn auth_events(
     let rows: Vec<AuthEventRow> = if let Some(event_type) = event_type_filter {
         match sqlx::query_as(
             r#"
-            SELECT occurred_at, event_type, COALESCE(actor, ''),
-                   COALESCE(host(remote_ip), ''), COALESCE(user_agent, ''), COALESCE(reason, '')
+            SELECT occurred_at, event_type, COALESCE(actor, '') AS actor,
+                   COALESCE(host(remote_ip), '') AS remote_ip, COALESCE(user_agent, '') AS user_agent, COALESCE(reason, '') AS reason
             FROM auth_events
             WHERE occurred_at >= $1 AND occurred_at < $2 AND event_type = $3
             ORDER BY occurred_at DESC LIMIT $4
@@ -679,8 +713,8 @@ async fn auth_events(
     } else {
         match sqlx::query_as(
             r#"
-            SELECT occurred_at, event_type, COALESCE(actor, ''),
-                   COALESCE(host(remote_ip), ''), COALESCE(user_agent, ''), COALESCE(reason, '')
+            SELECT occurred_at, event_type, COALESCE(actor, '') AS actor,
+                   COALESCE(host(remote_ip), '') AS remote_ip, COALESCE(user_agent, '') AS user_agent, COALESCE(reason, '') AS reason
             FROM auth_events
             WHERE occurred_at >= $1 AND occurred_at < $2
             ORDER BY occurred_at DESC LIMIT $3
@@ -704,6 +738,7 @@ async fn auth_events(
 
 #[derive(FromRow, Serialize)]
 struct UnschedulableRow {
+    #[serde(with = "time::serde::rfc3339")]
     occurred_at: OffsetDateTime,
     job_id: String,
     reason: String,
@@ -727,7 +762,7 @@ async fn unschedulable(
     let limit = parse_limit(&params, "limit", 100, 500);
     let rows: Vec<UnschedulableRow> = match sqlx::query_as(
         r#"
-        SELECT occurred_at, job_id, reason, selector::text
+        SELECT occurred_at, job_id, reason, selector::text AS selector
         FROM unschedulable_events
         WHERE occurred_at >= $1 AND occurred_at < $2
         ORDER BY occurred_at DESC
@@ -798,6 +833,7 @@ async fn registry_growth(
 
 #[derive(FromRow, Serialize)]
 struct ServiceProbeRow {
+    #[serde(with = "time::serde::rfc3339")]
     occurred_at: OffsetDateTime,
     job_id: String,
     new_state: String,
@@ -824,7 +860,7 @@ async fn service_probe(
     let rows: Vec<ServiceProbeRow> = if let Some(job_id) = job_id_filter {
         match sqlx::query_as(
             r#"
-            SELECT occurred_at, job_id, new_state, COALESCE(consecutive_fails, 0)
+            SELECT occurred_at, job_id, new_state, COALESCE(consecutive_fails, 0) AS consecutive_fails
             FROM service_probe_events
             WHERE occurred_at >= $1 AND occurred_at < $2 AND job_id = $3
             ORDER BY occurred_at DESC LIMIT $4
@@ -843,7 +879,7 @@ async fn service_probe(
     } else {
         match sqlx::query_as(
             r#"
-            SELECT occurred_at, job_id, new_state, COALESCE(consecutive_fails, 0)
+            SELECT occurred_at, job_id, new_state, COALESCE(consecutive_fails, 0) AS consecutive_fails
             FROM service_probe_events
             WHERE occurred_at >= $1 AND occurred_at < $2
             ORDER BY occurred_at DESC LIMIT $3
@@ -867,6 +903,7 @@ async fn service_probe(
 
 #[derive(FromRow, Serialize)]
 struct ArtifactThroughputRow {
+    #[serde(with = "time::serde::rfc3339")]
     bucket: OffsetDateTime,
     direction: String,
     bytes: i64,
@@ -911,6 +948,7 @@ async fn artifact_throughput(
 
 #[derive(FromRow, Serialize)]
 struct JobLogRow {
+    #[serde(with = "time::serde::rfc3339")]
     occurred_at: OffsetDateTime,
     seq: i64,
     data: String,
@@ -958,6 +996,7 @@ async fn job_logs(
 struct MlRunRow {
     workflow_id: String,
     status: String,
+    #[serde(with = "time::serde::rfc3339")]
     completed_at: OffsetDateTime,
     job_count: i32,
     success_count: i32,
@@ -965,6 +1004,7 @@ struct MlRunRow {
     failed_job: String,
     owner_principal: String,
     tags: serde_json::Value,
+    #[serde(with = "time::serde::rfc3339::option")]
     started_at: Option<OffsetDateTime>,
     duration_ms: Option<i64>,
 }
@@ -988,9 +1028,9 @@ async fn ml_runs(
         r#"
         SELECT workflow_id, status, completed_at,
                job_count, success_count, failed_count,
-               COALESCE(failed_job, ''),
-               COALESCE(owner_principal, ''),
-               COALESCE(tags, '{}'::JSONB),
+               COALESCE(failed_job, '') AS failed_job,
+               COALESCE(owner_principal, '') AS owner_principal,
+               COALESCE(tags, '{}'::JSONB) AS tags,
                started_at, duration_ms
         FROM workflow_outcomes
         ORDER BY completed_at DESC
@@ -1018,8 +1058,11 @@ struct FederationExportRow {
     workflow_id: String,
     node_id: String,
     final_status: String,
+    #[serde(with = "time::serde::rfc3339")]
     submitted_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
     started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
     completed_at: Option<OffsetDateTime>,
     duration_ms: Option<i64>,
     attempts: i32,
@@ -1076,11 +1119,11 @@ async fn federation_export(
 
     let mut rows: Vec<FederationExportRow> = match sqlx::query_as(
         r#"
-        SELECT job_id, COALESCE(command, ''), COALESCE(priority, 0),
-               COALESCE(workflow_id, ''), COALESCE(node_id, ''),
-               COALESCE(final_status, ''), submitted_at, started_at,
+        SELECT job_id, COALESCE(command, '') AS command, COALESCE(priority, 0) AS priority,
+               COALESCE(workflow_id, '') AS workflow_id, COALESCE(node_id, '') AS node_id,
+               COALESCE(final_status, '') AS final_status, submitted_at, started_at,
                completed_at, duration_ms, attempts,
-               COALESCE(last_error, ''), last_exit_code
+               COALESCE(last_error, '') AS last_error, last_exit_code
         FROM job_summary
         WHERE submitted_at > $1
         ORDER BY submitted_at ASC
@@ -1393,7 +1436,7 @@ async fn throughput_federation_aggregate(
             Err(e) => cluster_errors.push(format!("{name}: {e}")),
         }
     }
-    ok_json(json!({"from": from, "to": to, "data": merge_throughput_rows(batches), "cluster_errors": cluster_errors}))
+    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "data": merge_throughput_rows(batches), "cluster_errors": cluster_errors}))
 }
 
 #[derive(serde::Deserialize)]
@@ -1482,7 +1525,7 @@ async fn queue_wait_federation_aggregate(
             Err(e) => cluster_errors.push(format!("{name}: {e}")),
         }
     }
-    ok_json(json!({"from": from, "to": to, "data": merge_queue_wait_rows(batches), "cluster_errors": cluster_errors}))
+    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "data": merge_queue_wait_rows(batches), "cluster_errors": cluster_errors}))
 }
 
 #[derive(serde::Deserialize)]
@@ -1557,7 +1600,7 @@ async fn workflow_outcomes_federation_aggregate(
             Err(e) => cluster_errors.push(format!("{name}: {e}")),
         }
     }
-    ok_json(json!({"from": from, "to": to, "data": merge_workflow_outcome_rows(batches), "cluster_errors": cluster_errors}))
+    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "data": merge_workflow_outcome_rows(batches), "cluster_errors": cluster_errors}))
 }
 
 #[derive(serde::Deserialize)]
@@ -1868,6 +1911,38 @@ mod tests {
     #[test]
     fn merge_queue_wait_rows_empty_batches_yields_empty() {
         assert!(merge_queue_wait_rows(vec![]).is_empty());
+    }
+
+    // #192 — timestamps go over the wire as RFC 3339 strings (Go's
+    // time.Time shape), not `time`'s default tuple, and round-trip so
+    // federation-aggregate can decode a peer cluster's rows.
+    #[test]
+    fn event_row_data_serializes_as_base64_json_like_go_bytes() {
+        use base64::Engine as _;
+        let row = EventRow {
+            id: "e1".into(),
+            event_type: "job.submitted".into(),
+            timestamp: OffsetDateTime::UNIX_EPOCH,
+            data: json!({"job_id": "j1"}),
+            job_id: Some("j1".into()),
+            node_id: None,
+            workflow_id: None,
+        };
+        let v = serde_json::to_value(&row).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap()).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(payload["job_id"], "j1");
+    }
+
+    #[test]
+    fn row_timestamps_serialize_as_rfc3339_and_round_trip() {
+        let hour = OffsetDateTime::UNIX_EPOCH + Duration::hours(3);
+        let row = QueueWaitRow { hour, avg_wait_ms: 1.5, p95_wait_ms: 2.0, job_count: 1 };
+        let v = serde_json::to_value(&row).unwrap();
+        assert_eq!(v["hour"], "1970-01-01T03:00:00Z");
+        let back: QueueWaitRow = serde_json::from_value(v).unwrap();
+        assert_eq!(back.hour, hour);
+        assert_eq!(rfc3339(hour), "1970-01-01T03:00:00Z");
     }
 
     #[test]

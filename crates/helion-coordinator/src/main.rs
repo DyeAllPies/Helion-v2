@@ -93,10 +93,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
-    admin_router, artifact_router, build_webauthn, cluster_router, groups_router, job_router,
+    admin_router, analytics_router, artifact_router, build_webauthn, cluster_router, groups_router, job_router,
     registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
     service_router, shares_router, webauthn_router, webhook_router, workflow_router, ws_router,
-    AdminApiState, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
+    AdminApiState, AnalyticsApiState, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
     DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState, RegistryApiState,
     RevocationApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
     SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState, RateLimiter,
@@ -160,16 +160,26 @@ async fn main() -> Result<()> {
         ),
     }
 
+    // ── Event bus ─────────────────────────────────────────────────────
+    // Created before the stores so JobStore/WorkflowStore can publish their
+    // lifecycle topics on it, as Go's `jobs.SetEventBus` /
+    // `workflows.SetEventBus` did (#190).
+    let event_bus = EventBus::new(256);
+
     // ── Persistence -> Registry + JobStore + WorkflowStore ─────────────
     let jobs = Arc::new(
-        JobStore::open(db_root.join("jobs")).context("open job store")?.with_keyring(secret_ring.clone()),
+        JobStore::open(db_root.join("jobs"))
+            .context("open job store")?
+            .with_keyring(secret_ring.clone())
+            .with_event_bus(event_bus.clone()),
     );
     let registry =
         Arc::new(NodeRegistry::open(db_root.join("nodes"), cfg.heartbeat_interval).context("open node registry")?);
     let workflows = Arc::new(
         WorkflowStore::open(db_root.join("workflows"))
             .context("open workflow store")?
-            .with_keyring(secret_ring.clone()),
+            .with_keyring(secret_ring.clone())
+            .with_event_bus(event_bus.clone()),
     );
     let services = Arc::new(ServiceRegistry::new());
 
@@ -275,9 +285,6 @@ async fn main() -> Result<()> {
     };
     let upload_tokens_store =
         Arc::new(Store::open(db_root.join("upload-tokens")).context("open upload token store")?);
-
-    // ── Event bus ─────────────────────────────────────────────────────
-    let event_bus = EventBus::new(256);
 
     // ── Crash recovery: redispatch or mark-lost every non-terminal job ──
     {
@@ -451,6 +458,83 @@ async fn main() -> Result<()> {
         token_issue_limiter: Arc::new(RateLimiter::new(1.0, 5.0)),
     };
 
+    // ── Optional analytics pipeline ─────────────────────────────────────
+    // `Sink::start` spawns a background task subscribed to the event bus.
+    // The `Sink` handle must outlive it: the task stops when the handle's
+    // oneshot cancel sender is sent *or dropped*, so letting the handle
+    // fall out of scope here stopped the sink before its first event
+    // (#189). Kept alive and stopped explicitly at shutdown, which also
+    // runs its final flush.
+    let mut analytics_pool: Option<sqlx::PgPool> = None;
+    let mut analytics_sink: Option<helion_analytics::Sink<helion_analytics::PgSink>> = None;
+    // Unlike `Sink`, dropping a `ReconcilerHandle` without `stop()` aborts
+    // its background task (see that type's doc comment) — kept alive here
+    // and stopped explicitly alongside the other background tasks below.
+    let mut reconciler_handle: Option<helion_logstore::ReconcilerHandle> = None;
+    if let Some(analytics_cfg) = &cfg.analytics {
+        tracing::info!("analytics: connecting to PostgreSQL");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect(&analytics_cfg.dsn)
+            .await
+            .context("analytics: connect to PostgreSQL")?;
+
+        let applied = helion_analytics::migrations::migrate(&pool)
+            .await
+            .context("analytics: migrations failed")?;
+        if applied > 0 {
+            tracing::info!(count = applied, "analytics: migrations applied");
+        }
+
+        let sink_cfg = helion_analytics::SinkConfig {
+            batch_size: analytics_cfg.batch_size,
+            flush_interval: analytics_cfg.flush_interval,
+            buffer_limit: analytics_cfg.buffer_limit,
+        };
+        let pg_sink = helion_analytics::PgSink::new(pool.clone(), helion_analytics::PiiConfig::default());
+        let mut sink = helion_analytics::Sink::new(pg_sink, sink_cfg);
+        sink.start(&event_bus);
+        analytics_sink = Some(sink);
+
+        tracing::info!(
+            batch_size = sink_cfg.batch_size,
+            buffer_limit = sink_cfg.buffer_limit,
+            "analytics pipeline enabled"
+        );
+
+        // ── Log-store reconciler (feature 28, #133) ──────────────────────
+        // Only meaningful once the analytics DB is up, since it confirms
+        // against `job_log_entries`; opt-in via HELION_LOGSTORE_RECONCILE,
+        // same "unset means disabled" shape as `analytics` itself — mirrors
+        // Go's inline wiring in `cmd/helion-coordinator/main.go`.
+        let reconcile_enabled = std::env::var("HELION_LOGSTORE_RECONCILE")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if reconcile_enabled {
+            let log_store_db =
+                Arc::new(Store::open(db_root.join("logs")).context("open log store")?);
+            let log_store = helion_logstore::PersistentLogStore::new(log_store_db);
+            let confirmer = helion_analytics::LogConfirmer::new(pool.clone());
+            let reconciler_cfg = helion_logstore::ReconcilerConfig {
+                interval: Duration::from_secs(
+                    (config::env_int("HELION_LOGSTORE_RECONCILE_INTERVAL_MIN", 10).max(1) as u64) * 60,
+                ),
+                min_age: Duration::from_secs(
+                    (config::env_int("HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN", 5).max(1) as u64) * 60,
+                ),
+                batch_size: config::env_int("HELION_LOGSTORE_RECONCILE_BATCH", 200).max(1) as usize,
+            };
+            tracing::info!(
+                interval = ?reconciler_cfg.interval,
+                min_age = ?reconciler_cfg.min_age,
+                batch_size = reconciler_cfg.batch_size,
+                "log-store reconciler enabled"
+            );
+            reconciler_handle = Some(helion_logstore::spawn(log_store, confirmer, reconciler_cfg));
+        }
+
+        analytics_pool = Some(pool);
+    }
+
     let mut app = axum::Router::new()
         .merge(cluster_router(cluster_state))
         .merge(job_router(job_state))
@@ -502,6 +586,15 @@ async fn main() -> Result<()> {
         );
         app = app.merge(webauthn_router(webauthn_state));
         tracing::info!(rp_id = %wa_cfg.rp_id, webauthn_tier = %cfg.webauthn_tier, "WebAuthn admin routes mounted");
+    }
+
+    // Analytics query routes (feature 28) — only when the pipeline above
+    // connected, mirroring Go's `apiSrv.SetAnalyticsDB(pgPool)` in the same
+    // opt-in block (#184).
+    if let Some(pool) = &analytics_pool {
+        let analytics_state = AnalyticsApiState::new(pool.clone(), auth_state.clone(), Some(audit.clone()));
+        app = app.merge(analytics_router(analytics_state));
+        tracing::info!("analytics query routes mounted");
     }
 
     let http_addr = cfg.http_addr.clone();
@@ -606,79 +699,6 @@ async fn main() -> Result<()> {
         })
     };
 
-    // ── Optional analytics pipeline ─────────────────────────────────────
-    // `Sink::start` spawns a detached background task subscribed to the
-    // event bus; dropping the `Sink` handle here does not cancel it (its
-    // `JoinHandle` is only used to check completion, not abort on drop),
-    // so we don't need to keep the handle alive past this block.
-    let mut analytics_pool: Option<sqlx::PgPool> = None;
-    // Unlike `Sink`, dropping a `ReconcilerHandle` without `stop()` aborts
-    // its background task (see that type's doc comment) — kept alive here
-    // and stopped explicitly alongside the other background tasks below.
-    let mut reconciler_handle: Option<helion_logstore::ReconcilerHandle> = None;
-    if let Some(analytics_cfg) = &cfg.analytics {
-        tracing::info!("analytics: connecting to PostgreSQL");
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect(&analytics_cfg.dsn)
-            .await
-            .context("analytics: connect to PostgreSQL")?;
-
-        let applied = helion_analytics::migrations::migrate(&pool)
-            .await
-            .context("analytics: migrations failed")?;
-        if applied > 0 {
-            tracing::info!(count = applied, "analytics: migrations applied");
-        }
-
-        let sink_cfg = helion_analytics::SinkConfig {
-            batch_size: analytics_cfg.batch_size,
-            flush_interval: analytics_cfg.flush_interval,
-            buffer_limit: analytics_cfg.buffer_limit,
-        };
-        let pg_sink = helion_analytics::PgSink::new(pool.clone(), helion_analytics::PiiConfig::default());
-        let mut sink = helion_analytics::Sink::new(pg_sink, sink_cfg);
-        sink.start(&event_bus);
-
-        tracing::info!(
-            batch_size = sink_cfg.batch_size,
-            buffer_limit = sink_cfg.buffer_limit,
-            "analytics pipeline enabled"
-        );
-
-        // ── Log-store reconciler (feature 28, #133) ──────────────────────
-        // Only meaningful once the analytics DB is up, since it confirms
-        // against `job_log_entries`; opt-in via HELION_LOGSTORE_RECONCILE,
-        // same "unset means disabled" shape as `analytics` itself — mirrors
-        // Go's inline wiring in `cmd/helion-coordinator/main.go`.
-        let reconcile_enabled = std::env::var("HELION_LOGSTORE_RECONCILE")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-        if reconcile_enabled {
-            let log_store_db =
-                Arc::new(Store::open(db_root.join("logs")).context("open log store")?);
-            let log_store = helion_logstore::PersistentLogStore::new(log_store_db);
-            let confirmer = helion_analytics::LogConfirmer::new(pool.clone());
-            let reconciler_cfg = helion_logstore::ReconcilerConfig {
-                interval: Duration::from_secs(
-                    (config::env_int("HELION_LOGSTORE_RECONCILE_INTERVAL_MIN", 10).max(1) as u64) * 60,
-                ),
-                min_age: Duration::from_secs(
-                    (config::env_int("HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN", 5).max(1) as u64) * 60,
-                ),
-                batch_size: config::env_int("HELION_LOGSTORE_RECONCILE_BATCH", 200).max(1) as usize,
-            };
-            tracing::info!(
-                interval = ?reconciler_cfg.interval,
-                min_age = ?reconciler_cfg.min_age,
-                batch_size = reconciler_cfg.batch_size,
-                "log-store reconciler enabled"
-            );
-            reconciler_handle = Some(helion_logstore::spawn(log_store, confirmer, reconciler_cfg));
-        }
-
-        analytics_pool = Some(pool);
-    }
-
     // ── Wait for shutdown signal ─────────────────────────────────────────
     wait_for_shutdown_signal().await;
     tracing::info!("shutdown signal received");
@@ -695,6 +715,9 @@ async fn main() -> Result<()> {
     webhook_task.abort();
     if let Some(handle) = reconciler_handle {
         handle.stop().await;
+    }
+    if let Some(mut sink) = analytics_sink {
+        sink.stop().await;
     }
     if let Some(pool) = analytics_pool {
         pool.close().await;
