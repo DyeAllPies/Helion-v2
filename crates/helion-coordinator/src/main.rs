@@ -160,16 +160,26 @@ async fn main() -> Result<()> {
         ),
     }
 
+    // ── Event bus ─────────────────────────────────────────────────────
+    // Created before the stores so JobStore/WorkflowStore can publish their
+    // lifecycle topics on it, as Go's `jobs.SetEventBus` /
+    // `workflows.SetEventBus` did (#190).
+    let event_bus = EventBus::new(256);
+
     // ── Persistence -> Registry + JobStore + WorkflowStore ─────────────
     let jobs = Arc::new(
-        JobStore::open(db_root.join("jobs")).context("open job store")?.with_keyring(secret_ring.clone()),
+        JobStore::open(db_root.join("jobs"))
+            .context("open job store")?
+            .with_keyring(secret_ring.clone())
+            .with_event_bus(event_bus.clone()),
     );
     let registry =
         Arc::new(NodeRegistry::open(db_root.join("nodes"), cfg.heartbeat_interval).context("open node registry")?);
     let workflows = Arc::new(
         WorkflowStore::open(db_root.join("workflows"))
             .context("open workflow store")?
-            .with_keyring(secret_ring.clone()),
+            .with_keyring(secret_ring.clone())
+            .with_event_bus(event_bus.clone()),
     );
     let services = Arc::new(ServiceRegistry::new());
 
@@ -275,9 +285,6 @@ async fn main() -> Result<()> {
     };
     let upload_tokens_store =
         Arc::new(Store::open(db_root.join("upload-tokens")).context("open upload token store")?);
-
-    // ── Event bus ─────────────────────────────────────────────────────
-    let event_bus = EventBus::new(256);
 
     // ── Crash recovery: redispatch or mark-lost every non-terminal job ──
     {
