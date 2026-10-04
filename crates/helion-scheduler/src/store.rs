@@ -217,10 +217,14 @@ impl JobStore {
         let key = helion_persistence::job_key(&record.id);
         self.persist_job(&key, &record)?;
         let id = record.id.clone();
+        // Go's `events.JobSubmitted(id, command, priority)` payload (#190).
+        let command = record.spec.as_ref().map(|s| s.command.as_str()).unwrap_or_default();
+        let submitted = json!({"job_id": id, "command": command, "priority": record.priority});
         jobs.insert(id.clone(), record);
         drop(jobs);
 
         self.append_audit("job.submitted", &id, "");
+        self.publish(Event::new(topics::JOB_SUBMITTED, submitted));
         Ok(())
     }
 
@@ -1379,6 +1383,10 @@ mod tests {
         let mut sub = bus.subscribe(["job.*"]);
         let store = JobStore::open(dir.path().join("db")).unwrap().with_event_bus(bus);
         store.submit("job-evt").unwrap();
+        let evt = sub.recv().await.expect("expected job.submitted");
+        assert_eq!(evt.topic, "job.submitted");
+        assert_eq!(evt.data["job_id"], "job-evt");
+        assert_eq!(evt.data["priority"], 50);
 
         store
             .transition(
