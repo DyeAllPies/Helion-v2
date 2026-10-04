@@ -4,24 +4,20 @@ Workflow mode: `full` on `cloud container (no pack-machine.txt)`
 
 ## Repo state
 
-- `origin/oxidation` is **unchanged** this sitting. Every fix is on a
-  pushed branch, because the `--no-ff` merge of #182 into `oxidation`
-  (and its push) was **denied by the auto-mode permission classifier**
-  ("Git Destructive", then "Merge Without Review"). Dennis was asked
-  whether to merge or review first. **No answer yet; that gate is open.**
-- Pushed branches, each off `origin/oxidation`:
-  - `rust-182-commit-cargo-lock`: #182, un-ignores and commits `Cargo.lock`.
-  - `rust-184-mount-analytics-router` → `rust-189-keep-analytics-sink-alive`
-    → `rust-190-stores-event-bus` → `rust-192-analytics-decode-and-rfc3339`:
-    **stacked**, each branched off the one before. The #192 tip carries
-    #184, #189, #190 (two commits) and #192 (three commits).
-  - `rust-159-live-e2e`: the nav-count spec fix, plus this note.
-- **Merge order:** #182 first, then the #192 tip, then `rust-159-live-e2e`.
-  #192 adds `base64 = "0.22"` to `crates/helion-api/Cargo.toml` (already
-  in the lock graph), so after both are in, a `cargo build` rewrites the
-  committed `Cargo.lock` once. Commit that.
-- None of #182, #184, #189, #190 or #192 is closed. Close each with its
-  merge.
+- Branch `oxidation`, pushed. On Dennis's word ("You can merge into
+  oxidation branch", 2026-10-04; the gate ends at the next `/clear`), the
+  sitting merged `rust-182-commit-cargo-lock`, then the stacked
+  `rust-192-analytics-decode-and-rfc3339` tip (#184, #189, #190, #192),
+  then `rust-159-live-e2e`, all `--no-ff`. Last substantive commit:
+  "build: record helion-api's base64 dependency in Cargo.lock".
+- #182, #184, #189, #190 and #192 are closed, each with a test comment.
+- **The six merged `rust-*` branches are still on origin:** remote
+  deletion returned HTTP 403 from the sandbox's git proxy. Local copies
+  are deleted. Delete them on GitHub, or from a machine with push rights.
+- Post-merge check on the merged tree: clippy `--locked -D warnings` ok
+  for helion-api, helion-coordinator and helion-scheduler. Tests: api
+  298/298, scheduler 238/238, coordinator 17/18 parallel (the #194 race)
+  and 18/18 single-threaded.
 
 ## What happened
 
@@ -35,7 +31,6 @@ The full tally, with each remaining failure mapped to its issue, is in the
 Issues touched and still open:
 
 - #159: open until #185–#188 land and a clean run is green.
-- #182, #184, #189, #190, #192: fixed on branches, waiting on the merge.
 - #183: `minio/minio` and `minio/mc` are gone from Docker Hub. Image
   choice is the owner's call; `pgsty/*` was verified.
 - #185 (audit trail), #186 (**P1**: cert-CN binding unenforced, an auth
@@ -82,8 +77,7 @@ Also skipped: the remaining Rust crates (not in the diff) and the ML specs
 
 ## Next
 
-None queued: Dennis has not named one. Pending first: his answer on
-the merge gate above.
+None queued: Dennis has not named one.
 
 ## Conventions confirmed / friction
 
