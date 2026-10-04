@@ -604,8 +604,8 @@ async fn submission_history(
     // per active filter) — each clause still binds through `$n`, never
     // string-interpolates a caller value.
     let mut sql = String::from(
-        "SELECT id::text AS id, submitted_at, actor, COALESCE(operator_cn, ''), source, kind, resource_id, \
-         dry_run, accepted, COALESCE(reject_reason, ''), COALESCE(user_agent, '') \
+        "SELECT id::text AS id, submitted_at, actor, COALESCE(operator_cn, '') AS operator_cn, source, kind, resource_id, \
+         dry_run, accepted, COALESCE(reject_reason, '') AS reject_reason, COALESCE(user_agent, '') AS user_agent \
          FROM submission_history WHERE submitted_at >= $1 AND submitted_at < $2",
     );
     let mut idx = 3;
@@ -683,8 +683,8 @@ async fn auth_events(
     let rows: Vec<AuthEventRow> = if let Some(event_type) = event_type_filter {
         match sqlx::query_as(
             r#"
-            SELECT occurred_at, event_type, COALESCE(actor, ''),
-                   COALESCE(host(remote_ip), ''), COALESCE(user_agent, ''), COALESCE(reason, '')
+            SELECT occurred_at, event_type, COALESCE(actor, '') AS actor,
+                   COALESCE(host(remote_ip), '') AS remote_ip, COALESCE(user_agent, '') AS user_agent, COALESCE(reason, '') AS reason
             FROM auth_events
             WHERE occurred_at >= $1 AND occurred_at < $2 AND event_type = $3
             ORDER BY occurred_at DESC LIMIT $4
@@ -703,8 +703,8 @@ async fn auth_events(
     } else {
         match sqlx::query_as(
             r#"
-            SELECT occurred_at, event_type, COALESCE(actor, ''),
-                   COALESCE(host(remote_ip), ''), COALESCE(user_agent, ''), COALESCE(reason, '')
+            SELECT occurred_at, event_type, COALESCE(actor, '') AS actor,
+                   COALESCE(host(remote_ip), '') AS remote_ip, COALESCE(user_agent, '') AS user_agent, COALESCE(reason, '') AS reason
             FROM auth_events
             WHERE occurred_at >= $1 AND occurred_at < $2
             ORDER BY occurred_at DESC LIMIT $3
@@ -752,7 +752,7 @@ async fn unschedulable(
     let limit = parse_limit(&params, "limit", 100, 500);
     let rows: Vec<UnschedulableRow> = match sqlx::query_as(
         r#"
-        SELECT occurred_at, job_id, reason, selector::text
+        SELECT occurred_at, job_id, reason, selector::text AS selector
         FROM unschedulable_events
         WHERE occurred_at >= $1 AND occurred_at < $2
         ORDER BY occurred_at DESC
@@ -850,7 +850,7 @@ async fn service_probe(
     let rows: Vec<ServiceProbeRow> = if let Some(job_id) = job_id_filter {
         match sqlx::query_as(
             r#"
-            SELECT occurred_at, job_id, new_state, COALESCE(consecutive_fails, 0)
+            SELECT occurred_at, job_id, new_state, COALESCE(consecutive_fails, 0) AS consecutive_fails
             FROM service_probe_events
             WHERE occurred_at >= $1 AND occurred_at < $2 AND job_id = $3
             ORDER BY occurred_at DESC LIMIT $4
@@ -869,7 +869,7 @@ async fn service_probe(
     } else {
         match sqlx::query_as(
             r#"
-            SELECT occurred_at, job_id, new_state, COALESCE(consecutive_fails, 0)
+            SELECT occurred_at, job_id, new_state, COALESCE(consecutive_fails, 0) AS consecutive_fails
             FROM service_probe_events
             WHERE occurred_at >= $1 AND occurred_at < $2
             ORDER BY occurred_at DESC LIMIT $3
@@ -1018,9 +1018,9 @@ async fn ml_runs(
         r#"
         SELECT workflow_id, status, completed_at,
                job_count, success_count, failed_count,
-               COALESCE(failed_job, ''),
-               COALESCE(owner_principal, ''),
-               COALESCE(tags, '{}'::JSONB),
+               COALESCE(failed_job, '') AS failed_job,
+               COALESCE(owner_principal, '') AS owner_principal,
+               COALESCE(tags, '{}'::JSONB) AS tags,
                started_at, duration_ms
         FROM workflow_outcomes
         ORDER BY completed_at DESC
@@ -1109,11 +1109,11 @@ async fn federation_export(
 
     let mut rows: Vec<FederationExportRow> = match sqlx::query_as(
         r#"
-        SELECT job_id, COALESCE(command, ''), COALESCE(priority, 0),
-               COALESCE(workflow_id, ''), COALESCE(node_id, ''),
-               COALESCE(final_status, ''), submitted_at, started_at,
+        SELECT job_id, COALESCE(command, '') AS command, COALESCE(priority, 0) AS priority,
+               COALESCE(workflow_id, '') AS workflow_id, COALESCE(node_id, '') AS node_id,
+               COALESCE(final_status, '') AS final_status, submitted_at, started_at,
                completed_at, duration_ms, attempts,
-               COALESCE(last_error, ''), last_exit_code
+               COALESCE(last_error, '') AS last_error, last_exit_code
         FROM job_summary
         WHERE submitted_at > $1
         ORDER BY submitted_at ASC
