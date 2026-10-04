@@ -480,12 +480,22 @@ async fn workflow_outcomes(
 
 // ── events ────────────────────────────────────────────────────────────────────
 
+/// Go's `analyticsEvent.Data` is a `[]byte` of the raw JSONB, which
+/// `encoding/json` emits as a base64 string; the dashboard and specs decode
+/// it with `atob` + `JSON.parse`, so keep that wire shape (#192).
+fn json_as_base64<S: serde::Serializer>(v: &serde_json::Value, ser: S) -> Result<S::Ok, S::Error> {
+    use base64::Engine as _;
+    let bytes = serde_json::to_vec(v).map_err(serde::ser::Error::custom)?;
+    ser.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 #[derive(FromRow, Serialize)]
 struct EventRow {
     id: String,
     event_type: String,
     #[serde(with = "time::serde::rfc3339")]
     timestamp: OffsetDateTime,
+    #[serde(serialize_with = "json_as_base64")]
     data: serde_json::Value,
     job_id: Option<String>,
     node_id: Option<String>,
@@ -1906,6 +1916,24 @@ mod tests {
     // #192 — timestamps go over the wire as RFC 3339 strings (Go's
     // time.Time shape), not `time`'s default tuple, and round-trip so
     // federation-aggregate can decode a peer cluster's rows.
+    #[test]
+    fn event_row_data_serializes_as_base64_json_like_go_bytes() {
+        use base64::Engine as _;
+        let row = EventRow {
+            id: "e1".into(),
+            event_type: "job.submitted".into(),
+            timestamp: OffsetDateTime::UNIX_EPOCH,
+            data: json!({"job_id": "j1"}),
+            job_id: Some("j1".into()),
+            node_id: None,
+            workflow_id: None,
+        };
+        let v = serde_json::to_value(&row).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap()).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(payload["job_id"], "j1");
+    }
+
     #[test]
     fn row_timestamps_serialize_as_rfc3339_and_round_trip() {
         let hour = OffsetDateTime::UNIX_EPOCH + Duration::hours(3);
