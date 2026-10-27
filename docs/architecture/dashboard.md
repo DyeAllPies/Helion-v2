@@ -135,7 +135,7 @@ ng build --configuration production
 docker build -t helion-dashboard .
 
 # Run (coordinator on localhost:8080)
-docker run -p 3000:80 \
+docker run -p 127.0.0.1:3000:80 \
   -e COORDINATOR_HOST=coordinator \
   -e COORDINATOR_PORT=8080 \
   helion-dashboard
