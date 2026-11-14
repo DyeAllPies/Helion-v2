@@ -224,6 +224,9 @@ async fn main() -> Result<()> {
     // ── Audit log ─────────────────────────────────────────────────────
     let audit_store = Arc::new(Store::open(db_root.join("audit")).context("open audit store")?);
     let audit = Arc::new(AuditLogger::new(audit_store, Some(AUDIT_RETENTION)));
+    if let Err(err) = audit.log_coordinator_start(env!("CARGO_PKG_VERSION"), None) {
+        tracing::warn!(error = %err, "failed to log coordinator start");
+    }
 
     // ── Registry store (dataset/model metadata) ─────────────────────────
     let registry_store =
