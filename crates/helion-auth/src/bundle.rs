@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use helion_pqcrypto::CA;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::sealed::{get_sealed_secret, put_sealed_secret};
 
 /// Everything a coordinator or node needs to establish mTLS.
 pub struct Bundle {
@@ -44,6 +45,91 @@ impl Bundle {
     /// coordinator identity can exist under the same CA.
     pub fn new_coordinator_bundle(identity: &str) -> Result<Self> {
         let ca = CA::new(None)?;
+        let issued = ca.issue_node_cert(identity, &[])?;
+        Ok(Bundle {
+            ca: Arc::new(ca),
+            cert_pem: issued.cert_pem,
+            key_pem: issued.key_pem,
+        })
+    }
+
+    /// Like [`Self::new_coordinator_bundle`], but with a keyring configured
+    /// the CA is persisted in `store` and reused on every later boot; only
+    /// the coordinator cert is re-issued each time.
+    ///
+    /// Nodes load the CA cert once at startup (`helion-node`'s
+    /// `HELION_CA_CERT`), so a CA that changes across a coordinator restart
+    /// strands them with a `BadSignature` handshake failure. Persisting it
+    /// also keeps node certs issued before the restart valid.
+    ///
+    /// The CA private key is never written to disk unencrypted. With `ring`
+    /// configured, the key is stored sealed under it and the cert (public)
+    /// is stored raw. The key is written before the cert, so "cert present"
+    /// implies "key written"; a crash between the two writes leaves no cert
+    /// and the next boot mints again over the orphan key. Without a keyring
+    /// nothing is persisted: each boot mints a fresh CA, as
+    /// [`Self::new_coordinator_bundle`] does, and nodes must restart with the
+    /// coordinator to pick up the new CA cert.
+    ///
+    /// When a cert record exists, this never mints a new CA over it. If its
+    /// key is sealed and no keyring is configured, it fails with
+    /// [`crate::Error::SecretLocked`]; a legacy plaintext key record is used
+    /// as found (and sealed when a keyring is configured), but no new
+    /// plaintext copy is ever written. Any other unreadable key fails.
+    pub fn load_or_create_coordinator_bundle(
+        store: &helion_persistence::Store,
+        ring: Option<&helion_secretstore::KeyRing>,
+        identity: &str,
+    ) -> Result<Self> {
+        let cert_key = helion_persistence::ca_cert_key();
+        let plain_key = helion_persistence::ca_key_key();
+        let enc_key = helion_persistence::ca_key_enc_key();
+
+        let ca = match store.get_raw(&cert_key) {
+            Err(helion_persistence::Error::NotFound) => {
+                let ca = CA::new(None)?;
+                // Without a keyring the key could only be stored plaintext,
+                // so persist nothing and keep this boot's CA in memory only.
+                let Some(ring) = ring else {
+                    return Self::from_ca(ca, identity);
+                };
+                let key_pem = ca
+                    .key_pem()
+                    .ok_or_else(|| Error::Other("fresh CA has no private key".into()))?;
+                put_sealed_secret(store, Some(ring), &plain_key, &enc_key, key_pem.as_bytes())?;
+                store.put_raw(&cert_key, ca.cert_pem().as_bytes())?;
+                ca
+            }
+            Err(e) => return Err(e.into()),
+            Ok(cert_bytes) => {
+                let cert_pem = String::from_utf8(cert_bytes)
+                    .map_err(|e| Error::Other(format!("persisted CA cert is not UTF-8: {e}")))?;
+                let sealed = match get_sealed_secret(store, ring, &plain_key, &enc_key) {
+                    Ok(sealed) => sealed,
+                    Err(Error::SecretLocked) => return Err(Error::SecretLocked),
+                    Err(e) => {
+                        return Err(Error::Other(format!(
+                            "persisted CA cert has no readable key: {e}"
+                        )))
+                    }
+                };
+                let key_pem = String::from_utf8(sealed.plaintext.clone())
+                    .map_err(|e| Error::Other(format!("persisted CA key is not UTF-8: {e}")))?;
+                let ca = CA::from_pem(&cert_pem, &key_pem)?;
+                // Only ever re-seal under a keyring: a plaintext key record
+                // found without one is used as is, never rewritten.
+                if let (true, Some(ring)) = (sealed.needs_migration, ring) {
+                    put_sealed_secret(store, Some(ring), &plain_key, &enc_key, &sealed.plaintext)?;
+                }
+                ca
+            }
+        };
+
+        Self::from_ca(ca, identity)
+    }
+
+    /// Issues the coordinator cert for `identity` from `ca`.
+    fn from_ca(ca: CA, identity: &str) -> Result<Self> {
         let issued = ca.issue_node_cert(identity, &[])?;
         Ok(Bundle {
             ca: Arc::new(ca),
@@ -108,5 +194,31 @@ mod tests {
         let a = Bundle::new_coordinator_bundle("coordinator-a").unwrap();
         let b = Bundle::new_coordinator_bundle("coordinator-b").unwrap();
         assert_ne!(a.cert_pem, b.cert_pem);
+    }
+
+    #[test]
+    fn coordinator_ca_is_not_persisted_without_keyring() {
+        // With no keyring the CA private key could only be written in
+        // plaintext, so nothing is persisted and each boot mints a new CA.
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = helion_persistence::Store::open(dir.path().join("db")).expect("open");
+        let first =
+            Bundle::load_or_create_coordinator_bundle(&store, None, DEFAULT_COORDINATOR_IDENTITY)
+                .unwrap();
+        for key in [
+            helion_persistence::ca_cert_key(),
+            helion_persistence::ca_key_key(),
+            helion_persistence::ca_key_enc_key(),
+        ] {
+            assert!(matches!(
+                store.get_raw(&key),
+                Err(helion_persistence::Error::NotFound)
+            ));
+        }
+        let second =
+            Bundle::load_or_create_coordinator_bundle(&store, None, DEFAULT_COORDINATOR_IDENTITY)
+                .unwrap();
+        assert_ne!(first.ca.cert_pem(), second.ca.cert_pem());
     }
 }

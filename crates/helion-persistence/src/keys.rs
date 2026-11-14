@@ -55,6 +55,21 @@ pub fn root_token_enc_key() -> Vec<u8> {
     format!("{PREFIX_AUTH}root_token:enc").into_bytes()
 }
 
+/// Key for the mTLS CA certificate PEM (plaintext: the cert is public).
+pub fn ca_cert_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}ca_cert").into_bytes()
+}
+
+/// Key for the mTLS CA private key PEM (plaintext form).
+pub fn ca_key_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}ca_key").into_bytes()
+}
+
+/// Key for the mTLS CA private key PEM (envelope-encrypted form).
+pub fn ca_key_enc_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}ca_key:enc").into_bytes()
+}
+
 /// Key for a node record. `addr` is the node's address, e.g. `"10.0.0.1:8080"`.
 pub fn node_key(addr: &str) -> Vec<u8> {
     format!("{PREFIX_NODES}{addr}").into_bytes()

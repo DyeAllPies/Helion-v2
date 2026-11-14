@@ -62,16 +62,11 @@ impl CA {
     /// [`DEFAULT_CA_TTL_DAYS`] when `None`).
     pub fn new(ttl: Option<TimeDuration>) -> Result<Self> {
         let key = KeyPair::generate()?;
-        let mut params = CertificateParams::new(vec!["helion-ca".to_string()])?;
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::OrganizationName, "Helion Cluster");
-        dn.push(DnType::CommonName, "Helion Root CA");
-        params.distinguished_name = dn;
-        params.not_before = OffsetDateTime::now_utc();
-        params.not_after =
-            params.not_before + ttl.unwrap_or(TimeDuration::days(DEFAULT_CA_TTL_DAYS));
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let not_before = OffsetDateTime::now_utc();
+        let params = root_params(
+            not_before,
+            not_before + ttl.unwrap_or(TimeDuration::days(DEFAULT_CA_TTL_DAYS)),
+        )?;
 
         let cert = params.self_signed(&key)?;
         let cert_pem = cert.pem();
@@ -97,6 +92,58 @@ impl CA {
             key: None,
             mldsa: RwLock::new(None),
         })
+    }
+
+    /// Restores a signing CA from a persisted certificate and private key
+    /// (both PEM), so a coordinator restart keeps the same CA and nodes that
+    /// loaded the earlier CA cert still verify certs it issues.
+    ///
+    /// Fails with [`Error::InvalidInput`] when the key's public half does not
+    /// match the certificate's. ML-DSA stays disabled, as on a fresh CA.
+    pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self> {
+        use x509_parser::prelude::FromDer;
+
+        let key = KeyPair::from_pem(key_pem)?;
+        let pem_obj = pem::parse(cert_pem).map_err(|e| Error::Pem(e.to_string()))?;
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(pem_obj.contents())
+            .map_err(|e| Error::InvalidInput(format!("parse CA cert DER: {e}")))?;
+
+        let validity = cert.validity();
+        let not_before = OffsetDateTime::from_unix_timestamp(validity.not_before.timestamp())
+            .map_err(|e| Error::InvalidInput(format!("CA cert not_before: {e}")))?;
+        let not_after = OffsetDateTime::from_unix_timestamp(validity.not_after.timestamp())
+            .map_err(|e| Error::InvalidInput(format!("CA cert not_after: {e}")))?;
+        let params = root_params(not_before, not_after)?;
+
+        // Compare SubjectPublicKeyInfo DER on both sides: re-sign a probe with
+        // the key and compare its SPKI to the persisted cert's, independent of
+        // how rcgen exports a key.
+        let probe = params.self_signed(&key)?;
+        let (_, probe_cert) = x509_parser::certificate::X509Certificate::from_der(probe.der())
+            .map_err(|e| Error::InvalidInput(format!("parse CA probe DER: {e}")))?;
+        if probe_cert.public_key().raw != cert.public_key().raw {
+            return Err(Error::InvalidInput("persisted CA key does not match CA cert".into()));
+        }
+        // The probe's subject is the DN `root_params` rebuilds, which `Issuer`
+        // uses as the issuer of every cert this CA signs; if it drifted from
+        // the persisted cert's, issued certs would not chain to it.
+        if probe_cert.subject().as_raw() != cert.subject().as_raw() {
+            return Err(Error::InvalidInput("persisted CA cert subject does not match the CA's root DN".into()));
+        }
+
+        Ok(CA {
+            params,
+            cert_der: CertificateDer::from(pem_obj.contents().to_vec()),
+            cert_pem: cert_pem.to_string(),
+            key: Some(key),
+            mldsa: RwLock::new(None),
+        })
+    }
+
+    /// The CA private key as PEM, or `None` for a [`Self::from_cert_pem`] CA.
+    /// The caller must store it sealed, never in a world-readable file.
+    pub fn key_pem(&self) -> Option<String> {
+        self.key.as_ref().map(|k| k.serialize_pem())
     }
 
     pub fn cert_pem(&self) -> &str {
@@ -339,6 +386,26 @@ impl CA {
         let crl = crl_params.signed_by(&issuer)?;
         Ok(crl.pem()?)
     }
+}
+
+/// Params of the root CA cert, shared by [`CA::new`] and [`CA::from_pem`].
+/// rcgen's `Issuer::new(params, key)` takes the issuer DN from these params,
+/// so a restored CA must rebuild the same DN or the certs it issues will not
+/// chain to the persisted cert.
+fn root_params(
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
+) -> Result<CertificateParams> {
+    let mut params = CertificateParams::new(vec!["helion-ca".to_string()])?;
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::OrganizationName, "Helion Cluster");
+    dn.push(DnType::CommonName, "Helion Root CA");
+    params.distinguished_name = dn;
+    params.not_before = not_before;
+    params.not_after = not_after;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    Ok(params)
 }
 
 fn fresh_serial() -> u64 {

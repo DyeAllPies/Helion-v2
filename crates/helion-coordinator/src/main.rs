@@ -198,16 +198,23 @@ async fn main() -> Result<()> {
     // as an obvious comparison point in both processes' logs instead of only
     // surfacing as an opaque TLS handshake failure on the node's first RPC.
     tracing::info!(identity = %cfg.coordinator_identity, "mTLS coordinator identity");
-    let bundle = Bundle::new_coordinator_bundle(&cfg.coordinator_identity).context("create mTLS bundle")?;
+    let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);
+    let bundle = Bundle::load_or_create_coordinator_bundle(&auth_store, secret_ring.as_deref(), &cfg.coordinator_identity)
+        .context("load or create mTLS bundle")?;
+    if secret_ring.is_none() {
+        tracing::warn!("HELION_SECRETSTORE_KEK not set — the mTLS CA is not persisted; a coordinator restart mints a new CA and every node must be restarted with the new CA cert");
+    }
     // Wires ML-DSA out-of-band verification + coordinator-signed cert
     // issuance into Register — see `NodeRegistry::set_ca`'s doc comment.
     registry.set_ca(bundle.ca.clone());
     // Export the CA cert so out-of-cluster node agents (HELION_CA_CERT on
-    // the node side) can trust it. No-op when HELION_CA_FILE is unset.
+    // the node side) can trust it. With a keyring configured the CA is
+    // persisted in the auth store, so the exported file stays the same across
+    // restarts; without one it changes on every boot. No-op when
+    // HELION_CA_FILE is unset.
     helion_auth::write_ca_file(bundle.ca.cert_pem().as_bytes(), &cfg.ca_file).context("write CA file")?;
 
     // ── Auth: token manager + root-token rotation ───────────────────────
-    let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);
     let token_manager =
         Arc::new(TokenManager::new(auth_store, secret_ring.clone()).context("create token manager")?);
 
