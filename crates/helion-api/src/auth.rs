@@ -209,7 +209,7 @@ pub async fn webauthn_tier_check(
 /// The mismatch is only `tracing::warn!`ed: `AuthState` has no audit logger
 /// yet (the event is `EventType::TokenCertCnMismatch`).
 #[allow(clippy::result_large_err)]
-fn check_cert_binding(
+pub(crate) fn check_cert_binding(
     claims: &helion_auth::Claims,
     peer_cert: Option<&VerifiedPeerCert>,
 ) -> Result<(), axum::response::Response> {
