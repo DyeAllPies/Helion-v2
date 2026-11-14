@@ -15,8 +15,9 @@
 //!
 //! No equivalent of `DisableAuth` (Go's dev-mode bypass that stamps a
 //! synthetic `dev-admin` principal) — every request needs a valid bearer
-//! token. No cert-CN binding check (feature 33, needs the mTLS surface this
-//! crate doesn't have yet). WebAuthn-tier enforcement (feature 34) is
+//! token. The feature-33 cert-CN binding is enforced in both extractors via
+//! `check_cert_binding`; a mismatch is only `tracing::warn!`ed until
+//! `AuthState` carries an audit logger. WebAuthn-tier enforcement (feature 34) is
 //! wired in `webauthn_handlers::webauthn_tier_check`, applied to that
 //! module's non-bootstrap routes only — see #139. Group membership
 //! (feature 38's `populateGroups`) is wired via `AuthState::groups` (#143):
@@ -57,7 +58,13 @@ struct ErrorResponse {
 }
 
 fn unauthorized(message: &str) -> axum::response::Response {
-    (StatusCode::UNAUTHORIZED, Json(ErrorResponse { error: message.into() })).into_response()
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ErrorResponse {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 /// Validates the bearer token in `parts` against `auth_state`, returning
@@ -101,9 +108,15 @@ where
         let auth_state = AuthState::from_ref(state);
         let claims = authenticate(parts, &auth_state).await?;
         let MaybeVerifiedPeerCert(peer_cert) =
-            MaybeVerifiedPeerCert::from_request_parts(parts, state).await.unwrap();
+            MaybeVerifiedPeerCert::from_request_parts(parts, state)
+                .await
+                .unwrap();
+        check_cert_binding(&claims, peer_cert.as_ref())?;
         let principal = principal_from_claims(&claims, peer_cert.as_ref());
-        Ok(AuthenticatedPrincipal(populate_groups(principal, &auth_state)))
+        Ok(AuthenticatedPrincipal(populate_groups(
+            principal,
+            &auth_state,
+        )))
     }
 }
 
@@ -127,7 +140,10 @@ where
         let auth_state = AuthState::from_ref(state);
         let claims = authenticate(parts, &auth_state).await?;
         let MaybeVerifiedPeerCert(peer_cert) =
-            MaybeVerifiedPeerCert::from_request_parts(parts, state).await.unwrap();
+            MaybeVerifiedPeerCert::from_request_parts(parts, state)
+                .await
+                .unwrap();
+        check_cert_binding(&claims, peer_cert.as_ref())?;
         let principal = principal_from_claims(&claims, peer_cert.as_ref());
         Ok(AuthenticatedClaims {
             principal: populate_groups(principal, &auth_state),
@@ -165,15 +181,53 @@ pub async fn webauthn_tier_check(
             "path": path,
             "enforced": tier == helion_webauthn::Tier::On,
         });
-        if let Err(err) = audit.log(EventType::WebauthnRequired, &subject, details, Some(principal)) {
+        if let Err(err) = audit.log(
+            EventType::WebauthnRequired,
+            &subject,
+            details,
+            Some(principal),
+        ) {
             tracing::warn!(error = %err, "audit log webauthn event failed");
         }
     }
 
     if tier == helion_webauthn::Tier::On {
-        return Err(unauthorized("WebAuthn-backed JWT required (HELION_AUTH_WEBAUTHN_REQUIRED=on)"));
+        return Err(unauthorized(
+            "WebAuthn-backed JWT required (HELION_AUTH_WEBAUTHN_REQUIRED=on)",
+        ));
     }
     Ok(())
+}
+
+/// Mirrors the feature-33 block in Go's `authMiddleware`: a token minted with
+/// a non-empty `required_cn` is only honoured when the request carries a
+/// verified client cert whose CN equals it exactly (no trimming or case
+/// folding; minting already trims). No cert counts as an empty CN, so a bound
+/// token never authenticates on a cert-less request. Unbound tokens pass
+/// untouched. The refusal body is the same `"authentication failed"` a bad
+/// signature gets, so a caller cannot tell a wrong binding from a bad token.
+/// The mismatch is only `tracing::warn!`ed: `AuthState` has no audit logger
+/// yet (the event is `EventType::TokenCertCnMismatch`).
+#[allow(clippy::result_large_err)]
+fn check_cert_binding(
+    claims: &helion_auth::Claims,
+    peer_cert: Option<&VerifiedPeerCert>,
+) -> Result<(), axum::response::Response> {
+    if claims.required_cn.is_empty() {
+        return Ok(());
+    }
+    let observed = peer_cert.map(|c| c.cn.as_str()).unwrap_or("");
+    if observed == claims.required_cn {
+        return Ok(());
+    }
+    tracing::warn!(
+        subject = %claims.sub,
+        required_cn = %claims.required_cn,
+        observed_cn = %observed,
+        jti = %claims.jti,
+        "token_cert_cn_mismatch: rejecting"
+    );
+    Err(unauthorized("authentication failed"))
 }
 
 /// Mirrors `resolvePrincipalFromClaims`'s role→kind table, extended for
@@ -188,7 +242,10 @@ pub async fn webauthn_tier_check(
 /// `clientCertMiddleware` stamped into the context rather than overwriting
 /// it with a JWT-derived one — the cert CN is strictly stronger identity
 /// than the bearer token's subject claim alone.
-fn principal_from_claims(claims: &helion_auth::Claims, peer_cert: Option<&VerifiedPeerCert>) -> Principal {
+fn principal_from_claims(
+    claims: &helion_auth::Claims,
+    peer_cert: Option<&VerifiedPeerCert>,
+) -> Principal {
     if let Some(cert) = peer_cert {
         return Principal::operator(cert.cn.clone(), claims.role.clone());
     }
@@ -227,7 +284,11 @@ struct ForbiddenResponse {
 /// deny, returns the 403 response a handler should return immediately.
 /// Allow returns `Ok(())` with no side effects.
 #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
-pub fn authz_check(p: &Principal, action: Action, res: &Resource) -> Result<(), axum::response::Response> {
+pub fn authz_check(
+    p: &Principal,
+    action: Action,
+    res: &Resource,
+) -> Result<(), axum::response::Response> {
     helion_authz::allow(p, action, res).map_err(|de: DenyError| {
         tracing::warn!(
             code = %de.code,
@@ -240,7 +301,10 @@ pub fn authz_check(p: &Principal, action: Action, res: &Resource) -> Result<(), 
         );
         (
             StatusCode::FORBIDDEN,
-            Json(ForbiddenResponse { error: "forbidden", code: de.code.to_string() }),
+            Json(ForbiddenResponse {
+                error: "forbidden",
+                code: de.code.to_string(),
+            }),
         )
             .into_response()
     })
@@ -280,7 +344,10 @@ mod tests {
 
     #[test]
     fn verified_peer_cert_takes_precedence_with_jwt_role_attached() {
-        let cert = VerifiedPeerCert { cn: "bob@ops".into(), serial_hex: "deadbeef".into() };
+        let cert = VerifiedPeerCert {
+            cn: "bob@ops".into(),
+            serial_hex: "deadbeef".into(),
+        };
         let p = principal_from_claims(&claims("admin"), Some(&cert));
         assert!(matches!(
             p.kind(),
@@ -292,10 +359,176 @@ mod tests {
 
     #[test]
     fn verified_peer_cert_overrides_node_and_job_roles_too() {
-        let cert = VerifiedPeerCert { cn: "bob@ops".into(), serial_hex: "deadbeef".into() };
+        let cert = VerifiedPeerCert {
+            cn: "bob@ops".into(),
+            serial_hex: "deadbeef".into(),
+        };
         // A cert-bearing connection always resolves to Operator, even if the
         // accompanying JWT carries a role that would otherwise map to Node/Job.
         let p = principal_from_claims(&claims("node"), Some(&cert));
-        assert!(matches!(p.kind(), helion_authz::PrincipalKind::Operator { .. }));
+        assert!(matches!(
+            p.kind(),
+            helion_authz::PrincipalKind::Operator { .. }
+        ));
+    }
+
+    fn bound_claims() -> helion_auth::Claims {
+        helion_auth::Claims {
+            required_cn: "alice@ops".into(),
+            ..claims("admin")
+        }
+    }
+
+    fn cert(cn: &str) -> VerifiedPeerCert {
+        VerifiedPeerCert {
+            cn: cn.into(),
+            serial_hex: "deadbeef".into(),
+        }
+    }
+
+    #[test]
+    fn unbound_token_passes_with_or_without_cert() {
+        assert!(check_cert_binding(&claims("admin"), None).is_ok());
+        assert!(check_cert_binding(&claims("admin"), Some(&cert("bob@ops"))).is_ok());
+    }
+
+    #[test]
+    fn bound_token_without_cert_is_rejected() {
+        let err = check_cert_binding(&bound_claims(), None).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn bound_token_with_other_cn_is_rejected() {
+        let err = check_cert_binding(&bound_claims(), Some(&cert("mallory@ops"))).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn bound_token_with_matching_cn_passes() {
+        assert!(check_cert_binding(&bound_claims(), Some(&cert("alice@ops"))).is_ok());
+    }
+
+    #[test]
+    fn bound_token_cn_compare_is_case_sensitive() {
+        let err = check_cert_binding(&bound_claims(), Some(&cert("Alice@ops"))).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    fn token_state() -> (tempfile::TempDir, AuthState) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
+        let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
+        (
+            dir,
+            AuthState {
+                tokens,
+                groups: None,
+            },
+        )
+    }
+
+    fn request_parts(token: &str, peer: Option<VerifiedPeerCert>) -> Parts {
+        let mut parts = axum::http::Request::builder()
+            .uri("/x")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        parts.extensions.insert::<Option<VerifiedPeerCert>>(peer);
+        parts
+    }
+
+    fn bound_token(state: &AuthState) -> String {
+        state
+            .tokens
+            .generate_token_with_cn("alice", "admin", "alice@ops", helion_auth::TOKEN_EXPIRY)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn principal_extractor_rejects_bound_token_without_cert_with_signature_failure_body() {
+        let (_dir, state) = token_state();
+        let mut parts = request_parts(&bound_token(&state), None);
+        match <AuthenticatedPrincipal as FromRequestParts<AuthState>>::from_request_parts(
+            &mut parts, &state,
+        )
+        .await
+        {
+            Ok(_) => panic!("bound token without a cert must be rejected"),
+            Err(resp) => {
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(&body[..], br#"{"error":"authentication failed"}"#);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn principal_extractor_rejects_bound_token_with_other_cn() {
+        let (_dir, state) = token_state();
+        let mut parts = request_parts(&bound_token(&state), Some(cert("bob@ops")));
+        match <AuthenticatedPrincipal as FromRequestParts<AuthState>>::from_request_parts(
+            &mut parts, &state,
+        )
+        .await
+        {
+            Ok(_) => panic!("bound token with another CN must be rejected"),
+            Err(resp) => assert_eq!(resp.status(), StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    #[tokio::test]
+    async fn principal_extractor_accepts_bound_token_with_matching_cert() {
+        let (_dir, state) = token_state();
+        let mut parts = request_parts(&bound_token(&state), Some(cert("alice@ops")));
+        match <AuthenticatedPrincipal as FromRequestParts<AuthState>>::from_request_parts(
+            &mut parts, &state,
+        )
+        .await
+        {
+            Ok(AuthenticatedPrincipal(p)) => assert!(matches!(
+                p.kind(),
+                helion_authz::PrincipalKind::Operator { cn, role } if cn == "alice@ops" && role == "admin"
+            )),
+            Err(_) => panic!("bound token with the matching cert must be accepted"),
+        }
+    }
+
+    #[tokio::test]
+    async fn claims_extractor_rejects_bound_token_without_cert() {
+        let (_dir, state) = token_state();
+        let mut parts = request_parts(&bound_token(&state), None);
+        match <AuthenticatedClaims as FromRequestParts<AuthState>>::from_request_parts(
+            &mut parts, &state,
+        )
+        .await
+        {
+            Ok(_) => panic!("bound token without a cert must be rejected"),
+            Err(resp) => assert_eq!(resp.status(), StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    #[tokio::test]
+    async fn principal_extractor_accepts_unbound_token_without_cert() {
+        let (_dir, state) = token_state();
+        let token = state
+            .tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let mut parts = request_parts(&token, None);
+        match <AuthenticatedPrincipal as FromRequestParts<AuthState>>::from_request_parts(
+            &mut parts, &state,
+        )
+        .await
+        {
+            Ok(AuthenticatedPrincipal(p)) => {
+                assert!(matches!(p.kind(), helion_authz::PrincipalKind::User { .. }))
+            }
+            Err(_) => panic!("unbound token without a cert must be accepted"),
+        }
     }
 }
