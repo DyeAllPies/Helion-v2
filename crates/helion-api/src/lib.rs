@@ -84,6 +84,7 @@ mod env_denylist;
 mod global_rate_limit;
 mod groups_handlers;
 mod job_handlers;
+mod log_handlers;
 mod mtls;
 mod rate_limit;
 mod registry_handlers;
@@ -107,6 +108,7 @@ pub use env_denylist::{parse_env_denylist_exceptions, EnvDenylistException};
 pub use global_rate_limit::{global_rate_limit, GLOBAL_BURST, GLOBAL_RATE};
 pub use groups_handlers::{router as groups_router, GroupsApiState};
 pub use job_handlers::{router as job_router, JobApiState};
+pub use log_handlers::{router as log_router, LogApiState};
 pub use mtls::{
     enforce_client_cert_tier, ClientCertTier, InvalidClientCertTier, MaybeVerifiedPeerCert, RevocationCheck,
     VerifiedPeerCert,

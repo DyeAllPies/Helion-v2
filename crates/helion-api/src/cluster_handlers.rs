@@ -32,6 +32,8 @@ use helion_scheduler::registry::NodeRegistry;
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::JobStore;
 use serde::{Deserialize, Serialize};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use crate::auth::{AuthState, AuthenticatedPrincipal};
 
@@ -209,15 +211,30 @@ async fn readyz(State(state): State<ClusterApiState>) -> impl IntoResponse {
     (status_code, Json(body))
 }
 
-/// Mirrors `types.go`'s `NodeInfo`. `last_seen_nanos` is reported as raw
-/// Unix nanoseconds (`null` if the node has never heartbeat) rather than an
-/// RFC3339 string — this crate has no `chrono` dependency yet and adding
-/// one for a single timestamp field isn't worth it for this slice.
+/// Go's `time.Time{}` JSON form, emitted where Go would marshal a zero time (a node restored
+/// from persistence that has not heartbeat since).
+const GO_ZERO_TIME: &str = "0001-01-01T00:00:00Z";
+
+/// Formats Unix nanoseconds as RFC3339, the form Go's `time.Time` marshals to. Falls back to
+/// [`GO_ZERO_TIME`] for a value outside `OffsetDateTime`'s range.
+pub(crate) fn rfc3339_from_nanos(nanos: i64) -> String {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos))
+        .ok()
+        .and_then(|t| t.format(&Rfc3339).ok())
+        .unwrap_or_else(|| GO_ZERO_TIME.to_string())
+}
+
+/// Mirrors `types.go`'s `NodeInfo`. `last_seen` is RFC3339, and is Go's
+/// zero time when the node has not heartbeat since it was registered or
+/// restored from persistence. `registered_at` is not in Go's struct: it
+/// comes from the registry's first-registration time and is emitted
+/// because the dashboard's node list reads it.
 #[derive(Serialize)]
 struct NodeInfo {
     id: String,
     health: &'static str,
-    last_seen_nanos: Option<i64>,
+    last_seen: String,
+    registered_at: String,
     running_jobs: i32,
     address: String,
     #[serde(skip_serializing_if = "is_zero")]
@@ -254,7 +271,8 @@ async fn list_nodes(
         .map(|n| NodeInfo {
             id: n.node_id.clone(),
             health: if n.healthy(stale_after) { "healthy" } else { "unhealthy" },
-            last_seen_nanos: n.last_seen_nanos,
+            last_seen: n.last_seen_nanos.map(rfc3339_from_nanos).unwrap_or_else(|| GO_ZERO_TIME.to_string()),
+            registered_at: rfc3339_from_nanos(n.registered_at_nanos),
             running_jobs: n.running_jobs,
             address: n.address.clone(),
             cpu_millicores: n.cpu_millicores,

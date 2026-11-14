@@ -94,10 +94,10 @@ use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
     admin_router, analytics_router, artifact_router, build_webauthn, cluster_router, groups_router, job_router,
-    registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
+    log_router, registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
     service_router, shares_router, webauthn_router, webhook_router, workflow_router, ws_router,
     AdminApiState, AnalyticsApiState, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
-    DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState, RegistryApiState,
+    DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState, LogApiState, RegistryApiState,
     RevocationApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
     SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState, RateLimiter,
     GLOBAL_BURST, GLOBAL_RATE,
@@ -458,6 +458,9 @@ async fn main() -> Result<()> {
         token_issue_limiter: Arc::new(RateLimiter::new(1.0, 5.0)),
     };
 
+    // The REST log route and the reconciler share one handle: redb opens a file once per process.
+    let log_store_db = Arc::new(Store::open(db_root.join("logs")).context("open log store")?);
+
     // ── Optional analytics pipeline ─────────────────────────────────────
     // `Sink::start` spawns a background task subscribed to the event bus.
     // The `Sink` handle must outlive it: the task stops when the handle's
@@ -510,9 +513,7 @@ async fn main() -> Result<()> {
             .map(|v| !v.is_empty())
             .unwrap_or(false);
         if reconcile_enabled {
-            let log_store_db =
-                Arc::new(Store::open(db_root.join("logs")).context("open log store")?);
-            let log_store = helion_logstore::PersistentLogStore::new(log_store_db);
+            let log_store = helion_logstore::PersistentLogStore::new(log_store_db.clone());
             let confirmer = helion_analytics::LogConfirmer::new(pool.clone());
             let reconciler_cfg = helion_logstore::ReconcilerConfig {
                 interval: Duration::from_secs(
@@ -535,6 +536,12 @@ async fn main() -> Result<()> {
         analytics_pool = Some(pool);
     }
 
+    let log_state = LogApiState {
+        jobs: jobs.clone(),
+        auth: auth_state.clone(),
+        log_store: Arc::new(helion_logstore::PersistentLogStore::new(log_store_db.clone())),
+    };
+
     let mut app = axum::Router::new()
         .merge(cluster_router(cluster_state))
         .merge(job_router(job_state))
@@ -548,7 +555,8 @@ async fn main() -> Result<()> {
         .merge(revocation_router(revocation_state))
         .merge(shares_router(shares_state))
         .merge(admin_router(admin_state))
-        .merge(ws_router(ws_state));
+        .merge(ws_router(ws_state))
+        .merge(log_router(log_state));
 
     // Secretstore admin routes (rotate/status, feature 30, #149) — only
     // reachable when envelope encryption is actually configured, mirroring
