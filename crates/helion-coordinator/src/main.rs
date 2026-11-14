@@ -610,6 +610,13 @@ async fn main() -> Result<()> {
 
     let http_addr = cfg.http_addr.clone();
     let client_cert_tier = cfg.client_cert_tier;
+    // Persisted authz_deny / auth_failure / token_cert_cn_mismatch rows for the
+    // REST auth path; see helion_api::auth_audit_scope's doc.
+    let auth_audit = audit.clone();
+    app = app.layer(axum::middleware::from_fn(move |req, next| {
+        let auth_audit = auth_audit.clone();
+        async move { helion_api::auth_audit_scope(auth_audit, req, next).await }
+    }));
     // Feature 27 (#155) — the app-layer half of ClientCertTier enforcement
     // (401 on cert-less requests in `on`, audit-log in `warn`/`on`),
     // composed once around the whole router rather than threaded through

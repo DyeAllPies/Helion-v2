@@ -101,7 +101,7 @@ mod ws_handlers;
 pub use admin_handlers::{router as admin_router, AdminApiState};
 pub use analytics_handlers::{router as analytics_router, AnalyticsApiState};
 pub use artifact_handlers::{router as artifact_router, ArtifactApiState, ArtifactBackend};
-pub use auth::{authz_check, AuthState, AuthenticatedPrincipal};
+pub use auth::{auth_audit_scope, authz_check, AuthState, AuthenticatedPrincipal};
 pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::{CoordinatorServer, StreamRegistry};
 pub use env_denylist::{parse_env_denylist_exceptions, EnvDenylistException};
