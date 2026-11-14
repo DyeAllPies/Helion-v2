@@ -59,29 +59,41 @@ pub struct AnalyticsApiState {
     pub audit: Option<Arc<AuditLogger>>,
     /// Per-subject token bucket, mirrors `analyticsQueryAllow` (#118).
     pub rate_limiter: Arc<RateLimiter>,
-    /// Clusters enrolled for `federation-aggregate` (#42). Empty until
-    /// Phase 6 wiring resolves it from config — `federation_aggregate` 501s
-    /// rather than querying nothing, same "unwired 501s" convention as
+    /// Clusters enrolled for the `federation/*` routes (#42). Filled from
+    /// the sealed enrollment store (`federation_enrollment`) at boot and
+    /// swapped in place on every admin enroll/rotate/remove, so each
+    /// request's snapshot sees the current list without a restart. While
+    /// it is empty (no keyring, or nothing enrolled) the aggregate routes
+    /// 501 rather than querying nothing, same "unwired 501s" convention as
     /// `audit: None` above.
-    pub clusters: Arc<Vec<ClusterConfig>>,
+    pub clusters: Arc<crate::federation_enrollment::EnrolledClusters>,
     /// Shared outbound client for `federation_aggregate`'s per-cluster
     /// fan-out.
     pub http: reqwest::Client,
 }
 
 impl AnalyticsApiState {
-    /// The coordinator's wiring: Go's `analyticsQueryAllow` bucket
-    /// (`ANALYTICS_QUERY_RATE`/`ANALYTICS_QUERY_BURST`) and no enrolled
-    /// clusters, so `federation-aggregate` 501s until Phase 6 (#184).
+    /// Go's `analyticsQueryAllow` bucket (`ANALYTICS_QUERY_RATE`/
+    /// `ANALYTICS_QUERY_BURST`) and an empty cluster list, so the
+    /// federation routes 501 until [`Self::with_clusters`] attaches the
+    /// enrollment store's live list.
     pub fn new(db: PgPool, auth: AuthState, audit: Option<Arc<AuditLogger>>) -> Self {
         Self {
             db,
             auth,
             audit,
             rate_limiter: Arc::new(RateLimiter::new(ANALYTICS_QUERY_RATE, ANALYTICS_QUERY_BURST)),
-            clusters: Arc::new(Vec::new()),
+            clusters: Arc::new(crate::federation_enrollment::EnrolledClusters::empty()),
             http: reqwest::Client::new(),
         }
+    }
+
+    /// Shares the enrollment store's live cluster list, so an admin
+    /// enroll/rotate/remove reaches the federation routes on the next
+    /// request.
+    pub fn with_clusters(mut self, clusters: Arc<crate::federation_enrollment::EnrolledClusters>) -> Self {
+        self.clusters = clusters;
+        self
     }
 
     /// Runs the `analyticsQueryAllow` preflight for `principal`. Returns a
@@ -1267,7 +1279,8 @@ async fn federation_aggregate(
     if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
         return resp;
     }
-    if state.clusters.is_empty() {
+    let clusters = state.clusters.snapshot();
+    if clusters.is_empty() {
         return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
     }
 
@@ -1279,11 +1292,11 @@ async fn federation_aggregate(
         &principal,
         EventType::AnalyticsFederationExport,
         &principal.id(),
-        json!({"clusters": state.clusters.len().to_string(), "limit": limit.to_string()}),
+        json!({"clusters": clusters.len().to_string(), "limit": limit.to_string()}),
     )
     .await;
 
-    let fetches = state.clusters.iter().map(|cluster| {
+    let fetches = clusters.iter().map(|cluster| {
         let cluster = cluster.clone();
         let http = state.http.clone();
         async move {
@@ -1324,7 +1337,8 @@ async fn federation_clusters(
     if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
         return resp;
     }
-    ok_json(FederationClustersResponse { clusters: state.clusters.iter().map(|c| c.name.clone()).collect() })
+    let clusters = state.clusters.snapshot();
+    ok_json(FederationClustersResponse { clusters: clusters.iter().map(|c| c.name.clone()).collect() })
 }
 
 // ── federation: bucketed panels (#173) ───────────────────────────────────────
@@ -1397,7 +1411,8 @@ async fn throughput_federation_aggregate(
     if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
         return resp;
     }
-    if state.clusters.is_empty() {
+    let clusters = state.clusters.snapshot();
+    if clusters.is_empty() {
         return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
     }
     let (from, to) = match parse_time_range(&params) {
@@ -1409,7 +1424,7 @@ async fn throughput_federation_aggregate(
         &principal,
         EventType::AnalyticsFederationExport,
         &principal.id(),
-        json!({"endpoint": "federation/throughput", "clusters": state.clusters.len().to_string()}),
+        json!({"endpoint": "federation/throughput", "clusters": clusters.len().to_string()}),
     )
     .await;
 
@@ -1418,7 +1433,7 @@ async fn throughput_federation_aggregate(
         ("to", to.format(&Rfc3339).unwrap_or_default()),
         ("bucket", Bucket::from_query(&params, Bucket::Hour).as_sql().to_string()),
     ];
-    let fetches = state.clusters.iter().map(|cluster| {
+    let fetches = clusters.iter().map(|cluster| {
         let cluster = cluster.clone();
         let http = state.http.clone();
         let query = query.clone();
@@ -1486,7 +1501,8 @@ async fn queue_wait_federation_aggregate(
     if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
         return resp;
     }
-    if state.clusters.is_empty() {
+    let clusters = state.clusters.snapshot();
+    if clusters.is_empty() {
         return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
     }
     let (from, to) = match parse_time_range(&params) {
@@ -1498,7 +1514,7 @@ async fn queue_wait_federation_aggregate(
         &principal,
         EventType::AnalyticsFederationExport,
         &principal.id(),
-        json!({"endpoint": "federation/queue-wait", "clusters": state.clusters.len().to_string()}),
+        json!({"endpoint": "federation/queue-wait", "clusters": clusters.len().to_string()}),
     )
     .await;
 
@@ -1507,7 +1523,7 @@ async fn queue_wait_federation_aggregate(
         ("to", to.format(&Rfc3339).unwrap_or_default()),
         ("bucket", Bucket::from_query(&params, Bucket::Hour).as_sql().to_string()),
     ];
-    let fetches = state.clusters.iter().map(|cluster| {
+    let fetches = clusters.iter().map(|cluster| {
         let cluster = cluster.clone();
         let http = state.http.clone();
         let query = query.clone();
@@ -1564,7 +1580,8 @@ async fn workflow_outcomes_federation_aggregate(
     if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
         return resp;
     }
-    if state.clusters.is_empty() {
+    let clusters = state.clusters.snapshot();
+    if clusters.is_empty() {
         return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
     }
     let (from, to) = match parse_time_range(&params) {
@@ -1576,12 +1593,12 @@ async fn workflow_outcomes_federation_aggregate(
         &principal,
         EventType::AnalyticsFederationExport,
         &principal.id(),
-        json!({"endpoint": "federation/workflow-outcomes", "clusters": state.clusters.len().to_string()}),
+        json!({"endpoint": "federation/workflow-outcomes", "clusters": clusters.len().to_string()}),
     )
     .await;
 
     let query = [("from", from.format(&Rfc3339).unwrap_or_default()), ("to", to.format(&Rfc3339).unwrap_or_default())];
-    let fetches = state.clusters.iter().map(|cluster| {
+    let fetches = clusters.iter().map(|cluster| {
         let cluster = cluster.clone();
         let http = state.http.clone();
         let query = query.clone();
@@ -1647,7 +1664,8 @@ async fn retry_effectiveness_federation_aggregate(
     if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
         return resp;
     }
-    if state.clusters.is_empty() {
+    let clusters = state.clusters.snapshot();
+    if clusters.is_empty() {
         return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
     }
     audit_query(
@@ -1655,11 +1673,11 @@ async fn retry_effectiveness_federation_aggregate(
         &principal,
         EventType::AnalyticsFederationExport,
         &principal.id(),
-        json!({"endpoint": "federation/retry-effectiveness", "clusters": state.clusters.len().to_string()}),
+        json!({"endpoint": "federation/retry-effectiveness", "clusters": clusters.len().to_string()}),
     )
     .await;
 
-    let fetches = state.clusters.iter().map(|cluster| {
+    let fetches = clusters.iter().map(|cluster| {
         let cluster = cluster.clone();
         let http = state.http.clone();
         async move {
@@ -1707,7 +1725,8 @@ async fn node_reliability_federation_aggregate(
     if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
         return resp;
     }
-    if state.clusters.is_empty() {
+    let clusters = state.clusters.snapshot();
+    if clusters.is_empty() {
         return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
     }
     audit_query(
@@ -1715,11 +1734,11 @@ async fn node_reliability_federation_aggregate(
         &principal,
         EventType::AnalyticsFederationExport,
         &principal.id(),
-        json!({"endpoint": "federation/node-reliability", "clusters": state.clusters.len().to_string()}),
+        json!({"endpoint": "federation/node-reliability", "clusters": clusters.len().to_string()}),
     )
     .await;
 
-    let fetches = state.clusters.iter().map(|cluster| {
+    let fetches = clusters.iter().map(|cluster| {
         let cluster = cluster.clone();
         let http = state.http.clone();
         async move {

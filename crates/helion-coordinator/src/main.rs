@@ -93,11 +93,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
-    admin_router, analytics_router, artifact_router, build_webauthn, cluster_router, groups_router, job_router,
-    log_router, registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
+    admin_router, analytics_router, artifact_router, build_webauthn, cluster_router, federation_enrollment_router,
+    groups_router, job_router, log_router, registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
     service_router, shares_router, webauthn_router, webhook_router, workflow_router, ws_router,
     AdminApiState, AnalyticsApiState, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
-    DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState, LogApiState, RegistryApiState,
+    DispatchLoop, EnrolledClusters, FederationClusterStore, FederationEnrollmentApiState, GroupsApiState, GrpcNodeDispatcher, JobApiState, LogApiState, RegistryApiState,
     RevocationApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
     SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState, RateLimiter,
     GLOBAL_BURST, GLOBAL_RATE,
@@ -250,6 +250,33 @@ async fn main() -> Result<()> {
     // ── Webhook store (issue #9 registration/delivery, #129) ────────────
     let webhook_store =
         Arc::new(helion_webhooks::WebhookStore::open(db_root.join("webhooks")).context("open webhook store")?);
+
+    // ── Federation cluster enrollment (#196) ────────────────────────────
+    // Cluster bearer tokens are only ever stored sealed under the
+    // secretstore keyring (docs/security/auth.md), so without
+    // HELION_SECRETSTORE_KEK the store is not opened and the federation
+    // cluster list stays empty. `enrolled_clusters` is shared with the
+    // analytics routes, which read a fresh snapshot per request.
+    let enrolled_clusters = Arc::new(EnrolledClusters::empty());
+    let federation_store = match &secret_ring {
+        Some(ring) => {
+            let store = Arc::new(
+                FederationClusterStore::open(db_root.join("federation"), ring.clone(), enrolled_clusters.clone())
+                    .context("open federation cluster store")?,
+            );
+            tracing::info!(
+                clusters = enrolled_clusters.snapshot().len(),
+                "federation cluster enrollment store loaded"
+            );
+            Some(store)
+        }
+        None => {
+            tracing::info!(
+                "federation cluster enrollment disabled: HELION_SECRETSTORE_KEK is not set, so cluster bearer tokens cannot be sealed"
+            );
+            None
+        }
+    };
 
     // ── Operator-cert revocation store (feature 31 CRL, #130) ───────────
     // #152 — RevocationStore owns an Arc<Store> and is built once here,
@@ -584,6 +611,17 @@ async fn main() -> Result<()> {
         app = app.merge(secretstore_admin_router(secretstore_admin_state));
     }
 
+    // Federation cluster enrollment routes (#196) — keyring-only for the
+    // same reason as the store above: no keyring, nothing to seal with.
+    if let Some(store) = federation_store {
+        app = app.merge(federation_enrollment_router(FederationEnrollmentApiState {
+            store,
+            auth: auth_state.clone(),
+            audit: Some(audit.clone()),
+            webauthn_tier: cfg.webauthn_tier,
+        }));
+    }
+
     // WebAuthn/FIDO2 admin routes (#125) — gated on `HELION_WEBAUTHN_RP_ORIGIN`.
     // Credential storage is `RedbStore`, persisted alongside the other
     // per-domain stores under `db_root` (#138 — `RedbStore` now owns its
@@ -610,7 +648,8 @@ async fn main() -> Result<()> {
     // connected, mirroring Go's `apiSrv.SetAnalyticsDB(pgPool)` in the same
     // opt-in block (#184).
     if let Some(pool) = &analytics_pool {
-        let analytics_state = AnalyticsApiState::new(pool.clone(), auth_state.clone(), Some(audit.clone()));
+        let analytics_state = AnalyticsApiState::new(pool.clone(), auth_state.clone(), Some(audit.clone()))
+            .with_clusters(enrolled_clusters.clone());
         app = app.merge(analytics_router(analytics_state));
         tracing::info!("analytics query routes mounted");
     }

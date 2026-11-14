@@ -1758,6 +1758,7 @@ dependencies = [
  "helion-webauthn",
  "helion-webhooks",
  "prometheus",
+ "prost",
  "rand 0.8.8",
  "reqwest",
  "serde",
