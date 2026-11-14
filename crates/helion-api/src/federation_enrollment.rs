@@ -23,7 +23,9 @@
 //! ([`helion_secretstore::EncryptedEnvValue`]); the plaintext exists only in
 //! the in-memory [`EnrolledClusters`] list the outbound fan-out reads. No
 //! response type, error message, log line or audit detail carries the
-//! token: summaries name the cluster and its URL only.
+//! token: summaries name the cluster and its URL only. The
+//! `POST /admin/secretstore/rotate` sweep rewraps these envelopes under the
+//! active KEK version ([`FederationClusterStore::rewrap_all`]).
 //!
 //! ## No plaintext fallback, and why the router is keyring-only
 //!
@@ -427,6 +429,63 @@ impl FederationClusterStore {
         let record = self.load(name)?;
         self.persistence.delete(&cluster_key(name))?;
         self.reload_after_commit(record_to_summary(&record))
+    }
+
+    /// Rewraps every cluster token not already under the keyring's active
+    /// KEK version, for the `POST /admin/secretstore/rotate` sweep, so the
+    /// version that sealed a token can be dropped once the sweep reports
+    /// zero scanned records. Returns `(rewrapped_envelopes, scanned_records)`.
+    ///
+    /// Follows `JobStore::rewrap_all`'s rules: a record with nothing sealed
+    /// or already under the active version is skipped, and a rewrap error
+    /// is propagated. Runs under `write_lock` so a concurrent enroll or
+    /// rotate cannot write a fresh token that this sweep then overwrites
+    /// with a rewrapped stale one. A token that cannot be rewrapped stops
+    /// the sweep with an error log naming the cluster and KEK version, so
+    /// the operator removes or re-enrolls that cluster (or loads its KEK)
+    /// before dropping the old version, rather than the sweep reporting
+    /// success while a token is still pinned to it.
+    pub fn rewrap_all(&self) -> Result<(usize, usize)> {
+        let _guard = self.lock();
+        let active = self.ring.active_version().get();
+        let records = self
+            .persistence
+            .list::<ClusterRecord>(PREFIX_FEDERATION_CLUSTERS.as_bytes())?;
+
+        let mut rewrapped = 0usize;
+        let mut scanned = 0usize;
+        for mut record in records {
+            // No envelope: nothing to rewrap; `reload` already logs it.
+            let Some(env) = record.token.as_ref() else { continue };
+            let version = env.kek_version;
+            if version == active {
+                continue;
+            }
+            match self.ring.rewrap(env) {
+                Ok(new_env) => {
+                    // `updated_at_nanos`/`updated_by` stay as they are: a
+                    // rewrap re-seals the same token, it is not an operator
+                    // change of it.
+                    record.token = Some(new_env);
+                    self.persistence.put(&cluster_key(&record.name), &record)?;
+                    rewrapped += 1;
+                    scanned += 1;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        cluster = %record.name,
+                        kek_version = version,
+                        error = %e,
+                        "cannot rewrap federation cluster token; rotate sweep stopped"
+                    );
+                    return Err(e.into());
+                }
+            }
+        }
+        // The plaintext is unchanged, so the live list is too; reloading
+        // keeps the "every write ends with a reload" invariant.
+        self.reload()?;
+        Ok((rewrapped, scanned))
     }
 }
 

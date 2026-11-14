@@ -321,8 +321,8 @@ keys and keys of wrong length are rejected.
 3. Restart. New encrypts use N+1; existing records still decrypt under
    their recorded version.
 4. `curl -X POST /admin/secretstore/rotate` (admin-auth). Sweeps every
-   persisted Job + WorkflowJob, rewrapping every non-active envelope
-   under N+1. Idempotent — safe to retry.
+   persisted Job + WorkflowJob and every enrolled federation cluster
+   token, rewrapping every non-active envelope under N+1. Idempotent — safe to retry.
 5. Once the sweep reports zero scanned records, drop
    `HELION_SECRETSTORE_KEK_V<old>` and restart.
 

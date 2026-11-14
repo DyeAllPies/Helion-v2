@@ -268,10 +268,11 @@ or `federation.cluster_removed`, with details carrying `name` and
 `base_url` only. Tokens appear in no response, error message, log line or
 audit detail.
 
-Known gap: the `POST /admin/secretstore/rotate` sweep rewraps jobs and
-workflows only, so cluster tokens stay under the KEK version that sealed
-them (rotating a cluster's token re-seals it under the active KEK), and that
-version must stay loaded. A record that cannot be unsealed at load is
+The `POST /admin/secretstore/rotate` sweep also rewraps every cluster token
+not under the active KEK version, under the store's write lock, then
+reloads the live list, and counts each in `rewrapped_envelopes` and
+`scanned_records`. A token it cannot rewrap stops the sweep (500) with an
+error log naming the cluster and KEK version. A record that cannot be unsealed at load is
 skipped with an error log naming the cluster and KEK version, left on
 disk, and the coordinator still boots.
 

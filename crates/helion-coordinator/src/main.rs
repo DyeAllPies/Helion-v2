@@ -603,6 +603,7 @@ async fn main() -> Result<()> {
         let secretstore_admin_state = SecretStoreAdminApiState {
             jobs: jobs.clone(),
             workflows: workflows.clone(),
+            federation: federation_store.clone(),
             keyring,
             audit: Some(audit.clone()),
             auth: auth_state.clone(),
