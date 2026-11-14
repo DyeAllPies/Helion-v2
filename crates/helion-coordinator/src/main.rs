@@ -610,6 +610,8 @@ async fn main() -> Result<()> {
 
     let http_addr = cfg.http_addr.clone();
     let client_cert_tier = cfg.client_cert_tier;
+    let global_rps = cfg.global_rate_limit_rps;
+    let global_burst = cfg.global_rate_limit_burst;
     // Persisted authz_deny / auth_failure / token_cert_cn_mismatch rows for the
     // REST auth path; see helion_api::auth_audit_scope's doc.
     let auth_audit = audit.clone();
@@ -630,7 +632,14 @@ async fn main() -> Result<()> {
     // auth outcome. Composed outermost (added last, so it runs first)
     // since it's the last line of defense against a request flood that
     // never reaches a specific handler's own gating.
-    let global_limiter = Arc::new(RateLimiter::new(GLOBAL_RATE, GLOBAL_BURST));
+    if global_rps != GLOBAL_RATE || global_burst != GLOBAL_BURST {
+        tracing::warn!(
+            rps = global_rps,
+            burst = global_burst,
+            "global per-IP rate limiter overridden by HELION_RATE_LIMIT_GLOBAL_RPS/_BURST"
+        );
+    }
+    let global_limiter = Arc::new(RateLimiter::new(global_rps, global_burst));
     app = app.layer(axum::middleware::from_fn(move |req, next| {
         let global_limiter = global_limiter.clone();
         async move { helion_api::global_rate_limit(&global_limiter, req, next).await }

@@ -67,6 +67,17 @@ pub struct Config {
     /// scheduler setup) since `Policy` trait objects aren't cloneable
     /// (#160). `None` means unset — round-robin.
     pub scheduler_policy: Option<String>,
+    /// `HELION_RATE_LIMIT_GLOBAL_RPS` — refill rate (req/s) of the whole-router
+    /// per-client-IP limiter. Defaults to `helion_api::GLOBAL_RATE`, matching
+    /// Go's `globalRate`. The knob exists so a single-IP test harness (the E2E
+    /// compose overlay) can raise the bucket. Must be > 0; there is no off
+    /// value, and a bad value is fatal.
+    pub global_rate_limit_rps: f64,
+    /// `HELION_RATE_LIMIT_GLOBAL_BURST` — burst size of the same limiter.
+    /// Defaults to `helion_api::GLOBAL_BURST`, matching Go's `globalBurst`.
+    /// Same purpose as `global_rate_limit_rps`. Must be >= 1 (a burst below 1
+    /// would reject every request); there is no off value.
+    pub global_rate_limit_burst: f64,
 }
 
 pub struct WebauthnConfig {
@@ -108,6 +119,23 @@ fn env_bool(key: &str, default: bool) -> anyhow::Result<bool> {
             "1" | "true" | "t" | "yes" => Ok(true),
             "0" | "false" | "f" | "no" => Ok(false),
             other => anyhow::bail!("invalid boolean value for {key}: {other:?}"),
+        },
+        _ => Ok(default),
+    }
+}
+
+/// Reads a positive finite `f64` env var. Unset or empty returns `default`;
+/// anything else is trimmed and parsed, and a parse error, a non-finite value
+/// or a value below `min` is fatal. Fatal on purpose (unlike `env_int`'s
+/// warn-and-default): a mistyped limiter knob must refuse startup rather than
+/// silently change or disable the limiter.
+fn env_positive_f64(key: &str, default: f64, min: f64) -> anyhow::Result<f64> {
+    match env::var(key) {
+        Ok(v) if !v.is_empty() => match v.trim().parse::<f64>() {
+            Ok(n) if n.is_finite() && n >= min => Ok(n),
+            _ => anyhow::bail!(
+                "invalid value for {key}: {v:?} (must be a finite number >= {min})"
+            ),
         },
         _ => Ok(default),
     }
@@ -229,6 +257,17 @@ impl Config {
                 .map_err(|err| anyhow::anyhow!("HELION_REST_CLIENT_CERT_REQUIRED: {err}"))?
                 .unwrap_or_default();
 
+        let global_rate_limit_rps = env_positive_f64(
+            "HELION_RATE_LIMIT_GLOBAL_RPS",
+            helion_api::GLOBAL_RATE,
+            f64::MIN_POSITIVE,
+        )?;
+        let global_rate_limit_burst = env_positive_f64(
+            "HELION_RATE_LIMIT_GLOBAL_BURST",
+            helion_api::GLOBAL_BURST,
+            1.0,
+        )?;
+
         Ok(Config {
             db_path,
             grpc_addr,
@@ -245,6 +284,8 @@ impl Config {
             artifacts,
             client_cert_tier,
             scheduler_policy,
+            global_rate_limit_rps,
+            global_rate_limit_burst,
         })
     }
 }

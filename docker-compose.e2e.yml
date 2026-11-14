@@ -64,6 +64,11 @@ services:
       # via SetOperatorCA, so the feature-32 UI round-trip test
       # exercises the real issuance flow.
       - HELION_REST_CLIENT_CERT_REQUIRED=warn
+      # Every E2E request (specs and the `ng serve` proxy alike) reaches the
+      # coordinator from one Docker-gateway IP and shares one global per-IP
+      # bucket. Production keeps 2 req/s, burst 200; raise it only here.
+      - HELION_RATE_LIMIT_GLOBAL_RPS=1000
+      - HELION_RATE_LIMIT_GLOBAL_BURST=10000
       # Analytics pipeline enabled for E2E so the /api/analytics/* endpoints
       # are registered and the dashboard /analytics page has a real backend.
       - HELION_ANALYTICS_DSN=postgres://helion:secret@analytics-db:5432/helion_analytics?sslmode=disable
