@@ -1,12 +1,11 @@
 //! ML-KEM-768 (Kyber, NIST FIPS 203) out-of-band key encapsulation.
 //!
-//! The Go original's `hybrid.go` mostly toggled `tls.Config.CurvePreferences`
-//! to prefer the IETF `X25519MLKEM768` hybrid group — that's TLS-provider
-//! configuration, not something this crate's manual handshake code can
-//! replicate. rustls 0.23's `aws_lc_rs` provider already negotiates
-//! `X25519MLKEM768` by default via its `prefer-post-quantum` feature, so the
-//! equivalent of `ApplyHybridKEM`/`DefaultHybridConfig` is a provider choice,
-//! not code here.
+//! The Go original's `ApplyHybridKEM` was TLS-provider configuration. On this
+//! build the process-default provider is rustls's `aws_lc_rs` provider with an
+//! explicit group list offering `X25519MLKEM768` first (installed by
+//! `ca::ensure_crypto_provider`), because the ring provider has no ML-KEM
+//! group and aws-lc-rs's default list puts the hybrid last. The negotiated
+//! group is asserted by `crates/helion-pqcrypto/tests/tls_kx_group.rs`.
 //!
 //! What *is* ported is the out-of-band ML-KEM-768 encapsulate/decapsulate
 //! pair, used the same way the Go code's `GenerateKEMKeyPair`/`Encapsulate`/

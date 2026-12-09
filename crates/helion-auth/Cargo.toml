@@ -8,7 +8,7 @@ description = "JWT issuance/validation/revocation + root-token lifecycle (replac
 helion-persistence = { path = "../helion-persistence" }
 helion-secretstore = { path = "../helion-secretstore" }
 helion-pqcrypto = { path = "../helion-pqcrypto" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 jsonwebtoken = "9"
 serde = { version = "1", features = ["derive"] }
 prost = "0.13"

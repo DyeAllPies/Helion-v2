@@ -1941,6 +1941,7 @@ dependencies = [
  "filetime",
  "helion-artifacts",
  "helion-auth",
+ "helion-pqcrypto",
  "helion-proto",
  "prost",
  "prost-build",

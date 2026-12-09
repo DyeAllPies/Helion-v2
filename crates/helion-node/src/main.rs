@@ -152,18 +152,12 @@ fn mtls_channel(
     identity: Option<Identity>,
     expected_coordinator_identity: &str,
 ) -> Result<Channel> {
-    // Cargo unifies rustls's `ring`/`aws-lc-rs` features across this
-    // binary's dependency graph (aws-sdk-s3 pulls aws-lc-rs), so rustls
-    // refuses to auto-select a process-level CryptoProvider and panics on
-    // the first ClientConfig build — same root cause as helion-pqcrypto's
-    // `ensure_crypto_provider` (see its doc comment), but tonic's
+    // The process-default CryptoProvider install is shared with
+    // `helion-pqcrypto` (hybrid X25519MLKEM768 provider). tonic's
     // `Endpoint::tls_config` builds its rustls ClientConfig eagerly rather
-    // than lazily, so this must run before that call, not just before
+    // than lazily, so the install must run before that call, not just before
     // `connect_lazy()`.
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+    helion_pqcrypto::ca::ensure_crypto_provider();
     let mut tls = ClientTlsConfig::new().domain_name(expected_coordinator_identity).ca_certificate(ca_cert);
     if let Some(identity) = identity {
         tls = tls.identity(identity);

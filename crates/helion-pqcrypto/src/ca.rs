@@ -12,23 +12,43 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 use crate::error::{Error, Result};
 use crate::mldsa::MlDsaKeyPair;
 
-/// Installs rustls's `ring` `CryptoProvider` as the process default, once.
+/// The rustls provider this product runs on: aws-lc-rs with the
+/// `X25519MLKEM768` post-quantum hybrid key exchange offered first, then
+/// X25519, P-256 and P-384.
 ///
-/// This crate depends on rustls with only the `ring` feature enabled, but
-/// other workspace members (sqlx, aws-sdk-s3, hyper-rustls...) pull in
-/// rustls with `aws-lc-rs` instead — Cargo unifies features across the
-/// dependency graph, so a `helion-coordinator`/`helion-node` binary link
-/// ends up with *both* providers compiled in. rustls 0.23 then refuses to
-/// auto-select one and panics ("Could not automatically determine the
-/// process-level CryptoProvider") the first time any `ServerConfig`/
-/// `ClientConfig` builder runs. Discovered via #121's first-ever
-/// `test-rust-docker.sh` run — `cargo test`'s single-process-per-binary
-/// model means whichever provider some other test/binary installed first
-/// would otherwise win by accident. Install explicitly instead.
+/// The list is explicit because aws-lc-rs's own default list puts the hybrid
+/// last, and the ring provider has no ML-KEM group at all.
+pub fn hybrid_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            kx_group::X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ],
+        ..default_provider()
+    }
+}
+
+/// Installs [`hybrid_provider`] as the process default, once: the aws-lc-rs
+/// provider with `X25519MLKEM768` offered first (then X25519, P-256, P-384).
+///
+/// The group list is explicit because aws-lc-rs's own default list puts the
+/// hybrid last and ring has no ML-KEM group. An explicit install is needed
+/// because other workspace members (sqlx, aws-sdk-s3, hyper-rustls...) pull
+/// in rustls with a different provider feature — Cargo unifies features
+/// across the dependency graph, so a `helion-coordinator`/`helion-node`
+/// binary link can end up with *two* providers compiled in. rustls 0.23 then
+/// refuses to auto-select one and panics ("Could not automatically determine
+/// the process-level CryptoProvider") the first time any `ServerConfig`/
+/// `ClientConfig` builder runs (#105, #146). A process that installed another
+/// default first keeps it (the `Err` is ignored); the process-default test in
+/// `tests/tls_kx_group.rs` catches that.
 pub fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = hybrid_provider().install_default();
     });
 }
 
