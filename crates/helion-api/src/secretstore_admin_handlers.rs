@@ -93,8 +93,8 @@ struct StatusResponse {
     loaded_versions: Vec<u32>,
 }
 
-/// Runs a rewrap sweep across both stores, then audits the outcome —
-/// mirroring `handleSecretStoreRotate` auditing *before* returning so a
+/// Runs a rewrap sweep across jobs, workflows and federation cluster
+/// tokens, then audits the outcome — mirroring `handleSecretStoreRotate` auditing *before* returning so a
 /// mid-sweep coordinator restart still leaves evidence rotation was
 /// triggered.
 async fn rotate(
@@ -308,6 +308,78 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["rewrapped_envelopes"], 1);
         assert_eq!(body["scanned_records"], 1);
+    }
+
+    fn add_federation(
+        dir: &tempfile::TempDir,
+        state: &mut SecretStoreAdminApiState,
+    ) -> (
+        Arc<crate::federation_enrollment::EnrolledClusters>,
+        Arc<crate::federation_enrollment::FederationClusterStore>,
+    ) {
+        let live = Arc::new(crate::federation_enrollment::EnrolledClusters::empty());
+        let fed = Arc::new(
+            crate::federation_enrollment::FederationClusterStore::open(
+                dir.path().join("federation"),
+                state.keyring.clone(),
+                live.clone(),
+            )
+            .unwrap(),
+        );
+        state.federation = Some(fed.clone());
+        (live, fed)
+    }
+
+    #[tokio::test]
+    async fn rotate_rewraps_a_federation_cluster_token_under_the_new_kek() {
+        let (dir, mut state, tokens) = open_state();
+        let (live, fed) = add_federation(&dir, &mut state);
+        fed.enroll("edge-1", "https://edge-1.example.com", "tok-abc123", "alice").unwrap();
+
+        state.keyring.add_kek(NonZeroU32::new(2).unwrap(), &[9u8; helion_secretstore::KEK_SIZE]).unwrap();
+        state.keyring.set_active(NonZeroU32::new(2).unwrap()).unwrap();
+        let keyring = state.keyring.clone();
+
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/admin/secretstore/rotate"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["rewrapped_envelopes"], 1);
+        assert_eq!(body["scanned_records"], 1);
+
+        // With v1 gone, a record still sealed under v1 would make this fail.
+        keyring.remove_kek(NonZeroU32::new(1).unwrap()).unwrap();
+        assert_eq!(fed.rewrap_all().unwrap(), (0, 0));
+        assert_eq!(live.snapshot().len(), 1);
+        assert_eq!(live.snapshot()[0].bearer_token, "tok-abc123");
+    }
+
+    #[tokio::test]
+    async fn rotate_fails_when_a_federation_token_kek_is_not_loaded() {
+        let (dir, mut state, tokens) = open_state();
+        let (_live, fed) = add_federation(&dir, &mut state);
+        fed.enroll("edge-1", "https://edge-1.example.com", "tok-abc123", "alice").unwrap();
+
+        state.keyring.add_kek(NonZeroU32::new(2).unwrap(), &[9u8; helion_secretstore::KEK_SIZE]).unwrap();
+        state.keyring.set_active(NonZeroU32::new(2).unwrap()).unwrap();
+        state.keyring.remove_kek(NonZeroU32::new(1).unwrap()).unwrap();
+
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/admin/secretstore/rotate"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 500);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["rewrapped_envelopes"], 0);
+        assert_eq!(body["scanned_records"], 0);
     }
 
     #[tokio::test]
