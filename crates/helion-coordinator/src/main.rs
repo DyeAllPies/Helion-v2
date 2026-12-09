@@ -820,3 +820,34 @@ async fn wait_for_shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+/// Static-scan regression guard for the keyring gate around federation
+/// enrollment. It checks exactly the forms named below in this file's own
+/// source; it is not a proof that no other form mounts the routes. A live
+/// boot without `HELION_SECRETSTORE_KEK` is a separate, later check.
+#[cfg(test)]
+mod federation_gate_tests {
+    #[test]
+    fn federation_enrollment_is_mounted_only_behind_the_keyring() {
+        let src = include_str!("main.rs");
+        let count = |needle: &str| src.matches(needle).count();
+
+        let gate = concat!("let federation", "_store = match &secret_ring {");
+        assert_eq!(count(gate), 1, "store gate");
+        assert_eq!(count(concat!("let federation", "_store")), 1, "single binding");
+        let gate_at = src.find(gate).unwrap();
+
+        let open = concat!("FederationClusterStore", "::open(");
+        assert_eq!(count(open), 1, "single open site");
+        assert!(src.find(open).unwrap() > gate_at, "open must follow the gate");
+
+        let mount_if = concat!("if let Some(store) = ", "federation_store {");
+        assert_eq!(count(mount_if), 1, "mount guard");
+        let mount = concat!("federation_enrollment_router", "(FederationEnrollmentApiState {");
+        assert_eq!(count(mount), 1, "single mount site");
+        assert!(
+            src.find(mount).unwrap() > src.find(mount_if).unwrap(),
+            "mount must follow the guard"
+        );
+    }
+}

@@ -804,3 +804,415 @@ async fn remove_cluster(
         |_| StatusCode::NO_CONTENT.into_response(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::num::NonZeroU32;
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    const URL_A: &str = "https://cluster-a.example.com";
+    const TOK: &str = "tok-s3cr3t-AAAA";
+
+    fn new_ring() -> Arc<KeyRing> {
+        Arc::new(
+            KeyRing::new(NonZeroU32::new(1).unwrap(), &[7u8; helion_secretstore::KEK_SIZE])
+                .unwrap(),
+        )
+    }
+
+    fn open_store() -> (
+        tempfile::TempDir,
+        Arc<FederationClusterStore>,
+        Arc<EnrolledClusters>,
+        Arc<KeyRing>,
+        PathBuf,
+    ) {
+        let dir = tempdir().unwrap();
+        let ring = new_ring();
+        let live = Arc::new(EnrolledClusters::empty());
+        let path = dir.path().join("federation");
+        let store = Arc::new(
+            FederationClusterStore::open(&path, ring.clone(), live.clone()).unwrap(),
+        );
+        (dir, store, live, ring, path)
+    }
+
+    fn open_state() -> (
+        tempfile::TempDir,
+        FederationEnrollmentApiState,
+        Arc<helion_auth::TokenManager>,
+        Arc<EnrolledClusters>,
+    ) {
+        let (dir, store, live, _ring, _path) = open_store();
+        let auth_store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
+        let tokens = Arc::new(helion_auth::TokenManager::new(auth_store, None).unwrap());
+        let state = FederationEnrollmentApiState {
+            store,
+            auth: AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
+        };
+        (dir, state, tokens, live)
+    }
+
+    async fn spawn(state: FederationEnrollmentApiState) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        addr
+    }
+
+    fn auth_client(token: &str) -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("valid header value"),
+        );
+        reqwest::Client::builder().default_headers(headers).build().unwrap()
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    async fn body_of(resp: reqwest::Response) -> (u16, String) {
+        let status = resp.status().as_u16();
+        (status, resp.text().await.unwrap())
+    }
+
+    #[test]
+    fn store_enroll_list_remove_round_trip() {
+        let (_dir, store, live, _ring, _path) = open_store();
+        store.enroll("a", URL_A, "tok-a", "alice").unwrap();
+        store.enroll("b", "https://cluster-b.example.com", "tok-b", "alice").unwrap();
+
+        let listed = store.list().unwrap();
+        let names: Vec<&str> = listed.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(listed.iter().all(|c| c.created_by == "alice"));
+        let snap = live.snapshot();
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].name, "a");
+        assert_eq!(snap[0].bearer_token, "tok-a");
+        assert_eq!(snap[1].name, "b");
+        assert_eq!(snap[1].bearer_token, "tok-b");
+
+        let removed = store.remove("a").unwrap();
+        assert_eq!(removed.name, "a");
+        assert_eq!(removed.base_url, URL_A);
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "b");
+        let snap = live.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].name, "b");
+
+        assert!(matches!(store.remove("a"), Err(FederationClusterError::NotFound)));
+    }
+
+    #[test]
+    fn store_enroll_twice_is_already_enrolled() {
+        let (_dir, store, live, _ring, _path) = open_store();
+        store.enroll("a", URL_A, "first-tok", "alice").unwrap();
+        let second = store.enroll("a", URL_A, "second-tok", "bob");
+        assert!(matches!(second, Err(FederationClusterError::AlreadyEnrolled)));
+        let snap = live.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].bearer_token, "first-tok");
+    }
+
+    #[test]
+    fn store_rotate_replaces_token_and_optionally_url() {
+        let (_dir, store, live, _ring, _path) = open_store();
+        store.enroll("a", URL_A, "old-tok", "alice").unwrap();
+
+        let s = store.rotate("a", None, "new-tok-1", "bob").unwrap();
+        assert_eq!(s.updated_by, "bob");
+        assert_eq!(s.created_by, "alice");
+        let snap = live.snapshot();
+        assert_eq!(snap[0].bearer_token, "new-tok-1");
+        assert_eq!(snap[0].base_url, URL_A);
+
+        let new_url = "https://cluster-a2.example.com";
+        store.rotate("a", Some(new_url), "new-tok-2", "carol").unwrap();
+        let snap = live.snapshot();
+        assert_eq!(snap[0].bearer_token, "new-tok-2");
+        assert_eq!(snap[0].base_url, new_url);
+        assert_eq!(store.list().unwrap()[0].updated_by, "carol");
+
+        assert!(matches!(
+            store.rotate("nope", None, "tok", "bob"),
+            Err(FederationClusterError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn store_token_is_sealed_on_disk_never_plaintext() {
+        let (_dir, store, _live, ring, path) = open_store();
+        store.enroll("a", URL_A, TOK, "alice").unwrap();
+
+        let record = store
+            .persistence
+            .get::<ClusterRecord>(&cluster_key("a"))
+            .unwrap();
+        let env = record.token.as_ref().expect("token is sealed");
+        assert!(!contains(&env.ciphertext, TOK.as_bytes()));
+        assert!(!contains(&env.wrapped_dek, TOK.as_bytes()));
+        let encoded = prost::Message::encode_to_vec(&record);
+        assert!(!contains(&encoded, TOK.as_bytes()));
+
+        drop(store);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!contains(&raw, TOK.as_bytes()), "token found in the db file");
+        assert!(
+            contains(&raw, b"federation/clusters/a"),
+            "scan is vacuous: record key not found in the db file"
+        );
+
+        let live2 = Arc::new(EnrolledClusters::empty());
+        let _reopened = FederationClusterStore::open(&path, ring, live2.clone()).unwrap();
+        let snap = live2.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].bearer_token, TOK);
+    }
+
+    #[test]
+    fn store_refuses_userinfo_base_url() {
+        let (_dir, store, live, _ring, _path) = open_store();
+        for url in [
+            "https://user:pw@cluster-a.example.com",
+            "https://user@cluster-a.example.com",
+            "https://:pw@cluster-a.example.com",
+        ] {
+            let err = store.enroll("a", url, TOK, "alice").unwrap_err();
+            assert!(matches!(err, FederationClusterError::Validation(_)), "{url}");
+            let msg = err.to_string();
+            for bad in ["@", "pw", "cluster-a"] {
+                assert!(!msg.contains(bad), "{url}: message {msg:?} contains {bad:?}");
+            }
+        }
+        assert!(store.list().unwrap().is_empty());
+        assert!(live.snapshot().is_empty());
+
+        store.enroll("a", URL_A, TOK, "alice").unwrap();
+        let err = store
+            .rotate("a", Some("https://user:pw@cluster-b.example.com"), "tok-2", "bob")
+            .unwrap_err();
+        assert!(matches!(err, FederationClusterError::Validation(_)));
+        assert_eq!(live.snapshot()[0].base_url, URL_A);
+        assert_eq!(store.list().unwrap()[0].base_url, URL_A);
+    }
+
+    #[test]
+    fn store_validation_errors_never_echo_the_token() {
+        let (_dir, store, _live, _ring, _path) = open_store();
+        let err = store
+            .enroll("a", URL_A, "bad token\twith-space", "alice")
+            .unwrap_err();
+        assert!(matches!(err, FederationClusterError::Validation(_)));
+        assert!(!err.to_string().contains("bad token"));
+
+        let err = store.enroll("a", URL_A, "", "alice").unwrap_err();
+        assert!(matches!(err, FederationClusterError::Validation(_)));
+        let long = "x".repeat(4097);
+        let err = store.enroll("a", URL_A, &long, "alice").unwrap_err();
+        assert!(matches!(err, FederationClusterError::Validation(_)));
+        assert!(!err.to_string().contains(&long));
+    }
+
+    #[tokio::test]
+    async fn http_enroll_list_rotate_delete_round_trip() {
+        let (_dir, state, tokens, live) = open_state();
+        let admin = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let c = auth_client(&admin);
+        let base = format!("http://{addr}/admin/federation/clusters");
+
+        let resp = c
+            .post(&base)
+            .json(&json!({"name": "a", "base_url": URL_A, "bearer_token": TOK}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["name"], "a");
+        assert_eq!(body["base_url"], URL_A);
+
+        let resp = c.get(&base).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 1);
+
+        let resp = c
+            .post(&base)
+            .json(&json!({"name": "a", "base_url": URL_A, "bearer_token": "other-tok"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409);
+
+        let resp = c
+            .put(format!("{base}/a"))
+            .json(&json!({"bearer_token": "new-tok-BBBB"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(live.snapshot()[0].bearer_token, "new-tok-BBBB");
+
+        let resp = c.delete(format!("{base}/a")).send().await.unwrap();
+        assert_eq!(resp.status(), 204);
+        assert!(live.snapshot().is_empty());
+
+        let resp = c.delete(format!("{base}/a")).send().await.unwrap();
+        assert_eq!(resp.status(), 404);
+
+        let resp = c
+            .put(format!("{base}/ghost"))
+            .json(&json!({"bearer_token": "tok-zzz"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn http_responses_never_carry_the_token() {
+        let (_dir, state, tokens, _live) = open_state();
+        let admin = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let c = auth_client(&admin);
+        let base = format!("http://{addr}/admin/federation/clusters");
+        let rotated = "rotated-tok-CCCC";
+
+        let post = c
+            .post(&base)
+            .json(&json!({"name": "a", "base_url": URL_A, "bearer_token": TOK}))
+            .send()
+            .await
+            .unwrap();
+        let post = body_of(post).await;
+        assert_eq!(post.0, 201);
+        let list = body_of(c.get(&base).send().await.unwrap()).await;
+        assert_eq!(list.0, 200);
+        let put = c
+            .put(format!("{base}/a"))
+            .json(&json!({"bearer_token": rotated}))
+            .send()
+            .await
+            .unwrap();
+        let put = body_of(put).await;
+        assert_eq!(put.0, 200);
+        let bad_name = c
+            .post(&base)
+            .json(&json!({"name": "bad name!", "base_url": URL_A, "bearer_token": TOK}))
+            .send()
+            .await
+            .unwrap();
+        let bad_name = body_of(bad_name).await;
+        assert_eq!(bad_name.0, 400);
+        let bad_token = c
+            .post(&base)
+            .json(&json!({"name": "b", "base_url": URL_A, "bearer_token": "leak me"}))
+            .send()
+            .await
+            .unwrap();
+        let bad_token = body_of(bad_token).await;
+        assert_eq!(bad_token.0, 400);
+
+        for (status, text) in [&post, &list, &put, &bad_name, &bad_token] {
+            for secret in [TOK, rotated, "leak me"] {
+                assert!(!text.contains(secret), "{status} response leaks {secret:?}: {text}");
+            }
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert!(v.get("bearer_token").is_none());
+            if let Some(items) = v["clusters"].as_array() {
+                assert!(items.iter().all(|e| e.get("bearer_token").is_none()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_userinfo_base_url_is_400_and_not_echoed() {
+        let (_dir, state, tokens, _live) = open_state();
+        let admin = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let c = auth_client(&admin);
+        let base = format!("http://{addr}/admin/federation/clusters");
+
+        let resp = c
+            .post(&base)
+            .json(&json!({
+                "name": "a",
+                "base_url": "https://user:pw@cluster-a.example.com",
+                "bearer_token": TOK,
+            }))
+            .send()
+            .await
+            .unwrap();
+        let (status, text) = body_of(resp).await;
+        assert_eq!(status, 400);
+        for bad in ["@", "pw", "cluster-a"] {
+            assert!(!text.contains(bad), "body {text:?} contains {bad:?}");
+        }
+
+        let resp = c.get(&base).send().await.unwrap();
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn http_non_admin_is_forbidden_and_anonymous_is_unauthorized() {
+        let (_dir, state, tokens, live) = open_state();
+        let user = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let admin = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let c = auth_client(&user);
+        let base = format!("http://{addr}/admin/federation/clusters");
+
+        assert_eq!(c.get(&base).send().await.unwrap().status(), 403);
+        let resp = c
+            .post(&base)
+            .json(&json!({"name": "a", "base_url": URL_A, "bearer_token": TOK}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        let resp = c
+            .put(format!("{base}/a"))
+            .json(&json!({"bearer_token": "new-tok"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        assert_eq!(c.delete(format!("{base}/a")).send().await.unwrap().status(), 403);
+
+        let anon = reqwest::Client::new().get(&base).send().await.unwrap();
+        assert_eq!(anon.status(), 401);
+
+        assert!(live.snapshot().is_empty());
+        let body: serde_json::Value = auth_client(&admin)
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["total"], 0);
+    }
+
+    #[test]
+    fn empty_enrolled_clusters_snapshot_is_empty() {
+        assert!(EnrolledClusters::empty().snapshot().is_empty());
+    }
+}
