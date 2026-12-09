@@ -221,4 +221,163 @@ mod tests {
                 .unwrap();
         assert_ne!(first.ca.cert_pem(), second.ca.cert_pem());
     }
+
+    fn handshake(
+        client_cfg: rustls::ClientConfig,
+        server_cfg: rustls::ServerConfig,
+        server_name: &str,
+    ) -> std::result::Result<(), rustls::Error> {
+        let mut client: rustls::Connection = rustls::ClientConnection::new(
+            Arc::new(client_cfg),
+            rustls::pki_types::ServerName::try_from(server_name.to_string()).unwrap(),
+        )?
+        .into();
+        let mut server: rustls::Connection =
+            rustls::ServerConnection::new(Arc::new(server_cfg))?.into();
+
+        fn pump(
+            from: &mut rustls::Connection,
+            to: &mut rustls::Connection,
+        ) -> std::result::Result<(), rustls::Error> {
+            let mut buf = Vec::new();
+            while from.wants_write() {
+                from.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                to.read_tls(&mut rd).unwrap();
+                to.process_new_packets()?;
+            }
+            Ok(())
+        }
+
+        for _ in 0..16 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+            pump(&mut client, &mut server)?;
+            pump(&mut server, &mut client)?;
+        }
+        Err(rustls::Error::General("handshake did not complete".into()))
+    }
+
+    fn kek_ring(byte: u8) -> helion_secretstore::KeyRing {
+        helion_secretstore::KeyRing::new(std::num::NonZeroU32::new(1).unwrap(), &[byte; 32])
+            .unwrap()
+    }
+
+    fn fresh_store(dir: &tempfile::TempDir) -> helion_persistence::Store {
+        helion_persistence::Store::open(dir.path().join("db")).expect("open")
+    }
+
+    #[test]
+    fn coordinator_ca_survives_restart_with_keyring() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        let first = Bundle::load_or_create_coordinator_bundle(
+            &store,
+            Some(&kek_ring(7)),
+            DEFAULT_COORDINATOR_IDENTITY,
+        )
+        .unwrap();
+        assert_eq!(
+            store.get_raw(&helion_persistence::ca_cert_key()).unwrap(),
+            first.ca.cert_pem().as_bytes()
+        );
+        assert!(matches!(
+            store.get_raw(&helion_persistence::ca_key_key()),
+            Err(helion_persistence::Error::NotFound)
+        ));
+        let enc = store.get_raw(&helion_persistence::ca_key_enc_key()).unwrap();
+        assert!(!enc.windows(11).any(|w| w == b"PRIVATE KEY"));
+
+        let node = Bundle::new_node_bundle(first.ca.clone(), "node-1").unwrap();
+        let second = Bundle::load_or_create_coordinator_bundle(
+            &store,
+            Some(&kek_ring(7)),
+            DEFAULT_COORDINATOR_IDENTITY,
+        )
+        .unwrap();
+        assert_eq!(second.ca.cert_pem(), first.ca.cert_pem());
+        assert_eq!(second.ca.cert_der(), first.ca.cert_der());
+        assert_ne!(second.cert_pem, first.cert_pem);
+        handshake(
+            node.client_tls_config().unwrap(),
+            second.server_tls_config().unwrap(),
+            DEFAULT_COORDINATOR_IDENTITY,
+        )
+        .unwrap();
+
+        // Baseline: a freshly minted CA does not accept the earlier node cert.
+        let fresh = Bundle::new_coordinator_bundle(DEFAULT_COORDINATOR_IDENTITY).unwrap();
+        assert!(handshake(
+            node.client_tls_config().unwrap(),
+            fresh.server_tls_config().unwrap(),
+            DEFAULT_COORDINATOR_IDENTITY,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn wrong_kek_fails_closed_and_keeps_the_stored_ca() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        let first = Bundle::load_or_create_coordinator_bundle(
+            &store,
+            Some(&kek_ring(7)),
+            DEFAULT_COORDINATOR_IDENTITY,
+        )
+        .unwrap();
+        let cert_before = store.get_raw(&helion_persistence::ca_cert_key()).unwrap();
+        let enc_before = store.get_raw(&helion_persistence::ca_key_enc_key()).unwrap();
+
+        let second = Bundle::load_or_create_coordinator_bundle(
+            &store,
+            Some(&kek_ring(9)),
+            DEFAULT_COORDINATOR_IDENTITY,
+        );
+        assert!(matches!(&second, Err(e) if !matches!(e, Error::SecretLocked)));
+        assert_eq!(
+            store.get_raw(&helion_persistence::ca_cert_key()).unwrap(),
+            cert_before
+        );
+        assert_eq!(
+            store.get_raw(&helion_persistence::ca_key_enc_key()).unwrap(),
+            enc_before
+        );
+
+        let third = Bundle::load_or_create_coordinator_bundle(
+            &store,
+            Some(&kek_ring(7)),
+            DEFAULT_COORDINATOR_IDENTITY,
+        )
+        .unwrap();
+        assert_eq!(third.ca.cert_pem(), first.ca.cert_pem());
+    }
+
+    #[test]
+    fn sealed_ca_without_keyring_is_locked() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        Bundle::load_or_create_coordinator_bundle(
+            &store,
+            Some(&kek_ring(7)),
+            DEFAULT_COORDINATOR_IDENTITY,
+        )
+        .unwrap();
+        let cert_before = store.get_raw(&helion_persistence::ca_cert_key()).unwrap();
+        let second = Bundle::load_or_create_coordinator_bundle(
+            &store,
+            None,
+            DEFAULT_COORDINATOR_IDENTITY,
+        );
+        assert!(matches!(second, Err(Error::SecretLocked)));
+        assert_eq!(
+            store.get_raw(&helion_persistence::ca_cert_key()).unwrap(),
+            cert_before
+        );
+    }
 }

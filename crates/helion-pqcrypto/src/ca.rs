@@ -618,4 +618,131 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
     }
+
+    fn handshake(
+        client_cfg: rustls::ClientConfig,
+        server_cfg: rustls::ServerConfig,
+        server_name: &str,
+    ) -> std::result::Result<(), rustls::Error> {
+        let mut client: rustls::Connection = rustls::ClientConnection::new(
+            Arc::new(client_cfg),
+            rustls::pki_types::ServerName::try_from(server_name.to_string()).unwrap(),
+        )?
+        .into();
+        let mut server: rustls::Connection =
+            rustls::ServerConnection::new(Arc::new(server_cfg))?.into();
+
+        fn pump(
+            from: &mut rustls::Connection,
+            to: &mut rustls::Connection,
+        ) -> std::result::Result<(), rustls::Error> {
+            let mut buf = Vec::new();
+            while from.wants_write() {
+                from.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                to.read_tls(&mut rd).unwrap();
+                to.process_new_packets()?;
+            }
+            Ok(())
+        }
+
+        for _ in 0..16 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+            pump(&mut client, &mut server)?;
+            pump(&mut server, &mut client)?;
+        }
+        Err(rustls::Error::General("handshake did not complete".into()))
+    }
+
+    #[test]
+    fn from_pem_restores_a_ca_that_chains_to_the_original() {
+        ensure_crypto_provider();
+        let a = CA::new(None).unwrap();
+        let b = CA::from_pem(a.cert_pem(), &a.key_pem().unwrap()).unwrap();
+        assert_eq!(b.cert_pem(), a.cert_pem());
+        assert_eq!(b.cert_der(), a.cert_der());
+
+        let srv = b.issue_node_cert("coordinator-test", &[]).unwrap();
+        let cli = a.issue_node_cert("node-x", &[]).unwrap();
+        handshake(
+            a.node_tls_config(&cli.cert_pem, &cli.key_pem).unwrap(),
+            b.server_tls_config(&srv.cert_pem, &srv.key_pem).unwrap(),
+            "coordinator-test",
+        )
+        .unwrap();
+
+        let srv = a.issue_node_cert("coordinator-test", &[]).unwrap();
+        let cli = b.issue_node_cert("node-x", &[]).unwrap();
+        handshake(
+            b.node_tls_config(&cli.cert_pem, &cli.key_pem).unwrap(),
+            a.server_tls_config(&srv.cert_pem, &srv.key_pem).unwrap(),
+            "coordinator-test",
+        )
+        .unwrap();
+
+        // Baseline: a server cert from an unrelated CA must be rejected.
+        let other = CA::new(None).unwrap();
+        let srv = other.issue_node_cert("coordinator-test", &[]).unwrap();
+        let cli = a.issue_node_cert("node-x", &[]).unwrap();
+        assert!(handshake(
+            a.node_tls_config(&cli.cert_pem, &cli.key_pem).unwrap(),
+            other.server_tls_config(&srv.cert_pem, &srv.key_pem).unwrap(),
+            "coordinator-test",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn from_pem_rejects_a_key_that_does_not_match_the_cert() {
+        let a = CA::new(None).unwrap();
+        let b = CA::new(None).unwrap();
+        match CA::from_pem(a.cert_pem(), &b.key_pem().unwrap()) {
+            Err(Error::InvalidInput(m)) => assert!(m.contains("key does not match"), "{m}"),
+            _ => panic!("expected InvalidInput for a mismatched key"),
+        }
+    }
+
+    #[test]
+    fn from_pem_rejects_a_cert_with_a_foreign_subject() {
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(vec!["helion-ca".to_string()]).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "Some Other CA");
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = p.self_signed(&key).unwrap();
+        match CA::from_pem(&cert.pem(), &key.serialize_pem()) {
+            Err(Error::InvalidInput(m)) => assert!(m.contains("subject"), "{m}"),
+            _ => panic!("expected InvalidInput for a foreign subject"),
+        }
+    }
+
+    #[test]
+    fn from_pem_rejects_a_malformed_key_pem() {
+        let a = CA::new(None).unwrap();
+        assert!(matches!(
+            CA::from_pem(a.cert_pem(), "not a pem"),
+            Err(Error::Cert(_))
+        ));
+    }
+
+    #[test]
+    fn from_pem_rejects_a_malformed_cert_pem() {
+        let a = CA::new(None).unwrap();
+        assert!(matches!(
+            CA::from_pem("not a pem", &a.key_pem().unwrap()),
+            Err(Error::Pem(_))
+        ));
+    }
+
+    #[test]
+    fn key_pem_is_none_for_a_read_only_ca() {
+        let a = CA::new(None).unwrap();
+        assert!(CA::from_cert_pem(a.cert_pem()).unwrap().key_pem().is_none());
+        assert!(a.key_pem().unwrap().contains("PRIVATE KEY"));
+    }
 }
