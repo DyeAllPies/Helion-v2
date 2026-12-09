@@ -36,6 +36,8 @@ the exact section that owns the feature.
 | `HELION_DEFAULT_TIMEOUT_SEC` | Runtime | `300` | Fallback job timeout when `TimeoutSeconds` is unset or ≤ 0. |
 | `HELION_ALLOWED_COMMANDS` | Runtime | _(unset)_ | Comma-separated command allowlist; unset = allow-all (dev). |
 | `HELION_RATE_LIMIT_RPS` | Coordinator | `10` | Per-node job-submission rate limit — see [security/auth.md § 2](../security/auth.md#2-rate-limiting). |
+| `HELION_RATE_LIMIT_GLOBAL_RPS` | Coordinator | `2` | Whole-router per-client-IP refill rate (req/s); must be > 0, a bad value refuses startup. |
+| `HELION_RATE_LIMIT_GLOBAL_BURST` | Coordinator | `200` | Per-client-IP burst; must be >= 1. Raised only in the E2E overlay. |
 | `HELION_SCHEDULER` | Coordinator | `roundrobin` | Scheduler policy. Options: `roundrobin`, `least`. |
 | `PORT` | Node | `8080` | Node listen port. |
 

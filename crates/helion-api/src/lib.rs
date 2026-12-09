@@ -81,9 +81,11 @@ mod auth;
 mod cluster_handlers;
 mod coordinator_server;
 mod env_denylist;
+mod federation_enrollment;
 mod global_rate_limit;
 mod groups_handlers;
 mod job_handlers;
+mod log_handlers;
 mod mtls;
 mod rate_limit;
 mod registry_handlers;
@@ -100,13 +102,17 @@ mod ws_handlers;
 pub use admin_handlers::{router as admin_router, AdminApiState};
 pub use analytics_handlers::{router as analytics_router, AnalyticsApiState};
 pub use artifact_handlers::{router as artifact_router, ArtifactApiState, ArtifactBackend};
-pub use auth::{authz_check, AuthState, AuthenticatedPrincipal};
+pub use auth::{auth_audit_scope, authz_check, AuthState, AuthenticatedPrincipal};
 pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::{CoordinatorServer, StreamRegistry};
 pub use env_denylist::{parse_env_denylist_exceptions, EnvDenylistException};
+pub use federation_enrollment::{
+    router as federation_enrollment_router, EnrolledClusters, FederationClusterStore, FederationEnrollmentApiState,
+};
 pub use global_rate_limit::{global_rate_limit, GLOBAL_BURST, GLOBAL_RATE};
 pub use groups_handlers::{router as groups_router, GroupsApiState};
 pub use job_handlers::{router as job_router, JobApiState};
+pub use log_handlers::{router as log_router, LogApiState};
 pub use mtls::{
     enforce_client_cert_tier, ClientCertTier, InvalidClientCertTier, MaybeVerifiedPeerCert, RevocationCheck,
     VerifiedPeerCert,

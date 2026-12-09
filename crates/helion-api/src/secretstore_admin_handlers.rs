@@ -2,13 +2,16 @@
 //! (feature 30, #149; the sweep itself lives in
 //! `helion_scheduler::store::JobStore::rewrap_all`/
 //! `helion_scheduler::workflow_store::WorkflowStore::rewrap_all`, ported
-//! from `internal/cluster/persistence_rotate.go` in the same issue).
+//! from `internal/cluster/persistence_rotate.go` in the same issue, plus
+//! `crate::federation_enrollment::FederationClusterStore::rewrap_all` for
+//! enrolled federation cluster tokens).
 //!
 //! ## Route map
 //!
 //!   POST /admin/secretstore/rotate  -> runs a rewrap sweep over every
-//!                                      persisted job + workflow, blocking
-//!                                      until it completes.
+//!                                      persisted job + workflow and every
+//!                                      enrolled federation cluster token,
+//!                                      blocking until it completes.
 //!   GET  /admin/secretstore/status  -> read-only keyring diagnostics.
 //!
 //! Both routes run `Action::Admin` against `Resource::system()`, matching
@@ -43,6 +46,9 @@ use crate::auth::{authz_check, webauthn_tier_check, AuthState, AuthenticatedClai
 pub struct SecretStoreAdminApiState {
     pub jobs: Arc<JobStore>,
     pub workflows: Arc<WorkflowStore>,
+    /// Enrolled federation clusters, rewrapped by the sweep too. `None`
+    /// when the store is not opened.
+    pub federation: Option<Arc<crate::federation_enrollment::FederationClusterStore>>,
     pub keyring: Arc<KeyRing>,
     /// `None` mirrors the Go original's `s.audit != nil` guard.
     pub audit: Option<Arc<AuditLogger>>,
@@ -113,7 +119,11 @@ async fn rotate(
     let result = (|| -> Result<(usize, usize), String> {
         let (jobs_rewrapped, jobs_scanned) = state.jobs.rewrap_all().map_err(|e| e.to_string())?;
         let (wf_rewrapped, wf_scanned) = state.workflows.rewrap_all().map_err(|e| e.to_string())?;
-        Ok((jobs_rewrapped + wf_rewrapped, jobs_scanned + wf_scanned))
+        let (fed_rewrapped, fed_scanned) = match &state.federation {
+            Some(store) => store.rewrap_all().map_err(|e| e.to_string())?,
+            None => (0, 0),
+        };
+        Ok((jobs_rewrapped + wf_rewrapped + fed_rewrapped, jobs_scanned + wf_scanned + fed_scanned))
     })();
 
     let active_version = state.keyring.active_version().get();
@@ -210,6 +220,7 @@ mod tests {
         let state = SecretStoreAdminApiState {
             jobs,
             workflows,
+            federation: None,
             keyring,
             audit: None,
             auth: AuthState { tokens: Arc::clone(&tokens), groups: None },

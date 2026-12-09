@@ -93,11 +93,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
-    admin_router, analytics_router, artifact_router, build_webauthn, cluster_router, groups_router, job_router,
-    registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
+    admin_router, analytics_router, artifact_router, build_webauthn, cluster_router, federation_enrollment_router,
+    groups_router, job_router, log_router, registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
     service_router, shares_router, webauthn_router, webhook_router, workflow_router, ws_router,
     AdminApiState, AnalyticsApiState, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
-    DispatchLoop, GroupsApiState, GrpcNodeDispatcher, JobApiState, RegistryApiState,
+    DispatchLoop, EnrolledClusters, FederationClusterStore, FederationEnrollmentApiState, GroupsApiState, GrpcNodeDispatcher, JobApiState, LogApiState, RegistryApiState,
     RevocationApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
     SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState, RateLimiter,
     GLOBAL_BURST, GLOBAL_RATE,
@@ -198,16 +198,23 @@ async fn main() -> Result<()> {
     // as an obvious comparison point in both processes' logs instead of only
     // surfacing as an opaque TLS handshake failure on the node's first RPC.
     tracing::info!(identity = %cfg.coordinator_identity, "mTLS coordinator identity");
-    let bundle = Bundle::new_coordinator_bundle(&cfg.coordinator_identity).context("create mTLS bundle")?;
+    let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);
+    let bundle = Bundle::load_or_create_coordinator_bundle(&auth_store, secret_ring.as_deref(), &cfg.coordinator_identity)
+        .context("load or create mTLS bundle")?;
+    if secret_ring.is_none() {
+        tracing::warn!("HELION_SECRETSTORE_KEK not set — the mTLS CA is not persisted; a coordinator restart mints a new CA and every node must be restarted with the new CA cert");
+    }
     // Wires ML-DSA out-of-band verification + coordinator-signed cert
     // issuance into Register — see `NodeRegistry::set_ca`'s doc comment.
     registry.set_ca(bundle.ca.clone());
     // Export the CA cert so out-of-cluster node agents (HELION_CA_CERT on
-    // the node side) can trust it. No-op when HELION_CA_FILE is unset.
+    // the node side) can trust it. With a keyring configured the CA is
+    // persisted in the auth store, so the exported file stays the same across
+    // restarts; without one it changes on every boot. No-op when
+    // HELION_CA_FILE is unset.
     helion_auth::write_ca_file(bundle.ca.cert_pem().as_bytes(), &cfg.ca_file).context("write CA file")?;
 
     // ── Auth: token manager + root-token rotation ───────────────────────
-    let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);
     let token_manager =
         Arc::new(TokenManager::new(auth_store, secret_ring.clone()).context("create token manager")?);
 
@@ -224,6 +231,9 @@ async fn main() -> Result<()> {
     // ── Audit log ─────────────────────────────────────────────────────
     let audit_store = Arc::new(Store::open(db_root.join("audit")).context("open audit store")?);
     let audit = Arc::new(AuditLogger::new(audit_store, Some(AUDIT_RETENTION)));
+    if let Err(err) = audit.log_coordinator_start(env!("CARGO_PKG_VERSION"), None) {
+        tracing::warn!(error = %err, "failed to log coordinator start");
+    }
 
     // ── Registry store (dataset/model metadata) ─────────────────────────
     let registry_store =
@@ -240,6 +250,33 @@ async fn main() -> Result<()> {
     // ── Webhook store (issue #9 registration/delivery, #129) ────────────
     let webhook_store =
         Arc::new(helion_webhooks::WebhookStore::open(db_root.join("webhooks")).context("open webhook store")?);
+
+    // ── Federation cluster enrollment (#196) ────────────────────────────
+    // Cluster bearer tokens are only ever stored sealed under the
+    // secretstore keyring (docs/security/auth.md), so without
+    // HELION_SECRETSTORE_KEK the store is not opened and the federation
+    // cluster list stays empty. `enrolled_clusters` is shared with the
+    // analytics routes, which read a fresh snapshot per request.
+    let enrolled_clusters = Arc::new(EnrolledClusters::empty());
+    let federation_store = match &secret_ring {
+        Some(ring) => {
+            let store = Arc::new(
+                FederationClusterStore::open(db_root.join("federation"), ring.clone(), enrolled_clusters.clone())
+                    .context("open federation cluster store")?,
+            );
+            tracing::info!(
+                clusters = enrolled_clusters.snapshot().len(),
+                "federation cluster enrollment store loaded"
+            );
+            Some(store)
+        }
+        None => {
+            tracing::info!(
+                "federation cluster enrollment disabled: HELION_SECRETSTORE_KEK is not set, so cluster bearer tokens cannot be sealed"
+            );
+            None
+        }
+    };
 
     // ── Operator-cert revocation store (feature 31 CRL, #130) ───────────
     // #152 — RevocationStore owns an Arc<Store> and is built once here,
@@ -458,6 +495,9 @@ async fn main() -> Result<()> {
         token_issue_limiter: Arc::new(RateLimiter::new(1.0, 5.0)),
     };
 
+    // The REST log route and the reconciler share one handle: redb opens a file once per process.
+    let log_store_db = Arc::new(Store::open(db_root.join("logs")).context("open log store")?);
+
     // ── Optional analytics pipeline ─────────────────────────────────────
     // `Sink::start` spawns a background task subscribed to the event bus.
     // The `Sink` handle must outlive it: the task stops when the handle's
@@ -510,9 +550,7 @@ async fn main() -> Result<()> {
             .map(|v| !v.is_empty())
             .unwrap_or(false);
         if reconcile_enabled {
-            let log_store_db =
-                Arc::new(Store::open(db_root.join("logs")).context("open log store")?);
-            let log_store = helion_logstore::PersistentLogStore::new(log_store_db);
+            let log_store = helion_logstore::PersistentLogStore::new(log_store_db.clone());
             let confirmer = helion_analytics::LogConfirmer::new(pool.clone());
             let reconciler_cfg = helion_logstore::ReconcilerConfig {
                 interval: Duration::from_secs(
@@ -535,6 +573,12 @@ async fn main() -> Result<()> {
         analytics_pool = Some(pool);
     }
 
+    let log_state = LogApiState {
+        jobs: jobs.clone(),
+        auth: auth_state.clone(),
+        log_store: Arc::new(helion_logstore::PersistentLogStore::new(log_store_db.clone())),
+    };
+
     let mut app = axum::Router::new()
         .merge(cluster_router(cluster_state))
         .merge(job_router(job_state))
@@ -548,7 +592,8 @@ async fn main() -> Result<()> {
         .merge(revocation_router(revocation_state))
         .merge(shares_router(shares_state))
         .merge(admin_router(admin_state))
-        .merge(ws_router(ws_state));
+        .merge(ws_router(ws_state))
+        .merge(log_router(log_state));
 
     // Secretstore admin routes (rotate/status, feature 30, #149) — only
     // reachable when envelope encryption is actually configured, mirroring
@@ -558,12 +603,24 @@ async fn main() -> Result<()> {
         let secretstore_admin_state = SecretStoreAdminApiState {
             jobs: jobs.clone(),
             workflows: workflows.clone(),
+            federation: federation_store.clone(),
             keyring,
             audit: Some(audit.clone()),
             auth: auth_state.clone(),
             webauthn_tier: cfg.webauthn_tier,
         };
         app = app.merge(secretstore_admin_router(secretstore_admin_state));
+    }
+
+    // Federation cluster enrollment routes (#196) — keyring-only for the
+    // same reason as the store above: no keyring, nothing to seal with.
+    if let Some(store) = federation_store {
+        app = app.merge(federation_enrollment_router(FederationEnrollmentApiState {
+            store,
+            auth: auth_state.clone(),
+            audit: Some(audit.clone()),
+            webauthn_tier: cfg.webauthn_tier,
+        }));
     }
 
     // WebAuthn/FIDO2 admin routes (#125) — gated on `HELION_WEBAUTHN_RP_ORIGIN`.
@@ -592,13 +649,23 @@ async fn main() -> Result<()> {
     // connected, mirroring Go's `apiSrv.SetAnalyticsDB(pgPool)` in the same
     // opt-in block (#184).
     if let Some(pool) = &analytics_pool {
-        let analytics_state = AnalyticsApiState::new(pool.clone(), auth_state.clone(), Some(audit.clone()));
+        let analytics_state = AnalyticsApiState::new(pool.clone(), auth_state.clone(), Some(audit.clone()))
+            .with_clusters(enrolled_clusters.clone());
         app = app.merge(analytics_router(analytics_state));
         tracing::info!("analytics query routes mounted");
     }
 
     let http_addr = cfg.http_addr.clone();
     let client_cert_tier = cfg.client_cert_tier;
+    let global_rps = cfg.global_rate_limit_rps;
+    let global_burst = cfg.global_rate_limit_burst;
+    // Persisted authz_deny / auth_failure / token_cert_cn_mismatch rows for the
+    // REST auth path; see helion_api::auth_audit_scope's doc.
+    let auth_audit = audit.clone();
+    app = app.layer(axum::middleware::from_fn(move |req, next| {
+        let auth_audit = auth_audit.clone();
+        async move { helion_api::auth_audit_scope(auth_audit, req, next).await }
+    }));
     // Feature 27 (#155) — the app-layer half of ClientCertTier enforcement
     // (401 on cert-less requests in `on`, audit-log in `warn`/`on`),
     // composed once around the whole router rather than threaded through
@@ -612,7 +679,14 @@ async fn main() -> Result<()> {
     // auth outcome. Composed outermost (added last, so it runs first)
     // since it's the last line of defense against a request flood that
     // never reaches a specific handler's own gating.
-    let global_limiter = Arc::new(RateLimiter::new(GLOBAL_RATE, GLOBAL_BURST));
+    if global_rps != GLOBAL_RATE || global_burst != GLOBAL_BURST {
+        tracing::warn!(
+            rps = global_rps,
+            burst = global_burst,
+            "global per-IP rate limiter overridden by HELION_RATE_LIMIT_GLOBAL_RPS/_BURST"
+        );
+    }
+    let global_limiter = Arc::new(RateLimiter::new(global_rps, global_burst));
     app = app.layer(axum::middleware::from_fn(move |req, next| {
         let global_limiter = global_limiter.clone();
         async move { helion_api::global_rate_limit(&global_limiter, req, next).await }

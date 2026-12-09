@@ -197,15 +197,16 @@ surfaces at the same point (first RPC over the mTLS channel), just with
 enough context in both processes' logs to diagnose it without reading
 `bundle.rs`'s doc comments first.
 
-### Cluster enrollment credential storage (#174) — binding constraint, not yet a code review
+### Cluster enrollment credential storage (#174)
 
 `crates/helion-api/src/analytics_handlers.rs`'s `ClusterConfig` (#42)
 holds a long-lived bearer token used for outbound, admin-scoped
 cross-cluster API calls (`federation-aggregate` and #173's per-panel
-`federation/*` endpoints). `AnalyticsApiState.clusters` is still `Arc<Vec<ClusterConfig>>::default()` —
-empty, unwired — every federation route 501s until Phase 6 enrollment
-config lands, so there is no enrollment-storage implementation to
-review yet. #172's precedent doesn't apply directly (that review had
+`federation/*` endpoints). When this requirement was written,
+`AnalyticsApiState.clusters` was always empty and every federation route
+501'd; since #196 it is filled from the sealed enrollment store described
+under "Implementation (#196)" below, and stays empty (routes still 501)
+only when no keyring is configured or no cluster is enrolled. #172's precedent doesn't apply directly (that review had
 concrete code, deliberately reintroducing a known-accepted risk shape);
 this is instead a **binding requirement for whoever writes the Phase 6
 wiring**, decided ahead of time so "plaintext env var" isn't the path of
@@ -237,9 +238,43 @@ file. Rationale:
 
 **Out of scope here, tracked separately:** reviewing the actual
 enrollment-config implementation (how `ClusterConfig` values reach
-`AnalyticsApiState.clusters` at startup) once Phase 6 wiring writes it —
-that needs real code to review, which doesn't exist yet. See the
-follow-up issue filed alongside this doc update.
+`AnalyticsApiState.clusters`) was left to the follow-up issue filed
+alongside this doc update; that implementation is described under
+"Implementation (#196)" below.
+
+**Implementation (#196).** `crates/helion-api/src/federation_enrollment.rs`
+keeps one record per cluster in a redb store at `db_root/federation`
+(key `federation/clusters/<name>`). The record holds `name`, `base_url`,
+created/updated stamps and the token as a `KeyRing` `EncryptedEnvValue`
+sealed under the active KEK; the plaintext token is never written to disk.
+There is no plaintext fallback: without `HELION_SECRETSTORE_KEK` the store
+is not opened, the enrollment routes are not mounted, and the cluster list
+stays empty. Operators manage entries over admin REST (`Action::Admin` on
+`Resource::system()` plus the WebAuthn tier check):
+
+- `GET /admin/federation/clusters` — list (no token field exists in the response).
+- `POST /admin/federation/clusters` `{name, base_url, bearer_token}` — enroll; 409 if the name exists.
+- `PUT /admin/federation/clusters/{name}` `{bearer_token, base_url?}` — rotate the token (and optionally the URL).
+- `DELETE /admin/federation/clusters/{name}` — remove.
+
+Inputs are validated before anything is sealed: names are 1-64 characters
+of `[A-Za-z0-9._-]`, `base_url` must be `http`/`https` with a host and an
+IP-literal host must pass the same blocked-target check as the outbound
+fetch, and the token must be 1-4096 bytes of visible ASCII. Every mutation
+re-reads the store and swaps the unsealed list the federation routes read,
+so a change is live on the next request without a restart. Each successful
+mutation emits `federation.cluster_enrolled`, `federation.cluster_rotated`
+or `federation.cluster_removed`, with details carrying `name` and
+`base_url` only. Tokens appear in no response, error message, log line or
+audit detail.
+
+The `POST /admin/secretstore/rotate` sweep also rewraps every cluster token
+not under the active KEK version, under the store's write lock, then
+reloads the live list, and counts each in `rewrapped_envelopes` and
+`scanned_records`. A token it cannot rewrap stops the sweep (500) with an
+error log naming the cluster and KEK version. A record that cannot be unsealed at load is
+skipped with an error log naming the cluster and KEK version, left on
+disk, and the coordinator still boots.
 
 ## 4. Principal model (feature 35)
 

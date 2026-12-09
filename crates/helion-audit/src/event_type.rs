@@ -79,6 +79,12 @@ pub enum EventType {
     AnalyticsQuery,
     #[serde(rename = "analytics.federation_export")]
     AnalyticsFederationExport,
+    #[serde(rename = "federation.cluster_enrolled")]
+    FederationClusterEnrolled,
+    #[serde(rename = "federation.cluster_rotated")]
+    FederationClusterRotated,
+    #[serde(rename = "federation.cluster_removed")]
+    FederationClusterRemoved,
     #[serde(rename = "datasets.upload_url_issued")]
     DatasetUploadUrlIssued,
     #[serde(rename = "datasets.upload_proxy_put")]
@@ -149,6 +155,9 @@ impl EventType {
             Self::ServiceUnhealthy => "service.unhealthy",
             Self::AnalyticsQuery => "analytics.query",
             Self::AnalyticsFederationExport => "analytics.federation_export",
+            Self::FederationClusterEnrolled => "federation.cluster_enrolled",
+            Self::FederationClusterRotated => "federation.cluster_rotated",
+            Self::FederationClusterRemoved => "federation.cluster_removed",
             Self::DatasetUploadUrlIssued => "datasets.upload_url_issued",
             Self::DatasetUploadProxyPut => "datasets.upload_proxy_put",
             Self::DatasetMultipartInit => "datasets.multipart_init",

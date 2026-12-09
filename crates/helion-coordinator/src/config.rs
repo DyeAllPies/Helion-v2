@@ -67,6 +67,17 @@ pub struct Config {
     /// scheduler setup) since `Policy` trait objects aren't cloneable
     /// (#160). `None` means unset — round-robin.
     pub scheduler_policy: Option<String>,
+    /// `HELION_RATE_LIMIT_GLOBAL_RPS` — refill rate (req/s) of the whole-router
+    /// per-client-IP limiter. Defaults to `helion_api::GLOBAL_RATE`, matching
+    /// Go's `globalRate`. The knob exists so a single-IP test harness (the E2E
+    /// compose overlay) can raise the bucket. Must be > 0; there is no off
+    /// value, and a bad value is fatal.
+    pub global_rate_limit_rps: f64,
+    /// `HELION_RATE_LIMIT_GLOBAL_BURST` — burst size of the same limiter.
+    /// Defaults to `helion_api::GLOBAL_BURST`, matching Go's `globalBurst`.
+    /// Same purpose as `global_rate_limit_rps`. Must be >= 1 (a burst below 1
+    /// would reject every request); there is no off value.
+    pub global_rate_limit_burst: f64,
 }
 
 pub struct WebauthnConfig {
@@ -83,7 +94,10 @@ pub struct AnalyticsConfig {
 }
 
 fn env_or(key: &str, default: &str) -> String {
-    env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
+    env::var(key)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
 }
 
 pub(crate) fn env_int(key: &str, default: i64) -> i64 {
@@ -110,6 +124,23 @@ fn env_bool(key: &str, default: bool) -> anyhow::Result<bool> {
     }
 }
 
+/// Reads a positive finite `f64` env var. Unset or empty returns `default`;
+/// anything else is trimmed and parsed, and a parse error, a non-finite value
+/// or a value below `min` is fatal. Fatal on purpose (unlike `env_int`'s
+/// warn-and-default): a mistyped limiter knob must refuse startup rather than
+/// silently change or disable the limiter.
+fn env_positive_f64(key: &str, default: f64, min: f64) -> anyhow::Result<f64> {
+    match env::var(key) {
+        Ok(v) if !v.is_empty() => match v.trim().parse::<f64>() {
+            Ok(n) if n.is_finite() && n >= min => Ok(n),
+            _ => anyhow::bail!(
+                "invalid value for {key}: {v:?} (must be a finite number >= {min})"
+            ),
+        },
+        _ => Ok(default),
+    }
+}
+
 /// Parses `HELION_NODE_PINS`: `nodeID1:sha256hex,nodeID2:sha256hex,...`.
 /// Whitespace around entries/components is trimmed; empty entries are
 /// skipped. Each fingerprint must be exactly 64 lowercase-hex characters.
@@ -126,15 +157,19 @@ fn parse_node_pins(raw: &str) -> anyhow::Result<Vec<(String, String)>> {
         if entry.is_empty() {
             continue;
         }
-        let (node_id, fp) = entry
-            .split_once(':')
-            .ok_or_else(|| anyhow::anyhow!("HELION_NODE_PINS: entry {entry:?} missing ':' separator"))?;
+        let (node_id, fp) = entry.split_once(':').ok_or_else(|| {
+            anyhow::anyhow!("HELION_NODE_PINS: entry {entry:?} missing ':' separator")
+        })?;
         let node_id = node_id.trim();
         let fp = fp.trim();
         if node_id.is_empty() {
             anyhow::bail!("HELION_NODE_PINS: entry {entry:?} has empty node ID");
         }
-        if fp.len() != 64 || !fp.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) {
+        if fp.len() != 64
+            || !fp
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        {
             anyhow::bail!(
                 "HELION_NODE_PINS: entry {entry:?}: fingerprint must be 64 lowercase hex chars"
             );
@@ -154,8 +189,10 @@ impl Config {
         let token_file = env_or("HELION_TOKEN_FILE", "/var/lib/helion/root-token");
         let node_pins = parse_node_pins(&env::var("HELION_NODE_PINS").unwrap_or_default())?;
         let ca_file = env_or("HELION_CA_FILE", "");
-        let coordinator_identity =
-            env_or("HELION_COORDINATOR_IDENTITY", helion_auth::DEFAULT_COORDINATOR_IDENTITY);
+        let coordinator_identity = env_or(
+            "HELION_COORDINATOR_IDENTITY",
+            helion_auth::DEFAULT_COORDINATOR_IDENTITY,
+        );
 
         // #157: Go's coordinator cert carries a fixed CN ("helion-coordinator")
         // but nodes dial with a *different* hardcoded server-name expectation
@@ -181,7 +218,9 @@ impl Config {
             Ok(dsn) if !dsn.is_empty() => Some(AnalyticsConfig {
                 dsn,
                 batch_size: env_int("HELION_ANALYTICS_BATCH", 100).max(1) as usize,
-                flush_interval: Duration::from_millis(env_int("HELION_ANALYTICS_FLUSH_MS", 500).max(1) as u64),
+                flush_interval: Duration::from_millis(
+                    env_int("HELION_ANALYTICS_FLUSH_MS", 500).max(1) as u64,
+                ),
                 buffer_limit: env_int("HELION_ANALYTICS_BUFFER", 10_000).max(1) as usize,
             }),
             _ => None,
@@ -209,13 +248,25 @@ impl Config {
         let scheduler_policy = env::var("HELION_SCHEDULER").ok().filter(|v| !v.is_empty());
         helion_scheduler::scheduler::policy_from_env_value(scheduler_policy.as_deref())?;
 
-        let client_cert_tier: helion_api::ClientCertTier = env::var("HELION_REST_CLIENT_CERT_REQUIRED")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(|v| v.parse())
-            .transpose()
-            .map_err(|err| anyhow::anyhow!("HELION_REST_CLIENT_CERT_REQUIRED: {err}"))?
-            .unwrap_or_default();
+        let client_cert_tier: helion_api::ClientCertTier =
+            env::var("HELION_REST_CLIENT_CERT_REQUIRED")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|err| anyhow::anyhow!("HELION_REST_CLIENT_CERT_REQUIRED: {err}"))?
+                .unwrap_or_default();
+
+        let global_rate_limit_rps = env_positive_f64(
+            "HELION_RATE_LIMIT_GLOBAL_RPS",
+            helion_api::GLOBAL_RATE,
+            f64::MIN_POSITIVE,
+        )?;
+        let global_rate_limit_burst = env_positive_f64(
+            "HELION_RATE_LIMIT_GLOBAL_BURST",
+            helion_api::GLOBAL_BURST,
+            1.0,
+        )?;
 
         Ok(Config {
             db_path,
@@ -233,6 +284,8 @@ impl Config {
             artifacts,
             client_cert_tier,
             scheduler_policy,
+            global_rate_limit_rps,
+            global_rate_limit_burst,
         })
     }
 }
@@ -261,7 +314,8 @@ pub fn secretstore_keyring_from_env() -> anyhow::Result<Option<Arc<KeyRing>>> {
     let version = NonZeroU32::new(version.max(0) as u32)
         .ok_or_else(|| anyhow::anyhow!("HELION_SECRETSTORE_KEK_VERSION must be non-zero"))?;
 
-    let ring = KeyRing::new(version, &kek).map_err(|err| anyhow::anyhow!("create secretstore keyring: {err}"))?;
+    let ring = KeyRing::new(version, &kek)
+        .map_err(|err| anyhow::anyhow!("create secretstore keyring: {err}"))?;
     kek.fill(0);
 
     for v in 1..=16u32 {
@@ -287,6 +341,22 @@ pub fn secretstore_keyring_from_env() -> anyhow::Result<Option<Arc<KeyRing>>> {
 mod tests {
     use super::*;
 
+    /// Serializes every test that sets or removes a `HELION_*` variable or
+    /// calls `Config::from_env()` / `secretstore_keyring_from_env()`: the
+    /// environment is process-global and `Config::from_env()` reads every
+    /// `HELION_*` variable, so a per-variable lock still lets one test's
+    /// variable break another's `from_env()` (e.g. `HELION_EXTRA_SANS` is
+    /// startup-fatal).
+    static CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Takes `CONFIG_ENV_LOCK`, recovering from poisoning so one failing
+    /// env test does not cascade into every other one.
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn parse_node_pins_empty_is_empty() {
         assert!(parse_node_pins("").unwrap().is_empty());
@@ -298,7 +368,13 @@ mod tests {
         let fp = "a".repeat(64);
         let raw = format!("node-1:{fp}, node-2:{fp}");
         let pins = parse_node_pins(&raw).unwrap();
-        assert_eq!(pins, vec![("node-1".to_string(), fp.clone()), ("node-2".to_string(), fp)]);
+        assert_eq!(
+            pins,
+            vec![
+                ("node-1".to_string(), fp.clone()),
+                ("node-2".to_string(), fp)
+            ]
+        );
     }
 
     #[test]
@@ -317,13 +393,9 @@ mod tests {
         assert!(parse_node_pins(&format!("node-1:{fp}")).is_err());
     }
 
-    /// Serializes tests that set `HELION_EXTRA_SANS` — it's process-global
-    /// state and `Config::from_env` reads the real environment.
-    static EXTRA_SANS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn extra_sans_env_var_is_startup_fatal() {
-        let _guard = EXTRA_SANS_ENV_LOCK.lock().unwrap();
+        let _guard = lock_env();
         std::env::set_var("HELION_EXTRA_SANS", "coordinator,localhost");
         let err = match Config::from_env() {
             Ok(_) => panic!("HELION_EXTRA_SANS must be rejected, not silently ignored"),
@@ -335,26 +407,25 @@ mod tests {
 
     #[test]
     fn extra_sans_unset_is_fine() {
-        let _guard = EXTRA_SANS_ENV_LOCK.lock().unwrap();
+        let _guard = lock_env();
         std::env::remove_var("HELION_EXTRA_SANS");
         assert!(Config::from_env().is_ok());
     }
 
-    /// Serializes tests that set `HELION_COORDINATOR_IDENTITY` — same
-    /// process-global-env concern as `EXTRA_SANS_ENV_LOCK`.
-    static COORDINATOR_IDENTITY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn coordinator_identity_defaults_to_helion_coordinator() {
-        let _guard = COORDINATOR_IDENTITY_ENV_LOCK.lock().unwrap();
+        let _guard = lock_env();
         std::env::remove_var("HELION_COORDINATOR_IDENTITY");
         let cfg = Config::from_env().unwrap();
-        assert_eq!(cfg.coordinator_identity, helion_auth::DEFAULT_COORDINATOR_IDENTITY);
+        assert_eq!(
+            cfg.coordinator_identity,
+            helion_auth::DEFAULT_COORDINATOR_IDENTITY
+        );
     }
 
     #[test]
     fn coordinator_identity_is_overridable() {
-        let _guard = COORDINATOR_IDENTITY_ENV_LOCK.lock().unwrap();
+        let _guard = lock_env();
         std::env::set_var("HELION_COORDINATOR_IDENTITY", "coordinator-b");
         let cfg = Config::from_env().unwrap();
         std::env::remove_var("HELION_COORDINATOR_IDENTITY");
@@ -363,15 +434,12 @@ mod tests {
 
     #[test]
     fn env_bool_rejects_garbage() {
+        let _guard = lock_env();
         std::env::set_var("HELION_TEST_BOOL_GARBAGE", "banana");
         let result = env_bool("HELION_TEST_BOOL_GARBAGE", true);
         std::env::remove_var("HELION_TEST_BOOL_GARBAGE");
         assert!(result.is_err());
     }
-
-    /// Serializes the KEK-env-var tests since they all mutate the same
-    /// process-global `HELION_SECRETSTORE_KEK*` vars.
-    static KEK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn clear_kek_env() {
         std::env::remove_var("HELION_SECRETSTORE_KEK");
@@ -383,14 +451,14 @@ mod tests {
 
     #[test]
     fn secretstore_keyring_unset_is_none() {
-        let _guard = KEK_ENV_LOCK.lock().unwrap();
+        let _guard = lock_env();
         clear_kek_env();
         assert!(secretstore_keyring_from_env().unwrap().is_none());
     }
 
     #[test]
     fn secretstore_keyring_invalid_kek_errors() {
-        let _guard = KEK_ENV_LOCK.lock().unwrap();
+        let _guard = lock_env();
         clear_kek_env();
         std::env::set_var("HELION_SECRETSTORE_KEK", "not-a-valid-key");
         let result = secretstore_keyring_from_env();
@@ -400,7 +468,7 @@ mod tests {
 
     #[test]
     fn secretstore_keyring_zero_version_errors() {
-        let _guard = KEK_ENV_LOCK.lock().unwrap();
+        let _guard = lock_env();
         clear_kek_env();
         std::env::set_var("HELION_SECRETSTORE_KEK", hex::encode([7u8; 32]));
         std::env::set_var("HELION_SECRETSTORE_KEK_VERSION", "0");
@@ -411,12 +479,14 @@ mod tests {
 
     #[test]
     fn secretstore_keyring_loads_active_and_extra_versions() {
-        let _guard = KEK_ENV_LOCK.lock().unwrap();
+        let _guard = lock_env();
         clear_kek_env();
         std::env::set_var("HELION_SECRETSTORE_KEK", hex::encode([7u8; 32]));
         std::env::set_var("HELION_SECRETSTORE_KEK_VERSION", "2");
         std::env::set_var("HELION_SECRETSTORE_KEK_V1", hex::encode([9u8; 32]));
-        let ring = secretstore_keyring_from_env().unwrap().expect("ring configured");
+        let ring = secretstore_keyring_from_env()
+            .unwrap()
+            .expect("ring configured");
         clear_kek_env();
 
         assert_eq!(ring.active_version().get(), 2);

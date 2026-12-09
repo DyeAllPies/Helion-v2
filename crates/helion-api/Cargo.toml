@@ -16,9 +16,11 @@ helion-audit       = { path = "../helion-audit" }
 helion-pqcrypto    = { path = "../helion-pqcrypto" }
 helion-registry    = { path = "../helion-registry" }
 helion-groups      = { path = "../helion-groups" }
+helion-logstore    = { path = "../helion-logstore" }
 helion-secretstore = { path = "../helion-secretstore" }
 helion-metrics     = { path = "../helion-metrics" }
 prometheus = "0.14"
+prost = "0.13"
 helion-webauthn    = { path = "../helion-webauthn" }
 helion-artifacts   = { path = "../helion-artifacts" }
 helion-webhooks    = { path = "../helion-webhooks" }

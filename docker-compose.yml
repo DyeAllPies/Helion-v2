@@ -96,8 +96,12 @@ services:
   # Nodes connect only when HELION_ARTIFACTS_BACKEND=s3 is set. The
   # non-SSL endpoint is fine for dev — the S3Store logs a WARN at
   # startup to make sure a production deploy notices.
+  # The upstream minio/minio and minio/mc images were removed from Docker
+  # Hub; these are the Pigsty-maintained community fork, pinned by release
+  # tag and index digest. quay.io/minio/minio and quay.io/minio/mc are the
+  # drop-in alternative if the fork is ever unwanted.
   minio:
-    image: minio/minio:latest
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
     container_name: helion-minio
     profiles: ["ml"]
     networks:
@@ -123,7 +127,7 @@ services:
   # service — kept in the ml profile so the main up path isn't
   # blocked by it.
   minio-bootstrap:
-    image: minio/mc:latest
+    image: pgsty/mc:RELEASE.2026-10-26T00-00-00Z@sha256:ce62c9053c69ce12a527a322345b5ad9f44b5f8a7b8189f82e516f2e3f30f1d8
     container_name: helion-minio-bootstrap
     profiles: ["ml"]
     depends_on:

@@ -18,11 +18,14 @@
 //! ported as `reveal_secret`/`check_secret_reveal_policy` (#165), mirroring
 //! Go's `handlers_admin.go::handleRevealSecret`.
 //!
-//! No `job.submit`/`job.priority_edit` audit events yet outside the
-//! env-denylist ones above (mirrors `workflow_handlers.rs`: optional
-//! `audit` field, `tracing::warn!` on log failure) — unlike
-//! `cluster_handlers.rs`'s `/audit` GET route, most of this module still
-//! doesn't write audit events for every Job-mutating route.
+//! A successful submit writes `job_submit` (and `?dry_run=true` writes
+//! `job_dry_run` instead) with Go's detail fields: `job_id`, `command`,
+//! the declared `secret_keys` names (never their values), `resource_owner`
+//! and, when the request carried a verified client cert, `operator_cn`.
+//! Rejected submits write no `job_submit`. Audit is optional (`audit`
+//! field) and a log failure is a `tracing::warn!`, never a request
+//! failure, mirroring `workflow_handlers.rs`. `job_priority_edit` is still
+//! not written.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -120,8 +123,12 @@ impl FromRef<JobApiState> for AuthState {
 }
 
 fn job_resource(job: &JobRecord) -> Resource {
-    Resource::job(job.id.clone(), job.owner_principal.clone(), job.workflow_id())
-        .with_shares(job.shares())
+    Resource::job(
+        job.id.clone(),
+        job.owner_principal.clone(),
+        job.workflow_id(),
+    )
+    .with_shares(job.shares())
 }
 
 pub fn router(state: JobApiState) -> Router {
@@ -414,8 +421,17 @@ struct ErrorResponse {
     error: String,
 }
 
-pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
-    (status, Json(ErrorResponse { error: message.into() })).into_response()
+pub(crate) fn error_response(
+    status: StatusCode,
+    message: impl Into<String>,
+) -> axum::response::Response {
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 // ── JobRecord helper accessors (no equivalent on JobRecord itself) ────────
@@ -426,7 +442,10 @@ trait JobRecordExt {
 
 impl JobRecordExt for JobRecord {
     fn workflow_id(&self) -> String {
-        self.spec.as_ref().and_then(|s| s.workflow_id.clone()).unwrap_or_default()
+        self.spec
+            .as_ref()
+            .and_then(|s| s.workflow_id.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -449,7 +468,9 @@ fn validate_local_path(p: &str) -> Result<(), String> {
         return Err("local_path is required".into());
     }
     if p.len() > MAX_ARTIFACT_LOCAL_PATH {
-        return Err(format!("local_path must not exceed {MAX_ARTIFACT_LOCAL_PATH} bytes"));
+        return Err(format!(
+            "local_path must not exceed {MAX_ARTIFACT_LOCAL_PATH} bytes"
+        ));
     }
     if p.contains('\0') {
         return Err("local_path must not contain NUL".into());
@@ -460,7 +481,9 @@ fn validate_local_path(p: &str) -> Result<(), String> {
     if p.starts_with('/') {
         return Err("local_path must be relative".into());
     }
-    if p.split('/').any(|seg| seg.is_empty() || seg == ".." || seg == ".") {
+    if p.split('/')
+        .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+    {
         return Err("local_path must not contain empty, '.', or '..' segments".into());
     }
     Ok(())
@@ -478,7 +501,9 @@ pub(crate) fn validate_artifact_bindings(
     require_uri: bool,
 ) -> Result<(), String> {
     if bindings.len() > MAX_ARTIFACT_BINDINGS {
-        return Err(format!("{kind} must not exceed {MAX_ARTIFACT_BINDINGS} entries"));
+        return Err(format!(
+            "{kind} must not exceed {MAX_ARTIFACT_BINDINGS} entries"
+        ));
     }
     let mut seen = std::collections::HashSet::with_capacity(bindings.len());
     for (i, b) in bindings.iter().enumerate() {
@@ -492,22 +517,30 @@ pub(crate) fn validate_artifact_bindings(
             return Err(format!("{kind}[{i}].{msg}"));
         }
         if b.uri.len() > MAX_ARTIFACT_URI_LEN {
-            return Err(format!("{kind}[{i}].uri must not exceed {MAX_ARTIFACT_URI_LEN} bytes"));
+            return Err(format!(
+                "{kind}[{i}].uri must not exceed {MAX_ARTIFACT_URI_LEN} bytes"
+            ));
         }
         if b.uri.bytes().any(|c| c == 0 || c < 0x20 || c == 0x7f) {
-            return Err(format!("{kind}[{i}].uri must not contain NUL or control bytes"));
+            return Err(format!(
+                "{kind}[{i}].uri must not contain NUL or control bytes"
+            ));
         }
         if require_uri && b.uri.is_empty() {
             return Err(format!("{kind}[{i}].uri is required"));
         }
         if !require_uri && !b.uri.is_empty() {
-            return Err(format!("{kind}[{i}].uri must be empty on submit (assigned by runtime)"));
+            return Err(format!(
+                "{kind}[{i}].uri must be empty on submit (assigned by runtime)"
+            ));
         }
         if require_uri && !is_allowed_artifact_scheme(&b.uri) {
             return Err(format!("{kind}[{i}].uri scheme must be file:// or s3://"));
         }
         // Feature 25 layer 3 — dangerous-path / loader-library guards.
-        if let Err(msg) = crate::env_denylist::check_dangerous_artifact_binding(&b.uri, &b.local_path) {
+        if let Err(msg) =
+            crate::env_denylist::check_dangerous_artifact_binding(&b.uri, &b.local_path)
+        {
             return Err(format!("{kind}[{i}].{msg}"));
         }
     }
@@ -516,17 +549,23 @@ pub(crate) fn validate_artifact_bindings(
 
 pub(crate) fn validate_node_selector(sel: &HashMap<String, String>) -> Result<(), String> {
     if sel.len() > MAX_NODE_SELECTOR_ENTRIES {
-        return Err(format!("node_selector must not exceed {MAX_NODE_SELECTOR_ENTRIES} entries"));
+        return Err(format!(
+            "node_selector must not exceed {MAX_NODE_SELECTOR_ENTRIES} entries"
+        ));
     }
     for (k, v) in sel {
         if k.is_empty() || k.len() > MAX_NODE_SELECTOR_KEY_LEN {
-            return Err(format!("node_selector keys must be 1-{MAX_NODE_SELECTOR_KEY_LEN} bytes"));
+            return Err(format!(
+                "node_selector keys must be 1-{MAX_NODE_SELECTOR_KEY_LEN} bytes"
+            ));
         }
         if k.contains('=') || k.contains('\0') {
             return Err("node_selector keys must not contain '=' or NUL".into());
         }
         if v.len() > MAX_NODE_SELECTOR_VAL_LEN {
-            return Err(format!("node_selector values must not exceed {MAX_NODE_SELECTOR_VAL_LEN} bytes"));
+            return Err(format!(
+                "node_selector values must not exceed {MAX_NODE_SELECTOR_VAL_LEN} bytes"
+            ));
         }
         if v.contains('\0') {
             return Err("node_selector values must not contain NUL".into());
@@ -549,25 +588,37 @@ pub(crate) fn validate_service_spec(s: &ServiceSpecRequest) -> Result<(), String
         return Err("service.health_path must start with '/'".into());
     }
     if s.health_path.len() > MAX_HEALTH_PATH_LEN {
-        return Err(format!("service.health_path must not exceed {MAX_HEALTH_PATH_LEN} bytes"));
+        return Err(format!(
+            "service.health_path must not exceed {MAX_HEALTH_PATH_LEN} bytes"
+        ));
     }
-    if s.health_path.chars().any(|c| c.is_whitespace() || c == '\0') {
+    if s.health_path
+        .chars()
+        .any(|c| c.is_whitespace() || c == '\0')
+    {
         return Err("service.health_path must not contain whitespace or NUL".into());
     }
     if s.health_initial_ms > MAX_SERVICE_HEALTH_INITIAL_MS {
-        return Err(format!("service.health_initial_ms must not exceed {MAX_SERVICE_HEALTH_INITIAL_MS} (30 min)"));
+        return Err(format!(
+            "service.health_initial_ms must not exceed {MAX_SERVICE_HEALTH_INITIAL_MS} (30 min)"
+        ));
     }
     Ok(())
 }
 
 /// Mirrors `validateSecretKeys`: every declared key must be a real `env`
 /// key, no duplicates, no empties, capped count.
-pub(crate) fn validate_secret_keys(env: &HashMap<String, String>, secret_keys: &[String]) -> Result<(), String> {
+pub(crate) fn validate_secret_keys(
+    env: &HashMap<String, String>,
+    secret_keys: &[String],
+) -> Result<(), String> {
     if secret_keys.is_empty() {
         return Ok(());
     }
     if secret_keys.len() > MAX_SECRET_KEYS {
-        return Err(format!("secret_keys must not exceed {MAX_SECRET_KEYS} entries"));
+        return Err(format!(
+            "secret_keys must not exceed {MAX_SECRET_KEYS} entries"
+        ));
     }
     let mut seen = std::collections::HashSet::with_capacity(secret_keys.len());
     for k in secret_keys {
@@ -590,18 +641,24 @@ pub(crate) fn validate_secret_keys(env: &HashMap<String, String>, secret_keys: &
 /// `validateSubmitRequest`.
 fn validate_resource_limits(limits: &ResourceLimitsRequest) -> Result<(), String> {
     if limits.memory_bytes > 0 && limits.memory_bytes < MIN_MEMORY_BYTES {
-        return Err(format!("limits.memory_bytes must be at least {MIN_MEMORY_BYTES} when set"));
+        return Err(format!(
+            "limits.memory_bytes must be at least {MIN_MEMORY_BYTES} when set"
+        ));
     }
     if limits.cpu_period_us > 0
         && !(MIN_CPU_PERIOD_US..=MAX_CPU_PERIOD_US).contains(&limits.cpu_period_us)
     {
-        return Err(format!("limits.cpu_period_us must be in [{MIN_CPU_PERIOD_US}, {MAX_CPU_PERIOD_US}]"));
+        return Err(format!(
+            "limits.cpu_period_us must be in [{MIN_CPU_PERIOD_US}, {MAX_CPU_PERIOD_US}]"
+        ));
     }
     if limits.cpu_quota_us > 0
         && limits.cpu_period_us > 0
         && limits.cpu_quota_us > limits.cpu_period_us * MAX_CPU_CORES
     {
-        return Err(format!("limits.cpu_quota_us must not exceed {MAX_CPU_CORES} \u{d7} cpu_period_us"));
+        return Err(format!(
+            "limits.cpu_quota_us must not exceed {MAX_CPU_CORES} \u{d7} cpu_period_us"
+        ));
     }
     Ok(())
 }
@@ -628,10 +685,14 @@ fn validate_submit_request(req: &SubmitRequest) -> Result<(), String> {
         }
     }
     if req.timeout_seconds > MAX_TIMEOUT_SECONDS {
-        return Err(format!("timeout_seconds must not exceed {MAX_TIMEOUT_SECONDS}"));
+        return Err(format!(
+            "timeout_seconds must not exceed {MAX_TIMEOUT_SECONDS}"
+        ));
     }
     if req.working_dir.len() > MAX_WORKING_DIR_LEN {
-        return Err(format!("working_dir must not exceed {MAX_WORKING_DIR_LEN} bytes"));
+        return Err(format!(
+            "working_dir must not exceed {MAX_WORKING_DIR_LEN} bytes"
+        ));
     }
     if req.working_dir.contains('\0') {
         return Err("working_dir must not contain NUL".into());
@@ -656,14 +717,20 @@ fn validate_submit_request(req: &SubmitRequest) -> Result<(), String> {
 
 // ── Conversions ──────────────────────────────────────────────────────────
 
-pub(crate) fn convert_bindings(bindings: Vec<ArtifactBindingRequest>) -> Vec<ArtifactBindingRecord> {
+pub(crate) fn convert_bindings(
+    bindings: Vec<ArtifactBindingRequest>,
+) -> Vec<ArtifactBindingRecord> {
     bindings
         .into_iter()
         .map(|b| ArtifactBindingRecord {
             name: b.name,
             uri: if b.uri.is_empty() { None } else { Some(b.uri) },
             from: None,
-            local_path: if b.local_path.is_empty() { None } else { Some(b.local_path) },
+            local_path: if b.local_path.is_empty() {
+                None
+            } else {
+                Some(b.local_path)
+            },
             sha256: None,
         })
         .collect()
@@ -680,7 +747,10 @@ fn parse_backoff(s: &str) -> Result<Backoff, String> {
 
 /// Mirrors `redactSecretEnv`: returns a copy with every `secret_keys`
 /// member's value replaced by [`REDACTION_PLACEHOLDER`].
-pub(crate) fn redact_secret_env(env: &HashMap<String, String>, secret_keys: &[String]) -> HashMap<String, String> {
+pub(crate) fn redact_secret_env(
+    env: &HashMap<String, String>,
+    secret_keys: &[String],
+) -> HashMap<String, String> {
     if secret_keys.is_empty() {
         return env.clone();
     }
@@ -694,6 +764,32 @@ pub(crate) fn redact_secret_env(env: &HashMap<String, String>, secret_keys: &[St
             }
         })
         .collect()
+}
+
+/// Mirrors `auditSafeSecretKeys`: the declared secret-key names, sorted
+/// and de-duplicated, so the audit detail is stable across submits that
+/// list the same keys in a different order. Names only, never values.
+fn audit_safe_secret_keys(keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<&str>>()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Mirrors `stampOperatorCN`: adds `operator_cn` to an audit event's
+/// details when the request arrived with a verified client cert, so a
+/// reviewer can tie the action to the operator's certificate as well as
+/// the bearer token. Returns `details` unchanged when there is no CN.
+fn stamp_operator_cn(
+    mut details: serde_json::Value,
+    operator_cn: Option<&str>,
+) -> serde_json::Value {
+    if let Some(cn) = operator_cn.filter(|cn| !cn.is_empty()) {
+        details["operator_cn"] = serde_json::Value::String(cn.to_string());
+    }
+    details
 }
 
 /// Mirrors `checkSecretSetPolicy`: every `secret_keys` entry must be
@@ -724,7 +820,10 @@ pub(crate) async fn check_secret_set_policy(
             Ok(a) => a,
             Err(err) => {
                 tracing::error!(error = %err, key = %key, "secret policy check failed");
-                return Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, "secret policy check failed"));
+                return Err(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "secret policy check failed",
+                ));
             }
         };
         if !allowed {
@@ -734,7 +833,12 @@ pub(crate) async fn check_secret_set_policy(
                     "key": key,
                     "reason": "principal not in a group permitted by a matching secret-policy rule",
                 });
-                if let Err(err) = audit.log(EventType::SecretPolicyDeny, &principal.id(), details, Some(principal)) {
+                if let Err(err) = audit.log(
+                    EventType::SecretPolicyDeny,
+                    &principal.id(),
+                    details,
+                    Some(principal),
+                ) {
                     tracing::warn!(error = %err, "audit log secret_policy.deny failed");
                 }
             }
@@ -775,7 +879,9 @@ fn validate_reveal_secret_request(req: &RevealSecretRequest) -> Option<String> {
         return Some("key must not contain '=' or NUL".to_string());
     }
     if req.key.len() > MAX_REVEAL_SECRET_KEY_LEN {
-        return Some(format!("key must not exceed {MAX_REVEAL_SECRET_KEY_LEN} bytes"));
+        return Some(format!(
+            "key must not exceed {MAX_REVEAL_SECRET_KEY_LEN} bytes"
+        ));
     }
     if req.reason.trim().is_empty() {
         return Some(
@@ -784,7 +890,9 @@ fn validate_reveal_secret_request(req: &RevealSecretRequest) -> Option<String> {
         );
     }
     if req.reason.len() > MAX_REVEAL_SECRET_REASON_LEN {
-        return Some(format!("reason must not exceed {MAX_REVEAL_SECRET_REASON_LEN} bytes"));
+        return Some(format!(
+            "reason must not exceed {MAX_REVEAL_SECRET_REASON_LEN} bytes"
+        ));
     }
     if req.reason.contains('\0') {
         return Some("reason must not contain NUL".to_string());
@@ -830,11 +938,19 @@ async fn check_secret_reveal_policy(
     job_id: &str,
     key: &str,
 ) -> Result<(), axum::response::Response> {
-    let allowed = match check_policy(state.secret_policy.as_deref(), PolicyAction::Reveal, key, principal.groups()) {
+    let allowed = match check_policy(
+        state.secret_policy.as_deref(),
+        PolicyAction::Reveal,
+        key,
+        principal.groups(),
+    ) {
         Ok(a) => a,
         Err(err) => {
             tracing::error!(error = %err, key = %key, "secret policy check failed");
-            return Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, "secret policy check failed"));
+            return Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "secret policy check failed",
+            ));
         }
     };
     if !allowed {
@@ -845,7 +961,12 @@ async fn check_secret_reveal_policy(
                 "job_id": job_id,
                 "reason": "principal not in a group permitted by a matching secret-policy rule",
             });
-            if let Err(err) = audit.log(EventType::SecretPolicyDeny, &principal.id(), details, Some(principal)) {
+            if let Err(err) = audit.log(
+                EventType::SecretPolicyDeny,
+                &principal.id(),
+                details,
+                Some(principal),
+            ) {
                 tracing::warn!(error = %err, "audit log secret_policy.deny failed");
             }
         }
@@ -884,11 +1005,21 @@ async fn reveal_secret(
     // Rate limit per subject. Rejections here are NOT audited individually
     // — 429 floods would fill the audit log with noise, same as Go.
     if !state.reveal_secret_limiter.allow(&actor) {
-        return error_response(StatusCode::TOO_MANY_REQUESTS, "reveal-secret rate limit exceeded");
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "reveal-secret rate limit exceeded",
+        );
     }
 
     if id.is_empty() {
-        audit_reveal_reject(&state, &actor, Some(&principal), "", "", "missing job id in path");
+        audit_reveal_reject(
+            &state,
+            &actor,
+            Some(&principal),
+            "",
+            "",
+            "missing job id in path",
+        );
         return error_response(StatusCode::BAD_REQUEST, "job id required");
     }
 
@@ -900,7 +1031,14 @@ async fn reveal_secret(
     let job = match state.jobs.get(&id) {
         Ok(job) => job,
         Err(_) => {
-            audit_reveal_reject(&state, &actor, Some(&principal), &id, &req.key, "job not found");
+            audit_reveal_reject(
+                &state,
+                &actor,
+                Some(&principal),
+                &id,
+                &req.key,
+                "job not found",
+            );
             return error_response(StatusCode::NOT_FOUND, "job not found");
         }
     };
@@ -911,12 +1049,26 @@ async fn reveal_secret(
     // redaction. A legit operator who needs a non-secret value already
     // has GET /jobs/{id}.
     if !spec.secret_keys.iter().any(|k| k == &req.key) {
-        audit_reveal_reject(&state, &actor, Some(&principal), &id, &req.key, "key not declared secret on this job");
+        audit_reveal_reject(
+            &state,
+            &actor,
+            Some(&principal),
+            &id,
+            &req.key,
+            "key not declared secret on this job",
+        );
         return error_response(StatusCode::NOT_FOUND, "no such secret key on this job");
     }
 
     if let Err(resp) = check_secret_reveal_policy(&state, &principal, &id, &req.key).await {
-        audit_reveal_reject(&state, &actor, Some(&principal), &id, &req.key, "denied by secret-policy rule");
+        audit_reveal_reject(
+            &state,
+            &actor,
+            Some(&principal),
+            &id,
+            &req.key,
+            "denied by secret-policy rule",
+        );
         return resp;
     }
 
@@ -924,8 +1076,18 @@ async fn reveal_secret(
         // secret_keys named a key that isn't in env — the submit
         // validator rejects this case, so reaching here means a stored
         // record was mutated by something other than submit. Fail closed.
-        audit_reveal_reject(&state, &actor, Some(&principal), &id, &req.key, "declared secret but missing from env map");
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "secret declared but not present");
+        audit_reveal_reject(
+            &state,
+            &actor,
+            Some(&principal),
+            &id,
+            &req.key,
+            "declared secret but missing from env map",
+        );
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "secret declared but not present",
+        );
     };
 
     let now = time::OffsetDateTime::now_utc();
@@ -945,7 +1107,10 @@ async fn reveal_secret(
         });
         if let Err(err) = audit.log(EventType::SecretRevealed, &actor, details, Some(&principal)) {
             tracing::error!(error = %err, "audit log secret.revealed failed");
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "audit log unavailable; reveal refused");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "audit log unavailable; reveal refused",
+            );
         }
     }
 
@@ -1021,15 +1186,28 @@ fn limits_to_response(l: ResourceLimitsRecord) -> ResourceLimitsResponse {
 }
 
 pub(crate) fn binding_to_response(b: ArtifactBindingRecord) -> ArtifactBindingResponse {
-    ArtifactBindingResponse { name: b.name, uri: b.uri, local_path: b.local_path }
+    ArtifactBindingResponse {
+        name: b.name,
+        uri: b.uri,
+        local_path: b.local_path,
+    }
 }
 
 pub(crate) fn service_to_response(s: ServiceSpecRecord) -> ServiceSpecResponse {
-    ServiceSpecResponse { port: s.port, health_path: s.health_path, health_initial_ms: s.health_initial_ms }
+    ServiceSpecResponse {
+        port: s.port,
+        health_path: s.health_path,
+        health_initial_ms: s.health_initial_ms,
+    }
 }
 
 fn resource_to_response(r: ResourceRequestRecord) -> ResourceResponse {
-    ResourceResponse { cpu_millicores: r.cpu_millicores, memory_bytes: r.memory_bytes, slots: r.slots, gpus: r.gpus }
+    ResourceResponse {
+        cpu_millicores: r.cpu_millicores,
+        memory_bytes: r.memory_bytes,
+        slots: r.slots,
+        gpus: r.gpus,
+    }
 }
 
 fn job_store_error_response(err: JobStoreError) -> axum::response::Response {
@@ -1110,10 +1288,17 @@ async fn submit_job(
         return resp;
     }
 
-    let max_priority = if principal.is_admin() { 100 } else { MAX_NON_ADMIN_PRIORITY };
+    let max_priority = if principal.is_admin() {
+        100
+    } else {
+        MAX_NON_ADMIN_PRIORITY
+    };
     let priority = match req.priority {
         Some(p) if p > max_priority => {
-            return error_response(StatusCode::BAD_REQUEST, format!("priority must be between 0 and {max_priority}"))
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("priority must be between 0 and {max_priority}"),
+            )
         }
         Some(p) => p,
         None => 50,
@@ -1122,7 +1307,10 @@ async fn submit_job(
     let retry_policy = match &req.retry_policy {
         Some(rp) => {
             if rp.max_attempts > 100 {
-                return error_response(StatusCode::BAD_REQUEST, "retry_policy.max_attempts must not exceed 100");
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "retry_policy.max_attempts must not exceed 100",
+                );
             }
             let backoff = match parse_backoff(&rp.backoff) {
                 Ok(b) => b,
@@ -1193,8 +1381,11 @@ async fn submit_job(
     // dry-run branch so a dry-run of a denylisted submit still 400s —
     // dry-run is not a validation-skip probe.
     let spec_ref = record.spec.as_ref().expect("spec set above via with_spec");
-    let env_check =
-        crate::env_denylist::denylist_check(&spec_ref.env, &spec_ref.node_selector, &state.env_denylist_exceptions);
+    let env_check = crate::env_denylist::denylist_check(
+        &spec_ref.env,
+        &spec_ref.node_selector,
+        &state.env_denylist_exceptions,
+    );
     let actor = principal.id();
     if let Some(err) = env_check.err {
         if let Some(audit) = &state.audit {
@@ -1203,7 +1394,12 @@ async fn submit_job(
                 "blocked_key": env_check.blocked_key,
                 "dry_run": dry_run,
             });
-            if let Err(e) = audit.log(EventType::EnvDenylistReject, &actor, details, Some(&principal)) {
+            if let Err(e) = audit.log(
+                EventType::EnvDenylistReject,
+                &actor,
+                details,
+                Some(&principal),
+            ) {
                 tracing::warn!(error = %e, "audit log env_denylist_reject failed");
             }
         }
@@ -1216,7 +1412,12 @@ async fn submit_job(
                 "env_key": k,
                 "dry_run": dry_run,
             });
-            if let Err(e) = audit.log(EventType::EnvDenylistOverride, &actor, details, Some(&principal)) {
+            if let Err(e) = audit.log(
+                EventType::EnvDenylistOverride,
+                &actor,
+                details,
+                Some(&principal),
+            ) {
                 tracing::warn!(error = %e, "audit log env_denylist_override failed");
             }
         }
@@ -1227,6 +1428,20 @@ async fn submit_job(
     // and respond with the would-be record so the caller can diff
     // against the real response without any state change.
     if dry_run {
+        if let Some(audit) = &state.audit {
+            let mut details = serde_json::json!({
+                "job_id": record.id,
+                "command": spec_ref.command,
+            });
+            if !record.owner_principal.is_empty() {
+                details["resource_owner"] =
+                    serde_json::Value::String(record.owner_principal.clone());
+            }
+            let details = stamp_operator_cn(details, operator_cn);
+            if let Err(e) = audit.log(EventType::JobDryRun, &actor, details, Some(&principal)) {
+                tracing::warn!(error = %e, "audit log job_dry_run failed");
+            }
+        }
         record_submission(
             state.events.as_ref(),
             state.event_counters.as_ref(),
@@ -1239,7 +1454,8 @@ async fn submit_job(
             true,
             "",
         );
-        let mut body = serde_json::to_value(job_to_response(&record)).expect("JobResponse serializes");
+        let mut body =
+            serde_json::to_value(job_to_response(&record)).expect("JobResponse serializes");
         body["dry_run"] = serde_json::Value::Bool(true);
         return (StatusCode::OK, Json(body)).into_response();
     }
@@ -1249,6 +1465,28 @@ async fn submit_job(
     }
 
     let job = state.jobs.get(&req.id).expect("just submitted");
+    if let Some(audit) = &state.audit {
+        let command = job.spec.as_ref().map(|s| s.command.as_str()).unwrap_or("");
+        let mut details = serde_json::json!({
+            "job_id": job.id,
+            "command": command,
+        });
+        let secret_keys = job
+            .spec
+            .as_ref()
+            .map(|s| audit_safe_secret_keys(&s.secret_keys))
+            .unwrap_or_default();
+        if !secret_keys.is_empty() {
+            details["secret_keys"] = serde_json::json!(secret_keys);
+        }
+        if !job.owner_principal.is_empty() {
+            details["resource_owner"] = serde_json::Value::String(job.owner_principal.clone());
+        }
+        let details = stamp_operator_cn(details, operator_cn);
+        if let Err(e) = audit.log(EventType::JobSubmit, &actor, details, Some(&principal)) {
+            tracing::warn!(error = %e, "audit log job_submit failed");
+        }
+    }
     record_submission(
         state.events.as_ref(),
         state.event_counters.as_ref(),
@@ -1328,7 +1566,10 @@ async fn patch_job(
         return error_response(StatusCode::BAD_REQUEST, "priority is required");
     };
     if priority > 100 {
-        return error_response(StatusCode::BAD_REQUEST, "priority must be between 0 and 100");
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "priority must be between 0 and 100",
+        );
     }
 
     match state.jobs.update_priority(&id, priority) {
@@ -1380,16 +1621,24 @@ async fn list_jobs(
     const MAX_PAGE: usize = 10_000;
 
     let page = match q.page {
-        Some(0) => return error_response(StatusCode::BAD_REQUEST, "page must be a positive integer"),
+        Some(0) => {
+            return error_response(StatusCode::BAD_REQUEST, "page must be a positive integer")
+        }
         Some(p) if p > MAX_PAGE => {
-            return error_response(StatusCode::BAD_REQUEST, format!("page must not exceed {MAX_PAGE}"))
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("page must not exceed {MAX_PAGE}"),
+            )
         }
         Some(p) => p,
         None => 1,
     };
     let size = match q.size {
         Some(s) if !(1..=100).contains(&s) => {
-            return error_response(StatusCode::BAD_REQUEST, "size must be an integer between 1 and 100")
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "size must be an integer between 1 and 100",
+            )
         }
         Some(s) => s,
         None => 20,
@@ -1408,16 +1657,27 @@ async fn list_jobs(
     // Per-row filter, not `authz_check` — a denial here is expected
     // behaviour, not a security event worth logging, mirroring
     // `handleListJobs`'s comment that per-row denials do NOT audit.
-    let permitted: Vec<&JobRecord> =
-        all.iter().filter(|j| helion_authz::allow(&principal, Action::Read, &job_resource(j)).is_ok()).collect();
+    let permitted: Vec<&JobRecord> = all
+        .iter()
+        .filter(|j| helion_authz::allow(&principal, Action::Read, &job_resource(j)).is_ok())
+        .collect();
 
     let total = permitted.len();
     let start = ((page - 1) * size).min(total);
     let end = (start + size).min(total);
 
-    let jobs: Vec<JobResponse> = permitted[start..end].iter().map(|j| job_to_response(j)).collect();
+    let jobs: Vec<JobResponse> = permitted[start..end]
+        .iter()
+        .map(|j| job_to_response(j))
+        .collect();
 
-    Json(JobListResponse { jobs, total, page, size }).into_response()
+    Json(JobListResponse {
+        jobs,
+        total,
+        page,
+        size,
+    })
+    .into_response()
 }
 
 #[cfg(test)]
@@ -1427,14 +1687,21 @@ mod tests {
     use std::net::SocketAddr;
     use tempfile::tempdir;
 
-    fn open_state() -> (tempfile::TempDir, JobApiState, Arc<helion_auth::TokenManager>) {
+    fn open_state() -> (
+        tempfile::TempDir,
+        JobApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         let dir = tempdir().unwrap();
         let jobs = Arc::new(JobStore::open(dir.path().join("jobs")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let state = JobApiState {
             jobs,
-            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            auth: AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
             audit: None,
             env_denylist_exceptions: Vec::new(),
             secret_policy: None,
@@ -1456,8 +1723,16 @@ mod tests {
 
     fn auth_client(token: &str) -> reqwest::Client {
         let mut headers = header::HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().expect("valid header value"));
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
+        );
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     fn submit_body(id: &str) -> serde_json::Value {
@@ -1467,18 +1742,29 @@ mod tests {
     #[tokio::test]
     async fn submit_and_get_round_trips() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        let resp = client
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 201);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["id"], "job-1");
         assert_eq!(body["command"], "echo");
         assert_eq!(body["status"], "pending");
 
-        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/jobs/job-1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["id"], "job-1");
@@ -1500,7 +1786,9 @@ mod tests {
     #[tokio::test]
     async fn submit_rejects_empty_command() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1514,7 +1802,9 @@ mod tests {
     #[tokio::test]
     async fn submit_rejects_forbidden_command_chars() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1528,18 +1818,32 @@ mod tests {
     #[tokio::test]
     async fn submit_rejects_duplicate_id() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
-        client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
-        let resp = client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        client
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
+        let resp = client
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 409);
     }
 
     #[tokio::test]
     async fn submit_caps_non_admin_priority() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1553,11 +1857,15 @@ mod tests {
     #[tokio::test]
     async fn submit_rejects_secret_key_not_in_env() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
-            .json(&serde_json::json!({ "id": "job-1", "command": "echo", "secret_keys": ["TOKEN"] }))
+            .json(
+                &serde_json::json!({ "id": "job-1", "command": "echo", "secret_keys": ["TOKEN"] }),
+            )
             .send()
             .await
             .unwrap();
@@ -1568,9 +1876,13 @@ mod tests {
     async fn submit_denied_by_secret_set_policy_is_403() {
         let (dir, mut state, tokens) = open_state();
         let policies = Arc::new(PolicyStore::open(dir.path().join("secretpolicy")).unwrap());
-        policies.create(PolicyAction::Set, "TOKEN", "sre", "user:admin").unwrap();
+        policies
+            .create(PolicyAction::Set, "TOKEN", "sre", "user:admin")
+            .unwrap();
         state.secret_policy = Some(policies);
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1592,9 +1904,13 @@ mod tests {
     async fn submit_allowed_when_no_secret_policy_rule_matches_key() {
         let (dir, mut state, tokens) = open_state();
         let policies = Arc::new(PolicyStore::open(dir.path().join("secretpolicy")).unwrap());
-        policies.create(PolicyAction::Set, "OTHER_KEY", "sre", "user:admin").unwrap();
+        policies
+            .create(PolicyAction::Set, "OTHER_KEY", "sre", "user:admin")
+            .unwrap();
         state.secret_policy = Some(policies);
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1613,7 +1929,9 @@ mod tests {
     #[tokio::test]
     async fn get_redacts_secret_env_values() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
         client
@@ -1627,7 +1945,11 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/jobs/job-1"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["env"]["TOKEN"], "[REDACTED]");
         assert_eq!(body["env"]["PLAIN"], "ok");
@@ -1636,24 +1958,45 @@ mod tests {
     #[tokio::test]
     async fn get_unknown_job_is_404() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
-        let resp = auth_client(&token).get(format!("http://{addr}/jobs/missing")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/jobs/missing"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 404);
     }
 
     #[tokio::test]
     async fn cancel_transitions_to_cancelled() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
-        client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        client
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
 
-        let resp = client.post(format!("http://{addr}/jobs/job-1/cancel")).send().await.unwrap();
+        let resp = client
+            .post(format!("http://{addr}/jobs/job-1/cancel"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
 
-        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/jobs/job-1"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["status"], "cancelled");
     }
@@ -1661,31 +2004,59 @@ mod tests {
     #[tokio::test]
     async fn cancel_unknown_job_is_404() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
-        let resp = auth_client(&token).post(format!("http://{addr}/jobs/missing/cancel")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs/missing/cancel"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 404);
     }
 
     #[tokio::test]
     async fn cancel_already_terminal_is_409() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
-        client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
-        client.post(format!("http://{addr}/jobs/job-1/cancel")).send().await.unwrap();
-        let resp = client.post(format!("http://{addr}/jobs/job-1/cancel")).send().await.unwrap();
+        client
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
+        client
+            .post(format!("http://{addr}/jobs/job-1/cancel"))
+            .send()
+            .await
+            .unwrap();
+        let resp = client
+            .post(format!("http://{addr}/jobs/job-1/cancel"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 409);
     }
 
     #[tokio::test]
     async fn patch_updates_priority() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
-        client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        client
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
 
         let resp = client
             .patch(format!("http://{addr}/jobs/job-1"))
@@ -1695,7 +2066,11 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
 
-        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/jobs/job-1"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["priority"], 80);
     }
@@ -1703,33 +2078,63 @@ mod tests {
     #[tokio::test]
     async fn patch_requires_priority_field() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
-        client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        client
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
 
-        let resp =
-            client.patch(format!("http://{addr}/jobs/job-1")).json(&serde_json::json!({})).send().await.unwrap();
+        let resp = client
+            .patch(format!("http://{addr}/jobs/job-1"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 400);
     }
 
     #[tokio::test]
     async fn list_paginates_and_filters_by_status() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
         for i in 0..3 {
-            client.post(format!("http://{addr}/jobs")).json(&submit_body(&format!("job-{i}"))).send().await.unwrap();
+            client
+                .post(format!("http://{addr}/jobs"))
+                .json(&submit_body(&format!("job-{i}")))
+                .send()
+                .await
+                .unwrap();
         }
-        client.post(format!("http://{addr}/jobs/job-0/cancel")).send().await.unwrap();
+        client
+            .post(format!("http://{addr}/jobs/job-0/cancel"))
+            .send()
+            .await
+            .unwrap();
 
-        let resp = client.get(format!("http://{addr}/jobs?status=pending")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/jobs?status=pending"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 2);
 
-        let resp = client.get(format!("http://{addr}/jobs?page=1&size=1")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/jobs?page=1&size=1"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 3);
         assert_eq!(body["jobs"].as_array().unwrap().len(), 1);
@@ -1738,7 +2143,9 @@ mod tests {
     #[tokio::test]
     async fn submit_rejects_timeout_seconds_over_max() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1752,7 +2159,9 @@ mod tests {
     #[tokio::test]
     async fn submit_rejects_memory_bytes_below_floor() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1769,7 +2178,9 @@ mod tests {
     #[tokio::test]
     async fn submit_round_trips_timeout_working_dir_and_limits() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
         client
@@ -1783,7 +2194,11 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/jobs/job-1"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["timeout_seconds"], 30);
         assert_eq!(body["working_dir"], "/work");
@@ -1798,14 +2213,24 @@ mod tests {
         state.events = Some(Arc::new(bus.clone()));
         state.event_counters = Some(Arc::new(helion_metrics::EventCounters::new().unwrap()));
         let mut sub = bus.subscribe([helion_events::topics::SUBMISSION_RECORDED]);
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
         // Accepted, real path.
-        let resp = client.post(format!("http://{addr}/jobs")).json(&submit_body("job-1")).send().await.unwrap();
+        let resp = client
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 201);
-        let evt = sub.recv().await.expect("submission.recorded published on accept");
+        let evt = sub
+            .recv()
+            .await
+            .expect("submission.recorded published on accept");
         assert_eq!(evt.data["kind"], "job");
         assert_eq!(evt.data["resource_id"], "job-1");
         assert_eq!(evt.data["dry_run"], false);
@@ -1820,17 +2245,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 400);
-        let evt = sub.recv().await.expect("submission.recorded published on reject");
+        let evt = sub
+            .recv()
+            .await
+            .expect("submission.recorded published on reject");
         assert_eq!(evt.data["kind"], "job");
         assert_eq!(evt.data["resource_id"], "job-2");
         assert_eq!(evt.data["accepted"], false);
-        assert!(evt.data["reject_reason"].as_str().unwrap().contains("command"));
+        assert!(evt.data["reject_reason"]
+            .as_str()
+            .unwrap()
+            .contains("command"));
     }
 
     #[tokio::test]
     async fn submit_dry_run_does_not_persist() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -1844,14 +2277,20 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["dry_run"], true);
 
-        let resp = client.get(format!("http://{addr}/jobs/job-1")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/jobs/job-1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 404);
     }
 
     #[tokio::test]
     async fn submit_rejects_invalid_dry_run_value() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs?dry_run=maybe"))
@@ -1865,17 +2304,27 @@ mod tests {
     #[tokio::test]
     async fn list_rejects_invalid_status() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
-        let resp = auth_client(&token).get(format!("http://{addr}/jobs?status=bogus")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/jobs?status=bogus"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 400);
     }
 
     #[tokio::test]
     async fn list_only_returns_jobs_the_caller_can_read() {
         let (_dir, state, tokens) = open_state();
-        let admin_token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
-        let user_token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let admin_token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let user_token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         auth_client(&admin_token)
             .post(format!("http://{addr}/jobs"))
@@ -1886,7 +2335,11 @@ mod tests {
 
         // Job is owned by admin "alice"; bob is neither the owner nor a
         // sharee, so the list filters it out for him.
-        let resp = auth_client(&user_token).get(format!("http://{addr}/jobs")).send().await.unwrap();
+        let resp = auth_client(&user_token)
+            .get(format!("http://{addr}/jobs"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 0);
     }
@@ -1894,7 +2347,9 @@ mod tests {
     #[tokio::test]
     async fn submit_stamps_owner_principal_from_caller() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1903,16 +2358,26 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = auth_client(&token).get(format!("http://{addr}/jobs/job-owned")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/jobs/job-owned"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["owner_principal"], "user:alice");
     }
 
     // ── Feature 25: env-var dynamic-loader denylist (#108) ──────────────
 
-    fn open_state_with_audit() -> (tempfile::TempDir, JobApiState, Arc<helion_auth::TokenManager>, Arc<AuditLogger>) {
+    fn open_state_with_audit() -> (
+        tempfile::TempDir,
+        JobApiState,
+        Arc<helion_auth::TokenManager>,
+        Arc<AuditLogger>,
+    ) {
         let (dir, mut state, tokens) = open_state();
-        let audit_store = Arc::new(helion_persistence::Store::open(dir.path().join("audit")).unwrap());
+        let audit_store =
+            Arc::new(helion_persistence::Store::open(dir.path().join("audit")).unwrap());
         let audit = Arc::new(AuditLogger::new(audit_store, None));
         state.audit = Some(audit.clone());
         (dir, state, tokens, audit)
@@ -1921,7 +2386,9 @@ mod tests {
     #[tokio::test]
     async fn submit_rejects_ld_preload_env_key() {
         let (_dir, state, tokens, audit) = open_state_with_audit();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1944,7 +2411,9 @@ mod tests {
         let (_dir, mut state, tokens, audit) = open_state_with_audit();
         state.env_denylist_exceptions =
             crate::env_denylist::parse_env_denylist_exceptions("role=gpu:LD_LIBRARY_PATH").unwrap();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1958,10 +2427,138 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 201);
 
-        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        let events = audit
+            .query_events(helion_audit::Query {
+                event_type: Some(EventType::EnvDenylistOverride),
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, EventType::EnvDenylistOverride);
         assert_eq!(events[0].details["env_key"], "LD_LIBRARY_PATH");
+        let submits = audit
+            .query_events(helion_audit::Query {
+                event_type: Some(EventType::JobSubmit),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(submits.len(), 1);
+    }
+
+    // ── job_submit / job_dry_run audit events ──────────────────────────
+
+    #[tokio::test]
+    async fn submit_writes_job_submit_audit_event() {
+        let (_dir, state, tokens, audit) = open_state_with_audit();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({
+                "id": "job-1", "command": "echo",
+                "env": { "API_KEY": "s3cret" },
+                "secret_keys": ["API_KEY"],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+
+        let events = audit
+            .query_events(helion_audit::Query {
+                event_type: Some(EventType::JobSubmit),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        let details = &events[0].details;
+        assert_eq!(details["job_id"], "job-1");
+        assert_eq!(details["command"], "echo");
+        assert_eq!(details["secret_keys"], serde_json::json!(["API_KEY"]));
+        assert_eq!(details["resource_owner"], "user:alice");
+        assert!(details.get("operator_cn").is_none());
+        assert_eq!(events[0].actor, "user:alice");
+        assert!(
+            !details.to_string().contains("s3cret"),
+            "env values must never reach the audit log"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_dry_run_writes_job_dry_run_not_job_submit() {
+        let (_dir, state, tokens, audit) = open_state_with_audit();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs?dry_run=true"))
+            .json(&submit_body("job-1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let dry = audit
+            .query_events(helion_audit::Query {
+                event_type: Some(EventType::JobDryRun),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(dry.len(), 1);
+        assert_eq!(dry[0].details["job_id"], "job-1");
+        let submits = audit
+            .query_events(helion_audit::Query {
+                event_type: Some(EventType::JobSubmit),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(submits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_submit_writes_no_job_submit() {
+        let (_dir, state, tokens, audit) = open_state_with_audit();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&serde_json::json!({ "id": "job-1", "command": "" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn audit_safe_secret_keys_sorts_and_dedups() {
+        assert!(audit_safe_secret_keys(&[]).is_empty());
+        let keys = vec!["B".to_string(), "A".to_string(), "B".to_string()];
+        assert_eq!(
+            audit_safe_secret_keys(&keys),
+            vec!["A".to_string(), "B".to_string()]
+        );
+    }
+
+    #[test]
+    fn stamp_operator_cn_only_when_present() {
+        let base = serde_json::json!({ "job_id": "j" });
+        assert!(stamp_operator_cn(base.clone(), None)
+            .get("operator_cn")
+            .is_none());
+        assert!(stamp_operator_cn(base.clone(), Some(""))
+            .get("operator_cn")
+            .is_none());
+        assert_eq!(
+            stamp_operator_cn(base, Some("ops-1"))["operator_cn"],
+            "ops-1"
+        );
     }
 
     #[tokio::test]
@@ -1969,7 +2566,9 @@ mod tests {
         let (_dir, mut state, tokens, _audit) = open_state_with_audit();
         state.env_denylist_exceptions =
             crate::env_denylist::parse_env_denylist_exceptions("role=gpu:LD_LIBRARY_PATH").unwrap();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))
@@ -1987,7 +2586,9 @@ mod tests {
     #[tokio::test]
     async fn submit_dry_run_still_rejects_denylisted_key() {
         let (_dir, state, tokens, _audit) = open_state_with_audit();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs?dry_run=true"))
@@ -2003,7 +2604,9 @@ mod tests {
     #[tokio::test]
     async fn submit_without_audit_configured_still_enforces_denylist() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/jobs"))

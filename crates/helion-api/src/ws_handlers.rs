@@ -24,6 +24,11 @@
 //! No `DisableAuth`/`tokenManager == nil` bypass branch — mirrors
 //! `auth.rs`'s doc comment: every connection must complete the auth
 //! handshake.
+//!
+//! The first-frame auth also enforces the feature-33 cert-CN binding
+//! (`check_cert_binding`, same as the REST extractors) against the
+//! `Option<VerifiedPeerCert>` extension the mTLS layer stamps. Go's
+//! `wsAuthenticateConn` never reads `RequiredCN`, so this is stricter than Go.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRef, Path, State};
@@ -41,7 +46,8 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::auth::AuthState;
+use crate::auth::{check_cert_binding, AuthState};
+use crate::mtls::{MaybeVerifiedPeerCert, VerifiedPeerCert};
 
 #[derive(Clone)]
 pub struct WsApiState {
@@ -118,8 +124,9 @@ struct WsAuthMsg {
 /// Mirrors `wsAuthenticateConn`: reads the first frame, validates it as an
 /// auth frame, and replies accordingly. Returns `true` on success (caller
 /// should continue using `socket`), `false` on failure (caller should stop
-/// — the close frame has already been sent).
-async fn authenticate(socket: &mut WebSocket, auth: &AuthState) -> bool {
+/// — the close frame has already been sent). Also enforces the token's
+/// cert-CN binding against the connection's verified peer cert.
+async fn authenticate(socket: &mut WebSocket, auth: &AuthState, peer_cert: Option<&VerifiedPeerCert>) -> bool {
     let Some(Ok(Message::Text(raw))) = socket.recv().await else {
         return false;
     };
@@ -132,8 +139,14 @@ async fn authenticate(socket: &mut WebSocket, auth: &AuthState) -> bool {
         return reject(socket, "invalid auth frame").await;
     }
 
-    if let Err(err) = auth.tokens.validate_token(&msg.token) {
-        tracing::warn!(error = %err, "ws token validation failed");
+    let claims = match auth.tokens.validate_token(&msg.token) {
+        Ok(claims) => claims,
+        Err(err) => {
+            tracing::warn!(error = %err, "ws token validation failed");
+            return reject(socket, "authentication failed").await;
+        }
+    };
+    if check_cert_binding(&claims, peer_cert).is_err() {
         return reject(socket, "authentication failed").await;
     }
 
@@ -159,6 +172,7 @@ fn text_json(value: serde_json::Value) -> Message {
 async fn handle_job_log_stream(
     State(state): State<WsApiState>,
     Path(job_id): Path<String>,
+    MaybeVerifiedPeerCert(peer_cert): MaybeVerifiedPeerCert,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
     if state.jobs.get(&job_id).is_err() {
@@ -166,7 +180,7 @@ async fn handle_job_log_stream(
     }
 
     ws.on_upgrade(move |mut socket| async move {
-        if !authenticate(&mut socket, &state.auth).await {
+        if !authenticate(&mut socket, &state.auth, peer_cert.as_ref()).await {
             return;
         }
 
@@ -195,6 +209,7 @@ struct WsSubscribeMsg {
 
 async fn handle_event_stream(
     State(state): State<WsApiState>,
+    MaybeVerifiedPeerCert(peer_cert): MaybeVerifiedPeerCert,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
     let Some(bus) = state.event_bus.clone() else {
@@ -202,7 +217,7 @@ async fn handle_event_stream(
     };
 
     ws.on_upgrade(move |mut socket| async move {
-        if !authenticate(&mut socket, &state.auth).await {
+        if !authenticate(&mut socket, &state.auth, peer_cert.as_ref()).await {
             return;
         }
 
@@ -251,6 +266,7 @@ async fn handle_event_stream(
 /// registry is wired, matching the REST `/metrics` handler's guard.
 async fn handle_metrics_stream(
     State(state): State<WsApiState>,
+    MaybeVerifiedPeerCert(peer_cert): MaybeVerifiedPeerCert,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
     let Some(registry) = state.registry.clone() else {
@@ -258,7 +274,7 @@ async fn handle_metrics_stream(
     };
 
     ws.on_upgrade(move |mut socket| async move {
-        if !authenticate(&mut socket, &state.auth).await {
+        if !authenticate(&mut socket, &state.auth, peer_cert.as_ref()).await {
             return;
         }
 
@@ -319,6 +335,98 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         addr
+    }
+
+    async fn spawn_with_peer(state: WsApiState, peer: Option<VerifiedPeerCert>) -> std::net::SocketAddr {
+        let app = router(state).layer(axum::Extension(peer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    /// Connects to the job-log route, sends a cert-bound (`alice@ops`) token
+    /// as the first frame, and returns the socket.
+    async fn connect_bound(
+        peer: Option<VerifiedPeerCert>,
+    ) -> (
+        tempfile::TempDir,
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_jdir, jobs) = open_store();
+        jobs.submit("job-1").unwrap();
+        let tokens = token_manager(dir.path());
+        let token = tokens
+            .generate_token_with_cn("alice", "admin", "alice@ops", Duration::from_secs(60))
+            .unwrap();
+        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
+        let addr = spawn_with_peer(state, peer).await;
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
+            .await
+            .unwrap();
+        ws.send(TMessage::Text(json!({"type": "auth", "token": token}).to_string()))
+            .await
+            .unwrap();
+        // Keep the job store's tempdir alive for the connection's lifetime.
+        std::mem::forget(_jdir);
+        (dir, ws)
+    }
+
+    async fn assert_auth_refused(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    ) {
+        let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(body["type"], "auth_error");
+        assert_eq!(body["message"], "authentication failed");
+        let TMessage::Close(Some(frame)) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected a close frame with a code");
+        };
+        assert_eq!(u16::from(frame.code), 4001);
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_cert_bound_token_without_cert() {
+        let (_dir, mut ws) = connect_bound(None).await;
+        assert_auth_refused(&mut ws).await;
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_cert_bound_token_with_other_cn() {
+        let peer = VerifiedPeerCert { cn: "mallory@ops".into(), serial_hex: "deadbeef".into() };
+        let (_dir, mut ws) = connect_bound(Some(peer)).await;
+        assert_auth_refused(&mut ws).await;
+    }
+
+    #[tokio::test]
+    async fn ws_accepts_cert_bound_token_with_matching_cert() {
+        let peer = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "deadbeef".into() };
+        let (_dir, mut ws) = connect_bound(Some(peer)).await;
+        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("auth_ok"));
+        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("not yet implemented"));
+    }
+
+    #[tokio::test]
+    async fn ws_accepts_unbound_token_without_cert() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_jdir, jobs) = open_store();
+        jobs.submit("job-1").unwrap();
+        let tokens = token_manager(dir.path());
+        let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
+        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
+        let addr = spawn_with_peer(state, None).await;
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
+            .await
+            .unwrap();
+        ws.send(TMessage::Text(json!({"type": "auth", "token": token}).to_string()))
+            .await
+            .unwrap();
+        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("auth_ok"));
     }
 
     #[tokio::test]
