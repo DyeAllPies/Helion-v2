@@ -441,6 +441,84 @@ mod tests {
         assert!(result.is_err());
     }
 
+    fn f64_with(key: &str, val: Option<&str>, default: f64, min: f64) -> anyhow::Result<f64> {
+        match val {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+        let result = env_positive_f64(key, default, min);
+        std::env::remove_var(key);
+        result
+    }
+
+    #[test]
+    fn env_positive_f64_unset_and_empty_use_default() {
+        let _guard = lock_env();
+        let key = "HELION_TEST_F64_DEFAULT";
+        assert_eq!(f64_with(key, None, 2.0, 1.0).unwrap(), 2.0);
+        assert_eq!(f64_with(key, Some(""), 2.0, 1.0).unwrap(), 2.0);
+    }
+
+    #[test]
+    fn env_positive_f64_accepts_valid_and_trims() {
+        let _guard = lock_env();
+        let key = "HELION_TEST_F64_VALID";
+        assert_eq!(f64_with(key, Some("1000"), 2.0, 1.0).unwrap(), 1000.0);
+        assert_eq!(f64_with(key, Some(" 7.5 "), 2.0, 1.0).unwrap(), 7.5);
+        assert_eq!(f64_with(key, Some("10000"), 2.0, 1.0).unwrap(), 10000.0);
+    }
+
+    #[test]
+    fn env_positive_f64_accepts_value_equal_to_min() {
+        let _guard = lock_env();
+        let key = "HELION_TEST_F64_EQ_MIN";
+        assert_eq!(f64_with(key, Some("1"), 2.0, 1.0).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn env_positive_f64_rejects_zero_and_negative() {
+        let _guard = lock_env();
+        let key = "HELION_TEST_F64_NONPOS";
+        for v in ["0", "-1", "-0.5"] {
+            assert!(
+                f64_with(key, Some(v), 2.0, f64::MIN_POSITIVE).is_err(),
+                "{v} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn env_positive_f64_rejects_below_min() {
+        let _guard = lock_env();
+        let key = "HELION_TEST_F64_BELOW_MIN";
+        let err = f64_with(key, Some("0.5"), 2.0, 1.0).unwrap_err();
+        assert!(format!("{err:#}").contains(key));
+    }
+
+    #[test]
+    fn env_positive_f64_rejects_non_finite() {
+        let _guard = lock_env();
+        let key = "HELION_TEST_F64_NONFINITE";
+        for v in ["NaN", "inf", "-inf", "infinity"] {
+            assert!(
+                f64_with(key, Some(v), 2.0, f64::MIN_POSITIVE).is_err(),
+                "{v} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn env_positive_f64_rejects_non_numeric() {
+        let _guard = lock_env();
+        let key = "HELION_TEST_F64_GARBAGE";
+        for v in ["abc", "1,5", "1 2"] {
+            assert!(
+                f64_with(key, Some(v), 2.0, 1.0).is_err(),
+                "{v:?} should be rejected"
+            );
+        }
+    }
+
     fn clear_kek_env() {
         std::env::remove_var("HELION_SECRETSTORE_KEK");
         std::env::remove_var("HELION_SECRETSTORE_KEK_VERSION");
