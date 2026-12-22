@@ -15,12 +15,27 @@
 # not the bind-mounted repo. That means:
 #   - No re-downloading the dependency graph every invocation.
 #   - No re-compiling every dependency from scratch every invocation —
-#     target/ persists across issues, giving real incremental builds.
+#     target/ persists across issues in a checkout, giving real incremental
+#     builds.
 #   - No need to `cargo clean` after every issue to keep the Windows host
 #     disk from bloating (the old bind-mounted target/ triggered that) —
 #     the target volume lives in Docker's own storage, which is already
 #     covered by testing-conventions' end-of-session `docker builder
 #     prune -f` housekeeping, not a per-issue `cargo clean`.
+#
+# The registry and git volumes stay shared across checkouts. The target
+# volume is per checkout, named `helion-rust-target-<hash of the checkout
+# path>`; override with HELION_RUST_TARGET_VOL. Why (#211): one shared
+# target volume let a worktree run another worktree's test binary, since
+# cargo fingerprints key on path and mtime and every tree mounts at /src
+# (seen 2026-12-09: a run from helion-v2-wt-198 executed a test that exists
+# only in wt-196). Disk cost: every worktree keeps its own full target/ in
+# Docker storage (a whole workspace build per tree), and nothing prunes it
+# when a worktree is deleted. Clean up with:
+#   docker volume ls --filter name=helion-rust-target-
+#   docker volume rm <name>
+# The old shared `helion-rust-target` volume is orphaned and may be removed
+# with `docker volume rm helion-rust-target`.
 #
 # Usage:
 #   ./scripts/rust-docker-check.sh [cargo subcommand args...]
@@ -37,7 +52,34 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BASE_IMAGE="helion-rust-dev-base:latest"
 REGISTRY_VOL="helion-cargo-registry"
 GIT_VOL="helion-cargo-git"
-TARGET_VOL="helion-rust-target"
+
+# Per-checkout target volume name: helion-rust-target-<12 chars of a hash of
+# the checkout path>. Prints the name on stdout.
+target_vol_for() {
+  local h=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    h="$(printf '%s' "$1" | sha256sum | cut -d' ' -f1 | cut -c1-12)" || h=""
+  elif command -v shasum >/dev/null 2>&1; then
+    h="$(printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1 | cut -c1-12)" || h=""
+  elif command -v cksum >/dev/null 2>&1; then
+    h="$(printf '%s' "$1" | cksum | cut -d' ' -f1 | cut -c1-12)" || h=""
+  fi
+  if [ -z "$h" ]; then
+    echo "FAIL: no hash tool (sha256sum, shasum or cksum) to name the per-checkout target volume; set HELION_RUST_TARGET_VOL." >&2
+    exit 1
+  fi
+  printf 'helion-rust-target-%s\n' "$h"
+}
+
+if [ -n "${HELION_RUST_TARGET_VOL:-}" ]; then
+  TARGET_VOL="$HELION_RUST_TARGET_VOL"
+  if ! [[ "$TARGET_VOL" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    echo "FAIL: HELION_RUST_TARGET_VOL='$TARGET_VOL' is not a valid Docker volume name ([A-Za-z0-9][A-Za-z0-9_.-]*)." >&2
+    exit 1
+  fi
+else
+  TARGET_VOL="$(target_vol_for "$ROOT_DIR")"
+fi
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "FAIL: Docker is required for this Windows-session Linux verification build." >&2
@@ -63,7 +105,7 @@ if [ "$#" -gt 0 ]; then
   TEST_CMD=""
 fi
 
-echo "==> Running in Docker ($BASE_IMAGE), cached registry+target volumes"
+echo "==> Running in Docker ($BASE_IMAGE), registry+git shared, target volume $TARGET_VOL"
 MSYS_NO_PATHCONV=1 docker run --rm \
   -v "$ROOT_DIR":/src \
   -v "$REGISTRY_VOL":/usr/local/cargo/registry \
