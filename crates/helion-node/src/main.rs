@@ -399,6 +399,7 @@ async fn main() -> Result<()> {
     tracing::info!(identity = %args.coordinator_identity, "expected coordinator mTLS identity");
     let pqc_params = helion_pqcrypto::paramset::PqcParams::from_env()?;
     pqc_params.require_tls_supported()?;
+    pqc_params.install_default()?;
     tracing::info!(
         kem = pqc_params.kem.level(),
         dsa = pqc_params.dsa.level(),

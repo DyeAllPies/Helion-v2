@@ -185,6 +185,15 @@ async fn main() -> Result<()> {
         "helion-coordinator starting"
     );
 
+    let pqc_params = helion_pqcrypto::paramset::PqcParams::from_env()?;
+    pqc_params.require_tls_supported()?;
+    pqc_params.install_default()?;
+    tracing::info!(
+        kem = pqc_params.kem.level(),
+        dsa = pqc_params.dsa.level(),
+        "PQC parameter set"
+    );
+
     // HELION_PQC_REQUIRED (#199): refuse before any store opens.
     let pqc_required = helion_pqcrypto::strict::pqc_required_from_env()?;
     let grpc_posture = helion_pqcrypto::strict::enforce_process_default("gRPC listener", pqc_required)?;
@@ -194,14 +203,6 @@ async fn main() -> Result<()> {
         hybrid = grpc_posture.offers_hybrid,
         pqc_required,
         "TLS key-exchange posture"
-    );
-
-    let pqc_params = helion_pqcrypto::paramset::PqcParams::from_env()?;
-    pqc_params.require_tls_supported()?;
-    tracing::info!(
-        kem = pqc_params.kem.level(),
-        dsa = pqc_params.dsa.level(),
-        "PQC parameter set"
     );
 
     let db_root = std::path::Path::new(&cfg.db_path);

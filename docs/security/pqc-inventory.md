@@ -24,12 +24,12 @@ are for the legacy tree and share a row with the Rust ones.
 
 | Row | Surface | Primitive and size | Where | Grade | Replacement path or owner |
 |---|---|---|---|---|---|
-| `TLS key exchange` | coordinator and node mTLS | Rust offers X25519MLKEM768 first, then X25519, P-256, P-384. Go uses the crypto/tls hybrid. | `helion_pqcrypto::ca::hybrid_provider` (`crates/helion-pqcrypto/src/ca.rs`, #198); Go per [crypto.md](crypto.md) lines 43-48 | Hybrid | Strict mode `HELION_PQC_REQUIRED` (#199, landed, `crates/helion-pqcrypto/src/strict.rs`) checks that a hybrid group is offered; it does not remove the classical groups. The 1024 level has no hybrid group: #205. |
+| `TLS key exchange` | coordinator and node mTLS | Rust offers X25519MLKEM768 first, then X25519, P-256, P-384; at `HELION_PQC_KEM=1024` it offers SecP384r1MLKEM1024 first, then X25519, P-256, P-384. Go uses the crypto/tls hybrid. | `helion_pqcrypto::ca::hybrid_provider` (`crates/helion-pqcrypto/src/ca.rs`, #198), and `helion_pqcrypto::tls_kx::hybrid_provider_1024` (`crates/helion-pqcrypto/src/tls_kx.rs`, #205); Go per [crypto.md](crypto.md) lines 43-48 | Hybrid | Strict mode `HELION_PQC_REQUIRED` (#199, landed, `crates/helion-pqcrypto/src/strict.rs`) checks that a hybrid group is offered; it does not remove the classical groups. No handshake has been run with the 1024 group yet, neither between two Helion ends nor against a second implementation (#205). |
 | `Protocol versions` | every rustls config Helion builds for its own mTLS | TLS 1.3 only on the REST listener, the gRPC listener and the node's coordinator channel. Clients to third parties (federation, webhooks, Postgres, S3) also offer TLS 1.2, which has no ML-KEM group. | `TLS13_ONLY` and `tls13_client_config` in `crates/helion-pqcrypto/src/ca.rs` (#204) | Hybrid on Helion's own mTLS; hybrid only where 1.3 is negotiated elsewhere | Coordinator-to-node dispatch and the node's own listener are plaintext: #213. |
 | `Node and CA certificates` | node identity, CA | ECDSA P-256 (rcgen `KeyPair::generate` default; Go `internal/pqcrypto/ca.go:61, 118`). CA TTL 730 days, node cert 24 h. | `crates/helion-pqcrypto/src/ca.rs` (`DEFAULT_CA_TTL_DAYS`, `DEFAULT_NODE_TTL_HOURS`) | Quantum-vulnerable (Shor breaks the signature; a forged cert authenticates a peer) | PQ or composite certificates once rustls / webpki accept them. That support is not established; it is not assumed here. |
 | `Operator certificates` | browser mTLS | ECDSA P-256, 90-day default | `ca.rs` `DEFAULT_OPERATOR_TTL_DAYS`; Go `internal/pqcrypto/ca.go:235` | Quantum-vulnerable | Per-layer text: [operator-auth.md](operator-auth.md) section 4 (#210, landed); not restated here. Owner: none open. |
 | `ML-DSA co-signature` | node registration | ML-DSA-65 (ML-DSA-87 selectable with `HELION_PQC_DSA=87`) over the cert DER, held in an in-memory map by serial, checked only at Register. The CA built by `CA::from_pem` starts with no ML-DSA key. `enable_mldsa` has no non-test caller (`git grep -n enable_mldsa -- crates`: only tests in `ca.rs` and `registry.rs`). | `crates/helion-pqcrypto/src/ca.rs`, `mldsa.rs`; Go `internal/pqcrypto/mldsa.go` (circl `mldsa65` hard-coded, no switch; Go OID labels are #201) | Inert (Rust build) | #200 gives it a caller. |
-| `Out-of-band KEM` | key transport | ML-KEM-768 (`HELION_PQC_KEM=1024` selects ML-KEM-1024, but the coordinator and node refuse to start at that level until #205) | `crates/helion-pqcrypto/src/hybrid.rs`; no caller outside its own tests | Inert | #209 decides: give it a caller or delete it. |
+| `Out-of-band KEM` | key transport | ML-KEM-768 (`HELION_PQC_KEM=1024` selects ML-KEM-1024; the coordinator and node start at that level since #205) | `crates/helion-pqcrypto/src/hybrid.rs`; no caller outside its own tests | Inert | #209 decides: give it a caller or delete it. |
 | `JWT` | API tokens | HS256 (HMAC-SHA256); secret is 32 random bytes | `crates/helion-auth/src/token.rs` (`validate_token`; secret generation near `vec![0u8; 32]` filled by `rand::thread_rng()`); Go `internal/auth/jwt.go:339` | Quantum-safe (a 256-bit key keeps 128 bits against Grover) | None needed. |
 | `WebAuthn` | hardware-authenticator login | ES256 and RS256 only (webauthn-rs-proto 0.5.5 `cose.rs` `secure_algs`, as read in #210) | `crates/helion-api/src/webauthn_handlers.rs` | Quantum-vulnerable | See [operator-auth.md](operator-auth.md) section 4 (#210, landed). Owner: none open. Web facts, each with its grade: Mozilla bug 2064183 reports no certified ML-DSA authenticator in the FIDO Metadata Service at filing and is still open (search excerpt); COSE ML-DSA values -49 (ML-DSA-65) and -50 (ML-DSA-87) come from a W3C list post (search excerpt); RFC 9964 is reported by a secondary source only; nothing was found on browser ML-DSA client certificates (absence of a result, not proof). |
 | `Secret envelope` | secrets at rest | AES-256-GCM; 32-byte KEK, per-encrypt 32-byte DEK, random 12-byte nonces | `crates/helion-secretstore/src/keyring.rs` (`KEK_SIZE = 32`); Go `internal/secretstore/secretstore.go:433-460` (`cipher.NewGCM`) | Quantum-safe | None needed. |
@@ -44,8 +44,8 @@ are for the legacy tree and share a row with the Rust ones.
 
 Decision: keep ML-KEM-768 / ML-DSA-65 as the default. ML-KEM-1024 and
 ML-DSA-87 are selectable with `HELION_PQC_KEM` / `HELION_PQC_DSA`
-(#202). The 1024 level fails closed at TLS until #205 adds the
-SecP384r1MLKEM1024 hybrid group. The Go build is not switched (circl
+(#202). At the 1024 level TLS offers the SecP384r1MLKEM1024 hybrid group
+first (#205). The Go build is not switched (circl
 `mldsa65` is hard-coded).
 
 Reasons:
@@ -56,7 +56,7 @@ Reasons:
    levels, so 768/65 is below CNSA 2.0. It binds national-security systems,
    which Helion is not.
 2. The only hybrid TLS group in the lockfile's rustls is X25519MLKEM768, so
-   1024 has no deployable TLS group today. SecP384r1MLKEM1024 is code point
+   #205 builds the 1024 group from aws-lc-rs P-384 and ML-KEM-1024. SecP384r1MLKEM1024 is code point
    4589 (0x11ED); it shares ECDH first then ML-KEM, with a client share of
    97 + 1568 = 1665 bytes (draft-ietf-tls-ecdhe-mlkem-00/-03; draft -05
    exists, May 2026; search excerpt).

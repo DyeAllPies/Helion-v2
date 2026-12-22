@@ -71,7 +71,7 @@ guaranteeing the production posture never silently downgrades.
 **Strict-mode enforcement (Rust coordinator and node agent).** The Rust
 coordinator (gRPC and REST listeners) and the node agent honour the same
 `HELION_PQC_REQUIRED` flag. With it set they refuse to start unless the
-rustls configuration in use offers the `X25519MLKEM768` hybrid group: the
+rustls configuration in use offers an ML-KEM hybrid group (`X25519MLKEM768`, or `SecP384r1MLKEM1024` when `HELION_PQC_KEM=1024`): the
 check reads the `CryptoProvider`'s key-exchange group list. The gRPC paths
 (tonic builds its own rustls config) check the process-default provider; the
 REST listener checks the `rustls::ServerConfig` it is about to serve with.

@@ -100,18 +100,50 @@ impl PqcParams {
         Self::parse(kem.as_deref(), dsa.as_deref())
     }
 
-    /// The TLS provider for this set. Fails closed at ML-KEM-1024: no hybrid
-    /// group exists at that level yet (#205).
+    /// The TLS provider for this set. At 768 it is `ca::hybrid_provider()`
+    /// (X25519MLKEM768 first); at 1024 it is `tls_kx::hybrid_provider_1024()`
+    /// (SecP384r1MLKEM1024 first). Both keep the classical groups after it.
     pub fn tls_provider(&self) -> Result<rustls::crypto::CryptoProvider> {
         match self.kem {
             PqcKem::MlKem768 => Ok(crate::ca::hybrid_provider()),
-            PqcKem::MlKem1024 => Err(Error::InvalidInput(
-                "HELION_PQC_KEM=1024: no hybrid TLS key-exchange group exists at the ML-KEM-1024 level yet (SecP384r1MLKEM1024, #205); the pure MLKEM1024 group drops the classical half and is refused; set HELION_PQC_KEM=768 or wait for #205".into(),
-            )),
+            PqcKem::MlKem1024 => Ok(crate::tls_kx::hybrid_provider_1024()),
         }
     }
 
     pub fn require_tls_supported(&self) -> Result<()> {
         self.tls_provider().map(|_| ())
+    }
+
+    /// Installs the provider for this level as the process default, before any
+    /// TLS config is built. At 768 this is `ca::ensure_crypto_provider()`. At
+    /// 1024 it fails closed when a different default is already installed, so
+    /// the 768 default is never left in place at the 1024 level.
+    pub fn install_default(&self) -> Result<()> {
+        match self.kem {
+            PqcKem::MlKem768 => {
+                crate::ca::ensure_crypto_provider();
+                Ok(())
+            }
+            PqcKem::MlKem1024 => {
+                let provider = self.tls_provider()?;
+                let want = provider.kx_groups.first().map(|g| g.name());
+                match provider.install_default() {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        let have = rustls::crypto::CryptoProvider::get_default()
+                            .and_then(|p| p.kx_groups.first().map(|g| g.name()));
+                        if want.is_some() && have == want {
+                            Ok(())
+                        } else {
+                            Err(Error::InvalidInput(format!(
+                                "{KEM_ENV}=1024: another process-default CryptoProvider is already installed (first group {}), so the SecP384r1MLKEM1024 level cannot be selected",
+                                have.map(crate::tls_kx::group_label)
+                                    .unwrap_or_else(|| "none".to_string())
+                            )))
+                        }
+                    }
+                }
+            }
+        }
     }
 }
