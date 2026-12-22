@@ -72,6 +72,15 @@ pub struct AnalyticsApiState {
     pub http: reqwest::Client,
 }
 
+/// Federation fan-out client with an explicit rustls config, so the result
+/// does not depend on whether a process default provider is installed yet.
+fn federation_http_client(pqc_required: bool) -> reqwest::Client {
+    reqwest::Client::builder()
+        .use_preconfigured_tls(helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"))
+        .build()
+        .expect("build federation http client")
+}
+
 impl AnalyticsApiState {
     /// Go's `analyticsQueryAllow` bucket (`ANALYTICS_QUERY_RATE`/
     /// `ANALYTICS_QUERY_BURST`) and an empty cluster list, so the
@@ -84,7 +93,7 @@ impl AnalyticsApiState {
             audit,
             rate_limiter: Arc::new(RateLimiter::new(ANALYTICS_QUERY_RATE, ANALYTICS_QUERY_BURST)),
             clusters: Arc::new(crate::federation_enrollment::EnrolledClusters::empty()),
-            http: reqwest::Client::new(),
+            http: federation_http_client(false),
         }
     }
 
@@ -93,6 +102,14 @@ impl AnalyticsApiState {
     /// request.
     pub fn with_clusters(mut self, clusters: Arc<crate::federation_enrollment::EnrolledClusters>) -> Self {
         self.clusters = clusters;
+        self
+    }
+
+    /// Rebuilds the federation client with the outbound TLS config for the
+    /// given strictness. The coordinator passes `HELION_PQC_REQUIRED` here;
+    /// `false` keeps the classical fallback.
+    pub fn with_pqc_required(mut self, pqc_required: bool) -> Self {
+        self.http = federation_http_client(pqc_required);
         self
     }
 

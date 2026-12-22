@@ -1985,6 +1985,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "time",
+ "webpki-roots 1.0.9",
  "x509-parser 0.18.1",
 ]
 
