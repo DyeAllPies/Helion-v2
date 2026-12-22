@@ -1,0 +1,104 @@
+> **Audience:** engineers + operators
+> **Scope:** Every asymmetric and symmetric primitive (Rust and the legacy Go tree), its key size, quantum exposure and replacement path; the ML-KEM / ML-DSA parameter-set decision; the deprecation policy.
+> **Depth:** reference
+
+# Security — post-quantum inventory
+
+This is the one inventory the post-quantum issues (#199 to #211) cite. State
+is graded as read from the tree at write time; an open issue beside a row
+says who changes that row. Rows are edited by name, so the first cell of each
+row is fixed. Code cites that moved are given by function name. The Go cites
+are for the legacy tree and share a row with the Rust ones.
+
+## 1. Grades
+
+| Grade | Meaning |
+|---|---|
+| Hybrid | Classical and post-quantum primitives are combined; breaking one is not enough. |
+| Quantum-safe | Symmetric or hash primitive whose key or output size keeps adequate margin against Grover's algorithm. |
+| Quantum-vulnerable | Public-key primitive that Shor's algorithm breaks. |
+| Inert | A post-quantum primitive with no production caller. |
+| Unverified | Not yet checked; the row names the issue that checks it. |
+
+## 2. Inventory
+
+| Row | Surface | Primitive and size | Where | Grade | Replacement path or owner |
+|---|---|---|---|---|---|
+| `TLS key exchange` | coordinator and node mTLS | Rust offers X25519MLKEM768 first, then X25519, P-256, P-384. Go uses the crypto/tls hybrid. | `helion_pqcrypto::ca::hybrid_provider` (`crates/helion-pqcrypto/src/ca.rs`, #198); Go per [crypto.md](crypto.md) lines 43-48 | Hybrid | Strict mode `HELION_PQC_REQUIRED` (#199, landed, `crates/helion-pqcrypto/src/strict.rs`) checks that a hybrid group is offered; it does not remove the classical groups. The 1024 level has no hybrid group: #205. |
+| `Protocol versions` | every rustls `ServerConfig` / `ClientConfig` | TLS 1.2 is still offered; it has no ML-KEM group. | the `::builder()` calls in `crates/helion-pqcrypto/src/ca.rs` | Hybrid only where 1.3 is negotiated | #204 updates this row. |
+| `Node and CA certificates` | node identity, CA | ECDSA P-256 (rcgen `KeyPair::generate` default; Go `internal/pqcrypto/ca.go:61, 118`). CA TTL 730 days, node cert 24 h. | `crates/helion-pqcrypto/src/ca.rs` (`DEFAULT_CA_TTL_DAYS`, `DEFAULT_NODE_TTL_HOURS`) | Quantum-vulnerable (Shor breaks the signature; a forged cert authenticates a peer) | PQ or composite certificates once rustls / webpki accept them. That support is not established; it is not assumed here. |
+| `Operator certificates` | browser mTLS | ECDSA P-256, 90-day default | `ca.rs` `DEFAULT_OPERATOR_TTL_DAYS`; Go `internal/pqcrypto/ca.go:235` | Quantum-vulnerable | Per-layer text: [operator-auth.md](operator-auth.md) section 4 (#210, landed); not restated here. Owner: none open. |
+| `ML-DSA co-signature` | node registration | ML-DSA-65 (ML-DSA-87 selectable with `HELION_PQC_DSA=87`) over the cert DER, held in an in-memory map by serial, checked only at Register. The CA built by `CA::from_pem` starts with no ML-DSA key. `enable_mldsa` has no non-test caller (`git grep -n enable_mldsa -- crates`: only tests in `ca.rs` and `registry.rs`). | `crates/helion-pqcrypto/src/ca.rs`, `mldsa.rs`; Go `internal/pqcrypto/mldsa.go` (circl `mldsa65` hard-coded, no switch; Go OID labels are #201) | Inert (Rust build) | #200 gives it a caller. |
+| `Out-of-band KEM` | key transport | ML-KEM-768 (`HELION_PQC_KEM=1024` selects ML-KEM-1024, but the coordinator and node refuse to start at that level until #205) | `crates/helion-pqcrypto/src/hybrid.rs`; no caller outside its own tests | Inert | #209 decides: give it a caller or delete it. |
+| `JWT` | API tokens | HS256 (HMAC-SHA256); secret is 32 random bytes | `crates/helion-auth/src/token.rs` (`validate_token`; secret generation near `vec![0u8; 32]` filled by `rand::thread_rng()`); Go `internal/auth/jwt.go:339` | Quantum-safe (a 256-bit key keeps 128 bits against Grover) | None needed. |
+| `WebAuthn` | hardware-authenticator login | ES256 and RS256 only (webauthn-rs-proto 0.5.5 `cose.rs` `secure_algs`, as read in #210) | `crates/helion-api/src/webauthn_handlers.rs` | Quantum-vulnerable | See [operator-auth.md](operator-auth.md) section 4 (#210, landed). Owner: none open. Web facts, each with its grade: Mozilla bug 2064183 reports no certified ML-DSA authenticator in the FIDO Metadata Service at filing and is still open (search excerpt); COSE ML-DSA values -49 (ML-DSA-65) and -50 (ML-DSA-87) come from a W3C list post (search excerpt); RFC 9964 is reported by a secondary source only; nothing was found on browser ML-DSA client certificates (absence of a result, not proof). |
+| `Secret envelope` | secrets at rest | AES-256-GCM; 32-byte KEK, per-encrypt 32-byte DEK, random 12-byte nonces | `crates/helion-secretstore/src/keyring.rs` (`KEK_SIZE = 32`); Go `internal/secretstore/secretstore.go:433-460` (`cipher.NewGCM`) | Quantum-safe | None needed. |
+| `Content hashes` | artifact digests, cert pins, WebAuthn user handle, analytics actor | SHA-256 | `crates/helion-artifacts/src/store.rs`, `local.rs`, `s3.rs`; `crates/helion-scheduler/src/certpin.rs` (`cert_fingerprint`); `crates/helion-webauthn/src/credential.rs`; `crates/helion-analytics/src/pg_sink.rs`; Go `internal/artifacts/*.go` | Quantum-safe | None needed. |
+| `Audit tamper evidence` | daily audit log | SHA-256 Merkle root per day, unsigned, so a writer of the store recomputes it | `crates/helion-audit/src/merkle.rs` | Quantum-safe hash, no authenticity | #207: hybrid signature on the root (ML-DSA at `HELION_PQC_DSA`). |
+| `Webhook signatures` | outbound webhooks | HMAC-SHA256 | `crates/helion-webhooks/src/dispatch.rs` (`sign`); Go `internal/webhooks/delivery.go:164` | Quantum-safe for new webhooks. Caveat: `validate_secret` rejects secrets under `MIN_SECRET_BYTES = 32` (`validate.rs`), but `sign()` accepts any length and stored short secrets keep signing; the store only lists them (`weak_secret_ids` in `store.rs`). | Owner: none open (#208, landed). |
+| `Outbound TLS clients` | reqwest in `helion-api`, `helion-webhooks`, `helion-node` | Provider depends on whether `ensure_crypto_provider` ran first | `crates/*/Cargo.toml` | Unverified (#206) | #206 checks it. |
+| `Postgres` | sqlx with `tls-rustls` in `helion-analytics`, `helion-api`, `helion-coordinator` | Provider chosen by sqlx's own feature | `crates/*/Cargo.toml` | Unverified (#206) | #206 checks it. |
+| `S3` | `aws-sdk-s3` | The SDK builds its own connector | `crates/helion-artifacts/Cargo.toml` | Unverified (#206) | #206 checks it. |
+
+## 3. Parameter-set decision
+
+Decision: keep ML-KEM-768 / ML-DSA-65 as the default. ML-KEM-1024 and
+ML-DSA-87 are selectable with `HELION_PQC_KEM` / `HELION_PQC_DSA`
+(#202). The 1024 level fails closed at TLS until #205 adds the
+SecP384r1MLKEM1024 hybrid group. The Go build is not switched (circl
+`mldsa65` is hard-coded).
+
+Reasons:
+
+1. NSA CSI "CNSA Suite 2.0 and Quantum Computing FAQ" v2.1 (December 2024,
+   media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0_FAQ_.PDF;
+   search excerpt) names ML-KEM-1024 and ML-DSA-87 for all classification
+   levels, so 768/65 is below CNSA 2.0. It binds national-security systems,
+   which Helion is not.
+2. The only hybrid TLS group in the lockfile's rustls is X25519MLKEM768, so
+   1024 has no deployable TLS group today. SecP384r1MLKEM1024 is code point
+   4589 (0x11ED); it shares ECDH first then ML-KEM, with a client share of
+   97 + 1568 = 1665 bytes (draft-ietf-tls-ecdhe-mlkem-00/-03; draft -05
+   exists, May 2026; search excerpt).
+3. ML-DSA has no production caller yet (row `ML-DSA co-signature`), so 87
+   buys nothing until #200.
+
+Inference, not a stated requirement: this follows from the project's aim of
+complete post-quantum hybrid cryptography and the repo's pattern of shipping
+the stricter level as an opt-in switch. The default moves to 1024/87 when
+#205 and #200 have landed and the owner chooses.
+
+## 4. Deprecation policy
+
+Inference from the repo's fail-closed startup knobs, not an enforced rule.
+
+- **Who rotates:** the operator, by restarting the coordinator with the new
+  setting. Nothing rotates itself.
+- **Nodes with old certs:** node certs live 24 h (`DEFAULT_NODE_TTL_HOURS`)
+  and are re-issued on each Register, so a level or algorithm change reaches
+  every node within one TTL. The ML-DSA signature map is in memory and is lost
+  at a coordinator restart (#200).
+  Operator certs (90 days) and the CA (730 days) are re-minted by the
+  operator: [operators/cert-rotation.md](../operators/cert-rotation.md).
+- **Pinning a minimum:** `HELION_PQC_REQUIRED` pins "a hybrid group is
+  offered", not a level. The level is pinned by `HELION_PQC_KEM` and
+  `HELION_PQC_DSA`, which accept only 768/1024 and 65/87 and fail startup on
+  anything else, so 512 and 44 can never be selected.
+- **Order for a deprecated primitive:** record it here with a date; add a
+  switch value or a new row; make the old value fail closed at startup; drop
+  it after one cert TTL.
+
+## 5. Open work
+
+- #199 (landed): strict mode; edited `crypto.md` and the operators README, not this file.
+- #200: gives the ML-DSA co-signature a caller; edits `ML-DSA co-signature`.
+- #201: Go OID labels; edits `ML-DSA co-signature`.
+- #202: this file and the `HELION_PQC_KEM` / `HELION_PQC_DSA` switches.
+- #204: drop TLS 1.2; edits `Protocol versions`.
+- #205: SecP384r1MLKEM1024 group; edits `TLS key exchange` and section 3.
+- #206: verify reqwest, sqlx and S3 providers; edits `Outbound TLS clients`, `Postgres`, `S3`.
+- #207: sign the audit Merkle root; edits `Audit tamper evidence`.
+- #208 (landed): webhook minimum secret; `Webhook signatures` is written as landed.
+- #209: decide the out-of-band KEM's fate; edits `Out-of-band KEM`.
+- #210 (landed): per-layer operator text in [operator-auth.md](operator-auth.md) section 4.
+- #211 (landed): build tooling only; no row here.

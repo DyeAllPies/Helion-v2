@@ -21,6 +21,7 @@ stay one click away.
 | [operator-auth.md](operator-auth.md) | Operator-facing auth layers: browser mTLS, token ↔ cert-CN binding, WebAuthn / FIDO2. |
 | [runtime.md](runtime.md) | Node-side hardening — submit guards, env denylist, service-spec validation, dry-run preflight, ML dashboard module surface. |
 | [data-plane.md](data-plane.md) | Audit log, secret env redaction, stdout scrubbing, PostgreSQL-authoritative log store, analytics PII posture, ML artifact attestation. |
+| [pqc-inventory.md](pqc-inventory.md) | Inventory of every cryptographic primitive, its post-quantum grade, the ML-KEM / ML-DSA parameter-set decision and the deprecation policy. |
 
 For the runbook side (restart, rotation, revocation, troubleshooting) see
 [`../operators/runbook.md`](../operators/runbook.md) and the targeted
