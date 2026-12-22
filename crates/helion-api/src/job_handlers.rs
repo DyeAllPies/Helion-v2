@@ -803,6 +803,7 @@ fn stamp_operator_cn(
 /// per-child-job loop (#167) can reuse it against `WorkflowApiState`'s own
 /// `secret_policy`/`audit` fields without needing a `JobApiState` to hang
 /// off of.
+#[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
 pub(crate) async fn check_secret_set_policy(
     secret_policy: Option<&PolicyStore>,
     audit: Option<&AuditLogger>,
@@ -932,6 +933,7 @@ fn audit_reveal_reject(
 /// Reveal` for a single key and emits `SecretPolicyDeny` with the job ID in
 /// its audit details, mirroring Go's `auditSecretPolicyDeny` "reveal" call
 /// sites.
+#[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
 async fn check_secret_reveal_policy(
     state: &JobApiState,
     principal: &helion_authz::Principal,

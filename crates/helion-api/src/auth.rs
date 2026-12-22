@@ -128,6 +128,7 @@ fn unauthorized(message: &str) -> axum::response::Response {
 /// [`AuthenticatedPrincipal`] (which only needs the resolved [`Principal`])
 /// and [`AuthenticatedClaims`] (which also needs `claims.auth_method`, e.g.
 /// for WebAuthn-tier enforcement).
+#[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
 async fn authenticate(
     parts: &mut Parts,
     auth_state: &AuthState,
