@@ -1,5 +1,6 @@
 //! `HELION_PQC_REQUIRED` strict mode: refuse to start unless the rustls
-//! configuration in use offers the X25519MLKEM768 hybrid key-exchange group.
+//! configuration in use offers an ML-KEM hybrid key-exchange group
+//! (X25519MLKEM768 or SecP384r1MLKEM1024).
 //!
 //! Cargo feature unification can leave a ring or classical-only default
 //! `CryptoProvider` installed (see `ca::ensure_crypto_provider`); this module
@@ -45,7 +46,7 @@ pub fn pqc_required_from_env() -> Result<bool> {
 pub struct KxPosture {
     /// The first offered key-exchange group, or `"none"` for an empty list.
     pub first_group: String,
-    /// True iff X25519MLKEM768 is among the offered groups.
+    /// True iff X25519MLKEM768 or SecP384r1MLKEM1024 is among the offered groups.
     pub offers_hybrid: bool,
 }
 
@@ -54,15 +55,17 @@ pub fn provider_posture(p: &CryptoProvider) -> KxPosture {
     let first_group = p
         .kx_groups
         .first()
-        .map(|g| format!("{:?}", g.name()))
+        .map(|g| crate::tls_kx::group_label(g.name()))
         .unwrap_or_else(|| "none".to_string());
-    let offers_hybrid = p.kx_groups.iter().any(|g| g.name() == NamedGroup::X25519MLKEM768);
+    let offers_hybrid = p.kx_groups.iter().any(|g| {
+        g.name() == NamedGroup::X25519MLKEM768 || g.name() == crate::tls_kx::named_group()
+    });
     KxPosture { first_group, offers_hybrid }
 }
 
 fn refusal(label: &str, first_group: &str) -> Error {
     Error::PqcRequired(format!(
-        "{label}: {PQC_REQUIRED_ENV}=1 but the X25519MLKEM768 hybrid group is not offered \
+        "{label}: {PQC_REQUIRED_ENV}=1 but no ML-KEM hybrid group is offered (X25519MLKEM768 or SecP384r1MLKEM1024) \
          (first group: {first_group}); a ring or classical-only CryptoProvider is installed \
          (Cargo feature unification, #146); see helion_pqcrypto::ca::hybrid_provider"
     ))

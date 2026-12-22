@@ -11,6 +11,7 @@ pub mod outbound;
 pub mod paramset;
 pub mod revocation;
 pub mod strict;
+pub mod tls_kx;
 
 pub use ca::CA;
 pub use error::{Error, Result};
