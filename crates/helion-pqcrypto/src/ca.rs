@@ -352,7 +352,7 @@ impl CA {
         }
         let verifier = builder.build()?;
 
-        let cfg = rustls::ServerConfig::builder()
+        let cfg = rustls::ServerConfig::builder_with_protocol_versions(TLS13_ONLY)
             .with_client_cert_verifier(verifier)
             .with_single_cert(cert_chain, key)?;
         Ok(cfg)
@@ -368,7 +368,7 @@ impl CA {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.cert_der.clone())?;
 
-        let cfg = rustls::ClientConfig::builder()
+        let cfg = rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY)
             .with_root_certificates(roots)
             .with_client_auth_cert(cert_chain, key)?;
         Ok(cfg)
@@ -458,6 +458,33 @@ fn parse_cert_serial(cert_der: &[u8]) -> Result<u64> {
     let mut buf = [0u8; 8];
     buf[8 - raw.len()..].copy_from_slice(raw);
     Ok(u64::from_be_bytes(buf))
+}
+
+/// Protocol versions every Helion rustls config offers: TLS 1.3 only, because
+/// hybrid ML-KEM exists only in TLS 1.3 and tonic cannot restrict versions (#204).
+pub static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+/// A TLS 1.3-only client config trusting `ca_pem`, presenting `identity`
+/// (`(cert_pem, key_pem)`) when given and no client certificate otherwise.
+/// ALPN is left to the caller.
+pub fn tls13_client_config(
+    ca_pem: &str,
+    identity: Option<(&str, &str)>,
+) -> Result<rustls::ClientConfig> {
+    ensure_crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in parse_cert_chain(ca_pem)? {
+        roots.add(cert)?;
+    }
+    let builder =
+        rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY).with_root_certificates(roots);
+    let cfg = match identity {
+        Some((cert_pem, key_pem)) => {
+            builder.with_client_auth_cert(parse_cert_chain(cert_pem)?, parse_private_key(key_pem)?)?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    Ok(cfg)
 }
 
 fn parse_cert_chain(pem_str: &str) -> Result<Vec<CertificateDer<'static>>> {

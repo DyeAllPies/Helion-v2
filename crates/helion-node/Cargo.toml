@@ -20,6 +20,9 @@ tonic   = { version = "0.12", features = ["tls"] }
 rustls  = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio   = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
+tokio-rustls = "0.26"
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
 anyhow  = "1"
 thiserror = "1"
 tracing = "0.1"

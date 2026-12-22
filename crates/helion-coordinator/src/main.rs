@@ -114,7 +114,51 @@ use helion_scheduler::scheduler::{policy_from_env_value, Scheduler};
 use helion_scheduler::service_registry::ServiceRegistry;
 use helion_scheduler::store::JobStore;
 use helion_scheduler::workflow_store::WorkflowStore;
-use tonic::transport::{Certificate, Identity, Server as GrpcServer, ServerTlsConfig};
+use tonic::transport::Server as GrpcServer;
+
+/// Accepts TCP connections on `listener` and yields the ones whose TLS
+/// handshake completes. Each handshake runs in its own task so a slow client
+/// cannot block the others; a failed or timed-out handshake is dropped.
+fn tls_incoming(
+    listener: tokio::net::TcpListener,
+    cfg: Arc<rustls::ServerConfig>,
+) -> impl futures_util::Stream<
+    Item = Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, std::io::Error>,
+> {
+    let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = tx.closed() => break,
+                accepted = listener.accept() => accepted,
+            };
+            let (tcp, peer) = match accepted {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(error = %err, "gRPC accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            if let Err(err) = tcp.set_nodelay(true) {
+                tracing::warn!(error = %err, "gRPC set_nodelay failed");
+            }
+            let acceptor = acceptor.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await {
+                    Ok(Ok(tls)) => {
+                        let _ = tx.send(Ok(tls)).await;
+                    }
+                    Ok(Err(err)) => tracing::debug!(%peer, error = %err, "gRPC TLS handshake failed"),
+                    Err(_) => tracing::debug!(%peer, "gRPC TLS handshake timed out"),
+                }
+            });
+        }
+    });
+    futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) })
+}
 
 const AUDIT_RETENTION: Duration = Duration::from_secs(90 * 24 * 3600);
 
@@ -359,19 +403,21 @@ async fn main() -> Result<()> {
     }
 
     // ── gRPC server (mTLS): CoordinatorService (node -> coordinator) ────
-    let identity = Identity::from_pem(bundle.cert_pem.as_bytes(), bundle.key_pem.as_bytes());
-    let ca_cert = Certificate::from_pem(bundle.ca.cert_pem().as_bytes());
-    // client_auth_optional: a joining node's bootstrap channel presents no
+    // `false` = verify-if-given: a joining node's bootstrap channel presents no
     // client cert at all (see helion-node::bootstrap) since its throwaway
     // self-signed cert can't chain to this coordinator's CA. Trust for that
     // initial Register call comes from app-level pin-on-first-seen
     // (NodeRegistry::register), not the TLS layer. Once registered, the node
-    // reconnects using its coordinator-issued cert, which does chain to
-    // `ca_cert` and is verified normally.
-    let tls_config = ServerTlsConfig::new()
-        .identity(identity)
-        .client_ca_root(ca_cert)
-        .client_auth_optional(true);
+    // reconnects using its coordinator-issued cert, which does chain to the
+    // CA and is verified normally.
+    // Hand-built (TLS 1.3 only, #204): tonic's `ServerTlsConfig` cannot
+    // restrict protocol versions.
+    let mut grpc_tls_cfg = bundle
+        .ca
+        .server_tls_config_with_client_auth(&bundle.cert_pem, &bundle.key_pem, false)
+        .context("configure gRPC TLS")?;
+    grpc_tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    helion_pqcrypto::strict::enforce_server_config("gRPC listener", pqc_required, &grpc_tls_cfg)?;
 
     let coordinator_server = CoordinatorServer::new(jobs.clone())
         .with_audit(audit.clone())
@@ -390,19 +436,17 @@ async fn main() -> Result<()> {
 
     let grpc_addr = cfg.grpc_addr.parse().context("parse HELION_GRPC_ADDR")?;
     let grpc_task = tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::bind(grpc_addr).await.context("bind gRPC listener")?;
         tracing::info!(addr = %grpc_addr, "gRPC server listening (mTLS)");
-        // See helion_pqcrypto::ca::ensure_crypto_provider's doc comment: this
-        // ServerTlsConfig build is a call site that bypasses helion-pqcrypto's
-        // own Bundle/CA helpers, so it needs its own explicit install before
-        // rustls builds the ServerConfig (#146).
+        // The hand-built config reads the process-default CryptoProvider
+        // (see helion_pqcrypto::ca::ensure_crypto_provider, #146).
         helion_pqcrypto::ca::ensure_crypto_provider();
+        let incoming = tls_incoming(listener, Arc::new(grpc_tls_cfg));
         let result = GrpcServer::builder()
-            .tls_config(tls_config)
-            .context("configure gRPC TLS")?
             .add_service(helion_proto::coordinator_service_server::CoordinatorServiceServer::new(
                 coordinator_server,
             ))
-            .serve(grpc_addr)
+            .serve_with_incoming(incoming)
             .await;
         if let Err(err) = &result {
             tracing::error!(error = %err, "gRPC server stopped");

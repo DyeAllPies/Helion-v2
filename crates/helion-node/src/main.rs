@@ -28,7 +28,7 @@ use helion_proto::coordinator_service_client::CoordinatorServiceClient;
 use helion_proto::node_service_server::NodeServiceServer;
 use helion_proto::{HeartbeatMessage, NodeCommand, RegisterRequest};
 use staging::Stager;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
+use tonic::transport::Channel;
 
 #[derive(Parser)]
 #[command(name = "helion-node", about = "Helion Rust node agent")]
@@ -148,21 +148,46 @@ async fn wait_for_node_bundle(ca_path: &str) -> Result<Bundle> {
 /// for `Heartbeat` and callbacks, which then authenticates normally.
 fn mtls_channel(
     endpoint: &str,
-    ca_cert: Certificate,
-    identity: Option<Identity>,
+    ca_pem: &str,
+    identity: Option<(&str, &str)>,
     expected_coordinator_identity: &str,
+    pqc_required: bool,
 ) -> Result<Channel> {
-    // The process-default CryptoProvider install is shared with
-    // `helion-pqcrypto` (hybrid X25519MLKEM768 provider). tonic's
-    // `Endpoint::tls_config` builds its rustls ClientConfig eagerly rather
-    // than lazily, so the install must run before that call, not just before
-    // `connect_lazy()`.
-    helion_pqcrypto::ca::ensure_crypto_provider();
-    let mut tls = ClientTlsConfig::new().domain_name(expected_coordinator_identity).ca_certificate(ca_cert);
-    if let Some(identity) = identity {
-        tls = tls.identity(identity);
-    }
-    Ok(Channel::from_shared(endpoint.to_string())?.tls_config(tls)?.connect_lazy())
+    // TLS 1.3 only (#204): tonic's `ClientTlsConfig` cannot restrict protocol
+    // versions, so the rustls config is built by hand and a custom connector
+    // performs the handshake. `tls13_client_config` installs the process-default
+    // hybrid CryptoProvider before the builder reads it.
+    let mut cfg = helion_pqcrypto::ca::tls13_client_config(ca_pem, identity)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    helion_pqcrypto::strict::enforce_client_config("node coordinator client", pqc_required, &cfg)?;
+    let cfg = std::sync::Arc::new(cfg);
+    let server_name = rustls::pki_types::ServerName::try_from(expected_coordinator_identity.to_string())
+        .context("invalid coordinator identity as TLS server name")?;
+
+    let connector = tower::service_fn(move |uri: tonic::transport::Uri| {
+        let cfg = cfg.clone();
+        let server_name = server_name.clone();
+        async move {
+            let host = uri.host().unwrap_or_default().trim_matches(|c| c == '[' || c == ']').to_string();
+            let port = uri.port_u16().unwrap_or(443);
+            let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+            tcp.set_nodelay(true)?;
+            let tls = tokio_rustls::TlsConnector::from(cfg).connect(server_name, tcp).await?;
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+                return Err(std::io::Error::other("coordinator did not negotiate ALPN h2"));
+            }
+            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
+        }
+    });
+
+    // The connector does the TLS; tonic's own connector rejects an `https`
+    // URI that has no tonic tls config, so the endpoint URI uses `http`.
+    // `normalize_endpoint(.., true)` still yields `https://` and is rewritten here.
+    let endpoint = match endpoint.strip_prefix("https://") {
+        Some(rest) => format!("http://{rest}"),
+        None => endpoint.to_string(),
+    };
+    Ok(Channel::from_shared(endpoint)?.connect_with_connector_lazy(connector))
 }
 
 /// Splits `RegisterResponse.signed_certificate` (cert PEM + key PEM,
@@ -177,12 +202,11 @@ fn split_signed_certificate(bytes: &[u8]) -> Result<(String, String)> {
     Ok((text[..split_at].to_string(), text[split_at..].to_string()))
 }
 
-/// tonic's `Connector` only performs the TLS handshake for `https://` URIs
-/// (`.tls_config()` alone is not enough — see
-/// `tonic::transport::channel::service::connector::Connector::call`'s
-/// `is_https` check), so `tls` must be true whenever this endpoint will be
-/// used with `mtls_channel`, or the channel silently connects in plaintext
-/// and the coordinator's TLS-only gRPC listener drops it as a broken pipe.
+/// `mtls_channel` always performs TLS in its own connector and rewrites an
+/// `https://` URI to `http://` for tonic, so the scheme chosen here does not
+/// decide whether the channel is encrypted. `tls` only selects the scheme of
+/// a bare `host:port` address: `https://` when it will be used with
+/// `mtls_channel`, `http://` for the plaintext channel.
 fn normalize_endpoint(addr: &str, tls: bool) -> String {
     if addr.starts_with("http://") || addr.starts_with("https://") {
         addr.to_string()
@@ -199,6 +223,7 @@ struct ReconnectCtx {
     endpoint: String,
     ca_cert_pem: String,
     coordinator_identity: String,
+    pqc_required: bool,
 }
 
 /// Registers with the coordinator, then spawns a background heartbeat
@@ -247,9 +272,13 @@ async fn register_and_start_heartbeat(
     if let Some(ctx) = reconnect {
         if !register_resp.signed_certificate.is_empty() {
             let (cert_pem, key_pem) = split_signed_certificate(&register_resp.signed_certificate)?;
-            let identity = Identity::from_pem(cert_pem.as_bytes(), key_pem.as_bytes());
-            let ca_cert = Certificate::from_pem(ctx.ca_cert_pem.as_bytes());
-            let channel = mtls_channel(&ctx.endpoint, ca_cert, Some(identity), &ctx.coordinator_identity)?;
+            let channel = mtls_channel(
+                &ctx.endpoint,
+                &ctx.ca_cert_pem,
+                Some((&cert_pem, &key_pem)),
+                &ctx.coordinator_identity,
+                ctx.pqc_required,
+            )?;
             client = CoordinatorServiceClient::new(channel);
             tracing::info!("reconnected to coordinator with issued certificate");
         } else {
@@ -405,18 +434,24 @@ async fn main() -> Result<()> {
             Some(ca_path) => {
                 let bundle = wait_for_node_bundle(ca_path).await?;
                 let ca_cert_pem = bundle.ca.cert_pem().to_string();
-                let ca_cert = Certificate::from_pem(ca_cert_pem.as_bytes());
                 // Bootstrap channel: no client identity (see #140 — the
                 // coordinator can't verify this node's throwaway self-signed
                 // cert against its own CA, so it presents none at all and
                 // relies on client_auth_optional + app-level pinning).
-                let channel = mtls_channel(&endpoint, ca_cert, None, &args.coordinator_identity)?;
+                let channel = mtls_channel(
+                    &endpoint,
+                    ca_cert_pem.as_str(),
+                    None,
+                    &args.coordinator_identity,
+                    pqc_required,
+                )?;
                 (
                     channel,
                     Some(ReconnectCtx {
                         endpoint: endpoint.clone(),
                         ca_cert_pem,
                         coordinator_identity: args.coordinator_identity.clone(),
+                        pqc_required,
                     }),
                 )
             }

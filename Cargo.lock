@@ -1943,6 +1943,7 @@ dependencies = [
  "helion-auth",
  "helion-pqcrypto",
  "helion-proto",
+ "hyper-util",
  "prost",
  "prost-build",
  "prost-types",
@@ -1951,8 +1952,10 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls 0.26.6",
  "tokio-stream",
  "tonic",
+ "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
 ]
