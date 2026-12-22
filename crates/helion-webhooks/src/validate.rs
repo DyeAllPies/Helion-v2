@@ -13,7 +13,13 @@ pub enum ValidationError {
     EmptyTopic,
     #[error("webhooks: secret is required")]
     EmptySecret,
+    #[error("webhooks: secret must be at least 32 bytes, got {0}")]
+    SecretTooShort(usize),
 }
+
+/// Minimum HMAC-SHA256 secret length in bytes (a 256-bit key keeps the
+/// signature at full strength against Grover's algorithm).
+pub const MIN_SECRET_BYTES: usize = 32;
 
 /// Requires an absolute http or https URL whose host is not an IP-literal
 /// pointing at loopback/link-local/private/multicast/unspecified space
@@ -101,6 +107,9 @@ pub fn validate_secret(secret: &str) -> Result<(), ValidationError> {
     if secret.is_empty() {
         return Err(ValidationError::EmptySecret);
     }
+    if secret.len() < MIN_SECRET_BYTES {
+        return Err(ValidationError::SecretTooShort(secret.len()));
+    }
     Ok(())
 }
 
@@ -136,6 +145,28 @@ mod tests {
     #[test]
     fn rejects_empty_secret() {
         assert_eq!(validate_secret(""), Err(ValidationError::EmptySecret));
+    }
+
+    #[test]
+    fn accepts_32_byte_secret() {
+        assert_eq!(validate_secret(&"a".repeat(32)), Ok(()));
+        assert_eq!(validate_secret(&"a".repeat(64)), Ok(()));
+    }
+
+    #[test]
+    fn rejects_31_byte_secret() {
+        assert_eq!(validate_secret(&"a".repeat(31)), Err(ValidationError::SecretTooShort(31)));
+        assert_eq!(validate_secret("shh"), Err(ValidationError::SecretTooShort(3)));
+    }
+
+    #[test]
+    fn secret_length_counts_bytes_not_chars() {
+        // 16 two-byte chars = 32 bytes: accepted.
+        assert_eq!(validate_secret(&"\u{e9}".repeat(16)), Ok(()));
+        // 15 two-byte chars + 1 ASCII = 31 bytes (16 chars): rejected.
+        let s = format!("{}a", "\u{e9}".repeat(15));
+        assert_eq!(s.chars().count(), 16);
+        assert_eq!(validate_secret(&s), Err(ValidationError::SecretTooShort(31)));
     }
 
     #[test]

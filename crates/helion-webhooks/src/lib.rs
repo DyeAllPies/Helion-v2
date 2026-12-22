@@ -15,4 +15,4 @@ mod validate;
 
 pub use dispatch::Dispatcher;
 pub use store::{DeliveryOutcome, Webhook, WebhookError, WebhookStore, MAX_CONSECUTIVE_FAILURES, MAX_DELIVERY_ATTEMPTS};
-pub use validate::{is_blocked_target, validate_secret, validate_topics, validate_url, ValidationError};
+pub use validate::{is_blocked_target, validate_secret, validate_topics, validate_url, ValidationError, MIN_SECRET_BYTES};

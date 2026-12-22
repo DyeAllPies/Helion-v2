@@ -158,6 +158,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
+    const TEST_SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn sign_still_accepts_short_secret() {
+        let sig = sign("shh", b"body");
+        assert_eq!(sig.len(), 64);
+        assert_eq!(sig, sign("shh", b"body"));
+        assert_ne!(sig, sign(TEST_SECRET, b"body"));
+    }
+
     fn store() -> (tempfile::TempDir, Arc<WebhookStore>) {
         let dir = tempdir().unwrap();
         let s = Arc::new(WebhookStore::open(dir.path().join("webhooks")).unwrap());
@@ -193,7 +203,7 @@ mod tests {
     async fn delivers_matching_event_and_records_success() {
         let (_dir, store) = store();
         let (addr, received) = spawn_receiver(axum::http::StatusCode::OK).await;
-        let webhook = store.create(&format!("http://{addr}/hook"), &["job.*".to_string()], "shh", "user:admin").unwrap();
+        let webhook = store.create(&format!("http://{addr}/hook"), &["job.*".to_string()], TEST_SECRET, "user:admin").unwrap();
 
         let dispatcher = Arc::new(Dispatcher::new(store.clone()));
         dispatcher.deliver_with_retry(webhook.clone(), Event::new("job.completed", json!({"job_id": "1"}))).await;
@@ -208,7 +218,7 @@ mod tests {
     async fn non_2xx_is_recorded_as_failure() {
         let (_dir, store) = store();
         let (addr, _received) = spawn_receiver(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
-        let webhook = store.create(&format!("http://{addr}/hook"), &["*".to_string()], "shh", "user:admin").unwrap();
+        let webhook = store.create(&format!("http://{addr}/hook"), &["*".to_string()], TEST_SECRET, "user:admin").unwrap();
 
         let dispatcher = Arc::new(Dispatcher::new(store.clone()));
         dispatcher.deliver_with_retry(webhook.clone(), Event::new("anything", json!({}))).await;
@@ -222,7 +232,7 @@ mod tests {
     async fn fan_out_skips_disabled_and_non_matching() {
         let (_dir, store) = store();
         let (addr, received) = spawn_receiver(axum::http::StatusCode::OK).await;
-        store.create(&format!("http://{addr}/hook"), &["node.*".to_string()], "shh", "user:admin").unwrap();
+        store.create(&format!("http://{addr}/hook"), &["node.*".to_string()], TEST_SECRET, "user:admin").unwrap();
 
         let dispatcher = Arc::new(Dispatcher::new(store.clone()));
         dispatcher.fan_out(Event::new("job.completed", json!({}))).await;

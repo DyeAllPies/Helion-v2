@@ -103,6 +103,10 @@ struct WebhookResponse {
     created_at: String,
     created_by: String,
     updated_at: String,
+    /// True when the stored secret is shorter than the 32-byte minimum
+    /// (registered before #208); it still signs, but should be re-registered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    weak_secret: bool,
 }
 
 fn webhook_to_response(w: &Webhook) -> WebhookResponse {
@@ -117,6 +121,7 @@ fn webhook_to_response(w: &Webhook) -> WebhookResponse {
         created_at: iso8601(w.created_at),
         created_by: w.created_by.clone(),
         updated_at: iso8601(w.updated_at),
+        weak_secret: w.secret.len() < helion_webhooks::MIN_SECRET_BYTES,
     }
 }
 
@@ -205,6 +210,8 @@ mod tests {
     use std::net::SocketAddr;
     use tempfile::tempdir;
 
+    const TEST_SECRET: &str = "0123456789abcdef0123456789abcdef";
+
     fn open_state() -> (tempfile::TempDir, WebhooksApiState, Arc<helion_auth::TokenManager>) {
         let dir = tempdir().unwrap();
         let webhooks = Arc::new(WebhookStore::open(dir.path().join("webhooks")).unwrap());
@@ -246,7 +253,7 @@ mod tests {
 
         let resp = client
             .post(format!("http://{addr}/webhooks"))
-            .json(&serde_json::json!({"url": "https://example.com/hook", "topics": ["job.*"], "secret": "shh"}))
+            .json(&serde_json::json!({"url": "https://example.com/hook", "topics": ["job.*"], "secret": TEST_SECRET}))
             .send()
             .await
             .unwrap();
@@ -261,13 +268,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_rejects_31_byte_secret_and_accepts_32() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        let post = |secret: String| {
+            client
+                .post(format!("http://{addr}/webhooks"))
+                .json(&serde_json::json!({"url": "https://example.com/hook", "topics": ["job.*"], "secret": secret}))
+                .send()
+        };
+        let resp = post("a".repeat(31)).await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body["error"].as_str().unwrap().contains("at least 32 bytes"));
+        let resp = post("a".repeat(32)).await.unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body.get("weak_secret").is_none());
+    }
+
+    fn webhook_with_secret(secret: &str) -> Webhook {
+        Webhook {
+            id: "w1".to_string(),
+            url: "https://example.com/hook".to_string(),
+            topics: vec!["job.*".to_string()],
+            secret: secret.to_string(),
+            enabled: true,
+            consecutive_failures: 0,
+            last_delivery_at: None,
+            last_error: String::new(),
+            created_at: std::time::UNIX_EPOCH,
+            created_by: "legacy".to_string(),
+            updated_at: std::time::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn response_flags_weak_secret_without_leaking_it() {
+        let weak = serde_json::to_value(webhook_to_response(&webhook_with_secret("shh"))).unwrap();
+        assert_eq!(weak["weak_secret"], true);
+        assert!(weak.get("secret").is_none());
+        let strong = serde_json::to_value(webhook_to_response(&webhook_with_secret(TEST_SECRET))).unwrap();
+        assert!(strong.get("weak_secret").is_none());
+    }
+
+    #[tokio::test]
     async fn non_admin_is_forbidden() {
         let (_dir, state, tokens) = open_state();
         let token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/webhooks"))
-            .json(&serde_json::json!({"url": "https://example.com/hook", "topics": ["job.*"], "secret": "shh"}))
+            .json(&serde_json::json!({"url": "https://example.com/hook", "topics": ["job.*"], "secret": TEST_SECRET}))
             .send()
             .await
             .unwrap();
@@ -281,7 +335,7 @@ mod tests {
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/webhooks"))
-            .json(&serde_json::json!({"url": "not-a-url", "topics": ["job.*"], "secret": "shh"}))
+            .json(&serde_json::json!({"url": "not-a-url", "topics": ["job.*"], "secret": TEST_SECRET}))
             .send()
             .await
             .unwrap();
@@ -297,7 +351,7 @@ mod tests {
 
         let resp = client
             .post(format!("http://{addr}/webhooks"))
-            .json(&serde_json::json!({"url": "https://example.com/hook", "topics": ["job.*"], "secret": "shh"}))
+            .json(&serde_json::json!({"url": "https://example.com/hook", "topics": ["job.*"], "secret": TEST_SECRET}))
             .send()
             .await
             .unwrap();
