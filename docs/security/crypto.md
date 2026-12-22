@@ -30,11 +30,17 @@ All coordinator↔node communication is mutually authenticated via mTLS.
 
 ### TLS configuration
 
-The coordinator builds a `tls.Config` with
-`ClientAuth: tls.RequireAndVerifyClientCert`. Each gRPC connection is rejected
-at the TLS handshake if the node certificate cannot be verified against the
-internal CA. Revoked node IDs are also checked in a unary interceptor before
-any RPC handler runs.
+The two gRPC listeners treat client certificates differently:
+
+- **Coordinator:** `ClientAuth: tls.RequireAnyClientCert`. A certificate is
+  required but is not checked against the internal CA in the handshake, because
+  a joining node has only a self-signed one. Revoked node IDs are checked in a
+  unary interceptor before any RPC handler runs.
+- **Node agent (Go):** `ClientAuth: tls.RequireAndVerifyClientCert`, plus a
+  check that the certificate is the coordinator's (`helion-coordinator`). A
+  self-signed certificate, another node's or an operator's fails the handshake,
+  so only the coordinator can dispatch jobs. Registration refuses
+  `helion-coordinator` as a node ID, in any letter case.
 
 ## 2. Post-quantum cryptography
 

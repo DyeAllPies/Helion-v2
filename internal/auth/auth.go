@@ -25,7 +25,7 @@ func NewCoordinatorBundle() (*Bundle, error) {
 		return nil, fmt.Errorf("create CA: %w", err)
 	}
 
-	certPEM, keyPEM, err := ca.IssueNodeCert("helion-coordinator")
+	certPEM, keyPEM, err := ca.IssueNodeCert(pqcrypto.CoordinatorCertName)
 	if err != nil {
 		return nil, fmt.Errorf("issue coordinator cert: %w", err)
 	}
@@ -53,6 +53,16 @@ func NewNodeBundle(ca *pqcrypto.CA, nodeID string) (*Bundle, error) {
 // ServerCredentials returns gRPC transport credentials for the coordinator.
 func (b *Bundle) ServerCredentials() (credentials.TransportCredentials, error) {
 	cfg, err := b.CA.TLSConfig(b.CertPEM, b.KeyPEM)
+	if err != nil {
+		return nil, err
+	}
+	return credentials.NewTLS(cfg), nil
+}
+
+// NodeServerCredentials returns gRPC transport credentials for a node agent's
+// own listener. Only the coordinator's certificate is accepted.
+func (b *Bundle) NodeServerCredentials() (credentials.TransportCredentials, error) {
+	cfg, err := b.CA.NodeServerTLSConfig(b.CertPEM, b.KeyPEM)
 	if err != nil {
 		return nil, err
 	}

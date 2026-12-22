@@ -38,6 +38,11 @@ func envDuration(key string, def int, unit time.Duration) time.Duration {
 	return time.Duration(n) * unit
 }
 
+// CoordinatorCertName is the CommonName and DNS SAN of the coordinator's own
+// certificate. Nodes accept job dispatch only from a peer that proves this
+// identity, so no node may register under it.
+const CoordinatorCertName = "helion-coordinator"
+
 // CA holds the root certificate and private key for the cluster.
 // Phase 4 enhancement: Added ML-DSA signing keys and hybrid KEM config.
 type CA struct {
@@ -160,7 +165,8 @@ func (ca *CA) IssueNodeCert(nodeID string) (certPEM, keyPEM []byte, err error) {
 }
 
 // TLSConfig returns a tls.Config for the coordinator (server side).
-// It requires client certificates signed by this CA.
+// It requires a client certificate but does not verify it; see ClientAuth
+// below. A node agent's listener uses NodeServerTLSConfig instead.
 func (ca *CA) TLSConfig(certPEM, keyPEM []byte) (*tls.Config, error) {
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
@@ -181,6 +187,41 @@ func (ca *CA) TLSConfig(certPEM, keyPEM []byte) (*tls.Config, error) {
 		ClientAuth:   tls.RequireAnyClientCert,
 		MinVersion:   tls.VersionTLS13,
 	}, nil
+}
+
+// NodeServerTLSConfig returns a tls.Config for a node agent's gRPC listener.
+//
+// Only the coordinator calls a node, so the bootstrap exception in TLSConfig
+// does not apply here: the client certificate must chain to this CA and carry
+// the coordinator's identity. Anything else fails the handshake.
+func (ca *CA) NodeServerTLSConfig(certPEM, keyPEM []byte) (*tls.Config, error) {
+	cfg, err := ca.TLSConfig(certPEM, keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	cfg.VerifyConnection = verifyCoordinatorPeer
+	return cfg, nil
+}
+
+// verifyCoordinatorPeer accepts only the coordinator's certificate. The chain
+// has been verified by the time it runs (RequireAndVerifyClientCert).
+//
+// Both checks are needed. An operator certificate may carry any CommonName but
+// has no SANs. A node certificate carries every HELION_EXTRA_SANS name, but its
+// CommonName is its node ID, which registration refuses when it is this name.
+func verifyCoordinatorPeer(cs tls.ConnectionState) error {
+	if len(cs.VerifiedChains) == 0 || len(cs.PeerCertificates) == 0 {
+		return errors.New("node listener: client certificate not verified")
+	}
+	leaf := cs.PeerCertificates[0]
+	if leaf.Subject.CommonName != CoordinatorCertName {
+		return fmt.Errorf("node listener: client certificate is for %q, not the coordinator", leaf.Subject.CommonName)
+	}
+	if err := leaf.VerifyHostname(CoordinatorCertName); err != nil {
+		return fmt.Errorf("node listener: client certificate is not the coordinator's: %w", err)
+	}
+	return nil
 }
 
 // IssueOperatorCert signs a new ECDSA P-256 client certificate for a

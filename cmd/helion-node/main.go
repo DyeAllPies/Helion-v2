@@ -257,7 +257,7 @@ func main() {
 	// upstream URL returned by GET /api/services/{id}.
 	nodeSrv.SetAdvertiseAddress(nodeAddr)
 
-	serverCreds, err := bundle.ServerCredentials()
+	serverCreds, err := bundle.NodeServerCredentials()
 	if err != nil {
 		log.Error("server credentials", slog.Any("err", err))
 		os.Exit(1)
