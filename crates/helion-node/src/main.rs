@@ -368,6 +368,24 @@ async fn main() -> Result<()> {
     // shows up as an obvious comparison point in both processes' logs
     // instead of only surfacing as an opaque TLS handshake failure below.
     tracing::info!(identity = %args.coordinator_identity, "expected coordinator mTLS identity");
+    // HELION_PQC_REQUIRED (#199): the coordinator channel must offer the hybrid group.
+    let pqc_required = helion_pqcrypto::strict::pqc_required_from_env()?;
+    if args.coordinator_addr.is_some() {
+        if args.ca_cert.is_some() {
+            let posture = helion_pqcrypto::strict::enforce_process_default("node coordinator client", pqc_required)?;
+            tracing::info!(
+                listener = "node-client",
+                first_kx_group = %posture.first_group,
+                hybrid = posture.offers_hybrid,
+                pqc_required,
+                "TLS key-exchange posture"
+            );
+        } else if pqc_required {
+            anyhow::bail!(
+                "HELION_PQC_REQUIRED=1 but no --ca-cert/HELION_CA_CERT: the coordinator channel would be plaintext, with no key exchange to enforce"
+            );
+        }
+    }
     let addr = args.listen.parse()?;
     let advertise_address = args.advertise_address.clone().unwrap_or_else(|| args.listen.clone());
     let node_id = args.node_id.clone();

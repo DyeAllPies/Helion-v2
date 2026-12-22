@@ -22,6 +22,8 @@ pub enum Error {
     RevocationNotFound,
     #[error("CA is read-only (no private key)")]
     CaReadOnly,
+    #[error("PQC required: {0}")]
+    PqcRequired(String),
     #[error("persistence: {0}")]
     Persistence(#[from] helion_persistence::Error),
     #[error("serialize: {0}")]

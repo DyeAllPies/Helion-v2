@@ -50,7 +50,7 @@ the exact section that owns the feature.
 | `HELION_NODE_PINS` | Coordinator | _(unset)_ | Pre-configured cert pins `nodeID:sha256hex,…`; unlisted nodes use first-seen. |
 | `HELION_CA_FILE` | All | _(unset)_ | Path to the coordinator CA PEM for in-cluster TLS. |
 | `HELION_EXTRA_SANS` | Coordinator | _(unset)_ | Comma-separated extra SANs added to the coordinator's REST cert. |
-| `HELION_PQC_REQUIRED` | Coordinator | `0` | `1` fails startup if hybrid-KEM silently downgrades to classical. See [security/crypto.md § 2](../security/crypto.md#2-post-quantum-cryptography). |
+| `HELION_PQC_REQUIRED` | Coordinator, Node | `0` | `1` fails startup if hybrid-KEM silently downgrades to classical (Rust coordinator gRPC and REST, and the node agent; logs a `TLS key-exchange posture` line with `first_kx_group`). See [security/crypto.md § 2](../security/crypto.md#2-post-quantum-cryptography). |
 | `HELION_REST_TLS` | Coordinator | `on` | `off` disables REST TLS (feature 39 retired the opt-out from default). |
 | `HELION_REST_CLIENT_CERT_REQUIRED` | Coordinator | `off` | `off` / `warn` / `on`. Operator-cert mTLS. See [security/operator-auth.md § 1](../security/operator-auth.md#1-browser-mtls-feature-27). |
 

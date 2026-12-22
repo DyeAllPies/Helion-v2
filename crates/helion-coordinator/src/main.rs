@@ -141,6 +141,17 @@ async fn main() -> Result<()> {
         "helion-coordinator starting"
     );
 
+    // HELION_PQC_REQUIRED (#199): refuse before any store opens.
+    let pqc_required = helion_pqcrypto::strict::pqc_required_from_env()?;
+    let grpc_posture = helion_pqcrypto::strict::enforce_process_default("gRPC listener", pqc_required)?;
+    tracing::info!(
+        listener = "grpc",
+        first_kx_group = %grpc_posture.first_group,
+        hybrid = grpc_posture.offers_hybrid,
+        pqc_required,
+        "TLS key-exchange posture"
+    );
+
     let db_root = std::path::Path::new(&cfg.db_path);
     std::fs::create_dir_all(db_root).with_context(|| format!("create db root {}", db_root.display()))?;
 
@@ -691,17 +702,9 @@ async fn main() -> Result<()> {
         let global_limiter = global_limiter.clone();
         async move { helion_api::global_rate_limit(&global_limiter, req, next).await }
     }));
-    let http_task = tokio::spawn(async move {
-        if client_cert_tier == helion_api::ClientCertTier::Off {
-            let listener = tokio::net::TcpListener::bind(&http_addr)
-                .await
-                .with_context(|| format!("bind HTTP API listener on {http_addr}"))?;
-            tracing::info!(addr = %http_addr, "HTTP API listening (plaintext)");
-            return axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-                .await
-                .context("HTTP server");
-        }
-
+    // Built here, not inside the task, so a HELION_PQC_REQUIRED refusal stops
+    // startup instead of ending a background task (#199).
+    let rest_tls_cfg: Option<rustls::ServerConfig> = if client_cert_tier != helion_api::ClientCertTier::Off {
         // Feature 27 (#154) — both `warn` and `on` set the TLS layer to
         // verify-if-given (never require) so /healthz, /readyz, and
         // cert-less bearer-token callers keep working; the tier's
@@ -712,6 +715,34 @@ async fn main() -> Result<()> {
             .ca
             .server_tls_config_with_client_auth(&bundle.cert_pem, &bundle.key_pem, false)
             .context("configure REST TLS")?;
+        let rest_posture =
+            helion_pqcrypto::strict::enforce_server_config("REST listener", pqc_required, &rustls_cfg)?;
+        tracing::info!(
+            listener = "rest",
+            first_kx_group = %rest_posture.first_group,
+            hybrid = rest_posture.offers_hybrid,
+            pqc_required,
+            "TLS key-exchange posture"
+        );
+        Some(rustls_cfg)
+    } else {
+        if pqc_required {
+            tracing::warn!(
+                "HELION_PQC_REQUIRED=1 but the REST listener is plaintext (client-cert tier off): no key exchange to enforce"
+            );
+        }
+        None
+    };
+    let http_task = tokio::spawn(async move {
+        let Some(rustls_cfg) = rest_tls_cfg else {
+            let listener = tokio::net::TcpListener::bind(&http_addr)
+                .await
+                .with_context(|| format!("bind HTTP API listener on {http_addr}"))?;
+            tracing::info!(addr = %http_addr, "HTTP API listening (plaintext)");
+            return axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .await
+                .context("HTTP server");
+        };
         let tls_config = axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(rustls_cfg));
         let acceptor = mtls::ClientCertAcceptor::new(axum_server::tls_rustls::RustlsAcceptor::new(tls_config));
         let addr: std::net::SocketAddr =

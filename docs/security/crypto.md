@@ -68,6 +68,28 @@ Without this flag the coordinator falls back to classical-only curves when
 the runtime does not support Kyber; with the flag it refuses to start,
 guaranteeing the production posture never silently downgrades.
 
+**Strict-mode enforcement (Rust coordinator and node agent).** The Rust
+coordinator (gRPC and REST listeners) and the node agent honour the same
+`HELION_PQC_REQUIRED` flag. With it set they refuse to start unless the
+rustls configuration in use offers the `X25519MLKEM768` hybrid group: the
+check reads the `CryptoProvider`'s key-exchange group list. The gRPC paths
+(tonic builds its own rustls config) check the process-default provider; the
+REST listener checks the `rustls::ServerConfig` it is about to serve with.
+Accepted values are `1`/`true`/`on` and `0`/`false`/`off` (case-insensitive;
+unset or empty is off); any other value fails startup so a typo never
+disables the check. A plaintext REST listener (client-cert tier off) has no
+key exchange to enforce and logs a warning instead of refusing; a node with a
+coordinator address but no CA certificate refuses, since its channel would be
+plaintext. Every start logs the first offered group in a `TLS key-exchange
+posture` line (`listener`, `first_kx_group`, `hybrid`, `pqc_required`).
+
+Strict mode stays opt-in (default `0`). No production-profile switch exists
+in the crates, the Go default is `0`, and `hybrid_provider()` is installed
+unconditionally, so the flag guards against drift (a ring or classical
+default winning through Cargo feature unification), not a setting. Flipping
+the default is left to production-profile work; this is an inference from the
+repo's consistently opt-in strict knobs.
+
 **Why hybrid PQC at all?** The primary answer is "better safe than sorry."
 Helion is a student learning project, not a production system — but wiring
 hybrid PQC at design time costs relatively little (mostly Go + Chromium's

@@ -8,6 +8,7 @@ pub mod error;
 pub mod hybrid;
 pub mod mldsa;
 pub mod revocation;
+pub mod strict;
 
 pub use ca::CA;
 pub use error::{Error, Result};
