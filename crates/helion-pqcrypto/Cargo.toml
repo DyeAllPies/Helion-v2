@@ -2,12 +2,11 @@
 name = "helion-pqcrypto"
 version = "0.1.0"
 edition = "2021"
-description = "CA / mTLS issuance, ML-KEM-768 + ML-DSA-65 post-quantum crypto, and operator cert revocation (replaces internal/pqcrypto)"
+description = "CA / mTLS issuance, hybrid ML-KEM TLS key exchange, ML-DSA-65 co-signatures, and operator cert revocation (replaces internal/pqcrypto)"
 
 [dependencies]
 helion-persistence = { path = "../helion-persistence" }
 rcgen = { version = "0.14", features = ["pem"] }
-ml-kem = { version = "0.3", features = ["getrandom"] }
 ml-dsa = { version = "0.1", features = ["rand_core"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pki-types = "1"

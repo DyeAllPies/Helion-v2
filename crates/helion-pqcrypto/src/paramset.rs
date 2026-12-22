@@ -1,7 +1,7 @@
 //! Startup selection of the post-quantum parameter sets (#202).
 //!
-//! `HELION_PQC_KEM` picks the ML-KEM level (768 or 1024) of the out-of-band
-//! KEM; `HELION_PQC_DSA` picks the ML-DSA level (65 or 87) of the node-cert
+//! `HELION_PQC_KEM` picks the ML-KEM level (768 or 1024) of the TLS key
+//! exchange; `HELION_PQC_DSA` picks the ML-DSA level (65 or 87) of the node-cert
 //! co-signature. Defaults are 768 / 65. An unknown value is an error, never a
 //! silent fallback.
 
