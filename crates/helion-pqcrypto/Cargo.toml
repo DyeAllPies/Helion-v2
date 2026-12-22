@@ -9,7 +9,7 @@ helion-persistence = { path = "../helion-persistence" }
 rcgen = { version = "0.14", features = ["pem"] }
 ml-kem = { version = "0.3", features = ["getrandom"] }
 ml-dsa = { version = "0.1", features = ["rand_core"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pki-types = "1"
 webpki-roots = "1"
 pem = "3"

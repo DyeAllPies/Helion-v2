@@ -459,6 +459,11 @@ impl S3Store {
             None,
             "helion-artifacts-s3-config",
         );
+        // With BehaviorVersion::latest() (v2026_01_12 or later) the SDK uses its
+        // hyper 1.x client with an aws-lc-rs rustls provider whose key exchange
+        // list is hybrid first (rustls `prefer-post-quantum`), falling back to
+        // classical groups. An older behavior version would select the legacy
+        // rustls 0.21 + ring client, which has no hybrid group: do not pin one.
         let sdk_config = aws_config::SdkConfig::builder()
             .behavior_version(aws_config::BehaviorVersion::latest())
             .region(aws_config::Region::new(region))
