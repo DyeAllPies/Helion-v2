@@ -669,7 +669,8 @@ async fn main() -> Result<()> {
     // opt-in block (#184).
     if let Some(pool) = &analytics_pool {
         let analytics_state = AnalyticsApiState::new(pool.clone(), auth_state.clone(), Some(audit.clone()))
-            .with_clusters(enrolled_clusters.clone());
+            .with_clusters(enrolled_clusters.clone())
+            .with_pqc_required(pqc_required);
         app = app.merge(analytics_router(analytics_state));
         tracing::info!("analytics query routes mounted");
     }
@@ -784,7 +785,7 @@ async fn main() -> Result<()> {
     };
 
     // ── Background: webhook delivery dispatcher (issue #9, #129) ────────
-    let webhook_dispatcher = Arc::new(helion_webhooks::Dispatcher::new(webhook_store));
+    let webhook_dispatcher = Arc::new(helion_webhooks::Dispatcher::with_pqc_required(webhook_store, pqc_required));
     let webhook_task = tokio::spawn(webhook_dispatcher.run(event_bus.clone()));
 
     // ── Background: node-prune loop ─────────────────────────────────────

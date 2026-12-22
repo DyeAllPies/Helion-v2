@@ -36,6 +36,14 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// `MAX_DELIVERY_ATTEMPTS = 5` total).
 const DELIVERY_BASE_BACKOFF: Duration = Duration::from_secs(1);
 
+fn delivery_client(pqc_required: bool) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(DELIVERY_TIMEOUT)
+        .use_preconfigured_tls(helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"))
+        .build()
+        .expect("build reqwest client")
+}
+
 pub struct Dispatcher {
     store: Arc<WebhookStore>,
     client: reqwest::Client,
@@ -46,8 +54,14 @@ impl Dispatcher {
     /// build (only possible from a misconfigured TLS backend at compile
     /// time, never at runtime).
     pub fn new(store: Arc<WebhookStore>) -> Self {
-        let client = reqwest::Client::builder().timeout(DELIVERY_TIMEOUT).build().expect("build reqwest client");
-        Self { store, client }
+        Self::with_pqc_required(store, false)
+    }
+
+    /// Creates a Dispatcher whose TLS client uses the explicit outbound
+    /// config. With `pqc_required` the client offers only X25519MLKEM768, so
+    /// a classical-only receiver fails closed. Panics like [`Self::new`].
+    pub fn with_pqc_required(store: Arc<WebhookStore>, pqc_required: bool) -> Self {
+        Self { store, client: delivery_client(pqc_required) }
     }
 
     /// Subscribes to every topic and delivers matching events to enabled

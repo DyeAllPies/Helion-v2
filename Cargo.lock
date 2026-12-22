@@ -2084,6 +2084,7 @@ dependencies = [
  "axum 0.8.9",
  "helion-events",
  "helion-persistence",
+ "helion-pqcrypto",
  "hex",
  "hmac 0.12.1",
  "prost",
