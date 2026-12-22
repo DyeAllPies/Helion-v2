@@ -297,3 +297,112 @@ re-registration.
 
 Operator guide: [operators/webauthn.md](../operators/webauthn.md).
 Spec: [feature 34 — WebAuthn/FIDO2](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
+
+## 4. Post-quantum posture and accepted risk (#210)
+
+This section states, per layer, what a cryptographically relevant quantum
+computer (CRQC) would break on the operator path, which controls still
+apply, and why the operator-cert TTL is not shortened. Code references are
+to the Rust implementation.
+
+### Per-layer posture
+
+| Layer | Algorithm | Quantum posture | What an attacker with a CRQC gains |
+|---|---|---|---|
+| Transport under the layers (context row) | TLS 1.3 with the hybrid `X25519MLKEM768` group first (`hybrid_provider()` in `crates/helion-pqcrypto/src/ca.rs`, #198) | Key exchange is hybrid, so the handshake (which carries the client cert in TLS 1.3) is protected against harvest-now-decrypt-later. | Nothing from recorded traffic. The hybrid group protects confidentiality only: server authentication is still the ECDSA CA chain, so an attacker holding the CA key can mint a coordinator cert and run an active man-in-the-middle on a live operator session. |
+| mTLS operator cert | ECDSA P-256 key, ECDSA CA chain (`issue_operator_cert`, `crates/helion-pqcrypto/src/ca.rs`) | Not quantum-safe. | The private key of any operator cert, recovered from its public key, or the CA's key recovered from the CA cert, which then mints a cert for any CN. Gains the cert factor only; the JWT and WebAuthn factors are separate. |
+| JWT | HS256 over a 32-byte random secret (`crates/helion-auth/src/token.rs`) | Symmetric: Grover's search only halves the effective strength (about 128 bits remain). Treat as quantum-safe. | Nothing from the algorithm. The token is a bearer value, though: the active man-in-the-middle of the transport row reads it off a live session, so it is safe against forgery and not against capture. |
+| WebAuthn | Credential keys are ES256 or RS256 (the library defaults; `build_webauthn` in `crates/helion-api/src/webauthn_handlers.rs` sets no algorithm list). As of webauthn-rs 0.5.5, `secure_algs()` in webauthn-rs-proto `src/cose.rs` returns ES256 and RS256 only (the issue's reading of the registry source). | Not quantum-safe. | An attacker holding a registered credential's public key (stored in the credential record) can forge an assertion without the authenticator, which defeats the "hardware possession and touch" factor. The challenge is still fresh and single use, so this needs a live ceremony, not a replay. |
+
+### How the factors stack
+
+The three factors sit on independent substrates. A quantum attacker breaks
+the cert and WebAuthn factors by key recovery, and cannot forge a bearer
+JWT (symmetric secret; WebAuthn `login_finish` itself requires an
+already-authenticated bearer principal, so a forged assertion does not mint
+a first token). The `required_cn` binding is not a remaining barrier: the
+attacker who forges the cert chooses the CN, so the binding adds nothing
+against that attacker.
+
+With the cert and WebAuthn factors broken, the remaining barrier is the
+symmetric JWT, and it holds against a passive or offline attacker only. An
+attacker who minted a coordinator cert from the CA key and sits on the path
+captures the token live; the short JWT TTL and revocation bound that use,
+they do not prevent it. The JWT is not a sufficient barrier on its own.
+
+### Compensating controls
+
+- **Symmetric JWT.** HS256, 32-byte secret. Default token TTL 8 h, maximum
+  720 h (`crates/helion-api/src/admin_handlers.rs`); the WebAuthn-minted JWT
+  lives 15 minutes (`WEBAUTHN_TTL` in `webauthn_handlers.rs`).
+- **Cert-bound JWT.** `bind_to_cert_cn` / `required_cn`, see
+  [§ 2](#2-token--cert-cn-binding-feature-33). A classical control only; it
+  falls with the cert factor.
+- **Operator-cert revocation.** See
+  [crypto.md § Operator-cert revocation](crypto.md#4-operator-cert-revocation-feature-31).
+- **WebAuthn tier.** `HELION_AUTH_WEBAUTHN_REQUIRED` = `off` / `warn` / `on`
+  (see "Enforcement tier" in § 3).
+- **Cert tier.** `HELION_REST_CLIENT_CERT_REQUIRED` (see "Enforcement tiers"
+  in § 1).
+- **Hybrid transport.** `X25519MLKEM768` first, as in the table.
+
+### Operator-cert TTL decision: rejected, keep 90 days
+
+Shortening the default operator-cert TTL (`DEFAULT_OPERATOR_TTL_DAYS = 90`
+in `crates/helion-pqcrypto/src/ca.rs`) is rejected. A shorter TTL does not
+bound a quantum attacker: the attacker mints a fresh cert from the CA key
+(or recovers the operator key from the public key) and chooses its own
+validity. The TTL only bounds a classical key leak, and that is already
+bounded by revocation (crypto.md § 4) and by the cap in `issue_operator_cert`
+that a cert never outlives the CA (2 years). The real exit from the risk is
+a post-quantum signature algorithm, not a shorter TTL; see the triggers
+below.
+
+A shorter lifetime stays available per cert (the `ttl` argument of
+`issue_operator_cert`; `ttl_days` on the issuance request in the Go-era text
+above) for operators who want it for classical hygiene. This decision needs
+no code change. If the owner later wants a shorter default for classical
+reasons, that is a one-constant change in
+`crates/helion-pqcrypto/src/ca.rs` plus its tests, tracked as a separate
+issue.
+
+### Accepted risk
+
+The operator path stays classical until a trigger below fires. The project
+aims for complete post-quantum hybrid cryptography, so this gap is recorded
+with an exit and not dismissed.
+Node-to-coordinator links already carry hybrid key exchange (#198).
+ML-DSA co-signing of node certs is not active today (`CA::enable_mldsa` has
+no production caller, #200), and this section does not claim it.
+
+### Revisit triggers
+
+Each is a condition checked by reading a primary source, not by recall. On
+any trigger: reopen as an issue, update the table row, and re-decide the
+TTL.
+
+- **(a) WebAuthn library.** webauthn-rs / webauthn-rs-proto accepts an
+  ML-DSA COSE algorithm in its `secure_algs()` or algorithm setting, so
+  `build_webauthn` can offer it.
+  *Status at writing (2026-12-22, read in the crate sources):*
+  webauthn-rs-proto 0.6.3, the newest on crates.io that day, has
+  `secure_algs()` returning ES384, RS256 and ES256, and no ML-DSA algorithm
+  is defined in webauthn-rs, -core or -proto 0.6.3. Helion pins 0.5.5.
+- **(b) Browser client certificates.** A mainstream browser accepts a
+  post-quantum client certificate in TLS 1.3 client authentication, so the
+  operator cert can be re-issued with an ML-DSA (or hybrid) key.
+  *Status at writing:* not established. A web search on 2026-12-22 found
+  nothing on browser support for ML-DSA client certificates; that is no
+  proof of absence. Check before relying on it.
+- **(c) Authenticator and browser pair.** A FIDO authenticator and browser
+  register an ML-DSA COSE credential.
+  *Status at writing (from search excerpts, not the full documents):*
+  RFC 9964 (ML-DSA for JOSE and COSE) registers ML-DSA-44, -65 and -87 for
+  COSE, so the identifiers exist. Mozilla bug 2064183, open, reports no
+  certified authenticator with ML-DSA in the FIDO Metadata Service when it
+  was filed.
+- **(d) CA dual-signing.** The CA can dual-sign operator certs with
+  ML-DSA-65 once node-cert co-signing is wired (#200) and a client verifies
+  it.
+  *Status at writing (2026-12-22, read in the code):* not met; node-cert
+  co-signing has no production caller yet (#200).
