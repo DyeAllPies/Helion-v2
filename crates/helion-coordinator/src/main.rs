@@ -152,6 +152,14 @@ async fn main() -> Result<()> {
         "TLS key-exchange posture"
     );
 
+    let pqc_params = helion_pqcrypto::paramset::PqcParams::from_env()?;
+    pqc_params.require_tls_supported()?;
+    tracing::info!(
+        kem = pqc_params.kem.level(),
+        dsa = pqc_params.dsa.level(),
+        "PQC parameter set"
+    );
+
     let db_root = std::path::Path::new(&cfg.db_path);
     std::fs::create_dir_all(db_root).with_context(|| format!("create db root {}", db_root.display()))?;
 

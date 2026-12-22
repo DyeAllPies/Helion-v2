@@ -368,6 +368,13 @@ async fn main() -> Result<()> {
     // shows up as an obvious comparison point in both processes' logs
     // instead of only surfacing as an opaque TLS handshake failure below.
     tracing::info!(identity = %args.coordinator_identity, "expected coordinator mTLS identity");
+    let pqc_params = helion_pqcrypto::paramset::PqcParams::from_env()?;
+    pqc_params.require_tls_supported()?;
+    tracing::info!(
+        kem = pqc_params.kem.level(),
+        dsa = pqc_params.dsa.level(),
+        "PQC parameter set"
+    );
     // HELION_PQC_REQUIRED (#199): the coordinator channel must offer the hybrid group.
     let pqc_required = helion_pqcrypto::strict::pqc_required_from_env()?;
     if args.coordinator_addr.is_some() {

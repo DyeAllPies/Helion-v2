@@ -1,4 +1,4 @@
-//! ML-DSA-65 (Dilithium-3, NIST FIPS 204) certificate signing.
+//! ML-DSA (NIST FIPS 204) certificate signing at level 65 (default) or 87.
 //!
 //! Mirrors the Go package's out-of-band approach (`IssueNodeCertWithMLDSA`/
 //! `VerifyNodeCertMLDSA`): rather than embedding the PQC signature in an X.509
@@ -10,34 +10,57 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use ml_dsa::{Generate, KeyExport, Keypair, MlDsa65, Signer, SigningKey, Verifier, VerifyingKey};
+use ml_dsa::{
+    Generate, KeyExport, Keypair, MlDsa65, MlDsa87, Signer, SigningKey, Verifier, VerifyingKey,
+};
 
 use crate::error::{Error, Result};
+use crate::paramset::PqcDsa;
 
-/// An ML-DSA-65 public key, distributed to nodes so they can verify the
-/// coordinator's out-of-band signatures.
+/// An ML-DSA public key (level 65 or 87), distributed to nodes so they can
+/// verify the coordinator's out-of-band signatures.
 #[derive(Clone)]
-pub struct MlDsaPublicKey(VerifyingKey<MlDsa65>);
+pub enum MlDsaPublicKey {
+    V65(VerifyingKey<MlDsa65>),
+    V87(VerifyingKey<MlDsa87>),
+}
 
 impl MlDsaPublicKey {
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.0.to_bytes().to_vec()
+        match self {
+            MlDsaPublicKey::V65(k) => k.to_bytes().to_vec(),
+            MlDsaPublicKey::V87(k) => k.to_bytes().to_vec(),
+        }
     }
 
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
-        let sig = ml_dsa::Signature::<MlDsa65>::decode(
-            &signature
-                .try_into()
-                .map_err(|_| Error::MlDsaVerify)?,
-        )
-        .ok_or(Error::MlDsaVerify)?;
-        self.0.verify(message, &sig).map_err(|_| Error::MlDsaVerify)
+        match self {
+            MlDsaPublicKey::V65(k) => {
+                let sig = ml_dsa::Signature::<MlDsa65>::decode(
+                    &signature.try_into().map_err(|_| Error::MlDsaVerify)?,
+                )
+                .ok_or(Error::MlDsaVerify)?;
+                k.verify(message, &sig).map_err(|_| Error::MlDsaVerify)
+            }
+            MlDsaPublicKey::V87(k) => {
+                let sig = ml_dsa::Signature::<MlDsa87>::decode(
+                    &signature.try_into().map_err(|_| Error::MlDsaVerify)?,
+                )
+                .ok_or(Error::MlDsaVerify)?;
+                k.verify(message, &sig).map_err(|_| Error::MlDsaVerify)
+            }
+        }
     }
 }
 
-/// An ML-DSA-65 keypair plus the out-of-band signature map, owned by the CA.
+enum DsaSigningKey {
+    V65(SigningKey<MlDsa65>),
+    V87(SigningKey<MlDsa87>),
+}
+
+/// An ML-DSA keypair plus the out-of-band signature map, owned by the CA.
 pub struct MlDsaKeyPair {
-    signing_key: SigningKey<MlDsa65>,
+    signing_key: DsaSigningKey,
     /// Pre-computed signatures, keyed by certificate serial number — the
     /// same "two-pass" workaround the Go `CA.mldsaSigs` map uses, since the
     /// signature can only be computed after the cert DER exists.
@@ -46,24 +69,39 @@ pub struct MlDsaKeyPair {
 
 impl MlDsaKeyPair {
     pub fn generate() -> Self {
+        Self::generate_for(PqcDsa::MlDsa65)
+    }
+
+    /// Generates a keypair at the given ML-DSA level.
+    pub fn generate_for(dsa: PqcDsa) -> Self {
+        let signing_key = match dsa {
+            PqcDsa::MlDsa65 => DsaSigningKey::V65(SigningKey::<MlDsa65>::generate()),
+            PqcDsa::MlDsa87 => DsaSigningKey::V87(SigningKey::<MlDsa87>::generate()),
+        };
         MlDsaKeyPair {
-            signing_key: SigningKey::<MlDsa65>::generate(),
+            signing_key,
             sigs: RwLock::new(HashMap::new()),
         }
     }
 
     pub fn public_key(&self) -> MlDsaPublicKey {
-        MlDsaPublicKey(self.signing_key.verifying_key().clone())
+        match &self.signing_key {
+            DsaSigningKey::V65(k) => MlDsaPublicKey::V65(k.verifying_key().clone()),
+            DsaSigningKey::V87(k) => MlDsaPublicKey::V87(k.verifying_key().clone()),
+        }
     }
 
     /// Signs `cert_der` and stores the signature under `serial`, called right
     /// after a node cert is issued.
     pub fn store_signature(&self, serial: u64, cert_der: &[u8]) {
-        let sig = self.signing_key.sign(cert_der);
+        let sig_bytes = match &self.signing_key {
+            DsaSigningKey::V65(k) => k.sign(cert_der).encode().to_vec(),
+            DsaSigningKey::V87(k) => k.sign(cert_der).encode().to_vec(),
+        };
         self.sigs
             .write()
             .expect("mldsa sigs lock")
-            .insert(serial, sig.encode().to_vec());
+            .insert(serial, sig_bytes);
     }
 
     /// Verifies the stored signature for a node cert presented as DER bytes,

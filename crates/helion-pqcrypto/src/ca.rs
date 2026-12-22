@@ -277,7 +277,12 @@ impl CA {
 
     /// Enables ML-DSA-65 dual-signing of subsequently issued node certs.
     pub fn enable_mldsa(&self) -> Result<()> {
-        let kp = MlDsaKeyPair::generate();
+        self.enable_mldsa_for(crate::paramset::PqcDsa::MlDsa65)
+    }
+
+    /// Enables ML-DSA dual-signing at the given level.
+    pub fn enable_mldsa_for(&self, dsa: crate::paramset::PqcDsa) -> Result<()> {
+        let kp = MlDsaKeyPair::generate_for(dsa);
         *self.mldsa.write().expect("mldsa lock") = Some(Arc::new(kp));
         Ok(())
     }

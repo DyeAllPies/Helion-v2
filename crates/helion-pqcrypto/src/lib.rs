@@ -7,6 +7,7 @@ pub mod ca;
 pub mod error;
 pub mod hybrid;
 pub mod mldsa;
+pub mod paramset;
 pub mod revocation;
 pub mod strict;
 

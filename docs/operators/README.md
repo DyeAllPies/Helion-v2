@@ -51,6 +51,8 @@ the exact section that owns the feature.
 | `HELION_CA_FILE` | All | _(unset)_ | Path to the coordinator CA PEM for in-cluster TLS. |
 | `HELION_EXTRA_SANS` | Coordinator | _(unset)_ | Comma-separated extra SANs added to the coordinator's REST cert. |
 | `HELION_PQC_REQUIRED` | Coordinator, Node | `0` | `1` fails startup if hybrid-KEM silently downgrades to classical (Rust coordinator gRPC and REST, and the node agent; logs a `TLS key-exchange posture` line with `first_kx_group`). See [security/crypto.md § 2](../security/crypto.md#2-post-quantum-cryptography). |
+| `HELION_PQC_KEM` | Coordinator, Node | `768` | `768` or `1024`. ML-KEM level of the out-of-band KEM. `1024` is refused at startup until a hybrid TLS group exists at that level (#205); an unknown value fails startup. See [security/pqc-inventory.md](../security/pqc-inventory.md). |
+| `HELION_PQC_DSA` | Coordinator, Node | `65` | `65` or `87`. ML-DSA level of the node-cert co-signature (not enabled on any production path yet, #200). An unknown value fails startup. |
 | `HELION_REST_TLS` | Coordinator | `on` | `off` disables REST TLS (feature 39 retired the opt-out from default). |
 | `HELION_REST_CLIENT_CERT_REQUIRED` | Coordinator | `off` | `off` / `warn` / `on`. Operator-cert mTLS. See [security/operator-auth.md § 1](../security/operator-auth.md#1-browser-mtls-feature-27). |
 
