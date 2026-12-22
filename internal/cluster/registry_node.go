@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/DyeAllPies/Helion-v2/internal/pqcrypto"
 	cpb "github.com/DyeAllPies/Helion-v2/internal/proto/coordinatorpb"
 )
 
@@ -27,10 +28,15 @@ import (
 // top of Register before any storage or processing occurs.
 var nodeIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9\-]{0,62}$`)
 
-// validateNodeID returns an error if id does not match nodeIDPattern.
+// validateNodeID returns an error if id does not match nodeIDPattern, or if it
+// is the coordinator's own certificate name. Register signs a certificate for
+// the ID it is given, and nodes accept dispatch from whoever holds that name.
 func validateNodeID(id string) error {
 	if !nodeIDPattern.MatchString(id) {
 		return fmt.Errorf("node id %q is invalid: must match ^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$", id)
+	}
+	if strings.EqualFold(id, pqcrypto.CoordinatorCertName) {
+		return fmt.Errorf("node id %q is reserved for the coordinator", id)
 	}
 	return nil
 }

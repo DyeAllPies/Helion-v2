@@ -37,7 +37,8 @@ operator guides:
 
 | Threat | Mitigation |
 |---|---|
-| Rogue node connecting to coordinator | mTLS — coordinator verifies node certificate on every connection. |
+| Rogue node connecting to coordinator | mTLS requires a client certificate, but the coordinator does not check it against its CA in the handshake, so that a new node can register. |
+| Rogue client dispatching jobs to a node | The Go node agent's listener accepts only the coordinator's CA-signed certificate. |
 | Intercepted coordinator↔node traffic (today) | TLS 1.3 with X25519 key exchange. |
 | Intercepted traffic decrypted by future quantum computer | Hybrid ML-KEM (Kyber-768) key exchange. |
 | Tampered node certificate | ML-DSA (Dilithium-3) out-of-band signature verified on every registration. |
