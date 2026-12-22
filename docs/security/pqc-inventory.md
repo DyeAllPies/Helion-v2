@@ -25,7 +25,7 @@ are for the legacy tree and share a row with the Rust ones.
 | Row | Surface | Primitive and size | Where | Grade | Replacement path or owner |
 |---|---|---|---|---|---|
 | `TLS key exchange` | coordinator and node mTLS | Rust offers X25519MLKEM768 first, then X25519, P-256, P-384. Go uses the crypto/tls hybrid. | `helion_pqcrypto::ca::hybrid_provider` (`crates/helion-pqcrypto/src/ca.rs`, #198); Go per [crypto.md](crypto.md) lines 43-48 | Hybrid | Strict mode `HELION_PQC_REQUIRED` (#199, landed, `crates/helion-pqcrypto/src/strict.rs`) checks that a hybrid group is offered; it does not remove the classical groups. The 1024 level has no hybrid group: #205. |
-| `Protocol versions` | every rustls `ServerConfig` / `ClientConfig` | TLS 1.2 is still offered; it has no ML-KEM group. | the `::builder()` calls in `crates/helion-pqcrypto/src/ca.rs` | Hybrid only where 1.3 is negotiated | #204 updates this row. |
+| `Protocol versions` | every rustls config Helion builds for its own mTLS | TLS 1.3 only on the REST listener, the gRPC listener and the node's coordinator channel. Clients to third parties (federation, webhooks, Postgres, S3) also offer TLS 1.2, which has no ML-KEM group. | `TLS13_ONLY` and `tls13_client_config` in `crates/helion-pqcrypto/src/ca.rs` (#204) | Hybrid on Helion's own mTLS; hybrid only where 1.3 is negotiated elsewhere | Coordinator-to-node dispatch and the node's own listener are plaintext: #213. |
 | `Node and CA certificates` | node identity, CA | ECDSA P-256 (rcgen `KeyPair::generate` default; Go `internal/pqcrypto/ca.go:61, 118`). CA TTL 730 days, node cert 24 h. | `crates/helion-pqcrypto/src/ca.rs` (`DEFAULT_CA_TTL_DAYS`, `DEFAULT_NODE_TTL_HOURS`) | Quantum-vulnerable (Shor breaks the signature; a forged cert authenticates a peer) | PQ or composite certificates once rustls / webpki accept them. That support is not established; it is not assumed here. |
 | `Operator certificates` | browser mTLS | ECDSA P-256, 90-day default | `ca.rs` `DEFAULT_OPERATOR_TTL_DAYS`; Go `internal/pqcrypto/ca.go:235` | Quantum-vulnerable | Per-layer text: [operator-auth.md](operator-auth.md) section 4 (#210, landed); not restated here. Owner: none open. |
 | `ML-DSA co-signature` | node registration | ML-DSA-65 (ML-DSA-87 selectable with `HELION_PQC_DSA=87`) over the cert DER, held in an in-memory map by serial, checked only at Register. The CA built by `CA::from_pem` starts with no ML-DSA key. `enable_mldsa` has no non-test caller (`git grep -n enable_mldsa -- crates`: only tests in `ca.rs` and `registry.rs`). | `crates/helion-pqcrypto/src/ca.rs`, `mldsa.rs`; Go `internal/pqcrypto/mldsa.go` (circl `mldsa65` hard-coded, no switch; Go OID labels are #201) | Inert (Rust build) | #200 gives it a caller. |
@@ -36,9 +36,9 @@ are for the legacy tree and share a row with the Rust ones.
 | `Content hashes` | artifact digests, cert pins, WebAuthn user handle, analytics actor | SHA-256 | `crates/helion-artifacts/src/store.rs`, `local.rs`, `s3.rs`; `crates/helion-scheduler/src/certpin.rs` (`cert_fingerprint`); `crates/helion-webauthn/src/credential.rs`; `crates/helion-analytics/src/pg_sink.rs`; Go `internal/artifacts/*.go` | Quantum-safe | None needed. |
 | `Audit tamper evidence` | daily audit log | SHA-256 Merkle root per day, unsigned, so a writer of the store recomputes it | `crates/helion-audit/src/merkle.rs` | Quantum-safe hash, no authenticity | #207: hybrid signature on the root (ML-DSA at `HELION_PQC_DSA`). |
 | `Webhook signatures` | outbound webhooks | HMAC-SHA256 | `crates/helion-webhooks/src/dispatch.rs` (`sign`); Go `internal/webhooks/delivery.go:164` | Quantum-safe for new webhooks. Caveat: `validate_secret` rejects secrets under `MIN_SECRET_BYTES = 32` (`validate.rs`), but `sign()` accepts any length and stored short secrets keep signing; the store only lists them (`weak_secret_ids` in `store.rs`). | Owner: none open (#208, landed). |
-| `Outbound TLS clients` | reqwest in `helion-api`, `helion-webhooks`, `helion-node` | Provider depends on whether `ensure_crypto_provider` ran first | `crates/*/Cargo.toml` | Unverified (#206) | #206 checks it. |
-| `Postgres` | sqlx with `tls-rustls` in `helion-analytics`, `helion-api`, `helion-coordinator` | Provider chosen by sqlx's own feature | `crates/*/Cargo.toml` | Unverified (#206) | #206 checks it. |
-| `S3` | `aws-sdk-s3` | The SDK builds its own connector | `crates/helion-artifacts/Cargo.toml` | Unverified (#206) | #206 checks it. |
+| `Outbound TLS clients` | reqwest in `helion-api` (federation) and `helion-webhooks` | X25519MLKEM768 first, classical groups as fallback, since a receiver may lack the hybrid one. With `HELION_PQC_REQUIRED` only X25519MLKEM768 is offered and a classical-only receiver fails. | `client_config` in `crates/helion-pqcrypto/src/outbound.rs` (#206) | Hybrid where the peer supports it | The `HELION_PQC_KEM=1024` level does not reach these clients yet: #205. The service probe in `helion-node` uses plain HTTP to 127.0.0.1. |
+| `Postgres` | sqlx in `helion-analytics`, `helion-api`, `helion-coordinator` | sqlx's `tls-rustls-aws-lc-rs` provider, X25519MLKEM768 first, classical groups as fallback | the `sqlx` lines in those crates' `Cargo.toml`; `prefer-post-quantum` in `crates/helion-pqcrypto/Cargo.toml` (#206) | Hybrid where the server supports it | `HELION_PQC_REQUIRED` cannot be enforced here: sqlx has no provider hook. sqlx's default `sslmode=prefer` falls back to plaintext, so set `sslmode=verify-full`. |
+| `S3` | `aws-sdk-s3` | The SDK's aws-lc-rs client, X25519MLKEM768 first, classical groups as fallback | `S3Store::new` in `crates/helion-artifacts/src/s3.rs` (#206) | Hybrid where the endpoint supports it | `HELION_PQC_REQUIRED` cannot be enforced here: the SDK accepts a custom provider only behind an unstable build flag. An older SDK behavior version would select a client with no hybrid group. |
 
 ## 3. Parameter-set decision
 
@@ -94,11 +94,12 @@ Inference from the repo's fail-closed startup knobs, not an enforced rule.
 - #200: gives the ML-DSA co-signature a caller; edits `ML-DSA co-signature`.
 - #201: Go OID labels; edits `ML-DSA co-signature`.
 - #202: this file and the `HELION_PQC_KEM` / `HELION_PQC_DSA` switches.
-- #204: drop TLS 1.2; edits `Protocol versions`.
+- #204 (landed): TLS 1.3 only on Helion's own mTLS; `Protocol versions` is written as landed.
 - #205: SecP384r1MLKEM1024 group; edits `TLS key exchange` and section 3.
-- #206: verify reqwest, sqlx and S3 providers; edits `Outbound TLS clients`, `Postgres`, `S3`.
+- #206 (landed): `Outbound TLS clients`, `Postgres` and `S3` are written as landed.
 - #207: sign the audit Merkle root; edits `Audit tamper evidence`.
 - #208 (landed): webhook minimum secret; `Webhook signatures` is written as landed.
 - #209: decide the out-of-band KEM's fate; edits `Out-of-band KEM`.
 - #210 (landed): per-layer operator text in [operator-auth.md](operator-auth.md) section 4.
 - #211 (landed): build tooling only; no row here.
+- #213: TLS and caller checks on coordinator-to-node dispatch; edits `Protocol versions`.
