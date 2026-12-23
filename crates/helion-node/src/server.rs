@@ -554,6 +554,14 @@ mod tests {
         assert!(ack.error.contains("gpu"));
     }
 
+    /// A socket path no other call in this process gets: the GPU tests run in parallel.
+    #[cfg(unix)]
+    fn gpu_socket_path() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("helion-node-test-gpu-{}-{n}.sock", std::process::id()))
+    }
+
     /// Spins up a minimal fake helion-runtime over UDS that decodes the
     /// `RunRequest` it receives and echoes a trivial success response,
     /// so the GPU env-stamping that happens *before* the IPC call can be
@@ -570,13 +578,15 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let path = std::env::temp_dir()
-            .join(format!("helion-node-test-gpu-{}.sock", std::process::id()));
+        let path = gpu_socket_path();
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
 
         let server_task = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                .await
+                .expect("no client connected to the fake runtime within 10s")
+                .unwrap();
             let mut hdr = [0u8; 8];
             stream.read_exact(&mut hdr).await.unwrap();
             let length = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
@@ -611,6 +621,12 @@ mod tests {
         let env = server_task.await.unwrap();
         let _ = std::fs::remove_file(&path);
         env
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gpu_socket_paths_differ_between_calls() {
+        assert_ne!(gpu_socket_path(), gpu_socket_path());
     }
 
     #[cfg(unix)]
