@@ -1,6 +1,9 @@
 // src/sandbox.rs — Landlock filesystem sandbox for jobs, plus the helpers the
 // runtime uses to protect itself (non-dumpable, socket peer check).
 //
+// On Landlock ABI 6 (Linux 6.12) and later the ruleset also scopes signals and
+// abstract unix sockets to the job's own domain.
+//
 // Landlock is driven with raw syscalls (libc is already a dependency; no
 // landlock or nix crate). The ruleset is built on the parent side before fork
 // (allocation is fine there); the child only calls `restrict_self`, which is
@@ -63,11 +66,24 @@ const ACCESS_FILE_ONLY: u64 =
 
 const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 
-/// struct landlock_ruleset_attr (the kernel accepts a struct smaller than it
-/// knows, so only the first field is declared).
+/// ABI 4 (Linux 6.7) added `handled_access_net`.
+const ABI_NET: u32 = 4;
+/// ABI 6 (Linux 6.12) added `scoped`.
+const ABI_SCOPE: u32 = 6;
+/// ABI 6 (Linux 6.12): no connecting to an abstract unix socket made outside
+/// the job's domain.
+const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+/// ABI 6 (Linux 6.12): no signals to a process outside the job's domain.
+const SCOPE_SIGNAL: u64 = 1 << 1;
+
+/// struct landlock_ruleset_attr, full size (24 bytes). The kernel accepts a
+/// struct smaller than it knows, so the size passed varies by ABI (see
+/// `attr_size_for`); `scoped` comes after `handled_access_net`.
 #[repr(C)]
 struct RulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
 }
 
 /// struct landlock_path_beneath_attr.
@@ -150,6 +166,28 @@ fn handled_for(abi: u32) -> u64 {
         m |= ACCESS_TRUNCATE;
     }
     m
+}
+
+/// Scopes the kernel of this ABI supports: signals and abstract unix sockets
+/// from ABI 6, none before.
+fn scoped_for(abi: u32) -> u64 {
+    if abi >= ABI_SCOPE {
+        SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+    } else {
+        0
+    }
+}
+
+/// Bytes of `RulesetAttr` the kernel of this ABI reads: a larger struct is
+/// E2BIG unless the extra bytes are zero, so never more than it knows.
+fn attr_size_for(abi: u32) -> usize {
+    if abi >= ABI_SCOPE {
+        24
+    } else if abi >= ABI_NET {
+        16
+    } else {
+        8
+    }
 }
 
 fn is_dir_fd(fd: RawFd) -> io::Result<bool> {
@@ -251,13 +289,16 @@ pub fn build_ruleset(working_dir: &str) -> io::Result<Ruleset> {
 
     let attr = RulesetAttr {
         handled_access_fs: handled,
+        handled_access_net: 0,
+        scoped: scoped_for(abi),
     };
-    // SAFETY: attr outlives the call; size is that of the struct.
+    // SAFETY: attr outlives the call; the kernel reads only `attr_size_for`
+    // bytes, all inside the struct.
     let r = unsafe {
         libc::syscall(
             SYS_LANDLOCK_CREATE_RULESET,
             &attr as *const RulesetAttr,
-            std::mem::size_of::<RulesetAttr>() as libc::c_ulong,
+            attr_size_for(abi) as libc::c_ulong,
             NO_FLAGS,
         )
     };

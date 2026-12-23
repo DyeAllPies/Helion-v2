@@ -230,6 +230,10 @@ run on a kernel yet: what follows is what the code is written to do.
   there is listed in the two extra-path variables;
 - `/proc/<pid>/environ` and `mem` of the node or the runtime, nor ptrace them.
 
+On Linux 6.12 or later (Landlock ABI 6) a job also cannot signal a process
+outside its own sandbox (the node, the runtime, other jobs), or connect to an
+abstract unix socket created outside it.
+
 The runtime also drops a connection to its socket from anything but its parent
 process (the node), checked on the peer's pid and uid.
 
@@ -264,6 +268,11 @@ The job is then not started, and its error reads `job sandbox could not be set
 up, job not started: Landlock unavailable (needs Linux 5.13+ with Landlock
 enabled; set HELION_RUNTIME_SANDBOX=off to run jobs without the sandbox): ...`.
 
+A kernel with Landlock below ABI 6 (Linux 5.13 to 6.11) still runs jobs, with
+the filesystem sandbox only. There signals and abstract unix sockets stay
+open, and a job can kill the node or the runtime. The runtime neither logs nor
+refuses for this. The two scopes have not been built or run here.
+
 **Placement rules.** The identity file and the socket must not sit under
 `/tmp`, `/var/tmp`, `/dev`, `/dev/shm`, `/proc`, `/sys` or any path listed in
 the two extra-path variables, because a job can reach those. A job with an
@@ -286,8 +295,8 @@ checks only the last part of the path, so it still follows a symlinked folder.
 
 **Not covered.**
 
-- Signals sent to the node.
-- Abstract unix sockets.
+- Signals and abstract unix sockets on kernels below Linux 6.12 (Landlock
+  ABI 6): see above.
 - Sibling jobs' files under `/tmp`, `/var/tmp` and `/dev/shm`, which every job
   may touch.
 - `HELION_RUNTIME=go`: the Go runtime runs jobs with no sandbox, so a node's
