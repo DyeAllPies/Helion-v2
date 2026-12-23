@@ -988,6 +988,37 @@ mod tests {
         assert!(matches!(err, RegistryError::MlDsaVerification(_)));
     }
 
+    #[test]
+    fn register_refuses_a_cert_without_a_cosignature_when_required() {
+        let ca =
+            Arc::new(CA::new_with_mldsa(None, helion_pqcrypto::paramset::PqcDsa::MlDsa65).unwrap());
+        // The same root without its ML-DSA key issues a leaf with no co-signature.
+        let classical = CA::from_pem(ca.cert_pem(), &ca.key_pem().unwrap()).unwrap();
+        let issued = classical.issue_node_cert("node-1", &[]).unwrap();
+        let block = pem::parse(&issued.cert_pem).unwrap();
+        let register = || {
+            let (dir, reg) = open_temp();
+            reg.set_ca(ca.clone());
+            reg.set_coordinator_identity("helion-coordinator");
+            let result = reg.register(
+                "node-1",
+                "10.0.0.1:9090",
+                HashMap::new(),
+                Some(block.contents()),
+                &adm(),
+            );
+            drop(dir);
+            result
+        };
+
+        register().expect("accepted under the default policy");
+        ca.set_cosign_policy(helion_pqcrypto::cosign_tls::CosignPolicy::new(true, |_| {}));
+        assert!(matches!(
+            register(),
+            Err(RegistryError::MlDsaVerification(_))
+        ));
+    }
+
     // ── cert pinning ─────────────────────────────────────────────────
 
     #[test]

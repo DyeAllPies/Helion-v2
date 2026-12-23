@@ -547,4 +547,211 @@ mod tests {
             cert_before
         );
     }
+
+    fn load(
+        store: &helion_persistence::Store,
+        ring: Option<&helion_secretstore::KeyRing>,
+        dsa: PqcDsa,
+    ) -> Result<Bundle> {
+        Bundle::load_or_create_coordinator_bundle(store, ring, DEFAULT_COORDINATOR_IDENTITY, dsa)
+    }
+
+    /// The error text of a load that must fail.
+    fn refusal(result: Result<Bundle>) -> String {
+        match result {
+            Ok(_) => panic!("the load was accepted"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn assert_absent(store: &helion_persistence::Store, key: &[u8]) {
+        assert!(matches!(
+            store.get_raw(key),
+            Err(helion_persistence::Error::NotFound)
+        ));
+    }
+
+    /// Stores a root with no ML-DSA key, its private key sealed under `ring`
+    /// or, with no keyring, raw. Returns the cert and key PEM.
+    fn legacy_store(
+        store: &helion_persistence::Store,
+        ring: Option<&helion_secretstore::KeyRing>,
+    ) -> (String, String) {
+        let ca = CA::new(None).unwrap();
+        let key_pem = ca.key_pem().unwrap();
+        store
+            .put_raw(&helion_persistence::ca_cert_key(), ca.cert_pem().as_bytes())
+            .unwrap();
+        match ring {
+            Some(ring) => store
+                .put(
+                    &helion_persistence::ca_key_enc_key(),
+                    &ring.encrypt(key_pem.as_bytes()).unwrap(),
+                )
+                .unwrap(),
+            None => store
+                .put_raw(&helion_persistence::ca_key_key(), key_pem.as_bytes())
+                .unwrap(),
+        }
+        (ca.cert_pem().to_string(), key_pem)
+    }
+
+    /// A second load of what `first` persisted must change nothing.
+    fn assert_reload_is_unchanged(
+        store: &helion_persistence::Store,
+        ring: &helion_secretstore::KeyRing,
+        first: &Bundle,
+    ) {
+        let second = load(store, Some(ring), PqcDsa::MlDsa65).unwrap();
+        assert_eq!(second.ca_migration, CaMigration::None);
+        assert_eq!(second.ca.cert_pem(), first.ca.cert_pem());
+        assert_eq!(
+            second.ca.mldsa_keypair().unwrap().seed(),
+            first.ca.mldsa_keypair().unwrap().seed()
+        );
+    }
+
+    #[test]
+    fn restart_keeps_the_same_mldsa_key() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        let ring = kek_ring(7);
+        let first = load(&store, Some(&ring), PqcDsa::MlDsa65).unwrap();
+        let second = load(&store, Some(&ring), PqcDsa::MlDsa65).unwrap();
+        assert_eq!(
+            second.ca.mldsa_keypair().unwrap().seed(),
+            first.ca.mldsa_keypair().unwrap().seed()
+        );
+    }
+
+    #[test]
+    fn a_legacy_ca_gains_a_key_under_the_same_ecdsa_key() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        let ring = kek_ring(7);
+        let (legacy_cert, legacy_key) = legacy_store(&store, Some(&ring));
+        let loaded = load(&store, Some(&ring), PqcDsa::MlDsa65).unwrap();
+        assert_eq!(loaded.ca_migration, CaMigration::MlDsaAdded);
+        let stored = store.get_raw(&helion_persistence::ca_cert_key()).unwrap();
+        assert_eq!(stored, loaded.ca.cert_pem().as_bytes());
+        assert_ne!(loaded.ca.cert_pem(), legacy_cert);
+        CA::from_pem(loaded.ca.cert_pem(), &legacy_key).unwrap();
+        store
+            .get_raw(&helion_persistence::ca_mldsa_seed_enc_key())
+            .unwrap();
+        assert_reload_is_unchanged(&store, &ring, &loaded);
+    }
+
+    #[test]
+    fn a_declared_key_with_no_seed_is_refused() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        let ring = kek_ring(7);
+        load(&store, Some(&ring), PqcDsa::MlDsa65).unwrap();
+        let cert_before = store.get_raw(&helion_persistence::ca_cert_key()).unwrap();
+        let seed_enc = helion_persistence::ca_mldsa_seed_enc_key();
+        store.delete(&seed_enc).unwrap();
+        let err = refusal(load(&store, Some(&ring), PqcDsa::MlDsa65));
+        assert!(err.contains("seed record is missing"), "{err}");
+        assert_eq!(
+            store.get_raw(&helion_persistence::ca_cert_key()).unwrap(),
+            cert_before
+        );
+        assert_absent(&store, &seed_enc);
+    }
+
+    #[test]
+    fn a_corrupt_seed_record_is_refused() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        let ring = kek_ring(7);
+        load(&store, Some(&ring), PqcDsa::MlDsa65).unwrap();
+        let seed_enc = helion_persistence::ca_mldsa_seed_enc_key();
+
+        store
+            .put(&seed_enc, &ring.encrypt(&[65, 1, 2]).unwrap())
+            .unwrap();
+        let err = refusal(load(&store, Some(&ring), PqcDsa::MlDsa65));
+        assert!(err.contains("expected 33"), "{err}");
+
+        store.put_raw(&seed_enc, b"junk").unwrap();
+        let err = refusal(load(&store, Some(&ring), PqcDsa::MlDsa65));
+        assert!(err.contains("unreadable"), "{err}");
+    }
+
+    #[test]
+    fn a_seed_of_another_pair_is_refused() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        let ring = kek_ring(7);
+        load(&store, Some(&ring), PqcDsa::MlDsa65).unwrap();
+        let cert_before = store.get_raw(&helion_persistence::ca_cert_key()).unwrap();
+        let other = MlDsaKeyPair::generate_for(PqcDsa::MlDsa65).unwrap();
+        let record = encode_mldsa_seed(other.dsa(), other.seed());
+        store
+            .put(
+                &helion_persistence::ca_mldsa_seed_enc_key(),
+                &ring.encrypt(&record).unwrap(),
+            )
+            .unwrap();
+        let err = refusal(load(&store, Some(&ring), PqcDsa::MlDsa65));
+        assert!(err.contains("does not match the supplied key"), "{err}");
+        assert_eq!(
+            store.get_raw(&helion_persistence::ca_cert_key()).unwrap(),
+            cert_before
+        );
+    }
+
+    #[test]
+    fn a_changed_dsa_level_is_refused() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        let ring = kek_ring(7);
+        load(&store, Some(&ring), PqcDsa::MlDsa65).unwrap();
+        let err = refusal(load(&store, Some(&ring), PqcDsa::MlDsa87));
+        assert!(err.contains("HELION_PQC_DSA=87"), "{err}");
+    }
+
+    #[test]
+    fn a_crash_between_seed_and_cert_reuses_the_seed() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        let ring = kek_ring(7);
+        legacy_store(&store, Some(&ring));
+        let kp = MlDsaKeyPair::generate_for(PqcDsa::MlDsa65).unwrap();
+        let record = encode_mldsa_seed(kp.dsa(), kp.seed());
+        store
+            .put(
+                &helion_persistence::ca_mldsa_seed_enc_key(),
+                &ring.encrypt(&record).unwrap(),
+            )
+            .unwrap();
+        let loaded = load(&store, Some(&ring), PqcDsa::MlDsa65).unwrap();
+        assert_eq!(loaded.ca_migration, CaMigration::MlDsaAdded);
+        assert_eq!(loaded.ca.mldsa_keypair().unwrap().seed(), kp.seed());
+        assert_reload_is_unchanged(&store, &ring, &loaded);
+    }
+
+    #[test]
+    fn no_plaintext_seed_without_a_keyring() {
+        helion_pqcrypto::ca::ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = fresh_store(&dir);
+        let (legacy_cert, _) = legacy_store(&store, None);
+        let loaded = load(&store, None, PqcDsa::MlDsa65).unwrap();
+        assert_eq!(loaded.ca_migration, CaMigration::MlDsaAddedUnpersisted);
+        assert_absent(&store, &helion_persistence::ca_mldsa_seed_key());
+        assert_absent(&store, &helion_persistence::ca_mldsa_seed_enc_key());
+        assert_eq!(
+            store.get_raw(&helion_persistence::ca_cert_key()).unwrap(),
+            legacy_cert.as_bytes()
+        );
+    }
 }
