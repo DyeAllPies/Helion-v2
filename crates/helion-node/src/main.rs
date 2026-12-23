@@ -489,6 +489,10 @@ async fn renew_node_certificate_loop(
                 tracing::info!(expires_unix = ?expires, "node certificate renewed");
                 cert_pem = new_cert;
                 due = None;
+                if matches!(renewal::renew_at(&cert_pem), Ok(at) if at <= std::time::SystemTime::now()) {
+                    tracing::warn!("renewed node certificate is already due on this node's clock — waiting before the next renewal");
+                    tokio::time::sleep(renewal::RENEWAL_RETRY).await;
+                }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "node certificate renewal failed — keeping the current one");
