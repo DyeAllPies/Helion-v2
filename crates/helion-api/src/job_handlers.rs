@@ -687,6 +687,64 @@ pub(crate) fn validate_backend(
     Ok(())
 }
 
+/// A job that names a backend (#61) cannot carry the fields that only the
+/// node runtime honours: it returns the first one set, in the order
+/// `secret_keys`, `inputs`, `outputs`, `service`, `limits`, `node_selector`,
+/// `timeout_seconds`. `""` (a node) is always valid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_backend_job_fields(
+    backend: &str,
+    secret_keys: &[String],
+    has_inputs: bool,
+    has_outputs: bool,
+    has_service: bool,
+    has_limits: bool,
+    has_node_selector: bool,
+    timeout_seconds: u32,
+) -> Result<(), String> {
+    if backend.is_empty() {
+        return Ok(());
+    }
+    let field = if !secret_keys.is_empty() {
+        "secret_keys"
+    } else if has_inputs {
+        "inputs"
+    } else if has_outputs {
+        "outputs"
+    } else if has_service {
+        "service"
+    } else if has_limits {
+        "limits"
+    } else if has_node_selector {
+        "node_selector"
+    } else if timeout_seconds > 0 {
+        "timeout_seconds"
+    } else {
+        return Ok(());
+    };
+    Err(format!("{field} is not supported for a job that names a backend"))
+}
+
+/// Asks backend `name` to cancel the run `handle` (#61), on a blocking
+/// thread and under a 60 s limit. The caller has already cancelled the job in
+/// the store, so a failure here is reported, not fatal.
+pub(crate) async fn cancel_on_backend(
+    registry: &helion_scheduler::backend::BackendRegistry,
+    name: &str,
+    handle: &str,
+) -> Result<(), String> {
+    let Some(backend) = registry.get(name) else {
+        return Err(format!("backend {name:?} is not registered"));
+    };
+    let handle = handle.to_string();
+    let call = tokio::task::spawn_blocking(move || backend.cancel(&handle));
+    match tokio::time::timeout(std::time::Duration::from_secs(60), call).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(join_err)) => Err(format!("cancel task failed: {join_err}")),
+        Err(_) => Err("cancel timed out after 60s".to_string()),
+    }
+}
+
 fn validate_submit_request(req: &SubmitRequest) -> Result<(), String> {
     if req.command.contains(FORBIDDEN_COMMAND_CHARS) {
         return Err("command must not contain path separators or shell metacharacters".into());
@@ -1303,7 +1361,18 @@ async fn submit_job(
         );
         return error_response(StatusCode::BAD_REQUEST, msg);
     }
-    if let Err(msg) = validate_backend(&req.backend, &state.backends) {
+    if let Err(msg) = validate_backend(&req.backend, &state.backends).and_then(|()| {
+        validate_backend_job_fields(
+            &req.backend,
+            &req.secret_keys,
+            !req.inputs.is_empty(),
+            !req.outputs.is_empty(),
+            req.service.is_some(),
+            req.limits.is_some(),
+            !req.node_selector.is_empty(),
+            req.timeout_seconds,
+        )
+    }) {
         record_submission(
             state.events.as_ref(),
             state.event_counters.as_ref(),
@@ -1573,12 +1642,23 @@ async fn cancel_job(
     }
 
     match state.jobs.cancel_job(&id, "cancelled via API") {
-        Ok(_) => Json(serde_json::json!({
-            "id": id,
-            "status": "cancelled",
-            "message": "job cancelled successfully",
-        }))
-        .into_response(),
+        Ok(rec) => {
+            let mut body = serde_json::json!({
+                "id": id,
+                "status": "cancelled",
+                "message": "job cancelled successfully",
+            });
+            // The store is cancelled first so an unreachable backend cannot
+            // make the job uncancellable; a backend failure is reported.
+            let backend = rec.spec.as_ref().map(|s| s.backend.as_str()).unwrap_or("");
+            if !backend.is_empty() && !rec.backend_handle.is_empty() {
+                if let Err(e) = cancel_on_backend(&state.backends, backend, &rec.backend_handle).await {
+                    tracing::error!(job_id = %id, handle = %rec.backend_handle, %e, "backend cancel failed; the run may still be live");
+                    body["backend_cancel_error"] = serde_json::Value::String(e);
+                }
+            }
+            Json(body).into_response()
+        }
         Err(err) => job_store_error_response(err),
     }
 }

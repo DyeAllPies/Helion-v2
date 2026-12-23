@@ -26,12 +26,12 @@
 //!   `JobRecord` for this loop to check before re-picking a retrying job
 //!   (see that method in `store.rs`) — out of scope here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use helion_events::{topics, Event, EventBus};
-use helion_scheduler::backend::BackendRegistry;
+use helion_scheduler::backend::{BackendRegistry, BackendStatus};
 use helion_scheduler::node_record::NodeRecord;
 use helion_scheduler::recovery::NodeDispatcher;
 use helion_scheduler::scheduler::{Scheduler, SchedulerError};
@@ -61,6 +61,36 @@ pub struct DispatchLoop {
     interval: Duration,
     event_bus: Option<EventBus>,
     backends: Option<Arc<BackendRegistry>>,
+    backend_poll_interval: Duration,
+}
+
+/// How often the poll task reads every backend job's state.
+const BACKEND_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Longest a single backend `poll` or `cancel` call may take.
+const BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// A backend job is marked `Lost` only after this many consecutive poll errors...
+const POLL_ERROR_GIVE_UP_COUNT: u32 = 10;
+/// ...and only once this long has passed since the first of them.
+const POLL_ERROR_GIVE_UP_AFTER: Duration = Duration::from_secs(600);
+
+/// Consecutive poll errors for one job; any good poll drops the entry.
+struct PollErrors {
+    count: u32,
+    first: std::time::Instant,
+    last_err: String,
+}
+
+/// Retry and workflow tail of a job that just reached terminal `target`.
+/// Mirrors the end of `CoordinatorServer::report_result` (coordinator_server.rs):
+/// a retry puts the job back to Pending and stops; otherwise the workflow is
+/// told so dependants cascade and the workflow can finish.
+fn finish_job(jobs: &JobStore, workflows: Option<&WorkflowStore>, id: &str, target: JobStatus) {
+    if jobs.retry_if_eligible(id, rand::random()) {
+        return;
+    }
+    if let Some(w) = workflows {
+        w.on_job_completed(id, target, jobs);
+    }
 }
 
 impl DispatchLoop {
@@ -70,7 +100,22 @@ impl DispatchLoop {
         dispatcher: Arc<dyn NodeDispatcher + Send + Sync>,
         interval: Duration,
     ) -> Self {
-        Self { jobs, workflows: None, scheduler, dispatcher, interval, event_bus: None, backends: None }
+        Self {
+            jobs,
+            workflows: None,
+            scheduler,
+            dispatcher,
+            interval,
+            event_bus: None,
+            backends: None,
+            backend_poll_interval: BACKEND_POLL_INTERVAL,
+        }
+    }
+
+    /// Sets how often the backend poll task runs (default 10 s).
+    pub fn with_backend_poll_interval(mut self, d: Duration) -> Self {
+        self.backend_poll_interval = d;
+        self
     }
 
     /// Attaches the compute-backend registry (#61). A job whose spec names a
@@ -185,9 +230,10 @@ impl DispatchLoop {
     /// instead of a node. A missing registry or name leaves the job pending
     /// with reason `backend_unavailable`; it is never sent to a node.
     ///
-    /// The backend's handle is not persisted and `poll`/`cancel` are not
-    /// called yet; the next slice adds a handle field on `JobRecord`, the
-    /// poll loop and cancel.
+    /// The handle `submit` returns is stored on the job
+    /// ([`JobStore::set_backend_handle`]); from then on the poll task
+    /// ([`DispatchLoop::run_backend_poll`]) owns the job. A failed submit
+    /// fails the job and runs the retry and workflow tail.
     fn route_to_backend(&self, job: &helion_scheduler::record::JobRecord, name: &str) {
         let backend = self.backends.as_ref().and_then(|r| r.get(name));
         let Some(backend) = backend else {
@@ -213,30 +259,211 @@ impl DispatchLoop {
             tracing::warn!(job_id = %job.id, %err, "dispatch: schedule transition failed");
             return;
         }
-        if let Err(err) = self.jobs.transition(&job.id, JobStatus::Dispatching, opts) {
-            tracing::warn!(job_id = %job.id, %err, "dispatch: dispatching transition failed");
+        let dispatching = match self.jobs.transition(&job.id, JobStatus::Dispatching, opts) {
+            Ok(record) => record,
+            Err(err) => {
+                tracing::warn!(job_id = %job.id, %err, "dispatch: dispatching transition failed");
+                return;
+            }
+        };
+        // This attempt's mark: a re-run puts `attempt` back to 0, but not this.
+        let dispatched_at = dispatching.dispatched_at_nanos;
+
+        let jobs = Arc::clone(&self.jobs);
+        let workflows = self.workflows.clone();
+        let job = job.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let submitted = match backend.submit(&job) {
+                Ok(handle) if handle.is_empty() => Err("backend returned an empty handle".to_string()),
+                other => other,
+            };
+            let failure = match submitted {
+                Ok(handle) => match jobs.set_backend_handle(&job.id, &handle, dispatched_at) {
+                    Ok(true) => {
+                        tracing::info!(job_id = %job.id, backend = %name, handle, "job submitted to backend");
+                        None
+                    }
+                    Ok(false) => {
+                        // Cancelled or lost while `submit` ran, or cancelled and
+                        // re-run into a newer attempt: nobody owns this run.
+                        tracing::warn!(job_id = %job.id, backend = %name, handle, "job left Dispatching while submitting; cancelling the orphan run");
+                        if let Err(e) = backend.cancel(&handle) {
+                            tracing::error!(job_id = %job.id, backend = %name, handle, err = %e, "cancel of orphan backend run failed; the run may still be live");
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        if let Err(ce) = backend.cancel(&handle) {
+                            tracing::error!(job_id = %job.id, backend = %name, handle, err = %ce, "cancel of unrecorded backend run failed; the run may still be live");
+                        }
+                        Some(format!("backend {name} handle not recorded: {e}"))
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(job_id = %job.id, backend = %name, err = %e, "dispatch: backend submit failed");
+                    Some(format!("backend {name} submit failed: {e}"))
+                }
+            };
+            if let Some(msg) = failure {
+                match jobs.fail_backend_submit(&job.id, dispatched_at, msg) {
+                    Ok(true) => finish_job(&jobs, workflows.as_deref(), &job.id, JobStatus::Failed),
+                    Ok(false) => {
+                        tracing::debug!(job_id = %job.id, backend = %name, "submit failure is from an older attempt; job left as is");
+                    }
+                    Err(err) => {
+                        tracing::debug!(job_id = %job.id, backend = %name, %err, "failing the job after a submit failure did not apply");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Runs until `shutdown` is set to `true`: one task, so poll passes never
+    /// overlap (#61). Each tick polls every backend job that holds a handle.
+    pub async fn run_backend_poll(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        let mut ticker = tokio::time::interval(self.backend_poll_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut errors: HashMap<String, PollErrors> = HashMap::new();
+
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                }
+                _ = ticker.tick() => {
+                    self.poll_backends(&mut errors).await;
+                }
+            }
+        }
+    }
+
+    /// One poll pass over the non-terminal jobs that name a backend and hold
+    /// a handle. A poll error is not a job failure: only
+    /// `POLL_ERROR_GIVE_UP_COUNT` consecutive errors spanning at least
+    /// `POLL_ERROR_GIVE_UP_AFTER` mark the job `Lost`.
+    async fn poll_backends(&self, errors: &mut HashMap<String, PollErrors>) {
+        let jobs = self.jobs.non_terminal();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for job in &jobs {
+            let name = match job.spec.as_ref().map(|s| s.backend.as_str()) {
+                Some(n) if !n.is_empty() => n,
+                _ => continue,
+            };
+            if job.backend_handle.is_empty() {
+                continue;
+            }
+            seen.insert(job.id.clone());
+
+            let Some(backend) = self.backends.as_ref().and_then(|r| r.get(name)) else {
+                tracing::warn!(job_id = %job.id, backend = name, "poll: backend not registered, job left as is");
+                continue;
+            };
+
+            let handle = job.backend_handle.clone();
+            let polled = {
+                let handle = handle.clone();
+                tokio::time::timeout(
+                    BACKEND_CALL_TIMEOUT,
+                    tokio::task::spawn_blocking(move || backend.poll(&handle)),
+                )
+                .await
+            };
+            let result = match polled {
+                Ok(Ok(r)) => r,
+                Ok(Err(join_err)) => Err(format!("poll task failed: {join_err}")),
+                Err(_) => Err(format!("poll timed out after {}s", BACKEND_CALL_TIMEOUT.as_secs())),
+            };
+
+            match result {
+                Ok(status) => {
+                    errors.remove(&job.id);
+                    self.apply_backend_status(&job.id, &handle, status);
+                }
+                Err(e) => {
+                    tracing::warn!(job_id = %job.id, backend = name, handle, err = %e, "poll: backend poll failed");
+                    let entry = errors.entry(job.id.clone()).or_insert_with(|| PollErrors {
+                        count: 0,
+                        first: std::time::Instant::now(),
+                        last_err: String::new(),
+                    });
+                    entry.count += 1;
+                    entry.last_err = e;
+                    if entry.count >= POLL_ERROR_GIVE_UP_COUNT
+                        && entry.first.elapsed() >= POLL_ERROR_GIVE_UP_AFTER
+                    {
+                        let reason = format!(
+                            "backend {name} unreachable: {}; handle {handle}; the run may still exist on the backend",
+                            entry.last_err
+                        );
+                        if self.jobs.mark_lost(&job.id, &reason).is_ok() {
+                            if let Some(w) = &self.workflows {
+                                w.on_job_completed(&job.id, JobStatus::Lost, &self.jobs);
+                            }
+                            errors.remove(&job.id);
+                        }
+                    }
+                }
+            }
+        }
+
+        errors.retain(|id, _| seen.contains(id));
+    }
+
+    /// Applies one polled `status` to job `id`, but only while the record
+    /// still holds `handle` (a later attempt has a different or empty
+    /// handle). Mirrors the node path: terminal status, then retry, then the
+    /// workflow tail, and only when the transition itself succeeded.
+    fn apply_backend_status(&self, id: &str, handle: &str, status: BackendStatus) {
+        let Ok(record) = self.jobs.get(id) else { return };
+        if record.status().is_terminal() || record.backend_handle != handle {
             return;
         }
 
-        let jobs = Arc::clone(&self.jobs);
-        let job = job.clone();
-        let name = name.to_string();
-        tokio::task::spawn_blocking(move || match backend.submit(&job) {
-            Ok(handle) => {
-                tracing::info!(job_id = %job.id, backend = %name, handle, "job submitted to backend");
+        let (target, opts) = match status {
+            BackendStatus::Pending => return,
+            BackendStatus::Running => {
+                if record.status() == JobStatus::Dispatching {
+                    if let Err(err) =
+                        self.jobs.transition(id, JobStatus::Running, TransitionOptions::default())
+                    {
+                        tracing::debug!(job_id = id, %err, "poll: running transition refused");
+                    }
+                }
+                return;
             }
-            Err(e) => {
-                tracing::warn!(job_id = %job.id, backend = %name, err = %e, "dispatch: backend submit failed");
-                let _ = jobs.transition(
-                    &job.id,
-                    JobStatus::Failed,
-                    TransitionOptions {
-                        err_msg: Some(format!("backend {name} submit failed: {e}")),
-                        ..Default::default()
-                    },
-                );
+            BackendStatus::Succeeded => (
+                JobStatus::Completed,
+                TransitionOptions { exit_code: 0, ..Default::default() },
+            ),
+            BackendStatus::Failed(msg) => (
+                JobStatus::Failed,
+                TransitionOptions { exit_code: 1, err_msg: Some(msg), ..Default::default() },
+            ),
+            BackendStatus::Cancelled => (
+                JobStatus::Cancelled,
+                TransitionOptions {
+                    err_msg: Some("cancelled by the backend".to_string()),
+                    ..Default::default()
+                },
+            ),
+        };
+
+        if record.status() == JobStatus::Dispatching {
+            if let Err(err) = self.jobs.transition(id, JobStatus::Running, TransitionOptions::default()) {
+                tracing::debug!(job_id = id, %err, "poll: running transition refused");
+                return;
             }
-        });
+        }
+        match self.jobs.transition(id, target, opts) {
+            Ok(_) => finish_job(&self.jobs, self.workflows.as_deref(), id, target),
+            Err(err) => {
+                tracing::debug!(job_id = id, %err, "poll: terminal transition refused (cancel or lost won)");
+            }
+        }
     }
 
     /// One dispatch pass. Mirrors `dispatchPending` (minus the artifact

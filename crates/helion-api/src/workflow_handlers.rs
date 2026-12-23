@@ -58,7 +58,8 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
 use crate::job_handlers::{
     check_secret_set_policy, convert_bindings, parse_dry_run, record_submission, redact_secret_env,
-    validate_artifact_bindings, validate_backend, validate_node_selector, validate_secret_keys,
+    validate_artifact_bindings, validate_backend, validate_backend_job_fields, validate_node_selector,
+    validate_secret_keys,
     validate_service_spec, ArtifactBindingRequest, ServiceSpecRequest, SubmitQuery,
     FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS, MAX_WORKING_DIR_LEN,
 };
@@ -569,7 +570,18 @@ async fn submit_workflow(
         if let Err(msg) = validate_node_selector(&j.node_selector) {
             return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
         }
-        if let Err(msg) = validate_backend(&j.backend, &state.backends) {
+        if let Err(msg) = validate_backend(&j.backend, &state.backends).and_then(|()| {
+            validate_backend_job_fields(
+                &j.backend,
+                &j.secret_keys,
+                !j.inputs.is_empty(),
+                !j.outputs.is_empty(),
+                j.service.is_some(),
+                false,
+                !j.node_selector.is_empty(),
+                j.timeout_seconds,
+            )
+        }) {
             return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
         }
         // Issue 38 — a service job is only safe as a DAG leaf: anything
@@ -896,13 +908,51 @@ async fn cancel_workflow(
         return resp;
     }
 
+    // Backend jobs (#61) that are still live and name a backend. Only the ids
+    // are collected here: the handle is read AFTER the cancel below, because
+    // one read before it misses a handle that `set_backend_handle` stores
+    // between the read and the cancel, and then nobody cancels that run.
+    // After the store cancel the job is terminal, so a later
+    // `set_backend_handle` returns Ok(false) and the submit task cancels the
+    // run itself.
+    let backend_job_ids: Vec<String> = wf
+        .jobs
+        .iter()
+        .filter_map(|j| j.job_id.clone())
+        .filter(|job_id| {
+            state.jobs.get(job_id).map_or(false, |r| {
+                !r.status().is_terminal()
+                    && r.spec.as_ref().map_or(false, |s| !s.backend.is_empty())
+            })
+        })
+        .collect();
+
     match state.workflows.cancel(&id, &state.jobs) {
-        Ok(()) => Json(serde_json::json!({
-            "id": id,
-            "status": "cancelled",
-            "message": "workflow cancelled successfully",
-        }))
-        .into_response(),
+        Ok(()) => {
+            let mut backend_errors: Vec<String> = Vec::new();
+            for job_id in &backend_job_ids {
+                let Ok(rec) = state.jobs.get(job_id) else { continue };
+                let backend = rec.spec.as_ref().map(|s| s.backend.as_str()).unwrap_or("");
+                if backend.is_empty() || rec.backend_handle.is_empty() {
+                    continue;
+                }
+                if let Err(e) =
+                    crate::job_handlers::cancel_on_backend(&state.backends, backend, &rec.backend_handle).await
+                {
+                    tracing::error!(job_id = %job_id, handle = %rec.backend_handle, %e, "backend cancel failed; the run may still be live");
+                    backend_errors.push(format!("{job_id}: {e}"));
+                }
+            }
+            let mut body = serde_json::json!({
+                "id": id,
+                "status": "cancelled",
+                "message": "workflow cancelled successfully",
+            });
+            if !backend_errors.is_empty() {
+                body["backend_cancel_errors"] = serde_json::json!(backend_errors);
+            }
+            Json(body).into_response()
+        }
         Err(err) => workflow_error_response(err),
     }
 }

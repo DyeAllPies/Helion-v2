@@ -941,6 +941,12 @@ async fn main() -> Result<()> {
         let shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move { dispatch_loop.run(shutdown_rx).await })
     };
+    // Backend job poll task (#61); the registry is empty, so it finds nothing.
+    let backend_poll_task = {
+        let dispatch_loop = dispatch_loop.clone();
+        let shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move { dispatch_loop.run_backend_poll(shutdown_rx).await })
+    };
 
     // ── Background: webhook delivery dispatcher (issue #9, #129) ────────
     let webhook_dispatcher = Arc::new(helion_webhooks::Dispatcher::with_pqc_required(webhook_store, pqc_required));
@@ -1045,6 +1051,7 @@ async fn main() -> Result<()> {
     grpc_task.abort();
     http_task.abort();
     dispatch_task.abort();
+    backend_poll_task.abort();
     prune_task.abort();
     webhook_task.abort();
     daily_root_task.abort();

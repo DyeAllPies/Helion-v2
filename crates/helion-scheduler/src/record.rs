@@ -395,6 +395,12 @@ pub struct JobRecord {
     /// legacy/empty `OwnerPrincipal`: admin-only access.
     #[prost(string, tag = "15")]
     pub owner_principal: String,
+
+    /// Opaque handle `ComputeBackend::submit` returned (#61); empty until
+    /// stored and for every node job; cleared when the job goes back to
+    /// Pending.
+    #[prost(string, tag = "16")]
+    pub backend_handle: String,
 }
 
 impl JobRecord {
@@ -428,6 +434,7 @@ impl JobRecord {
             shares: Vec::new(),
             spec: None,
             owner_principal: String::new(),
+            backend_handle: String::new(),
         }
     }
 

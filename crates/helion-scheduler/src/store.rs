@@ -331,12 +331,34 @@ impl JobStore {
     /// [`crate::status::is_allowed`], applies the same per-target-status
     /// field mutations as the Go switch statement, persists, then audits.
     pub fn transition(&self, id: &str, to: JobStatus, opts: TransitionOptions) -> Result<JobRecord> {
+        Ok(self
+            .transition_inner(id, to, opts, None)?
+            .expect("no dispatch mark was given, so the move is never skipped"))
+    }
+
+    /// The body of [`JobStore::transition`]. With `expect_dispatched_at` set,
+    /// the move happens only if the job is `Dispatching` with exactly that
+    /// `dispatched_at_nanos`, checked under the same hold of the write lock as
+    /// the move; otherwise it returns `Ok(None)` and changes nothing. With
+    /// `None` it behaves as `transition` always has and never returns `Ok(None)`.
+    fn transition_inner(
+        &self,
+        id: &str,
+        to: JobStatus,
+        opts: TransitionOptions,
+        expect_dispatched_at: Option<Option<i64>>,
+    ) -> Result<Option<JobRecord>> {
         let mut jobs = self.jobs.write().expect("jobs lock poisoned");
         let job = jobs
             .get_mut(id)
             .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
 
         let from = job.status();
+        if let Some(mark) = expect_dispatched_at {
+            if from != JobStatus::Dispatching || job.dispatched_at_nanos != mark {
+                return Ok(None);
+            }
+        }
         if from.is_terminal() {
             return Err(JobStoreError::AlreadyTerminal(id.to_string(), from));
         }
@@ -405,7 +427,20 @@ impl JobStore {
             _ => {}
         }
 
-        Ok(snapshot)
+        Ok(Some(snapshot))
+    }
+
+    /// Fails a backend job whose `submit` failed (#61), but only if it is
+    /// still the attempt that called `submit`: `Ok(false)` without a write
+    /// unless the job is `Dispatching` with `dispatched_at_nanos` equal to
+    /// `dispatched_at`. A cancel and re-run while `submit` blocked makes a new
+    /// attempt, and the late failure of the old one must not fail it. The check
+    /// and the move share one hold of the write lock.
+    pub fn fail_backend_submit(&self, id: &str, dispatched_at: Option<i64>, err_msg: String) -> Result<bool> {
+        let opts = TransitionOptions { err_msg: Some(err_msg), ..Default::default() };
+        Ok(self
+            .transition_inner(id, JobStatus::Failed, opts, Some(dispatched_at))?
+            .is_some())
     }
 
     /// Mirrors `CancelJob`: cancels from any non-terminal state, falling
@@ -491,6 +526,7 @@ impl JobStore {
         job.set_status(JobStatus::Pending);
         job.attempt = 0;
         job.node_id = None;
+        job.backend_handle.clear();
         job.dispatched_at_nanos = None;
         job.finished_at_nanos = None;
         job.error = None;
@@ -549,6 +585,7 @@ impl JobStore {
 
         job.set_status(JobStatus::Pending);
         job.node_id = None;
+        job.backend_handle.clear();
         job.dispatched_at_nanos = None;
         job.finished_at_nanos = None;
         job.error = None;
@@ -653,6 +690,7 @@ impl JobStore {
         let backup = job.clone();
         job.set_status(JobStatus::Pending);
         job.node_id = None;
+        job.backend_handle.clear();
         job.dispatched_at_nanos = None;
 
         let key = helion_persistence::job_key(id);
@@ -665,6 +703,39 @@ impl JobStore {
 
         self.append_audit("job.reset_to_pending", id, &format!("prev={prev:?}"));
         Ok(snapshot)
+    }
+
+    /// Stores the handle `ComputeBackend::submit` returned for a backend job
+    /// (#61). Writes only while the job is `Dispatching`; any other status
+    /// (cancelled or lost meanwhile) returns `Ok(false)` without writing, so
+    /// the caller knows the run has no owner and must cancel it itself.
+    ///
+    /// `dispatched_at` is the `dispatched_at_nanos` of the attempt that called
+    /// `submit`. A cancel and re-run while `submit` blocked can put a second
+    /// attempt in `Dispatching` (`attempt` is back to 0, so only this mark tells
+    /// them apart); the late handle of the first must not be stored on it.
+    pub fn set_backend_handle(&self, id: &str, handle: &str, dispatched_at: Option<i64>) -> Result<bool> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        if job.status() != JobStatus::Dispatching || job.dispatched_at_nanos != dispatched_at {
+            return Ok(false);
+        }
+
+        let previous = std::mem::replace(&mut job.backend_handle, handle.to_string());
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persist_job(&key, job) {
+            job.backend_handle = previous;
+            return Err(err);
+        }
+        drop(jobs);
+
+        // The handle text stays out of the audit line on purpose.
+        self.append_audit("job.backend_handle", id, "stored");
+        Ok(true)
     }
 
     /// Mirrors `shares.go`'s `UpdateShares`: read-modify-write of `Shares`

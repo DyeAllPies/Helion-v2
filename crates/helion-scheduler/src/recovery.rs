@@ -27,8 +27,9 @@
 //! unchanged for callers with no scheduler/dispatcher wired up yet.
 //!
 //! A job whose spec names a compute backend (#61) is never sent to a node
-//! here: a pending one is left to the dispatch loop, any other non-terminal
-//! one is marked `Lost` since no backend handle is stored yet.
+//! here: a pending one is left to the dispatch loop, a non-pending one
+//! holding a stored backend handle is left to the dispatch loop's poll task,
+//! and a non-pending one without a handle is marked `Lost`.
 
 use std::collections::HashMap;
 
@@ -113,9 +114,15 @@ fn recover_one(
 ) {
     if job.spec.as_ref().map_or(false, |s| !s.backend.is_empty()) {
         if job.status() != JobStatus::Pending {
+            if !job.backend_handle.is_empty() {
+                // A stored handle: the dispatch loop's poll task owns this job.
+                return;
+            }
             let _ = store.mark_lost(
                 &job.id,
-                &format!("{lost_reason_prefix}: backend job cannot be recovered (no stored handle)"),
+                &format!(
+                    "{lost_reason_prefix}: backend job cannot be recovered (no stored handle); it may still be running on the backend"
+                ),
             );
             outcome.lost += 1;
         }

@@ -27,9 +27,17 @@ pub enum BackendStatus {
 /// `submit` runs on a blocking-pool thread, like
 /// [`crate::recovery::NodeDispatcher::dispatch_to_node`].
 ///
-/// Nothing in this slice calls `poll` or `cancel`.
+/// The dispatch loop's poll task calls `poll`, and the job and workflow
+/// cancel handlers call `cancel`.
 pub trait ComputeBackend: Send + Sync {
     /// Submits `job` and returns an opaque handle for `poll`/`cancel`.
+    ///
+    /// The handle must be non-empty: an empty one is treated as a failed
+    /// submit. `poll` and `cancel` are called from blocking threads and may
+    /// be called again for the same handle, so both should be idempotent.
+    /// `submit` should be idempotent per job id too: if the coordinator
+    /// stops between `submit` returning and the handle being stored, the job
+    /// is listed as `Lost` after the restart, not resubmitted.
     ///
     /// The record's `spec.env` holds secret values in plain text
     /// (`secret_keys` names them), so an adapter must refuse a job with
