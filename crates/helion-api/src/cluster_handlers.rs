@@ -25,8 +25,8 @@ use axum::routing::get;
 use axum::Router;
 use helion_audit::{Event as AuditEvent, EventType, Logger as AuditLogger, Query as AuditQuery};
 use helion_metrics::{
-    build_registry, ClusterCollector, ClusterMetrics, ExtraJobStatusCounts, GpuUsageSource, JobCounter,
-    JobStatusKind, JobUsageSample, NodeCounter, Provider as MetricsProvider, UsageSource,
+    build_registry, ClusterCollector, ClusterMetrics, DurationSource, ExtraJobStatusCounts, GpuUsageSource,
+    JobCounter, JobStatusKind, JobUsageSample, NodeCounter, Provider as MetricsProvider, UsageSource,
 };
 use helion_scheduler::registry::NodeRegistry;
 use helion_scheduler::status::JobStatus;
@@ -124,6 +124,35 @@ impl UsageSource for JobStoreUsage {
                 priority: j.priority,
                 peak_memory_bytes: j.peak_memory_bytes,
                 cpu_time_seconds: j.cpu_time_us.map(|us| us as f64 / 1_000_000.0),
+            })
+            .collect()
+    }
+}
+
+/// Adapts [`JobStore`] to [`DurationSource`], owning variant (see
+/// [`JobStoreCounterOwned`]). Terminal jobs (Completed, Failed, Timeout,
+/// Lost) with both timestamps set and a non-negative elapsed time feed the
+/// histogram; mirrors Go `TerminalJobDurations`.
+struct JobStoreDurations(Arc<JobStore>);
+
+impl DurationSource for JobStoreDurations {
+    fn terminal_job_durations(&self) -> Vec<f64> {
+        self.0
+            .list()
+            .into_iter()
+            .filter(|j| {
+                matches!(
+                    j.status(),
+                    JobStatus::Completed | JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost
+                )
+            })
+            .filter_map(|j| {
+                let finished = j.finished_at_nanos?;
+                if j.created_at_nanos == 0 {
+                    return None;
+                }
+                let d = (finished - j.created_at_nanos) as f64 / 1_000_000_000.0;
+                (d >= 0.0).then_some(d)
             })
             .collect()
     }
@@ -448,9 +477,11 @@ async fn get_metrics_prometheus(
     let extra: Arc<dyn ExtraJobStatusCounts> = Arc::new(NoExtraJobStatusCounts);
     let gpu_usage: Arc<dyn GpuUsageSource> = Arc::new(NodeRegistryGpuUsage(state.registry.clone()));
     let usage: Arc<dyn UsageSource> = Arc::new(JobStoreUsage(jobs.clone()));
+    let durations: Arc<dyn DurationSource> = Arc::new(JobStoreDurations(jobs.clone()));
     let collector = ClusterCollector::new(jobs_counter, extra, nodes_counter)
         .with_gpu_usage_source(gpu_usage)
-        .with_usage_source(usage);
+        .with_usage_source(usage)
+        .with_duration_source(durations);
 
     let registry = match build_registry(collector) {
         Ok(built) => built,
