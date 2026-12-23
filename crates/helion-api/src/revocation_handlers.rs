@@ -60,7 +60,10 @@ impl FromRef<RevocationApiState> for AuthState {
 
 pub fn router(state: RevocationApiState) -> Router {
     Router::new()
-        .route("/admin/operator-certs/{serial}/revoke", post(revoke_operator_cert))
+        .route(
+            "/admin/operator-certs/{serial}/revoke",
+            post(revoke_operator_cert),
+        )
         .route("/admin/operator-certs/revocations", get(list_revocations))
         .route("/admin/ca/crl", get(get_crl))
         .with_state(state)
@@ -72,7 +75,13 @@ struct ErrorResponse {
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
-    (status, Json(ErrorResponse { error: message.into() })).into_response()
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
@@ -83,7 +92,9 @@ fn require_admin(principal: &helion_authz::Principal) -> Result<(), axum::respon
 fn pq_error_response(err: PqError) -> axum::response::Response {
     match err {
         PqError::InvalidSerial(_) => error_response(StatusCode::BAD_REQUEST, err.to_string()),
-        PqError::RevocationNotFound => error_response(StatusCode::NOT_FOUND, "revocation not found"),
+        PqError::RevocationNotFound => {
+            error_response(StatusCode::NOT_FOUND, "revocation not found")
+        }
         other => {
             tracing::error!(error = %other, "revocation store error");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -134,7 +145,10 @@ struct RevokeOperatorCertResponse {
 
 async fn revoke_operator_cert(
     State(state): State<RevocationApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Path(serial): Path<String>,
     Json(req): Json<RevokeOperatorCertRequest>,
 ) -> axum::response::Response {
@@ -154,7 +168,9 @@ async fn revoke_operator_cert(
     }
     let norm = match normalize_serial_hex(&serial) {
         Ok(s) => s,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, format!("invalid serial: {err}")),
+        Err(err) => {
+            return error_response(StatusCode::BAD_REQUEST, format!("invalid serial: {err}"))
+        }
     };
     if req.reason.trim().is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "reason is required");
@@ -187,14 +203,33 @@ async fn revoke_operator_cert(
         if !rec.reason.is_empty() {
             details["reason"] = serde_json::Value::String(rec.reason.clone());
         }
-        if let Err(err) = audit.log(EventType::OperatorCertRevoked, &actor, details, Some(&principal)) {
+        if let Err(err) = audit.log(
+            EventType::OperatorCertRevoked,
+            &actor,
+            details,
+            Some(&principal),
+        ) {
             tracing::error!(error = %err, "operator cert revocation audit write failed");
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "audit persist failed; revocation not surfaced");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "audit persist failed; revocation not surfaced",
+            );
         }
     }
 
-    let status = if is_new { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(RevokeOperatorCertResponse { item: RevocationItem::from(&rec), idempotent: !is_new })).into_response()
+    let status = if is_new {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(RevokeOperatorCertResponse {
+            item: RevocationItem::from(&rec),
+            idempotent: !is_new,
+        }),
+    )
+        .into_response()
 }
 
 #[derive(Serialize)]
@@ -205,7 +240,10 @@ struct RevocationListResponse {
 
 async fn list_revocations(
     State(state): State<RevocationApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
         return resp;
@@ -224,19 +262,31 @@ async fn list_revocations(
     let store = &state.store;
     let list = store.list();
     let revocations: Vec<RevocationItem> = list.iter().map(RevocationItem::from).collect();
-    Json(RevocationListResponse { total: revocations.len(), revocations }).into_response()
+    Json(RevocationListResponse {
+        total: revocations.len(),
+        revocations,
+    })
+    .into_response()
 }
 
 async fn get_crl(
     State(state): State<RevocationApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
         return resp;
     }
-    if let Err(resp) =
-        webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), &principal, &auth_method, "/admin/ca/crl")
-            .await
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/admin/ca/crl",
+    )
+    .await
     {
         return resp;
     }
@@ -252,7 +302,10 @@ async fn get_crl(
         }
     }
 
-    let pem = match state.ca.create_crl_pem(&revoked, OffsetDateTime::now_utc() + CRL_VALIDITY) {
+    let pem = match state
+        .ca
+        .create_crl_pem(&revoked, OffsetDateTime::now_utc() + CRL_VALIDITY)
+    {
         Ok(p) => p,
         Err(err) => return pq_error_response(err),
     };
@@ -261,7 +314,10 @@ async fn get_crl(
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/x-pem-file"),
-            (header::CONTENT_DISPOSITION, "attachment; filename=\"helion-ca.crl\""),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"helion-ca.crl\"",
+            ),
         ],
         pem,
     )
@@ -274,17 +330,25 @@ mod tests {
     use std::net::SocketAddr;
     use tempfile::tempdir;
 
-    fn open_state() -> (tempfile::TempDir, RevocationApiState, Arc<helion_auth::TokenManager>) {
+    fn open_state() -> (
+        tempfile::TempDir,
+        RevocationApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         let dir = tempdir().unwrap();
         let db = Arc::new(helion_persistence::Store::open(dir.path().join("revocation")).unwrap());
         let store = Arc::new(RevocationStore::load(db).unwrap());
-        let auth_store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
+        let auth_store =
+            Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(auth_store, None).unwrap());
         let ca = Arc::new(CA::new(None).unwrap());
         let state = RevocationApiState {
             store,
             ca,
-            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            auth: AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
             audit: None,
             webauthn_tier: helion_webauthn::Tier::Off,
         };
@@ -304,15 +368,22 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn revoke_then_list_round_trips() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -327,7 +398,11 @@ mod tests {
         assert_eq!(created["serial_hex"], "abcd");
         assert_eq!(created["idempotent"], false);
 
-        let resp = client.get(format!("http://{addr}/admin/operator-certs/revocations")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/operator-certs/revocations"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 1);
@@ -336,7 +411,9 @@ mod tests {
     #[tokio::test]
     async fn revoke_is_idempotent_over_http() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -363,7 +440,9 @@ mod tests {
     #[tokio::test]
     async fn revoke_without_reason_is_bad_request() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/admin/operator-certs/abcd/revoke"))
@@ -377,7 +456,9 @@ mod tests {
     #[tokio::test]
     async fn non_admin_is_forbidden() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .get(format!("http://{addr}/admin/operator-certs/revocations"))
@@ -390,7 +471,9 @@ mod tests {
     #[tokio::test]
     async fn crl_reflects_revocations() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -401,7 +484,11 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = client.get(format!("http://{addr}/admin/ca/crl")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/ca/crl"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(
             resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
@@ -414,9 +501,15 @@ mod tests {
     #[tokio::test]
     async fn crl_empty_when_no_revocations() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
-        let resp = auth_client(&token).get(format!("http://{addr}/admin/ca/crl")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/admin/ca/crl"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body = resp.text().await.unwrap();
         assert!(body.contains("BEGIN X509 CRL"));

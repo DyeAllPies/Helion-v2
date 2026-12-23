@@ -127,7 +127,10 @@ pub struct ProducedModel {
 /// `list_by_source_job`, narrowed to just the (name, version) pairs the
 /// lineage view shows.
 pub trait LineageModelReader {
-    fn list_by_source_job(&self, source_job_id: &str) -> std::result::Result<Vec<ProducedModel>, String>;
+    fn list_by_source_job(
+        &self,
+        source_job_id: &str,
+    ) -> std::result::Result<Vec<ProducedModel>, String>;
 }
 
 // ── Builder ──────────────────────────────────────────────────────────────
@@ -150,7 +153,9 @@ pub fn build_workflow_lineage(
     jobs: &dyn LineageJobReader,
     models: Option<&dyn LineageModelReader>,
 ) -> Result<WorkflowLineage> {
-    let wf = workflows.get(workflow_id).ok_or_else(|| LineageError::NotFound(workflow_id.to_string()))?;
+    let wf = workflows
+        .get(workflow_id)
+        .ok_or_else(|| LineageError::NotFound(workflow_id.to_string()))?;
 
     let mut lineage = WorkflowLineage {
         workflow_id: wf.id.clone(),
@@ -198,8 +203,13 @@ pub fn build_workflow_lineage(
                     let produced = models
                         .list_by_source_job(job_id)
                         .map_err(|_| LineageError::NotFound(workflow_id.to_string()))?;
-                    lj.models_produced =
-                        produced.into_iter().map(|m| LineageModelRef { name: m.name, version: m.version }).collect();
+                    lj.models_produced = produced
+                        .into_iter()
+                        .map(|m| LineageModelRef {
+                            name: m.name,
+                            version: m.version,
+                        })
+                        .collect();
                 }
             }
         }
@@ -215,7 +225,9 @@ pub fn build_workflow_lineage(
     for wf_job in &wf.jobs {
         let Some(spec) = &wf_job.spec else { continue };
         for input in &spec.inputs {
-            let Some(from) = input.from.as_deref() else { continue };
+            let Some(from) = input.from.as_deref() else {
+                continue;
+            };
             if from.is_empty() {
                 continue;
             }
@@ -258,7 +270,10 @@ mod tests {
 
     struct FakeModelReader(HashMap<String, Vec<ProducedModel>>);
     impl LineageModelReader for FakeModelReader {
-        fn list_by_source_job(&self, source_job_id: &str) -> std::result::Result<Vec<ProducedModel>, String> {
+        fn list_by_source_job(
+            &self,
+            source_job_id: &str,
+        ) -> std::result::Result<Vec<ProducedModel>, String> {
             Ok(self.0.get(source_job_id).cloned().unwrap_or_default())
         }
     }
@@ -273,7 +288,13 @@ mod tests {
 
     #[test]
     fn pending_workflow_with_no_job_ids_renders_pending() {
-        let wf = Workflow::new("wf-1", "train-pipeline", "owner", 50, vec![WorkflowJob::new("preprocess")]);
+        let wf = Workflow::new(
+            "wf-1",
+            "train-pipeline",
+            "owner",
+            50,
+            vec![WorkflowJob::new("preprocess")],
+        );
         let mut workflows_map = HashMap::new();
         workflows_map.insert("wf-1".to_string(), wf);
         let workflows = FakeWorkflowReader(workflows_map);
@@ -320,23 +341,36 @@ mod tests {
         assert_eq!(lineage.jobs[0].node_id.as_deref(), Some("node-1"));
         assert_eq!(lineage.jobs[0].outputs.len(), 1);
         assert_eq!(lineage.jobs[0].outputs[0].uri, "s3://bucket/out");
-        assert_eq!(lineage.jobs[0].outputs[0].sha256.as_deref(), Some("deadbeef"));
+        assert_eq!(
+            lineage.jobs[0].outputs[0].sha256.as_deref(),
+            Some("deadbeef")
+        );
     }
 
     #[test]
     fn artifact_edges_derived_from_from_references() {
-        let preprocess = WorkflowJob::new("preprocess")
-            .with_spec(JobSpec { outputs: vec![ArtifactBindingRecord { name: "TRAIN".to_string(), uri: None, from: None, local_path: None, sha256: None }], ..Default::default() });
-        let train = WorkflowJob::new("train").depends_on(["preprocess"]).with_spec(JobSpec {
-            inputs: vec![ArtifactBindingRecord {
-                name: "data".to_string(),
+        let preprocess = WorkflowJob::new("preprocess").with_spec(JobSpec {
+            outputs: vec![ArtifactBindingRecord {
+                name: "TRAIN".to_string(),
                 uri: None,
-                from: Some("preprocess.TRAIN".to_string()),
+                from: None,
                 local_path: None,
                 sha256: None,
             }],
             ..Default::default()
         });
+        let train = WorkflowJob::new("train")
+            .depends_on(["preprocess"])
+            .with_spec(JobSpec {
+                inputs: vec![ArtifactBindingRecord {
+                    name: "data".to_string(),
+                    uri: None,
+                    from: Some("preprocess.TRAIN".to_string()),
+                    local_path: None,
+                    sha256: None,
+                }],
+                ..Default::default()
+            });
         let wf = Workflow::new("wf-edges", "pipeline", "owner", 50, vec![preprocess, train]);
 
         let mut workflows_map = HashMap::new();
@@ -414,7 +448,10 @@ mod tests {
         let mut models_map = HashMap::new();
         models_map.insert(
             "wf-1/train".to_string(),
-            vec![ProducedModel { name: "resnet".to_string(), version: "v1".to_string() }],
+            vec![ProducedModel {
+                name: "resnet".to_string(),
+                version: "v1".to_string(),
+            }],
         );
         let models = FakeModelReader(models_map);
 

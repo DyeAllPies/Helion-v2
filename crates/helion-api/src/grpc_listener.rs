@@ -26,7 +26,10 @@ pub struct PeerAuth {
 pub fn peer_interceptor() -> impl tonic::service::Interceptor + Clone {
     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
     |mut req: tonic::Request<()>| -> Result<tonic::Request<()>, tonic::Status> {
-        let tls = req.extensions().get::<TlsConnectInfo<TcpConnectInfo>>().is_some();
+        let tls = req
+            .extensions()
+            .get::<TlsConnectInfo<TcpConnectInfo>>()
+            .is_some();
         let node_cn = req
             .peer_certs()
             .and_then(|certs| certs.first().map(|leaf| leaf.as_ref().to_vec()))
@@ -82,5 +85,7 @@ pub fn tls_incoming(
             });
         }
     });
-    futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) })
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
 }

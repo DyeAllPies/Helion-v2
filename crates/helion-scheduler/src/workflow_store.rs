@@ -136,7 +136,8 @@ impl WorkflowStore {
         if w.jobs.is_empty() {
             return Err(WorkflowError::Empty);
         }
-        w.validate_dag().map_err(|e| WorkflowError::InvalidDag(w.id.clone(), e))?;
+        w.validate_dag()
+            .map_err(|e| WorkflowError::InvalidDag(w.id.clone(), e))?;
 
         let mut workflows = self.workflows.write().expect("workflows lock poisoned");
         if workflows.contains_key(&w.id) {
@@ -163,7 +164,10 @@ impl WorkflowStore {
             .ok_or_else(|| WorkflowError::NotFound(workflow_id.to_string()))?;
 
         if w.status() != WorkflowStatus::Pending {
-            return Err(WorkflowError::CannotStart(workflow_id.to_string(), w.status()));
+            return Err(WorkflowError::CannotStart(
+                workflow_id.to_string(),
+                w.status(),
+            ));
         }
 
         let default_priority = w.priority;
@@ -191,7 +195,11 @@ impl WorkflowStore {
             // this job as workflow-gated rather than standalone-eligible —
             // see #111's event-driven-retrigger test for why that stamp
             // matters on its own.
-            record.spec = Some(materialize_job_spec(w.jobs[i].spec.as_ref(), workflow_id, &params));
+            record.spec = Some(materialize_job_spec(
+                w.jobs[i].spec.as_ref(),
+                workflow_id,
+                &params,
+            ));
 
             if let Err(err) = jobs.submit_record(record) {
                 w.set_status(WorkflowStatus::Failed);
@@ -212,7 +220,11 @@ impl WorkflowStore {
         let job_count = w.jobs.len();
         drop(workflows);
 
-        self.append_audit("workflow.started", workflow_id, &format!("job_count={job_count}"));
+        self.append_audit(
+            "workflow.started",
+            workflow_id,
+            &format!("job_count={job_count}"),
+        );
         tracing::info!(workflow_id, job_count, "workflow started");
         Ok(())
     }
@@ -245,9 +257,15 @@ impl WorkflowStore {
             }
 
             let all_satisfied = wj.depends_on.iter().all(|dep_name| {
-                let Some(dep_wj) = by_name.get(dep_name.as_str()) else { return false };
-                let Some(dep_job_id) = &dep_wj.job_id else { return false };
-                let Ok(dep_job) = jobs.get(dep_job_id) else { return false };
+                let Some(dep_wj) = by_name.get(dep_name.as_str()) else {
+                    return false;
+                };
+                let Some(dep_job_id) = &dep_wj.job_id else {
+                    return false;
+                };
+                let Ok(dep_job) = jobs.get(dep_job_id) else {
+                    return false;
+                };
                 is_dependency_satisfied(dep_job.status(), wj.condition_value())
             });
 
@@ -278,7 +296,10 @@ impl WorkflowStore {
 
         let w = workflows.get_mut(&workflow_id).expect("just located by id");
 
-        if matches!(job_status, JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost) {
+        if matches!(
+            job_status,
+            JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost
+        ) {
             let dag_jobs = w.dag_jobs();
             let descendants = helion_dag::descendants(&dag_jobs, &job_name);
             for desc_name in &descendants {
@@ -289,7 +310,9 @@ impl WorkflowStore {
                                 &desc_job_id,
                                 JobStatus::Skipped,
                                 crate::store::TransitionOptions {
-                                    err_msg: Some(format!("upstream job {job_name:?} {job_status:?}")),
+                                    err_msg: Some(format!(
+                                        "upstream job {job_name:?} {job_status:?}"
+                                    )),
                                     ..Default::default()
                                 },
                             );
@@ -367,7 +390,11 @@ impl WorkflowStore {
             let duration_ms = started_at_nanos
                 .zip(finished_at_nanos)
                 .map(|(started, finished)| (finished - started).max(0) / 1_000_000);
-            let topic = if any_failed { topics::WORKFLOW_FAILED } else { topics::WORKFLOW_COMPLETED };
+            let topic = if any_failed {
+                topics::WORKFLOW_FAILED
+            } else {
+                topics::WORKFLOW_COMPLETED
+            };
             let mut payload = json!({
                 "workflow_id": workflow_id,
                 "job_count": job_count,
@@ -394,7 +421,10 @@ impl WorkflowStore {
             .get_mut(workflow_id)
             .ok_or_else(|| WorkflowError::NotFound(workflow_id.to_string()))?;
         if w.status().is_terminal() {
-            return Err(WorkflowError::AlreadyTerminal(workflow_id.to_string(), w.status()));
+            return Err(WorkflowError::AlreadyTerminal(
+                workflow_id.to_string(),
+                w.status(),
+            ));
         }
 
         for wj in &w.jobs {
@@ -418,23 +448,32 @@ impl WorkflowStore {
     /// Mirrors `RetryFromStep`: resets the named step and everything
     /// transitively downstream of it to `Pending`, leaving every other job
     /// at its prior terminal state.
-    pub fn retry_from_step(&self, workflow_id: &str, from_step: &str, jobs: &JobStore) -> Result<()> {
+    pub fn retry_from_step(
+        &self,
+        workflow_id: &str,
+        from_step: &str,
+        jobs: &JobStore,
+    ) -> Result<()> {
         let job_ids = {
             let workflows = self.workflows.read().expect("workflows lock poisoned");
             let w = workflows
                 .get(workflow_id)
                 .ok_or_else(|| WorkflowError::NotFound(workflow_id.to_string()))?;
             if w.status() != WorkflowStatus::Failed {
-                return Err(WorkflowError::NotFailed(workflow_id.to_string(), w.status()));
+                return Err(WorkflowError::NotFailed(
+                    workflow_id.to_string(),
+                    w.status(),
+                ));
             }
             if !w.jobs.iter().any(|wj| wj.name == from_step) {
                 return Err(WorkflowError::StepNotFound(from_step.to_string()));
             }
 
             let dag_jobs = w.dag_jobs();
-            let mut rerun: std::collections::HashSet<String> = helion_dag::descendants(&dag_jobs, from_step)
-                .into_iter()
-                .collect();
+            let mut rerun: std::collections::HashSet<String> =
+                helion_dag::descendants(&dag_jobs, from_step)
+                    .into_iter()
+                    .collect();
             rerun.insert(from_step.to_string());
 
             w.jobs
@@ -445,11 +484,12 @@ impl WorkflowStore {
         };
 
         for job_id in &job_ids {
-            jobs.reset_for_rerun(job_id).map_err(|source| WorkflowError::JobOperationFailed {
-                workflow: workflow_id.to_string(),
-                job: job_id.clone(),
-                source,
-            })?;
+            jobs.reset_for_rerun(job_id)
+                .map_err(|source| WorkflowError::JobOperationFailed {
+                    workflow: workflow_id.to_string(),
+                    job: job_id.clone(),
+                    source,
+                })?;
         }
 
         let mut workflows = self.workflows.write().expect("workflows lock poisoned");
@@ -551,17 +591,22 @@ impl WorkflowStore {
     /// `(rewrapped_envelopes, scanned_records)`. A no-op when no keyring is
     /// configured.
     pub fn rewrap_all(&self) -> Result<(usize, usize)> {
-        let Some(ring) = self.keyring.as_deref() else { return Ok((0, 0)) };
+        let Some(ring) = self.keyring.as_deref() else {
+            return Ok((0, 0));
+        };
         let active = ring.active_version().get();
-        let records: Vec<Workflow> =
-            self.persistence.list(helion_persistence::PREFIX_WORKFLOWS.as_bytes())?;
+        let records: Vec<Workflow> = self
+            .persistence
+            .list(helion_persistence::PREFIX_WORKFLOWS.as_bytes())?;
 
         let mut rewrapped = 0usize;
         let mut scanned = 0usize;
         for mut wf in records {
             let mut changed = 0usize;
             for child in &mut wf.jobs {
-                let Some(spec) = child.spec.as_mut() else { continue };
+                let Some(spec) = child.spec.as_mut() else {
+                    continue;
+                };
                 for blob in spec.encrypted_env.values_mut() {
                     if blob.kek_version == active {
                         continue;
@@ -591,7 +636,11 @@ impl WorkflowStore {
 /// substituted" contract (the Go original only ever substitutes into these
 /// three string-valued fields, never job metadata). `workflow_id` is
 /// stamped afterward so it wins over anything (nothing) the template set.
-fn materialize_job_spec(template: Option<&JobSpec>, workflow_id: &str, params: &HashMap<String, String>) -> JobSpec {
+fn materialize_job_spec(
+    template: Option<&JobSpec>,
+    workflow_id: &str,
+    params: &HashMap<String, String>,
+) -> JobSpec {
     let mut spec = template.cloned().unwrap_or_default();
     spec.command = substitute_params(&spec.command, params);
     spec.args = substitute_params_slice(&spec.args, params);
@@ -609,14 +658,20 @@ fn find_failed_job_name(
     triggering_status: JobStatus,
     jobs: &JobStore,
 ) -> Option<String> {
-    if matches!(triggering_status, JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost) {
+    if matches!(
+        triggering_status,
+        JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost
+    ) {
         return Some(triggering_job_name.to_string());
     }
     w.jobs.iter().find_map(|wj| {
         let job_id = wj.job_id.as_deref()?;
         let j = jobs.get(job_id).ok()?;
-        matches!(j.status(), JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost)
-            .then(|| wj.name.clone())
+        matches!(
+            j.status(),
+            JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost
+        )
+        .then(|| wj.name.clone())
     })
 }
 
@@ -735,8 +790,18 @@ mod tests {
     #[test]
     fn start_copies_job_template_spec_onto_the_materialized_job() {
         let (_dir, wf, jobs) = open_temp();
-        let spec = JobSpec { command: "echo".to_string(), args: vec!["hi".to_string()], ..Default::default() };
-        let w = Workflow::new("wf-spec", "x", "owner", 50, vec![WorkflowJob::new("a").with_spec(spec)]);
+        let spec = JobSpec {
+            command: "echo".to_string(),
+            args: vec!["hi".to_string()],
+            ..Default::default()
+        };
+        let w = Workflow::new(
+            "wf-spec",
+            "x",
+            "owner",
+            50,
+            vec![WorkflowJob::new("a").with_spec(spec)],
+        );
         wf.submit(w).unwrap();
         wf.start("wf-spec", &jobs).unwrap();
 
@@ -756,7 +821,13 @@ mod tests {
             env: HashMap::from([("DATA".to_string(), "{{dataset}}".to_string())]),
             ..Default::default()
         };
-        let mut w = Workflow::new("wf-params", "x", "owner", 50, vec![WorkflowJob::new("a").with_spec(spec)]);
+        let mut w = Workflow::new(
+            "wf-params",
+            "x",
+            "owner",
+            50,
+            vec![WorkflowJob::new("a").with_spec(spec)],
+        );
         w.params = HashMap::from([
             ("bin".to_string(), "/usr/bin/train".to_string()),
             ("dataset".to_string(), "s3://bucket/data".to_string()),
@@ -767,15 +838,27 @@ mod tests {
         let job = jobs.get("wf-params/a").unwrap();
         let spec = job.spec.as_ref().unwrap();
         assert_eq!(spec.command, "/usr/bin/train");
-        assert_eq!(spec.args, vec!["--in".to_string(), "s3://bucket/data".to_string()]);
+        assert_eq!(
+            spec.args,
+            vec!["--in".to_string(), "s3://bucket/data".to_string()]
+        );
         assert_eq!(spec.env.get("DATA"), Some(&"s3://bucket/data".to_string()));
     }
 
     #[test]
     fn start_leaves_unknown_placeholders_verbatim() {
         let (_dir, wf, jobs) = open_temp();
-        let spec = JobSpec { command: "{{missing}}".to_string(), ..Default::default() };
-        let w = Workflow::new("wf-unknown", "x", "owner", 50, vec![WorkflowJob::new("a").with_spec(spec)]);
+        let spec = JobSpec {
+            command: "{{missing}}".to_string(),
+            ..Default::default()
+        };
+        let w = Workflow::new(
+            "wf-unknown",
+            "x",
+            "owner",
+            50,
+            vec![WorkflowJob::new("a").with_spec(spec)],
+        );
         wf.submit(w).unwrap();
         wf.start("wf-unknown", &jobs).unwrap();
 
@@ -786,7 +869,13 @@ mod tests {
     #[test]
     fn start_uses_per_job_priority_override() {
         let (_dir, wf, jobs) = open_temp();
-        let w = Workflow::new("wf-prio", "x", "owner", 50, vec![WorkflowJob::new("a").with_priority(90)]);
+        let w = Workflow::new(
+            "wf-prio",
+            "x",
+            "owner",
+            50,
+            vec![WorkflowJob::new("a").with_priority(90)],
+        );
         wf.submit(w).unwrap();
         wf.start("wf-prio", &jobs).unwrap();
         assert_eq!(jobs.get("wf-prio/a").unwrap().priority, 90);
@@ -812,7 +901,10 @@ mod tests {
         wf.submit(linear_workflow("wf-3")).unwrap();
         wf.start("wf-3", &jobs).unwrap();
         let err = wf.start("wf-3", &jobs).unwrap_err();
-        assert!(matches!(err, WorkflowError::CannotStart(_, WorkflowStatus::Running)));
+        assert!(matches!(
+            err,
+            WorkflowError::CannotStart(_, WorkflowStatus::Running)
+        ));
     }
 
     // ── eligible_jobs ────────────────────────────────────────────────
@@ -833,9 +925,12 @@ mod tests {
         wf.submit(linear_workflow("wf-5")).unwrap();
         wf.start("wf-5", &jobs).unwrap();
 
-        jobs.transition("wf-5/a", JobStatus::Dispatching, Default::default()).unwrap();
-        jobs.transition("wf-5/a", JobStatus::Running, Default::default()).unwrap();
-        jobs.transition("wf-5/a", JobStatus::Completed, Default::default()).unwrap();
+        jobs.transition("wf-5/a", JobStatus::Dispatching, Default::default())
+            .unwrap();
+        jobs.transition("wf-5/a", JobStatus::Running, Default::default())
+            .unwrap();
+        jobs.transition("wf-5/a", JobStatus::Completed, Default::default())
+            .unwrap();
 
         let eligible = wf.eligible_jobs("wf-5", &jobs);
         assert_eq!(eligible, vec!["wf-5/b".to_string()]);
@@ -847,8 +942,10 @@ mod tests {
         wf.submit(linear_workflow("wf-5b")).unwrap();
         wf.start("wf-5b", &jobs).unwrap();
 
-        jobs.transition("wf-5b/a", JobStatus::Dispatching, Default::default()).unwrap();
-        jobs.transition("wf-5b/a", JobStatus::Running, Default::default()).unwrap();
+        jobs.transition("wf-5b/a", JobStatus::Dispatching, Default::default())
+            .unwrap();
+        jobs.transition("wf-5b/a", JobStatus::Running, Default::default())
+            .unwrap();
 
         assert!(wf.eligible_jobs("wf-5b", &jobs).is_empty());
     }
@@ -859,11 +956,17 @@ mod tests {
         wf.submit(linear_workflow("wf-5c")).unwrap();
         wf.start("wf-5c", &jobs).unwrap();
 
-        jobs.transition("wf-5c/a", JobStatus::Dispatching, Default::default()).unwrap();
-        jobs.transition("wf-5c/a", JobStatus::Running, Default::default()).unwrap();
-        jobs.transition("wf-5c/a", JobStatus::ServeReady, Default::default()).unwrap();
+        jobs.transition("wf-5c/a", JobStatus::Dispatching, Default::default())
+            .unwrap();
+        jobs.transition("wf-5c/a", JobStatus::Running, Default::default())
+            .unwrap();
+        jobs.transition("wf-5c/a", JobStatus::ServeReady, Default::default())
+            .unwrap();
 
-        assert_eq!(wf.eligible_jobs("wf-5c", &jobs), vec!["wf-5c/b".to_string()]);
+        assert_eq!(
+            wf.eligible_jobs("wf-5c", &jobs),
+            vec!["wf-5c/b".to_string()]
+        );
     }
 
     #[test]
@@ -876,16 +979,23 @@ mod tests {
             50,
             vec![
                 WorkflowJob::new("a"),
-                WorkflowJob::new("cleanup").depends_on(["a"]).condition(DependencyCondition::OnFailure),
+                WorkflowJob::new("cleanup")
+                    .depends_on(["a"])
+                    .condition(DependencyCondition::OnFailure),
             ],
         );
         wf.submit(w).unwrap();
         wf.start("wf-5d", &jobs).unwrap();
 
-        jobs.transition("wf-5d/a", JobStatus::Dispatching, Default::default()).unwrap();
-        jobs.transition("wf-5d/a", JobStatus::Failed, Default::default()).unwrap();
+        jobs.transition("wf-5d/a", JobStatus::Dispatching, Default::default())
+            .unwrap();
+        jobs.transition("wf-5d/a", JobStatus::Failed, Default::default())
+            .unwrap();
 
-        assert_eq!(wf.eligible_jobs("wf-5d", &jobs), vec!["wf-5d/cleanup".to_string()]);
+        assert_eq!(
+            wf.eligible_jobs("wf-5d", &jobs),
+            vec!["wf-5d/cleanup".to_string()]
+        );
     }
 
     #[test]
@@ -898,16 +1008,23 @@ mod tests {
             50,
             vec![
                 WorkflowJob::new("a"),
-                WorkflowJob::new("audit").depends_on(["a"]).condition(DependencyCondition::OnComplete),
+                WorkflowJob::new("audit")
+                    .depends_on(["a"])
+                    .condition(DependencyCondition::OnComplete),
             ],
         );
         wf.submit(w).unwrap();
         wf.start("wf-5e", &jobs).unwrap();
 
-        jobs.transition("wf-5e/a", JobStatus::Dispatching, Default::default()).unwrap();
-        jobs.transition("wf-5e/a", JobStatus::Failed, Default::default()).unwrap();
+        jobs.transition("wf-5e/a", JobStatus::Dispatching, Default::default())
+            .unwrap();
+        jobs.transition("wf-5e/a", JobStatus::Failed, Default::default())
+            .unwrap();
 
-        assert_eq!(wf.eligible_jobs("wf-5e", &jobs), vec!["wf-5e/audit".to_string()]);
+        assert_eq!(
+            wf.eligible_jobs("wf-5e", &jobs),
+            vec!["wf-5e/audit".to_string()]
+        );
     }
 
     // ── on_job_completed ─────────────────────────────────────────────
@@ -919,9 +1036,12 @@ mod tests {
         wf.start("wf-6", &jobs).unwrap();
 
         for id in ["wf-6/a", "wf-6/b"] {
-            jobs.transition(id, JobStatus::Dispatching, Default::default()).unwrap();
-            jobs.transition(id, JobStatus::Running, Default::default()).unwrap();
-            jobs.transition(id, JobStatus::Completed, Default::default()).unwrap();
+            jobs.transition(id, JobStatus::Dispatching, Default::default())
+                .unwrap();
+            jobs.transition(id, JobStatus::Running, Default::default())
+                .unwrap();
+            jobs.transition(id, JobStatus::Completed, Default::default())
+                .unwrap();
             wf.on_job_completed(id, JobStatus::Completed, &jobs);
         }
 
@@ -934,14 +1054,20 @@ mod tests {
         wf.submit(linear_workflow("wf-6b")).unwrap();
         wf.start("wf-6b", &jobs).unwrap();
 
-        jobs.transition("wf-6b/a", JobStatus::Dispatching, Default::default()).unwrap();
-        jobs.transition("wf-6b/a", JobStatus::Running, Default::default()).unwrap();
-        jobs.transition("wf-6b/a", JobStatus::Completed, Default::default()).unwrap();
+        jobs.transition("wf-6b/a", JobStatus::Dispatching, Default::default())
+            .unwrap();
+        jobs.transition("wf-6b/a", JobStatus::Running, Default::default())
+            .unwrap();
+        jobs.transition("wf-6b/a", JobStatus::Completed, Default::default())
+            .unwrap();
         wf.on_job_completed("wf-6b/a", JobStatus::Completed, &jobs);
 
-        jobs.transition("wf-6b/b", JobStatus::Dispatching, Default::default()).unwrap();
-        jobs.transition("wf-6b/b", JobStatus::Running, Default::default()).unwrap();
-        jobs.transition("wf-6b/b", JobStatus::ServeReady, Default::default()).unwrap();
+        jobs.transition("wf-6b/b", JobStatus::Dispatching, Default::default())
+            .unwrap();
+        jobs.transition("wf-6b/b", JobStatus::Running, Default::default())
+            .unwrap();
+        jobs.transition("wf-6b/b", JobStatus::ServeReady, Default::default())
+            .unwrap();
         wf.on_job_completed("wf-6b/b", JobStatus::ServeReady, &jobs);
 
         assert_eq!(wf.get("wf-6b").unwrap().status(), WorkflowStatus::Completed);
@@ -953,11 +1079,15 @@ mod tests {
         wf.submit(linear_workflow("wf-7")).unwrap();
         wf.start("wf-7", &jobs).unwrap();
 
-        jobs.transition("wf-7/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("wf-7/a", JobStatus::Dispatching, Default::default())
+            .unwrap();
         jobs.transition(
             "wf-7/a",
             JobStatus::Failed,
-            crate::store::TransitionOptions { err_msg: Some("boom".into()), ..Default::default() },
+            crate::store::TransitionOptions {
+                err_msg: Some("boom".into()),
+                ..Default::default()
+            },
         )
         .unwrap();
         wf.on_job_completed("wf-7/a", JobStatus::Failed, &jobs);
@@ -997,7 +1127,10 @@ mod tests {
         wf.cancel("wf-9", &jobs).unwrap();
 
         let err = wf.cancel("wf-9", &jobs).unwrap_err();
-        assert!(matches!(err, WorkflowError::AlreadyTerminal(_, WorkflowStatus::Cancelled)));
+        assert!(matches!(
+            err,
+            WorkflowError::AlreadyTerminal(_, WorkflowStatus::Cancelled)
+        ));
     }
 
     #[test]
@@ -1015,9 +1148,12 @@ mod tests {
         wf.submit(linear_workflow("wf-10")).unwrap();
         wf.start("wf-10", &jobs).unwrap();
 
-        jobs.transition("wf-10/a", JobStatus::Dispatching, Default::default()).unwrap();
-        jobs.transition("wf-10/a", JobStatus::Running, Default::default()).unwrap();
-        jobs.transition("wf-10/a", JobStatus::Completed, Default::default()).unwrap();
+        jobs.transition("wf-10/a", JobStatus::Dispatching, Default::default())
+            .unwrap();
+        jobs.transition("wf-10/a", JobStatus::Running, Default::default())
+            .unwrap();
+        jobs.transition("wf-10/a", JobStatus::Completed, Default::default())
+            .unwrap();
         jobs.mark_lost("wf-10/b", "node crashed").unwrap();
         wf.on_job_completed("wf-10/b", JobStatus::Lost, &jobs);
         assert_eq!(wf.get("wf-10").unwrap().status(), WorkflowStatus::Failed);
@@ -1038,7 +1174,10 @@ mod tests {
         wf.start("wf-11", &jobs).unwrap();
 
         let err = wf.retry_from_step("wf-11", "a", &jobs).unwrap_err();
-        assert!(matches!(err, WorkflowError::NotFailed(_, WorkflowStatus::Running)));
+        assert!(matches!(
+            err,
+            WorkflowError::NotFailed(_, WorkflowStatus::Running)
+        ));
     }
 
     #[test]
@@ -1049,7 +1188,9 @@ mod tests {
         jobs.mark_lost("wf-12/a", "x").unwrap();
         wf.on_job_completed("wf-12/a", JobStatus::Lost, &jobs);
 
-        let err = wf.retry_from_step("wf-12", "nonexistent", &jobs).unwrap_err();
+        let err = wf
+            .retry_from_step("wf-12", "nonexistent", &jobs)
+            .unwrap_err();
         assert!(matches!(err, WorkflowError::StepNotFound(_)));
     }
 
@@ -1128,16 +1269,21 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let bus = helion_events::EventBus::new(0);
         let mut sub = bus.subscribe(["workflow.*"]);
-        let wf = WorkflowStore::open(dir.path().join("wf-db")).unwrap().with_event_bus(bus);
+        let wf = WorkflowStore::open(dir.path().join("wf-db"))
+            .unwrap()
+            .with_event_bus(bus);
         let jobs = JobStore::open(dir.path().join("job-db")).unwrap();
 
         wf.submit(linear_workflow("wf-evt")).unwrap();
         wf.start("wf-evt", &jobs).unwrap();
 
         for id in ["wf-evt/a", "wf-evt/b"] {
-            jobs.transition(id, JobStatus::Dispatching, Default::default()).unwrap();
-            jobs.transition(id, JobStatus::Running, Default::default()).unwrap();
-            jobs.transition(id, JobStatus::Completed, Default::default()).unwrap();
+            jobs.transition(id, JobStatus::Dispatching, Default::default())
+                .unwrap();
+            jobs.transition(id, JobStatus::Running, Default::default())
+                .unwrap();
+            jobs.transition(id, JobStatus::Completed, Default::default())
+                .unwrap();
             wf.on_job_completed(id, JobStatus::Completed, &jobs);
         }
 
@@ -1153,17 +1299,23 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let bus = helion_events::EventBus::new(0);
         let mut sub = bus.subscribe(["workflow.*"]);
-        let wf = WorkflowStore::open(dir.path().join("wf-db")).unwrap().with_event_bus(bus);
+        let wf = WorkflowStore::open(dir.path().join("wf-db"))
+            .unwrap()
+            .with_event_bus(bus);
         let jobs = JobStore::open(dir.path().join("job-db")).unwrap();
 
         wf.submit(linear_workflow("wf-evt-fail")).unwrap();
         wf.start("wf-evt-fail", &jobs).unwrap();
 
-        jobs.transition("wf-evt-fail/a", JobStatus::Dispatching, Default::default()).unwrap();
+        jobs.transition("wf-evt-fail/a", JobStatus::Dispatching, Default::default())
+            .unwrap();
         jobs.transition(
             "wf-evt-fail/a",
             JobStatus::Failed,
-            crate::store::TransitionOptions { err_msg: Some("boom".into()), ..Default::default() },
+            crate::store::TransitionOptions {
+                err_msg: Some("boom".into()),
+                ..Default::default()
+            },
         )
         .unwrap();
         wf.on_job_completed("wf-evt-fail/a", JobStatus::Failed, &jobs);
@@ -1180,12 +1332,18 @@ mod tests {
         wf.submit(linear_workflow("wf-no-bus")).unwrap();
         wf.start("wf-no-bus", &jobs).unwrap();
         for id in ["wf-no-bus/a", "wf-no-bus/b"] {
-            jobs.transition(id, JobStatus::Dispatching, Default::default()).unwrap();
-            jobs.transition(id, JobStatus::Running, Default::default()).unwrap();
-            jobs.transition(id, JobStatus::Completed, Default::default()).unwrap();
+            jobs.transition(id, JobStatus::Dispatching, Default::default())
+                .unwrap();
+            jobs.transition(id, JobStatus::Running, Default::default())
+                .unwrap();
+            jobs.transition(id, JobStatus::Completed, Default::default())
+                .unwrap();
             wf.on_job_completed(id, JobStatus::Completed, &jobs);
         }
-        assert_eq!(wf.get("wf-no-bus").unwrap().status(), WorkflowStatus::Completed);
+        assert_eq!(
+            wf.get("wf-no-bus").unwrap().status(),
+            WorkflowStatus::Completed
+        );
     }
 
     // ── restore / persistence round trip ────────────────────────────
@@ -1232,7 +1390,13 @@ mod tests {
             secret_keys: vec!["TOKEN".to_string()],
             ..Default::default()
         };
-        Workflow::new(id, "name", "owner", 50, vec![crate::workflow::WorkflowJob::new("child").with_spec(spec)])
+        Workflow::new(
+            id,
+            "name",
+            "owner",
+            50,
+            vec![crate::workflow::WorkflowJob::new("child").with_spec(spec)],
+        )
     }
 
     #[test]
@@ -1250,11 +1414,14 @@ mod tests {
         let wf_path = dir.path().join("wf-db");
 
         {
-            let wf = WorkflowStore::open(&wf_path).unwrap().with_keyring(Some(ring.clone()));
+            let wf = WorkflowStore::open(&wf_path)
+                .unwrap()
+                .with_keyring(Some(ring.clone()));
             wf.submit(workflow_with_secret("wf-secret")).unwrap();
 
             let v2 = std::num::NonZeroU32::new(2).unwrap();
-            ring.add_kek(v2, &[9u8; helion_secretstore::KEK_SIZE]).unwrap();
+            ring.add_kek(v2, &[9u8; helion_secretstore::KEK_SIZE])
+                .unwrap();
             ring.set_active(v2).unwrap();
 
             let (rewrapped, scanned) = wf.rewrap_all().unwrap();
@@ -1263,10 +1430,17 @@ mod tests {
             assert_eq!(wf.rewrap_all().unwrap(), (0, 0));
         }
 
-        let wf = WorkflowStore::open(&wf_path).unwrap().with_keyring(Some(ring));
+        let wf = WorkflowStore::open(&wf_path)
+            .unwrap()
+            .with_keyring(Some(ring));
         wf.restore().unwrap();
         assert_eq!(
-            wf.get("wf-secret").unwrap().jobs[0].spec.as_ref().unwrap().env.get("TOKEN"),
+            wf.get("wf-secret").unwrap().jobs[0]
+                .spec
+                .as_ref()
+                .unwrap()
+                .env
+                .get("TOKEN"),
             Some(&"s3cr3t".to_string())
         );
     }

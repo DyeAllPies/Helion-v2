@@ -39,11 +39,17 @@ pub struct ArtifactBinding {
 
 impl ArtifactBinding {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), from: String::new() }
+        Self {
+            name: name.into(),
+            from: String::new(),
+        }
     }
 
     pub fn with_from(name: impl Into<String>, from: impl Into<String>) -> Self {
-        Self { name: name.into(), from: from.into() }
+        Self {
+            name: name.into(),
+            from: from.into(),
+        }
     }
 }
 
@@ -61,7 +67,10 @@ pub struct WorkflowJob {
 
 impl WorkflowJob {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), ..Default::default() }
+        Self {
+            name: name.into(),
+            ..Default::default()
+        }
     }
 
     pub fn depends_on(mut self, deps: impl IntoIterator<Item = impl Into<String>>) -> Self {
@@ -103,20 +112,38 @@ pub enum DagError {
     Cycle(Vec<String>),
 
     #[error("dag: job {job:?} input {input:?} → {upstream:?} references unknown upstream job")]
-    UnknownFrom { job: String, input: String, upstream: String },
+    UnknownFrom {
+        job: String,
+        input: String,
+        upstream: String,
+    },
 
     #[error(
         "dag: job {job:?} input {input:?} → {upstream:?} (add it to depends_on): not an ancestor"
     )]
-    FromNotAncestor { job: String, input: String, upstream: String },
+    FromNotAncestor {
+        job: String,
+        input: String,
+        upstream: String,
+    },
 
     #[error("dag: job {job:?} input {input:?} → {upstream:?}.{output:?}: unknown output")]
-    FromUnknownOutput { job: String, input: String, upstream: String, output: String },
+    FromUnknownOutput {
+        job: String,
+        input: String,
+        upstream: String,
+        output: String,
+    },
 
     #[error(
         "dag: job {job:?} input {input:?} → {upstream:?}: job's condition is {condition}, but from-references need on_success so the upstream's outputs exist"
     )]
-    FromConditionUnreachable { job: String, input: String, upstream: String, condition: DependencyCondition },
+    FromConditionUnreachable {
+        job: String,
+        input: String,
+        upstream: String,
+        condition: DependencyCondition,
+    },
 
     #[error(r#"dag: job {job:?}: input {input:?}: from must be "<upstream>.<output>""#)]
     FromMalformed { job: String, input: String },
@@ -147,7 +174,10 @@ pub fn validate_dag(jobs: &[WorkflowJob]) -> Result<(), DagError> {
                 return Err(DagError::SelfDep(j.name.clone()));
             }
             if !names.contains(dep.as_str()) {
-                return Err(DagError::UnknownDep { job: j.name.clone(), dep: dep.clone() });
+                return Err(DagError::UnknownDep {
+                    job: j.name.clone(),
+                    dep: dep.clone(),
+                });
             }
         }
     }
@@ -212,7 +242,10 @@ fn validate_from_references(jobs: &[WorkflowJob]) -> Result<(), DagError> {
             }
 
             let Some((upstream, out_name)) = split_dot_ref(&input.from) else {
-                return Err(DagError::FromMalformed { job: j.name.clone(), input: input.name.clone() });
+                return Err(DagError::FromMalformed {
+                    job: j.name.clone(),
+                    input: input.name.clone(),
+                });
             };
 
             let up_job = *by_name.get(upstream).ok_or_else(|| DagError::UnknownFrom {
@@ -253,13 +286,19 @@ pub fn topological_sort(jobs: &[WorkflowJob]) -> Result<Vec<String>, DagError> {
     for j in jobs {
         in_degree.entry(j.name.as_str()).or_insert(0);
         for dep in &j.depends_on {
-            downstream.entry(dep.as_str()).or_default().push(j.name.as_str());
+            downstream
+                .entry(dep.as_str())
+                .or_default()
+                .push(j.name.as_str());
             *in_degree.entry(j.name.as_str()).or_insert(0) += 1;
         }
     }
 
-    let mut queue: Vec<&str> =
-        jobs.iter().filter(|j| in_degree[j.name.as_str()] == 0).map(|j| j.name.as_str()).collect();
+    let mut queue: Vec<&str> = jobs
+        .iter()
+        .filter(|j| in_degree[j.name.as_str()] == 0)
+        .map(|j| j.name.as_str())
+        .collect();
 
     let mut sorted: Vec<String> = Vec::with_capacity(jobs.len());
     let mut i = 0;
@@ -297,7 +336,10 @@ pub fn descendants(jobs: &[WorkflowJob], name: &str) -> Vec<String> {
     let mut downstream: HashMap<&str, Vec<&str>> = HashMap::with_capacity(jobs.len());
     for j in jobs {
         for dep in &j.depends_on {
-            downstream.entry(dep.as_str()).or_default().push(j.name.as_str());
+            downstream
+                .entry(dep.as_str())
+                .or_default()
+                .push(j.name.as_str());
         }
     }
 
@@ -325,7 +367,10 @@ pub fn descendants(jobs: &[WorkflowJob], name: &str) -> Vec<String> {
 /// Names of jobs with no dependencies — eligible for immediate dispatch
 /// when a workflow starts.
 pub fn root_jobs(jobs: &[WorkflowJob]) -> Vec<String> {
-    jobs.iter().filter(|j| j.depends_on.is_empty()).map(|j| j.name.clone()).collect()
+    jobs.iter()
+        .filter(|j| j.depends_on.is_empty())
+        .map(|j| j.name.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -350,7 +395,11 @@ mod tests {
 
     #[test]
     fn validate_dag_linear_chain() {
-        let jobs = [job("a"), job("b").depends_on(["a"]), job("c").depends_on(["b"])];
+        let jobs = [
+            job("a"),
+            job("b").depends_on(["a"]),
+            job("c").depends_on(["b"]),
+        ];
         assert_eq!(validate_dag(&jobs), Ok(()));
     }
 
@@ -373,7 +422,10 @@ mod tests {
     #[test]
     fn validate_dag_duplicate_name() {
         let jobs = [job("build"), job("build")];
-        assert_eq!(validate_dag(&jobs), Err(DagError::DuplicateName("build".into())));
+        assert_eq!(
+            validate_dag(&jobs),
+            Err(DagError::DuplicateName("build".into()))
+        );
     }
 
     #[test]
@@ -381,7 +433,10 @@ mod tests {
         let jobs = [job("build"), job("test").depends_on(["nonexistent"])];
         assert_eq!(
             validate_dag(&jobs),
-            Err(DagError::UnknownDep { job: "test".into(), dep: "nonexistent".into() })
+            Err(DagError::UnknownDep {
+                job: "test".into(),
+                dep: "nonexistent".into()
+            })
         );
     }
 
@@ -411,7 +466,11 @@ mod tests {
 
     #[test]
     fn topological_sort_linear_chain() {
-        let jobs = [job("a"), job("b").depends_on(["a"]), job("c").depends_on(["b"])];
+        let jobs = [
+            job("a"),
+            job("b").depends_on(["a"]),
+            job("c").depends_on(["b"]),
+        ];
         let order = topological_sort(&jobs).unwrap();
         let idx = |n: &str| order.iter().position(|x| x == n).unwrap();
         assert!(idx("a") < idx("b") && idx("b") < idx("c"));
@@ -455,7 +514,11 @@ mod tests {
 
     #[test]
     fn root_jobs_basic() {
-        let jobs = [job("build"), job("setup"), job("test").depends_on(["build", "setup"])];
+        let jobs = [
+            job("build"),
+            job("setup"),
+            job("test").depends_on(["build", "setup"]),
+        ];
         let roots: HashSet<_> = root_jobs(&jobs).into_iter().collect();
         assert!(roots.contains("build") && roots.contains("setup") && !roots.contains("test"));
     }
@@ -487,9 +550,11 @@ mod tests {
 
     #[test]
     fn from_ref_unknown_upstream() {
-        let jobs =
-            [job("train").inputs([ArtifactBinding::with_from("DATA", "nonexistent.OUT")])];
-        assert!(matches!(validate_dag(&jobs), Err(DagError::UnknownFrom { .. })));
+        let jobs = [job("train").inputs([ArtifactBinding::with_from("DATA", "nonexistent.OUT")])];
+        assert!(matches!(
+            validate_dag(&jobs),
+            Err(DagError::UnknownFrom { .. })
+        ));
     }
 
     #[test]
@@ -498,7 +563,10 @@ mod tests {
             job("preprocess").outputs([ArtifactBinding::new("TRAIN")]),
             job("train").inputs([ArtifactBinding::with_from("DATA", "preprocess.TRAIN")]),
         ];
-        assert!(matches!(validate_dag(&jobs), Err(DagError::FromNotAncestor { .. })));
+        assert!(matches!(
+            validate_dag(&jobs),
+            Err(DagError::FromNotAncestor { .. })
+        ));
     }
 
     #[test]
@@ -509,14 +577,19 @@ mod tests {
                 .depends_on(["preprocess"])
                 .inputs([ArtifactBinding::with_from("DATA", "preprocess.VAL")]),
         ];
-        assert!(matches!(validate_dag(&jobs), Err(DagError::FromUnknownOutput { .. })));
+        assert!(matches!(
+            validate_dag(&jobs),
+            Err(DagError::FromUnknownOutput { .. })
+        ));
     }
 
     #[test]
     fn from_ref_rejects_malformed_shape() {
         let jobs = [
             job("a"),
-            job("b").depends_on(["a"]).inputs([ArtifactBinding::with_from("X", "no-dot")]),
+            job("b")
+                .depends_on(["a"])
+                .inputs([ArtifactBinding::with_from("X", "no-dot")]),
         ];
         assert!(validate_dag(&jobs).is_err());
     }
@@ -536,7 +609,10 @@ mod tests {
                 .condition(DependencyCondition::OnFailure)
                 .inputs([ArtifactBinding::with_from("M", "train.MODEL")]),
         ];
-        assert!(matches!(validate_dag(&jobs), Err(DagError::FromConditionUnreachable { .. })));
+        assert!(matches!(
+            validate_dag(&jobs),
+            Err(DagError::FromConditionUnreachable { .. })
+        ));
     }
 
     #[test]
@@ -548,7 +624,10 @@ mod tests {
                 .condition(DependencyCondition::OnComplete)
                 .inputs([ArtifactBinding::with_from("M", "train.MODEL")]),
         ];
-        assert!(matches!(validate_dag(&jobs), Err(DagError::FromConditionUnreachable { .. })));
+        assert!(matches!(
+            validate_dag(&jobs),
+            Err(DagError::FromConditionUnreachable { .. })
+        ));
     }
 
     #[test]
@@ -566,7 +645,9 @@ mod tests {
     fn on_failure_without_from_ref_allowed() {
         let jobs = [
             job("train"),
-            job("cleanup").depends_on(["train"]).condition(DependencyCondition::OnFailure),
+            job("cleanup")
+                .depends_on(["train"])
+                .condition(DependencyCondition::OnFailure),
         ];
         assert_eq!(validate_dag(&jobs), Ok(()));
     }

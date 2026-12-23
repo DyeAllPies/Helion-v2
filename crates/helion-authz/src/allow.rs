@@ -19,7 +19,13 @@ use crate::resource::{Action, DenyCode, DenyError, Resource, ResourceKind};
 use crate::rules::{node_allowed, service_allowed};
 use crate::share::matches_grantee;
 
-fn deny(code: DenyCode, action: Action, p: &Principal, res: &Resource, reason: String) -> DenyError {
+fn deny(
+    code: DenyCode,
+    action: Action,
+    p: &Principal,
+    res: &Resource,
+    reason: String,
+) -> DenyError {
     DenyError {
         code,
         reason,
@@ -89,7 +95,10 @@ pub fn allow(p: &Principal, action: Action, res: &Resource) -> Result<(), DenyEr
                     action,
                     p,
                     res,
-                    format!("node principals cannot perform {action:?} on {:?}", res.kind),
+                    format!(
+                        "node principals cannot perform {action:?} on {:?}",
+                        res.kind
+                    ),
                 ))
             }
         }
@@ -103,7 +112,10 @@ pub fn allow(p: &Principal, action: Action, res: &Resource) -> Result<(), DenyEr
                     action,
                     p,
                     res,
-                    format!("service {name:?} cannot perform {action:?} on {:?}", res.kind),
+                    format!(
+                        "service {name:?} cannot perform {action:?} on {:?}",
+                        res.kind
+                    ),
                 ))
             }
         }
@@ -149,7 +161,10 @@ pub fn allow(p: &Principal, action: Action, res: &Resource) -> Result<(), DenyEr
                     action,
                     p,
                     res,
-                    format!("resource {:?}/{} has empty owner; refusing", res.kind, res.id),
+                    format!(
+                        "resource {:?}/{} has empty owner; refusing",
+                        res.kind, res.id
+                    ),
                 ));
             }
             if p.id() == res.owner_principal {

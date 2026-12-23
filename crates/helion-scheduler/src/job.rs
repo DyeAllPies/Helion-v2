@@ -67,13 +67,19 @@ impl<S> Job<S> {
     }
 
     fn retag<T>(self) -> Job<T> {
-        Job { data: self.data, _state: PhantomData }
+        Job {
+            data: self.data,
+            _state: PhantomData,
+        }
     }
 }
 
 impl Job<Pending> {
     pub fn new(data: JobData) -> Self {
-        Job { data, _state: PhantomData }
+        Job {
+            data,
+            _state: PhantomData,
+        }
     }
 
     pub fn schedule(mut self, node_id: impl Into<String>) -> Job<Scheduled> {
@@ -219,7 +225,8 @@ impl<S: Terminal> Job<S> {
 /// terminal job — used by completion-event duration reporting in the Go
 /// original (`JobStore.Transition`'s `JobCompleted` event).
 pub fn duration_since_created(data: &JobData) -> Option<Duration> {
-    data.finished_at.and_then(|f| f.duration_since(data.created_at).ok())
+    data.finished_at
+        .and_then(|f| f.duration_since(data.created_at).ok())
 }
 
 #[cfg(test)]
@@ -268,7 +275,10 @@ mod tests {
         // Mirrors job.go's note: Pending -> Failed is terminal because no
         // node was ever picked.
         let j = pending("j6").fail("artifact resolution failed");
-        assert_eq!(j.data().error.as_deref(), Some("artifact resolution failed"));
+        assert_eq!(
+            j.data().error.as_deref(),
+            Some("artifact resolution failed")
+        );
     }
 
     #[test]
@@ -280,7 +290,10 @@ mod tests {
 
     #[test]
     fn reset_for_rerun_clears_terminal_fields() {
-        let terminal = pending("j10").dispatch().start_running().fail(127, "not found");
+        let terminal = pending("j10")
+            .dispatch()
+            .start_running()
+            .fail(127, "not found");
         let pending_again = terminal.reset_for_rerun();
         assert!(pending_again.data().error.is_none());
         assert_eq!(pending_again.data().exit_code, 0);

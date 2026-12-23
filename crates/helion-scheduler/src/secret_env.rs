@@ -41,10 +41,14 @@ pub enum Error {
     #[error("secret_env: {0}")]
     Secretstore(#[from] helion_secretstore::Error),
 
-    #[error("secret_env: record has encrypted_env but no keyring configured — cannot recover secrets")]
+    #[error(
+        "secret_env: record has encrypted_env but no keyring configured — cannot recover secrets"
+    )]
     NoKeyring,
 
-    #[error("secret_env: record has both env[{0:?}] and encrypted_env[{0:?}] — refusing to pick one")]
+    #[error(
+        "secret_env: record has both env[{0:?}] and encrypted_env[{0:?}] — refusing to pick one"
+    )]
     BothFormsPresent(String),
 }
 
@@ -126,7 +130,9 @@ fn in_memory_spec(spec: &mut JobSpec, ring: Option<&KeyRing>) -> Result<()> {
 /// borrowed `Cow` (no allocation) when there's nothing to encrypt, mirroring
 /// Go's `jobOnDiskCopy` returning the input `*Job` unchanged.
 pub fn on_disk_job<'a>(job: &'a JobRecord, ring: Option<&KeyRing>) -> Result<Cow<'a, JobRecord>> {
-    let Some(spec) = &job.spec else { return Ok(Cow::Borrowed(job)) };
+    let Some(spec) = &job.spec else {
+        return Ok(Cow::Borrowed(job));
+    };
     match on_disk_spec(spec, ring)? {
         None => Ok(Cow::Borrowed(job)),
         Some(new_spec) => {
@@ -140,7 +146,9 @@ pub fn on_disk_job<'a>(job: &'a JobRecord, ring: Option<&KeyRing>) -> Result<Cow
 /// The `JobRecord`-level counterpart to [`in_memory_spec`]. Mutates `job` in
 /// place.
 pub fn in_memory_job(job: &mut JobRecord, ring: Option<&KeyRing>) -> Result<()> {
-    let Some(spec) = &mut job.spec else { return Ok(()) };
+    let Some(spec) = &mut job.spec else {
+        return Ok(());
+    };
     in_memory_spec(spec, ring)
 }
 
@@ -149,7 +157,9 @@ pub fn in_memory_job(job: &mut JobRecord, ring: Option<&KeyRing>) -> Result<()> 
 /// declared per child, not per workflow. Returns a borrowed `Cow` when no
 /// child needed encrypting.
 pub fn on_disk_workflow<'a>(wf: &'a Workflow, ring: Option<&KeyRing>) -> Result<Cow<'a, Workflow>> {
-    let Some(ring) = ring else { return Ok(Cow::Borrowed(wf)) };
+    let Some(ring) = ring else {
+        return Ok(Cow::Borrowed(wf));
+    };
     let mut new_jobs: Option<Vec<WorkflowJob>> = None;
     for (i, child) in wf.jobs.iter().enumerate() {
         let Some(spec) = &child.spec else { continue };
@@ -172,7 +182,9 @@ pub fn on_disk_workflow<'a>(wf: &'a Workflow, ring: Option<&KeyRing>) -> Result<
 /// place.
 pub fn in_memory_workflow(wf: &mut Workflow, ring: Option<&KeyRing>) -> Result<()> {
     for child in &mut wf.jobs {
-        let Some(spec) = &mut child.spec else { continue };
+        let Some(spec) = &mut child.spec else {
+            continue;
+        };
         in_memory_spec(spec, ring)?;
     }
     Ok(())
@@ -186,7 +198,11 @@ mod tests {
     use std::num::NonZeroU32;
 
     fn ring() -> KeyRing {
-        KeyRing::new(NonZeroU32::new(1).unwrap(), &[7u8; helion_secretstore::KEK_SIZE]).unwrap()
+        KeyRing::new(
+            NonZeroU32::new(1).unwrap(),
+            &[7u8; helion_secretstore::KEK_SIZE],
+        )
+        .unwrap()
     }
 
     fn job_with_secret() -> JobRecord {
@@ -206,7 +222,10 @@ mod tests {
         let job = job_with_secret();
         let on_disk = on_disk_job(&job, None).unwrap();
         assert!(matches!(on_disk, Cow::Borrowed(_)));
-        assert_eq!(on_disk.spec.as_ref().unwrap().env.get("WANDB_API_KEY"), Some(&"topsecret".to_string()));
+        assert_eq!(
+            on_disk.spec.as_ref().unwrap().env.get("WANDB_API_KEY"),
+            Some(&"topsecret".to_string())
+        );
     }
 
     #[test]
@@ -215,21 +234,36 @@ mod tests {
         let job = job_with_secret();
 
         let on_disk = on_disk_job(&job, Some(&ring)).unwrap().into_owned();
-        assert!(!on_disk.spec.as_ref().unwrap().env.contains_key("WANDB_API_KEY"));
-        assert_eq!(on_disk.spec.as_ref().unwrap().env.get("PLAIN"), Some(&"visible".to_string()));
+        assert!(!on_disk
+            .spec
+            .as_ref()
+            .unwrap()
+            .env
+            .contains_key("WANDB_API_KEY"));
+        assert_eq!(
+            on_disk.spec.as_ref().unwrap().env.get("PLAIN"),
+            Some(&"visible".to_string())
+        );
         assert_eq!(on_disk.spec.as_ref().unwrap().encrypted_env.len(), 1);
 
         let mut restored = on_disk;
         in_memory_job(&mut restored, Some(&ring)).unwrap();
-        assert_eq!(restored.spec.as_ref().unwrap().env, job.spec.as_ref().unwrap().env);
+        assert_eq!(
+            restored.spec.as_ref().unwrap().env,
+            job.spec.as_ref().unwrap().env
+        );
         assert!(restored.spec.as_ref().unwrap().encrypted_env.is_empty());
     }
 
     #[test]
     fn no_secret_keys_is_no_op_copy() {
         let ring = ring();
-        let spec = JobSpec { env: [("A".to_string(), "b".to_string())].into(), ..Default::default() };
-        let job = JobRecord::from_data(JobData::new("job-2"), JobStatus::Pending, 1, 50, None).with_spec(spec);
+        let spec = JobSpec {
+            env: [("A".to_string(), "b".to_string())].into(),
+            ..Default::default()
+        };
+        let job = JobRecord::from_data(JobData::new("job-2"), JobStatus::Pending, 1, 50, None)
+            .with_spec(spec);
         let on_disk = on_disk_job(&job, Some(&ring)).unwrap();
         assert!(matches!(on_disk, Cow::Borrowed(_)));
     }
@@ -242,7 +276,8 @@ mod tests {
             secret_keys: vec!["NEVER_SET".to_string()],
             ..Default::default()
         };
-        let job = JobRecord::from_data(JobData::new("job-3"), JobStatus::Pending, 1, 50, None).with_spec(spec);
+        let job = JobRecord::from_data(JobData::new("job-3"), JobStatus::Pending, 1, 50, None)
+            .with_spec(spec);
         let on_disk = on_disk_job(&job, Some(&ring)).unwrap();
         assert!(matches!(on_disk, Cow::Borrowed(_)));
     }
@@ -263,7 +298,12 @@ mod tests {
         let mut on_disk = on_disk_job(&job, Some(&ring)).unwrap().into_owned();
         // Simulate a corrupt record: re-insert the plaintext alongside the
         // envelope that's supposed to be its only home.
-        on_disk.spec.as_mut().unwrap().env.insert("WANDB_API_KEY".to_string(), "topsecret".to_string());
+        on_disk
+            .spec
+            .as_mut()
+            .unwrap()
+            .env
+            .insert("WANDB_API_KEY".to_string(), "topsecret".to_string());
         let err = in_memory_job(&mut on_disk, Some(&ring)).unwrap_err();
         assert!(matches!(err, Error::BothFormsPresent(_)));
     }
@@ -273,7 +313,11 @@ mod tests {
         let ring = ring();
         let mut env = HashMap::new();
         env.insert("TOKEN".to_string(), "s3cr3t".to_string());
-        let spec = JobSpec { env, secret_keys: vec!["TOKEN".to_string()], ..Default::default() };
+        let spec = JobSpec {
+            env,
+            secret_keys: vec!["TOKEN".to_string()],
+            ..Default::default()
+        };
         let wf = Workflow::new(
             "wf-1",
             "name",
@@ -283,12 +327,23 @@ mod tests {
         );
 
         let on_disk = on_disk_workflow(&wf, Some(&ring)).unwrap().into_owned();
-        assert!(!on_disk.jobs[0].spec.as_ref().unwrap().env.contains_key("TOKEN"));
-        assert_eq!(on_disk.jobs[0].spec.as_ref().unwrap().encrypted_env.len(), 1);
+        assert!(!on_disk.jobs[0]
+            .spec
+            .as_ref()
+            .unwrap()
+            .env
+            .contains_key("TOKEN"));
+        assert_eq!(
+            on_disk.jobs[0].spec.as_ref().unwrap().encrypted_env.len(),
+            1
+        );
 
         let mut restored = on_disk;
         in_memory_workflow(&mut restored, Some(&ring)).unwrap();
-        assert_eq!(restored.jobs[0].spec.as_ref().unwrap().env.get("TOKEN"), Some(&"s3cr3t".to_string()));
+        assert_eq!(
+            restored.jobs[0].spec.as_ref().unwrap().env.get("TOKEN"),
+            Some(&"s3cr3t".to_string())
+        );
     }
 
     #[test]

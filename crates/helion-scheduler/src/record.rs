@@ -84,7 +84,11 @@ impl From<&ShareRecord> for Share {
     fn from(r: &ShareRecord) -> Self {
         Self {
             grantee: r.grantee.clone(),
-            actions: r.actions.iter().filter_map(|&v| action_from_i32(v)).collect(),
+            actions: r
+                .actions
+                .iter()
+                .filter_map(|&v| action_from_i32(v))
+                .collect(),
             granted_by: r.granted_by.clone(),
             granted_at: UNIX_EPOCH + Duration::from_nanos(r.granted_at_nanos.max(0) as u64),
         }
@@ -535,7 +539,10 @@ mod tests {
         let back = Share::from(&decoded);
 
         assert_eq!(back.grantee, "user:bob");
-        assert_eq!(back.actions, vec![helion_authz::Action::Read, helion_authz::Action::Cancel]);
+        assert_eq!(
+            back.actions,
+            vec![helion_authz::Action::Read, helion_authz::Action::Cancel]
+        );
         assert_eq!(back.granted_by, "user:owner");
     }
 
@@ -606,12 +613,21 @@ mod tests {
                 size: 1024,
                 sha256: Some("deadbeef".to_string()),
             }],
-            resources: Some(ResourceRequestRecord { cpu_millicores: 2000, memory_bytes: 4_000_000_000, slots: 1, gpus: 1 }),
+            resources: Some(ResourceRequestRecord {
+                cpu_millicores: 2000,
+                memory_bytes: 4_000_000_000,
+                slots: 1,
+                gpus: 1,
+            }),
             node_selector: std::collections::HashMap::new(),
             workflow_id: Some("wf-1".to_string()),
             timeout_seconds: 600,
             working_dir: "/work/train".to_string(),
-            limits: Some(ResourceLimitsRecord { memory_bytes: 8_000_000_000, cpu_quota_us: 50_000, cpu_period_us: 100_000 }),
+            limits: Some(ResourceLimitsRecord {
+                memory_bytes: 8_000_000_000,
+                cpu_quota_us: 50_000,
+                cpu_period_us: 100_000,
+            }),
             encrypted_env: std::collections::HashMap::new(),
             backend: String::new(),
         };
@@ -627,10 +643,19 @@ mod tests {
         assert_eq!(decoded_spec.secret_keys, vec!["wandb-api-key"]);
         assert_eq!(decoded_spec.service.unwrap().port, 8080);
         assert_eq!(decoded_spec.inputs[0].name, "dataset");
-        assert_eq!(decoded_spec.outputs[0].local_path.as_deref(), Some("/out/model.bin"));
-        assert_eq!(decoded_spec.resolved_outputs[0].uri, "s3://bucket/model.bin");
+        assert_eq!(
+            decoded_spec.outputs[0].local_path.as_deref(),
+            Some("/out/model.bin")
+        );
+        assert_eq!(
+            decoded_spec.resolved_outputs[0].uri,
+            "s3://bucket/model.bin"
+        );
         assert_eq!(decoded_spec.resolved_outputs[0].size, 1024);
-        assert_eq!(decoded_spec.resolved_outputs[0].sha256.as_deref(), Some("deadbeef"));
+        assert_eq!(
+            decoded_spec.resolved_outputs[0].sha256.as_deref(),
+            Some("deadbeef")
+        );
         assert_eq!(decoded_spec.resources.unwrap().gpus, 1);
         assert_eq!(decoded_spec.workflow_id.as_deref(), Some("wf-1"));
         assert_eq!(decoded_spec.timeout_seconds, 600);

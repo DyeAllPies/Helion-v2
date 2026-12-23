@@ -60,7 +60,9 @@ pub const MEMORY_BUCKETS: &[f64] = &[
 ];
 
 /// Upper bounds in seconds for `helion_job_cpu_seconds`.
-pub const CPU_BUCKETS: &[f64] = &[0.01, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0, 1800.0, 7200.0];
+pub const CPU_BUCKETS: &[f64] = &[
+    0.01, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0, 1800.0, 7200.0,
+];
 
 /// Elapsed durations (seconds) of all terminal jobs. See [`JobCounter`]
 /// for why this is a trait rather than a concrete dependency.
@@ -186,13 +188,15 @@ impl ClusterCollector {
             ),
             Desc::new(
                 "helion_services_total".into(),
-                "Number of live inference-service endpoints currently tracked by the coordinator.".into(),
+                "Number of live inference-service endpoints currently tracked by the coordinator."
+                    .into(),
                 vec![],
                 Default::default(),
             ),
             Desc::new(
                 "helion_node_gpus_in_use".into(),
-                "Whole GPUs currently claimed by running jobs on this node, per last heartbeat.".into(),
+                "Whole GPUs currently claimed by running jobs on this node, per last heartbeat."
+                    .into(),
                 vec!["node_id".into()],
                 Default::default(),
             ),
@@ -261,7 +265,10 @@ impl Collector for ClusterCollector {
         let mut out = Vec::new();
 
         let jobs_total = CounterVec::new(
-            Opts::new("helion_jobs_total", "Total number of terminal jobs by status."),
+            Opts::new(
+                "helion_jobs_total",
+                "Total number of terminal jobs by status.",
+            ),
             &["status"],
         )
         .expect("static opts are well-formed");
@@ -370,7 +377,9 @@ impl Collector for ClusterCollector {
             )
             .expect("static opts are well-formed");
             for (node_id, in_use, _total) in gpu_usage.gpu_usage_by_node() {
-                gpus_in_use.with_label_values(&[&node_id]).set(in_use as f64);
+                gpus_in_use
+                    .with_label_values(&[&node_id])
+                    .set(in_use as f64);
             }
             out.extend(gpus_in_use.collect());
         }

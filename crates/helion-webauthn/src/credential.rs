@@ -155,7 +155,11 @@ mod tests {
     fn sort_by_registered_orders_newest_first() {
         let now = OffsetDateTime::now_utc();
         let make = |secs: i64| CredentialRecord {
-            credential: Credential { id: vec![], public_key: vec![], sign_count: 0 },
+            credential: Credential {
+                id: vec![],
+                public_key: vec![],
+                sign_count: 0,
+            },
             user_handle: vec![],
             operator_cn: String::new(),
             label: String::new(),
@@ -166,8 +170,14 @@ mod tests {
         };
         let mut recs = vec![make(1), make(3), make(2)];
         sort_by_registered(&mut recs);
-        assert_eq!(recs[0].registered_at, OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(3));
-        assert_eq!(recs[2].registered_at, OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1));
+        assert_eq!(
+            recs[0].registered_at,
+            OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(3)
+        );
+        assert_eq!(
+            recs[2].registered_at,
+            OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1)
+        );
         let _ = now; // suppress unused warning
     }
 
@@ -185,11 +195,17 @@ mod tests {
     fn verify_not_replay_rejects_non_advancing() {
         assert!(matches!(
             verify_not_replay(10, 9),
-            Err(Error::Replay { stored: 10, observed: 9 })
+            Err(Error::Replay {
+                stored: 10,
+                observed: 9
+            })
         ));
         assert!(matches!(
             verify_not_replay(5, 5),
-            Err(Error::Replay { stored: 5, observed: 5 })
+            Err(Error::Replay {
+                stored: 5,
+                observed: 5
+            })
         ));
     }
 }

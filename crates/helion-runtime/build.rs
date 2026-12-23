@@ -4,9 +4,6 @@
 // src/proto.rs via the include! macro.
 
 fn main() {
-    prost_build::compile_protos(
-        &["../../proto/runtime.proto"],
-        &["../../proto"],
-    )
-    .expect("prost_build failed — ensure proto/runtime.proto exists");
+    prost_build::compile_protos(&["../../proto/runtime.proto"], &["../../proto"])
+        .expect("prost_build failed — ensure proto/runtime.proto exists");
 }

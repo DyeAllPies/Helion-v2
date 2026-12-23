@@ -66,7 +66,11 @@ impl EventBus {
         Self(Arc::new(Inner {
             subs: RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(0),
-            buffer_size: if buffer_size == 0 { DEFAULT_BUFFER_SIZE } else { buffer_size },
+            buffer_size: if buffer_size == 0 {
+                DEFAULT_BUFFER_SIZE
+            } else {
+                buffer_size
+            },
         }))
     }
 
@@ -99,12 +103,20 @@ impl EventBus {
             .expect("event bus subs lock poisoned")
             .insert(id, Subscriber { tx, topics });
 
-        Subscription { id, rx, bus: Arc::downgrade(&self.0) }
+        Subscription {
+            id,
+            rx,
+            bus: Arc::downgrade(&self.0),
+        }
     }
 
     /// Number of active subscribers.
     pub fn subscriber_count(&self) -> usize {
-        self.0.subs.read().expect("event bus subs lock poisoned").len()
+        self.0
+            .subs
+            .read()
+            .expect("event bus subs lock poisoned")
+            .len()
     }
 }
 
@@ -133,7 +145,11 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         if let Some(inner) = self.bus.upgrade() {
-            inner.subs.write().expect("event bus subs lock poisoned").remove(&self.id);
+            inner
+                .subs
+                .write()
+                .expect("event bus subs lock poisoned")
+                .remove(&self.id);
         }
     }
 }

@@ -134,7 +134,9 @@ impl BackendRegistry {
 pub fn count_in_flight(jobs: &[JobRecord]) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for job in jobs {
-        let Some(spec) = job.spec.as_ref() else { continue };
+        let Some(spec) = job.spec.as_ref() else {
+            continue;
+        };
         if spec.backend.is_empty() {
             continue;
         }

@@ -41,7 +41,9 @@ pub fn build_registry(collector: ClusterCollector) -> prometheus::Result<Registr
 
     #[cfg(target_os = "linux")]
     {
-        registry.register(Box::new(prometheus::process_collector::ProcessCollector::for_self()))?;
+        registry.register(Box::new(
+            prometheus::process_collector::ProcessCollector::for_self(),
+        ))?;
     }
 
     registry.register(Box::new(collector))?;

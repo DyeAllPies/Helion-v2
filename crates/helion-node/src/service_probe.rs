@@ -63,8 +63,16 @@ pub(crate) async fn probe_service(
         consecutive_fails = if ready { 0 } else { consecutive_fails + 1 };
 
         if last_ready != Some(ready) {
-            emit_service_event(&mut coordinator, &job_id, &node_id, &node_address, &spec, ready, consecutive_fails)
-                .await;
+            emit_service_event(
+                &mut coordinator,
+                &job_id,
+                &node_id,
+                &node_address,
+                &spec,
+                ready,
+                consecutive_fails,
+            )
+            .await;
             last_ready = Some(ready);
         }
 

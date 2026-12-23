@@ -31,7 +31,9 @@ pub struct RuntimeClient {
 
 impl RuntimeClient {
     pub fn new(socket_path: impl Into<String>) -> Self {
-        Self { socket_path: socket_path.into() }
+        Self {
+            socket_path: socket_path.into(),
+        }
     }
 
     pub async fn run(&self, req: RunRequest) -> Result<RunResponse> {
@@ -46,7 +48,9 @@ impl RuntimeClient {
 
     pub async fn cancel(&self, job_id: &str) -> Result<CancelResponse> {
         let mut stream = UnixStream::connect(&self.socket_path).await?;
-        let req = CancelRequest { job_id: job_id.to_string() };
+        let req = CancelRequest {
+            job_id: job_id.to_string(),
+        };
         write_frame(&mut stream, MSG_CANCEL_REQUEST, &req.encode_to_vec()).await?;
         let (msg_type, payload) = read_frame(&mut stream).await?;
         if msg_type != MSG_CANCEL_RESPONSE {
@@ -87,7 +91,10 @@ mod tests {
 
     fn temp_socket(name: &str) -> String {
         std::env::temp_dir()
-            .join(format!("helion-node-test-{name}-{}.sock", std::process::id()))
+            .join(format!(
+                "helion-node-test-{name}-{}.sock",
+                std::process::id()
+            ))
             .to_string_lossy()
             .into_owned()
     }
@@ -104,8 +111,14 @@ mod tests {
             assert_eq!(msg_type, MSG_RUN_REQUEST);
             let req = RunRequest::decode(payload.as_slice()).unwrap();
             assert_eq!(req.job_id, "job-1");
-            let resp = RunResponse { job_id: req.job_id, exit_code: 0, ..Default::default() };
-            write_frame(&mut stream, MSG_RUN_RESPONSE, &resp.encode_to_vec()).await.unwrap();
+            let resp = RunResponse {
+                job_id: req.job_id,
+                exit_code: 0,
+                ..Default::default()
+            };
+            write_frame(&mut stream, MSG_RUN_RESPONSE, &resp.encode_to_vec())
+                .await
+                .unwrap();
         });
 
         let client = RuntimeClient::new(&path);
@@ -136,8 +149,13 @@ mod tests {
             assert_eq!(msg_type, MSG_CANCEL_REQUEST);
             let req = CancelRequest::decode(payload.as_slice()).unwrap();
             assert_eq!(req.job_id, "job-1");
-            let resp = CancelResponse { ok: true, error: String::new() };
-            write_frame(&mut stream, MSG_CANCEL_RESPONSE, &resp.encode_to_vec()).await.unwrap();
+            let resp = CancelResponse {
+                ok: true,
+                error: String::new(),
+            };
+            write_frame(&mut stream, MSG_CANCEL_RESPONSE, &resp.encode_to_vec())
+                .await
+                .unwrap();
         });
 
         let client = RuntimeClient::new(&path);
@@ -160,7 +178,12 @@ mod tests {
         });
 
         let client = RuntimeClient::new(&path);
-        let err = client.run(RunRequest { job_id: "x".into(), ..Default::default() }).await;
+        let err = client
+            .run(RunRequest {
+                job_id: "x".into(),
+                ..Default::default()
+            })
+            .await;
         assert!(err.is_err());
         server.await.unwrap();
         let _ = std::fs::remove_file(&path);

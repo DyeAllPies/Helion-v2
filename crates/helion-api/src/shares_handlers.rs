@@ -65,8 +65,14 @@ impl FromRef<SharesApiState> for AuthState {
 
 pub fn router(state: SharesApiState) -> Router {
     Router::new()
-        .route("/admin/resources/{kind}/share", post(create_share).delete(revoke_share))
-        .route("/admin/resources/{kind}/shares", axum::routing::get(list_shares))
+        .route(
+            "/admin/resources/{kind}/share",
+            post(create_share).delete(revoke_share),
+        )
+        .route(
+            "/admin/resources/{kind}/shares",
+            axum::routing::get(list_shares),
+        )
         .with_state(state)
 }
 
@@ -76,7 +82,13 @@ struct ErrorResponse {
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
-    (status, Json(ErrorResponse { error: message.into() })).into_response()
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 #[derive(Serialize)]
@@ -90,10 +102,26 @@ struct ForbiddenResponse {
 /// arm per kind rather than a trait object, since there are exactly four
 /// kinds and no plugin surface adds a fifth.
 enum Loaded {
-    Job { owner: String, shares: Vec<Share> },
-    Workflow { owner: String, shares: Vec<Share> },
-    Dataset { name: String, version: String, owner: String, shares: Vec<Share> },
-    Model { name: String, version: String, owner: String, shares: Vec<Share> },
+    Job {
+        owner: String,
+        shares: Vec<Share>,
+    },
+    Workflow {
+        owner: String,
+        shares: Vec<Share>,
+    },
+    Dataset {
+        name: String,
+        version: String,
+        owner: String,
+        shares: Vec<Share>,
+    },
+    Model {
+        name: String,
+        version: String,
+        owner: String,
+        shares: Vec<Share>,
+    },
 }
 
 impl Loaded {
@@ -116,14 +144,24 @@ fn split_registry_id(id: &str) -> Option<(&str, &str)> {
 }
 
 #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
-fn load_resource(state: &SharesApiState, kind: &str, id: &str) -> Result<Loaded, axum::response::Response> {
+fn load_resource(
+    state: &SharesApiState,
+    kind: &str,
+    id: &str,
+) -> Result<Loaded, axum::response::Response> {
     match kind {
         "job" => match state.jobs.get(id) {
-            Ok(j) => Ok(Loaded::Job { owner: j.owner_principal.clone(), shares: j.shares() }),
+            Ok(j) => Ok(Loaded::Job {
+                owner: j.owner_principal.clone(),
+                shares: j.shares(),
+            }),
             Err(_) => Err(error_response(StatusCode::NOT_FOUND, "job not found")),
         },
         "workflow" => match state.workflows.get(id) {
-            Ok(w) => Ok(Loaded::Workflow { owner: w.owner_principal.clone(), shares: w.shares() }),
+            Ok(w) => Ok(Loaded::Workflow {
+                owner: w.owner_principal.clone(),
+                shares: w.shares(),
+            }),
             Err(_) => Err(error_response(StatusCode::NOT_FOUND, "workflow not found")),
         },
         "dataset" => {
@@ -154,20 +192,36 @@ fn load_resource(state: &SharesApiState, kind: &str, id: &str) -> Result<Loaded,
                 Err(_) => Err(error_response(StatusCode::NOT_FOUND, "model not found")),
             }
         }
-        other => Err(error_response(StatusCode::BAD_REQUEST, format!("unknown resource kind {other:?}"))),
+        other => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            format!("unknown resource kind {other:?}"),
+        )),
     }
 }
 
-fn save_shares(state: &SharesApiState, loaded: &Loaded, id: &str, shares: &[Share]) -> Result<(), String> {
+fn save_shares(
+    state: &SharesApiState,
+    loaded: &Loaded,
+    id: &str,
+    shares: &[Share],
+) -> Result<(), String> {
     match loaded {
-        Loaded::Job { .. } => state.jobs.update_shares(id, shares).map_err(|e| e.to_string()),
-        Loaded::Workflow { .. } => state.workflows.update_shares(id, shares).map_err(|e| e.to_string()),
-        Loaded::Dataset { name, version, .. } => {
-            state.registry.update_dataset_shares(name, version, shares).map_err(|e| e.to_string())
-        }
-        Loaded::Model { name, version, .. } => {
-            state.registry.update_model_shares(name, version, shares).map_err(|e| e.to_string())
-        }
+        Loaded::Job { .. } => state
+            .jobs
+            .update_shares(id, shares)
+            .map_err(|e| e.to_string()),
+        Loaded::Workflow { .. } => state
+            .workflows
+            .update_shares(id, shares)
+            .map_err(|e| e.to_string()),
+        Loaded::Dataset { name, version, .. } => state
+            .registry
+            .update_dataset_shares(name, version, shares)
+            .map_err(|e| e.to_string()),
+        Loaded::Model { name, version, .. } => state
+            .registry
+            .update_model_shares(name, version, shares)
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -194,7 +248,13 @@ fn is_owner_or_admin(p: &Principal, owner: &str) -> bool {
 }
 
 fn forbidden_not_owner() -> axum::response::Response {
-    (StatusCode::FORBIDDEN, Json(ForbiddenResponse { error: "forbidden", code: "not_owner".to_string() }))
+    (
+        StatusCode::FORBIDDEN,
+        Json(ForbiddenResponse {
+            error: "forbidden",
+            code: "not_owner".to_string(),
+        }),
+    )
         .into_response()
 }
 
@@ -207,7 +267,10 @@ struct IdQuery {
 fn resource_id_param(q: &IdQuery) -> Result<&str, axum::response::Response> {
     match q.id.as_deref() {
         Some(id) if !id.is_empty() => Ok(id),
-        _ => Err(error_response(StatusCode::BAD_REQUEST, "missing required 'id' query parameter")),
+        _ => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "missing required 'id' query parameter",
+        )),
     }
 }
 
@@ -261,7 +324,11 @@ fn parse_actions(actions: &[String]) -> Result<Vec<Action>, String> {
 fn share_to_response(s: &Share) -> ShareResponse {
     ShareResponse {
         grantee: s.grantee.clone(),
-        actions: s.actions.iter().map(|&a| action_str(a).to_string()).collect(),
+        actions: s
+            .actions
+            .iter()
+            .map(|&a| action_str(a).to_string())
+            .collect(),
         granted_by: s.granted_by.clone(),
         granted_at: time::OffsetDateTime::from(s.granted_at)
             .format(&time::format_description::well_known::Rfc3339)
@@ -306,8 +373,12 @@ async fn create_share(
         Ok(a) => a,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
     };
-    let new_share =
-        Share { grantee: req.grantee, actions, granted_by: principal.id(), granted_at: std::time::SystemTime::now() };
+    let new_share = Share {
+        grantee: req.grantee,
+        actions,
+        granted_by: principal.id(),
+        granted_at: std::time::SystemTime::now(),
+    };
     if let Err(e) = validate_share(&new_share) {
         return error_response(StatusCode::BAD_REQUEST, e.to_string());
     }
@@ -353,7 +424,11 @@ async fn list_shares(
         return resp;
     }
     let shares: Vec<ShareResponse> = res.shares.iter().map(share_to_response).collect();
-    Json(ShareListResponse { total: shares.len(), shares }).into_response()
+    Json(ShareListResponse {
+        total: shares.len(),
+        shares,
+    })
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -370,11 +445,21 @@ async fn revoke_share(
 ) -> axum::response::Response {
     let id = match q.id.as_deref() {
         Some(id) if !id.is_empty() => id.to_string(),
-        _ => return error_response(StatusCode::BAD_REQUEST, "missing required 'id' query parameter"),
+        _ => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "missing required 'id' query parameter",
+            )
+        }
     };
     let grantee = match q.grantee.as_deref() {
         Some(g) if !g.is_empty() => g.to_string(),
-        _ => return error_response(StatusCode::BAD_REQUEST, "missing required 'grantee' query parameter"),
+        _ => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "missing required 'grantee' query parameter",
+            )
+        }
     };
 
     let loaded = match load_resource(&state, &kind, &id) {
@@ -386,7 +471,11 @@ async fn revoke_share(
         return forbidden_not_owner();
     }
 
-    let trimmed: Vec<Share> = existing.iter().filter(|s| s.grantee != grantee).cloned().collect();
+    let trimmed: Vec<Share> = existing
+        .iter()
+        .filter(|s| s.grantee != grantee)
+        .cloned()
+        .collect();
     if let Err(err) = save_shares(&state, &loaded, &id, &trimmed) {
         tracing::error!(error = %err, "share revoke: save failed");
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "share revoke failed");
@@ -400,15 +489,26 @@ mod tests {
     use std::net::SocketAddr;
     use tempfile::tempdir;
 
-    fn open_state() -> (tempfile::TempDir, SharesApiState, Arc<helion_auth::TokenManager>) {
+    fn open_state() -> (
+        tempfile::TempDir,
+        SharesApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         let dir = tempdir().unwrap();
         let jobs = Arc::new(JobStore::open(dir.path().join("jobs")).unwrap());
         let workflows = Arc::new(WorkflowStore::open(dir.path().join("workflows")).unwrap());
         let registry = Arc::new(RegistryStore::open(dir.path().join("registry")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let state =
-            SharesApiState { jobs, workflows, registry, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
+        let state = SharesApiState {
+            jobs,
+            workflows,
+            registry,
+            auth: AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
+        };
         (dir, state, tokens)
     }
 
@@ -425,16 +525,25 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn owner_can_share_job_and_grantee_can_read() {
         let (_dir, state, tokens) = open_state();
-        let owner_token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
-        let bob_token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let owner_token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let bob_token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         state.jobs.submit("job-1").unwrap();
         state.jobs.update_priority("job-1", 50).ok();
         // Stamp ownership directly via update_shares' sibling path isn't
@@ -446,7 +555,9 @@ mod tests {
         let addr = spawn(state).await;
         let owner_client = auth_client(&owner_token);
         let resp = owner_client
-            .post(format!("http://{addr}/admin/resources/job/share?id=job-owned"))
+            .post(format!(
+                "http://{addr}/admin/resources/job/share?id=job-owned"
+            ))
             .json(&serde_json::json!({"grantee": "user:bob", "actions": ["read"]}))
             .send()
             .await
@@ -454,7 +565,9 @@ mod tests {
         assert_eq!(resp.status(), 201);
 
         let resp = auth_client(&bob_token)
-            .get(format!("http://{addr}/admin/resources/job/shares?id=job-owned"))
+            .get(format!(
+                "http://{addr}/admin/resources/job/shares?id=job-owned"
+            ))
             .send()
             .await
             .unwrap();
@@ -466,13 +579,17 @@ mod tests {
     #[tokio::test]
     async fn non_owner_non_admin_cannot_share() {
         let (_dir, state, tokens) = open_state();
-        let other_token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let other_token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let record = helion_scheduler::record::JobRecord::new("job-owned").with_owner("user:alice");
         state.jobs.submit_record(record).unwrap();
         let addr = spawn(state).await;
 
         let resp = auth_client(&other_token)
-            .post(format!("http://{addr}/admin/resources/job/share?id=job-owned"))
+            .post(format!(
+                "http://{addr}/admin/resources/job/share?id=job-owned"
+            ))
             .json(&serde_json::json!({"grantee": "user:carol", "actions": ["read"]}))
             .send()
             .await
@@ -483,14 +600,18 @@ mod tests {
     #[tokio::test]
     async fn revoke_is_idempotent() {
         let (_dir, state, tokens) = open_state();
-        let owner_token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let owner_token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let record = helion_scheduler::record::JobRecord::new("job-owned").with_owner("user:alice");
         state.jobs.submit_record(record).unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&owner_token);
 
         let resp = client
-            .delete(format!("http://{addr}/admin/resources/job/share?id=job-owned&grantee=user:bob"))
+            .delete(format!(
+                "http://{addr}/admin/resources/job/share?id=job-owned&grantee=user:bob"
+            ))
             .send()
             .await
             .unwrap();
@@ -500,7 +621,9 @@ mod tests {
     #[tokio::test]
     async fn create_share_missing_id_is_400() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/admin/resources/job/share"))
@@ -514,7 +637,9 @@ mod tests {
     #[tokio::test]
     async fn unknown_kind_is_400() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/admin/resources/bogus/share?id=x"))
@@ -528,35 +653,52 @@ mod tests {
     #[tokio::test]
     async fn share_repost_replaces_actions_last_writer_wins() {
         let (_dir, state, tokens) = open_state();
-        let owner_token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let owner_token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let record = helion_scheduler::record::JobRecord::new("job-owned").with_owner("user:alice");
         state.jobs.submit_record(record).unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&owner_token);
 
         client
-            .post(format!("http://{addr}/admin/resources/job/share?id=job-owned"))
+            .post(format!(
+                "http://{addr}/admin/resources/job/share?id=job-owned"
+            ))
             .json(&serde_json::json!({"grantee": "user:bob", "actions": ["read"]}))
             .send()
             .await
             .unwrap();
         client
-            .post(format!("http://{addr}/admin/resources/job/share?id=job-owned"))
+            .post(format!(
+                "http://{addr}/admin/resources/job/share?id=job-owned"
+            ))
             .json(&serde_json::json!({"grantee": "user:bob", "actions": ["read", "cancel"]}))
             .send()
             .await
             .unwrap();
 
-        let resp = client.get(format!("http://{addr}/admin/resources/job/shares?id=job-owned")).send().await.unwrap();
+        let resp = client
+            .get(format!(
+                "http://{addr}/admin/resources/job/shares?id=job-owned"
+            ))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 1);
-        assert_eq!(body["shares"][0]["actions"], serde_json::json!(["read", "cancel"]));
+        assert_eq!(
+            body["shares"][0]["actions"],
+            serde_json::json!(["read", "cancel"])
+        );
     }
 
     #[tokio::test]
     async fn dataset_share_by_name_version_id_round_trips() {
         let (_dir, state, tokens) = open_state();
-        let owner_token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let owner_token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         state
             .registry
             .register_dataset(helion_registry::Dataset {
@@ -569,7 +711,9 @@ mod tests {
             .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&owner_token)
-            .post(format!("http://{addr}/admin/resources/dataset/share?id=imagenet/v1"))
+            .post(format!(
+                "http://{addr}/admin/resources/dataset/share?id=imagenet/v1"
+            ))
             .json(&serde_json::json!({"grantee": "user:bob", "actions": ["read"]}))
             .send()
             .await

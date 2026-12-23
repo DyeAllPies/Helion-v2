@@ -55,8 +55,14 @@ impl FromRef<SecretPolicyApiState> for AuthState {
 
 pub fn router(state: SecretPolicyApiState) -> Router {
     Router::new()
-        .route("/admin/secret-policies", post(create_policy).get(list_policies))
-        .route("/admin/secret-policies/{id}", axum::routing::delete(delete_policy))
+        .route(
+            "/admin/secret-policies",
+            post(create_policy).get(list_policies),
+        )
+        .route(
+            "/admin/secret-policies/{id}",
+            axum::routing::delete(delete_policy),
+        )
         .with_state(state)
 }
 
@@ -66,7 +72,13 @@ struct ErrorResponse {
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
-    (status, Json(ErrorResponse { error: message.into() })).into_response()
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
@@ -76,10 +88,12 @@ fn require_admin(principal: &helion_authz::Principal) -> Result<(), axum::respon
 
 fn policy_error_response(err: PolicyError) -> axum::response::Response {
     match err {
-        PolicyError::NotFound => error_response(StatusCode::NOT_FOUND, "secret policy rule not found"),
-        PolicyError::InvalidAction(_) | PolicyError::InvalidKeyPattern(_) | PolicyError::InvalidGroup(_) => {
-            error_response(StatusCode::BAD_REQUEST, err.to_string())
+        PolicyError::NotFound => {
+            error_response(StatusCode::NOT_FOUND, "secret policy rule not found")
         }
+        PolicyError::InvalidAction(_)
+        | PolicyError::InvalidKeyPattern(_)
+        | PolicyError::InvalidGroup(_) => error_response(StatusCode::BAD_REQUEST, err.to_string()),
         PolicyError::Persistence(e) => {
             tracing::error!(error = %e, "secret policy persistence error");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -88,7 +102,9 @@ fn policy_error_response(err: PolicyError) -> axum::response::Response {
 }
 
 fn iso8601(t: std::time::SystemTime) -> String {
-    time::OffsetDateTime::from(t).format(&time::format_description::well_known::Rfc3339).expect("valid timestamp")
+    time::OffsetDateTime::from(t)
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("valid timestamp")
 }
 
 fn action_str(a: PolicyAction) -> &'static str {
@@ -103,7 +119,10 @@ fn parse_action(s: &str) -> Result<PolicyAction, axum::response::Response> {
     match s {
         "set" => Ok(PolicyAction::Set),
         "reveal" => Ok(PolicyAction::Reveal),
-        other => Err(error_response(StatusCode::BAD_REQUEST, format!("secretpolicy: invalid action: {other:?}"))),
+        other => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            format!("secretpolicy: invalid action: {other:?}"),
+        )),
     }
 }
 
@@ -143,7 +162,10 @@ struct SecretPolicyCreateRequest {
 
 async fn create_policy(
     State(state): State<SecretPolicyApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Json(req): Json<SecretPolicyCreateRequest>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
@@ -164,7 +186,10 @@ async fn create_policy(
         Ok(a) => a,
         Err(resp) => return resp,
     };
-    match state.policies.create(action, &req.key_pattern, &req.group, &principal.id()) {
+    match state
+        .policies
+        .create(action, &req.key_pattern, &req.group, &principal.id())
+    {
         Ok(r) => (StatusCode::CREATED, Json(policy_to_response(&r))).into_response(),
         Err(err) => policy_error_response(err),
     }
@@ -172,7 +197,10 @@ async fn create_policy(
 
 async fn list_policies(
     State(state): State<SecretPolicyApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
         return resp;
@@ -191,7 +219,11 @@ async fn list_policies(
     match state.policies.list() {
         Ok(all) => {
             let rules: Vec<SecretPolicyResponse> = all.iter().map(policy_to_response).collect();
-            Json(SecretPolicyListResponse { total: rules.len(), rules }).into_response()
+            Json(SecretPolicyListResponse {
+                total: rules.len(),
+                rules,
+            })
+            .into_response()
         }
         Err(err) => policy_error_response(err),
     }
@@ -199,7 +231,10 @@ async fn list_policies(
 
 async fn delete_policy(
     State(state): State<SecretPolicyApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Path(id): Path<String>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
@@ -228,14 +263,21 @@ mod tests {
     use std::net::SocketAddr;
     use tempfile::tempdir;
 
-    fn open_state() -> (tempfile::TempDir, SecretPolicyApiState, Arc<helion_auth::TokenManager>) {
+    fn open_state() -> (
+        tempfile::TempDir,
+        SecretPolicyApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         let dir = tempdir().unwrap();
         let policies = Arc::new(PolicyStore::open(dir.path().join("secretpolicy")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let state = SecretPolicyApiState {
             policies,
-            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            auth: AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
             audit: None,
             webauthn_tier: helion_webauthn::Tier::Off,
         };
@@ -255,15 +297,22 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn create_then_list_round_trips() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -277,7 +326,11 @@ mod tests {
         let created: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(created["group"], "sre");
 
-        let resp = client.get(format!("http://{addr}/admin/secret-policies")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/secret-policies"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 1);
@@ -286,7 +339,9 @@ mod tests {
     #[tokio::test]
     async fn non_admin_is_forbidden() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/admin/secret-policies"))
@@ -300,7 +355,9 @@ mod tests {
     #[tokio::test]
     async fn invalid_action_is_bad_request() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/admin/secret-policies"))
@@ -314,7 +371,9 @@ mod tests {
     #[tokio::test]
     async fn delete_then_list_is_empty() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -327,10 +386,18 @@ mod tests {
         let created: serde_json::Value = resp.json().await.unwrap();
         let id = created["id"].as_str().unwrap();
 
-        let resp = client.delete(format!("http://{addr}/admin/secret-policies/{id}")).send().await.unwrap();
+        let resp = client
+            .delete(format!("http://{addr}/admin/secret-policies/{id}"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 204);
 
-        let resp = client.get(format!("http://{addr}/admin/secret-policies")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/secret-policies"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 0);
     }
@@ -338,9 +405,15 @@ mod tests {
     #[tokio::test]
     async fn delete_unknown_is_404() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
-        let resp = auth_client(&token).delete(format!("http://{addr}/admin/secret-policies/nope")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .delete(format!("http://{addr}/admin/secret-policies/nope"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 404);
     }
 }

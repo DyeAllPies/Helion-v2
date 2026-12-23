@@ -537,9 +537,7 @@ fn validate_artifact_from_shape(r: &str) -> Result<(), String> {
             if validate_artifact_name(out) {
                 Ok(())
             } else {
-                Err(format!(
-                    "output name \"{out}\" must match [A-Z_][A-Z0-9_]*"
-                ))
+                Err(format!("output name \"{out}\" must match [A-Z_][A-Z0-9_]*"))
             }
         }
     }
@@ -594,7 +592,8 @@ pub(crate) fn validate_artifact_bindings_ctx(
             }
             // A `from` input is staged under its local_path, so the
             // loader-library basename guard still applies to it.
-            if let Err(msg) = crate::env_denylist::check_dangerous_artifact_binding("", &b.local_path)
+            if let Err(msg) =
+                crate::env_denylist::check_dangerous_artifact_binding("", &b.local_path)
             {
                 return Err(format!("{kind}[{i}].{msg}"));
             }
@@ -794,7 +793,9 @@ pub(crate) fn validate_backend_job_fields(
     } else {
         return Ok(());
     };
-    Err(format!("{field} is not supported for a job that names a backend"))
+    Err(format!(
+        "{field} is not supported for a job that names a backend"
+    ))
 }
 
 /// True only when `name` is a registered backend that stages job inputs and
@@ -905,7 +906,11 @@ pub(crate) fn convert_bindings(
         .map(|b| ArtifactBindingRecord {
             name: b.name,
             uri: if b.uri.is_empty() { None } else { Some(b.uri) },
-            from: if b.from.is_empty() { None } else { Some(b.from) },
+            from: if b.from.is_empty() {
+                None
+            } else {
+                Some(b.from)
+            },
             local_path: if b.local_path.is_empty() {
                 None
             } else {
@@ -1763,7 +1768,9 @@ async fn cancel_job(
             // make the job uncancellable; a backend failure is reported.
             let backend = rec.spec.as_ref().map(|s| s.backend.as_str()).unwrap_or("");
             if !backend.is_empty() && !rec.backend_handle.is_empty() {
-                if let Err(e) = cancel_on_backend(&state.backends, backend, &rec.backend_handle).await {
+                if let Err(e) =
+                    cancel_on_backend(&state.backends, backend, &rec.backend_handle).await
+                {
                     tracing::error!(job_id = %id, handle = %rec.backend_handle, %e, "backend cancel failed; the run may still be live");
                     body["backend_cancel_error"] = serde_json::Value::String(e);
                 }

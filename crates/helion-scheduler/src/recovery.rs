@@ -33,11 +33,11 @@
 
 use std::collections::HashMap;
 
+use crate::node_record::NodeRecord;
 use crate::record::JobRecord;
 use crate::scheduler::Scheduler;
-use crate::store::{JobStore, JobStoreError, Result, TransitionOptions};
 use crate::status::JobStatus;
-use crate::node_record::NodeRecord;
+use crate::store::{JobStore, JobStoreError, Result, TransitionOptions};
 
 /// Marks every in-flight job in `store` as `Lost`, recording `reason` as
 /// the loss cause. Returns the number of jobs marked. Intended to run
@@ -58,7 +58,11 @@ pub fn mark_in_flight_jobs_lost(store: &JobStore, reason: &str) -> Result<usize>
 /// the node's gRPC `NodeService.Dispatch`) belongs to Phase 4, not this
 /// crate. See module doc comment.
 pub trait NodeDispatcher {
-    fn dispatch_to_node(&self, node: &NodeRecord, job: &JobRecord) -> std::result::Result<(), String>;
+    fn dispatch_to_node(
+        &self,
+        node: &NodeRecord,
+        job: &JobRecord,
+    ) -> std::result::Result<(), String>;
 }
 
 /// Outcome counts for [`recover_non_terminal_jobs`]. Mirrors the
@@ -98,7 +102,14 @@ pub fn recover_non_terminal_jobs(
             continue;
         }
 
-        recover_one(store, scheduler, dispatcher, &current, lost_reason_prefix, &mut outcome);
+        recover_one(
+            store,
+            scheduler,
+            dispatcher,
+            &current,
+            lost_reason_prefix,
+            &mut outcome,
+        );
     }
 
     outcome
@@ -139,20 +150,29 @@ fn recover_one(
     };
 
     if let Err(err) = dispatcher.dispatch_to_node(&node, job) {
-        let _ = store.mark_lost(&job.id, &format!("{lost_reason_prefix}: dispatch failed: {err}"));
+        let _ = store.mark_lost(
+            &job.id,
+            &format!("{lost_reason_prefix}: dispatch failed: {err}"),
+        );
         outcome.lost += 1;
         return;
     }
 
     if job.status() != JobStatus::Pending {
         if let Err(err) = store.reset_to_pending(&job.id) {
-            let _ = store.mark_lost(&job.id, &format!("{lost_reason_prefix}: reset to pending failed: {err}"));
+            let _ = store.mark_lost(
+                &job.id,
+                &format!("{lost_reason_prefix}: reset to pending failed: {err}"),
+            );
             outcome.lost += 1;
             return;
         }
     }
 
-    let opts = TransitionOptions { node_id: Some(node.node_id.clone()), ..Default::default() };
+    let opts = TransitionOptions {
+        node_id: Some(node.node_id.clone()),
+        ..Default::default()
+    };
     match store.transition(&job.id, JobStatus::Dispatching, opts) {
         Ok(_) => outcome.dispatched += 1,
         Err(JobStoreError::AlreadyTerminal(..)) => {
@@ -160,7 +180,10 @@ fn recover_one(
             // reset_to_pending and here — not a recovery failure.
         }
         Err(err) => {
-            let _ = store.mark_lost(&job.id, &format!("{lost_reason_prefix}: transition to dispatching failed: {err}"));
+            let _ = store.mark_lost(
+                &job.id,
+                &format!("{lost_reason_prefix}: transition to dispatching failed: {err}"),
+            );
             outcome.lost += 1;
         }
     }
@@ -191,18 +214,34 @@ mod tests {
         store.submit("in-flight-1").unwrap();
         store.submit("in-flight-2").unwrap();
         store
-            .transition("in-flight-2", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "in-flight-2",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
 
         store.submit("already-done").unwrap();
         store
-            .transition("already-done", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "already-done",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
         store
-            .transition("already-done", JobStatus::Running, TransitionOptions::default())
+            .transition(
+                "already-done",
+                JobStatus::Running,
+                TransitionOptions::default(),
+            )
             .unwrap();
         store
-            .transition("already-done", JobStatus::Completed, TransitionOptions::default())
+            .transition(
+                "already-done",
+                JobStatus::Completed,
+                TransitionOptions::default(),
+            )
             .unwrap();
 
         let n = mark_in_flight_jobs_lost(&store, "coordinator restarted").unwrap();
@@ -210,7 +249,10 @@ mod tests {
 
         assert_eq!(store.get("in-flight-1").unwrap().status(), JobStatus::Lost);
         assert_eq!(store.get("in-flight-2").unwrap().status(), JobStatus::Lost);
-        assert_eq!(store.get("already-done").unwrap().status(), JobStatus::Completed);
+        assert_eq!(
+            store.get("already-done").unwrap().status(),
+            JobStatus::Completed
+        );
     }
 
     #[test]
@@ -222,7 +264,11 @@ mod tests {
             let store = JobStore::open(&db_path).unwrap();
             store.submit("survivor").unwrap();
             store
-                .transition("survivor", JobStatus::Dispatching, TransitionOptions::default())
+                .transition(
+                    "survivor",
+                    JobStatus::Dispatching,
+                    TransitionOptions::default(),
+                )
                 .unwrap();
         }
 
@@ -234,7 +280,10 @@ mod tests {
         assert_eq!(n, 1);
         let got = store.get("survivor").unwrap();
         assert_eq!(got.status(), JobStatus::Lost);
-        assert_eq!(got.error.as_deref(), Some("crash recovery: no healthy nodes"));
+        assert_eq!(
+            got.error.as_deref(),
+            Some("crash recovery: no healthy nodes")
+        );
     }
 
     // ── recover_non_terminal_jobs ────────────────────────────────────
@@ -244,7 +293,11 @@ mod tests {
     }
 
     impl NodeDispatcher for FakeDispatcher {
-        fn dispatch_to_node(&self, _node: &NodeRecord, job: &JobRecord) -> std::result::Result<(), String> {
+        fn dispatch_to_node(
+            &self,
+            _node: &NodeRecord,
+            job: &JobRecord,
+        ) -> std::result::Result<(), String> {
             if self.fail_for.contains(&job.id) {
                 Err("node rejected job".to_string())
             } else {
@@ -254,7 +307,10 @@ mod tests {
     }
 
     fn scheduler_with_nodes(nodes: Vec<NodeRecord>) -> Scheduler {
-        Scheduler::new(std::sync::Arc::new(nodes), Box::new(crate::scheduler::RoundRobinPolicy::new()))
+        Scheduler::new(
+            std::sync::Arc::new(nodes),
+            Box::new(crate::scheduler::RoundRobinPolicy::new()),
+        )
     }
 
     #[test]
@@ -262,14 +318,24 @@ mod tests {
         let (_dir, store) = open_temp();
         store.submit("job-1").unwrap();
         store
-            .transition("job-1", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-1",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
 
         let scheduler = scheduler_with_nodes(vec![NodeRecord::new("node-new", "10.0.0.2:9090")]);
         let dispatcher = FakeDispatcher { fail_for: vec![] };
 
         let outcome = recover_non_terminal_jobs(&store, &scheduler, &dispatcher, "crash recovery");
-        assert_eq!(outcome, RecoveryOutcome { dispatched: 1, lost: 0 });
+        assert_eq!(
+            outcome,
+            RecoveryOutcome {
+                dispatched: 1,
+                lost: 0
+            }
+        );
 
         let got = store.get("job-1").unwrap();
         assert_eq!(got.status(), JobStatus::Dispatching);
@@ -281,14 +347,24 @@ mod tests {
         let (_dir, store) = open_temp();
         store.submit("job-1").unwrap();
         store
-            .transition("job-1", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-1",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
 
         let scheduler = scheduler_with_nodes(vec![]);
         let dispatcher = FakeDispatcher { fail_for: vec![] };
 
         let outcome = recover_non_terminal_jobs(&store, &scheduler, &dispatcher, "crash recovery");
-        assert_eq!(outcome, RecoveryOutcome { dispatched: 0, lost: 1 });
+        assert_eq!(
+            outcome,
+            RecoveryOutcome {
+                dispatched: 0,
+                lost: 1
+            }
+        );
         assert_eq!(store.get("job-1").unwrap().status(), JobStatus::Lost);
     }
 
@@ -297,14 +373,26 @@ mod tests {
         let (_dir, store) = open_temp();
         store.submit("job-1").unwrap();
         store
-            .transition("job-1", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-1",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
 
         let scheduler = scheduler_with_nodes(vec![NodeRecord::new("node-new", "10.0.0.2:9090")]);
-        let dispatcher = FakeDispatcher { fail_for: vec!["job-1".to_string()] };
+        let dispatcher = FakeDispatcher {
+            fail_for: vec!["job-1".to_string()],
+        };
 
         let outcome = recover_non_terminal_jobs(&store, &scheduler, &dispatcher, "crash recovery");
-        assert_eq!(outcome, RecoveryOutcome { dispatched: 0, lost: 1 });
+        assert_eq!(
+            outcome,
+            RecoveryOutcome {
+                dispatched: 0,
+                lost: 1
+            }
+        );
         let got = store.get("job-1").unwrap();
         assert_eq!(got.status(), JobStatus::Lost);
         assert!(got.error.as_deref().unwrap().contains("dispatch failed"));
@@ -315,21 +403,38 @@ mod tests {
         let (_dir, store) = open_temp();
         store.submit("job-done").unwrap();
         store
-            .transition("job-done", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-done",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
         store
             .transition("job-done", JobStatus::Running, TransitionOptions::default())
             .unwrap();
         store
-            .transition("job-done", JobStatus::Completed, TransitionOptions::default())
+            .transition(
+                "job-done",
+                JobStatus::Completed,
+                TransitionOptions::default(),
+            )
             .unwrap();
 
         let scheduler = scheduler_with_nodes(vec![NodeRecord::new("node-new", "10.0.0.2:9090")]);
         let dispatcher = FakeDispatcher { fail_for: vec![] };
 
         let outcome = recover_non_terminal_jobs(&store, &scheduler, &dispatcher, "crash recovery");
-        assert_eq!(outcome, RecoveryOutcome { dispatched: 0, lost: 0 });
-        assert_eq!(store.get("job-done").unwrap().status(), JobStatus::Completed);
+        assert_eq!(
+            outcome,
+            RecoveryOutcome {
+                dispatched: 0,
+                lost: 0
+            }
+        );
+        assert_eq!(
+            store.get("job-done").unwrap().status(),
+            JobStatus::Completed
+        );
     }
 
     #[test]
@@ -341,7 +446,16 @@ mod tests {
         let dispatcher = FakeDispatcher { fail_for: vec![] };
 
         let outcome = recover_non_terminal_jobs(&store, &scheduler, &dispatcher, "crash recovery");
-        assert_eq!(outcome, RecoveryOutcome { dispatched: 1, lost: 0 });
-        assert_eq!(store.get("job-pending").unwrap().status(), JobStatus::Dispatching);
+        assert_eq!(
+            outcome,
+            RecoveryOutcome {
+                dispatched: 1,
+                lost: 0
+            }
+        );
+        assert_eq!(
+            store.get("job-pending").unwrap().status(),
+            JobStatus::Dispatching
+        );
     }
 }

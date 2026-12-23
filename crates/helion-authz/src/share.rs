@@ -135,7 +135,9 @@ mod tests {
     #[test]
     fn accepts_well_formed_share() {
         assert!(validate_share(&share("user:bob", vec![Action::Read])).is_ok());
-        assert!(validate_share(&share("group:ml-team", vec![Action::Read, Action::Cancel])).is_ok());
+        assert!(
+            validate_share(&share("group:ml-team", vec![Action::Read, Action::Cancel])).is_ok()
+        );
     }
 
     #[test]

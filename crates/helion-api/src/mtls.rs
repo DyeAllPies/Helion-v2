@@ -178,8 +178,15 @@ fn is_serial_revoked(revocation: &RevocationCheck, serial_hex: &str) -> bool {
     revocation.store.is_revoked(serial_hex)
 }
 
-fn audit_revoked_used(revocation: &RevocationCheck, tier: ClientCertTier, path: &str, cert: &VerifiedPeerCert) {
-    let Some(audit) = revocation.audit.as_ref() else { return };
+fn audit_revoked_used(
+    revocation: &RevocationCheck,
+    tier: ClientCertTier,
+    path: &str,
+    cert: &VerifiedPeerCert,
+) {
+    let Some(audit) = revocation.audit.as_ref() else {
+        return;
+    };
     let mut details = serde_json::json!({
         "serial_hex": cert.serial_hex,
         "common_name": cert.cn,
@@ -194,7 +201,9 @@ fn audit_revoked_used(revocation: &RevocationCheck, tier: ClientCertTier, path: 
 }
 
 fn audit_missing(revocation: &RevocationCheck, path: &str, actor: &str, reason: &str) {
-    let Some(audit) = revocation.audit.as_ref() else { return };
+    let Some(audit) = revocation.audit.as_ref() else {
+        return;
+    };
     let details = serde_json::json!({ "path": path, "reason": reason });
     if let Err(err) = audit.log(EventType::OperatorCertMissing, actor, details, None) {
         tracing::error!(error = %err, "operator_cert_missing audit write failed");
@@ -242,7 +251,10 @@ fn cn_from_dn(dn: &str) -> Option<&str> {
 /// `extractVerifiedPeer` (a malformed serial header degrades to
 /// serial-less trust, not a hard reject — the CN/Verify pair is Nginx's
 /// actual verification result).
-fn extract_loopback_proxy_cert(headers: &HeaderMap, peer: Option<&std::net::SocketAddr>) -> Option<VerifiedPeerCert> {
+fn extract_loopback_proxy_cert(
+    headers: &HeaderMap,
+    peer: Option<&std::net::SocketAddr>,
+) -> Option<VerifiedPeerCert> {
     let peer = peer?;
     if !is_loopback_remote(peer) {
         return None;
@@ -254,7 +266,9 @@ fn extract_loopback_proxy_cert(headers: &HeaderMap, peer: Option<&std::net::Sock
     if !verified {
         return None;
     }
-    let dn = headers.get("X-SSL-Client-S-DN").and_then(|v| v.to_str().ok())?;
+    let dn = headers
+        .get("X-SSL-Client-S-DN")
+        .and_then(|v| v.to_str().ok())?;
     let cn = cn_from_dn(dn)?;
     let serial_hex = headers
         .get("X-SSL-Client-Serial")
@@ -263,13 +277,18 @@ fn extract_loopback_proxy_cert(headers: &HeaderMap, peer: Option<&std::net::Sock
         .filter(|s| !s.is_empty())
         .and_then(|raw| helion_pqcrypto::revocation::normalize_serial_hex(raw).ok())
         .unwrap_or_default();
-    Some(VerifiedPeerCert { cn: cn.to_string(), serial_hex })
+    Some(VerifiedPeerCert {
+        cn: cn.to_string(),
+        serial_hex,
+    })
 }
 
 fn revoked_response() -> axum::response::Response {
     (
         StatusCode::UNAUTHORIZED,
-        Json(ErrorResponse { error: "client certificate is revoked".into() }),
+        Json(ErrorResponse {
+            error: "client certificate is revoked".into(),
+        }),
     )
         .into_response()
 }
@@ -314,12 +333,19 @@ pub async fn enforce_client_cert_tier(
         return next.run(req).await;
     }
 
-    let mut cert = req.extensions().get::<Option<VerifiedPeerCert>>().cloned().flatten();
+    let mut cert = req
+        .extensions()
+        .get::<Option<VerifiedPeerCert>>()
+        .cloned()
+        .flatten();
     // #156 — Nginx loopback-proxy header path. Only consulted when the TLS
     // acceptor didn't already resolve a direct cert; mirrors Go's
     // `extractVerifiedPeer` trying the direct-TLS branch first.
     if cert.is_none() {
-        let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|ConnectInfo(addr)| addr);
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<std::net::SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr);
         cert = extract_loopback_proxy_cert(req.headers(), peer);
     }
 
@@ -329,7 +355,8 @@ pub async fn enforce_client_cert_tier(
         // see it too — load-bearing for #156's loopback-proxy path, which
         // has no extension until this middleware resolves one from
         // headers. A no-op when the TLS acceptor already set it.
-        req.extensions_mut().insert::<Option<VerifiedPeerCert>>(Some(cert.clone()));
+        req.extensions_mut()
+            .insert::<Option<VerifiedPeerCert>>(Some(cert.clone()));
         // Serial-less certs (the Nginx loopback-proxy path, #156, or a
         // proxy header set with no `X-SSL-Client-Serial`) skip the
         // revocation check entirely, matching Go: that deployment shape
@@ -346,8 +373,14 @@ pub async fn enforce_client_cert_tier(
             // downstream `AuthenticatedPrincipal` (#155) treats this
             // request as cert-less rather than stamping an Operator
             // principal for a cert we just decided not to trust.
-            req.extensions_mut().insert::<Option<VerifiedPeerCert>>(None);
-            audit_missing(revocation, &path, &cert.cn, "revoked_cert_treated_as_certless");
+            req.extensions_mut()
+                .insert::<Option<VerifiedPeerCert>>(None);
+            audit_missing(
+                revocation,
+                &path,
+                &cert.cn,
+                "revoked_cert_treated_as_certless",
+            );
             tracing::warn!(path = %path, tier = %tier, "operator_cert_revoked_used (treated as certless)");
             return next.run(req).await;
         }
@@ -360,7 +393,8 @@ pub async fn enforce_client_cert_tier(
             (
                 StatusCode::UNAUTHORIZED,
                 Json(ErrorResponse {
-                    error: "client certificate required (HELION_REST_CLIENT_CERT_REQUIRED=on)".into(),
+                    error: "client certificate required (HELION_REST_CLIENT_CERT_REQUIRED=on)"
+                        .into(),
                 }),
             )
                 .into_response()
@@ -379,10 +413,19 @@ mod tests {
 
     #[test]
     fn tier_from_str_all_cases() {
-        assert_eq!("off".parse::<ClientCertTier>().unwrap(), ClientCertTier::Off);
-        assert_eq!("warn".parse::<ClientCertTier>().unwrap(), ClientCertTier::Warn);
+        assert_eq!(
+            "off".parse::<ClientCertTier>().unwrap(),
+            ClientCertTier::Off
+        );
+        assert_eq!(
+            "warn".parse::<ClientCertTier>().unwrap(),
+            ClientCertTier::Warn
+        );
         assert_eq!("on".parse::<ClientCertTier>().unwrap(), ClientCertTier::On);
-        assert_eq!("  ON  ".parse::<ClientCertTier>().unwrap(), ClientCertTier::On);
+        assert_eq!(
+            "  ON  ".parse::<ClientCertTier>().unwrap(),
+            ClientCertTier::On
+        );
     }
 
     #[test]
@@ -397,7 +440,10 @@ mod tests {
 
     #[test]
     fn verified_peer_cert_builds_operator_principal_with_empty_role() {
-        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "abcd".into() };
+        let cert = VerifiedPeerCert {
+            cn: "alice@ops".into(),
+            serial_hex: "abcd".into(),
+        };
         let p = cert.principal();
         assert_eq!(p.id(), "operator:alice@ops");
         assert_eq!(p.role(), Some(""));
@@ -417,7 +463,11 @@ mod tests {
         cert.map(|c| c.cn).unwrap_or_default()
     }
 
-    fn router(tier: ClientCertTier, cert: Option<VerifiedPeerCert>, revocation: Option<RevocationCheck>) -> Router {
+    fn router(
+        tier: ClientCertTier,
+        cert: Option<VerifiedPeerCert>,
+        revocation: Option<RevocationCheck>,
+    ) -> Router {
         Router::new()
             .route("/foo", get(ok))
             .route("/whoami", get(whoami))
@@ -432,7 +482,8 @@ mod tests {
 
     fn revocation_check(revoked_serial_hex: &str) -> (tempfile::TempDir, RevocationCheck) {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(helion_persistence::Store::open(dir.path().join("revocation.redb")).unwrap());
+        let db =
+            Arc::new(helion_persistence::Store::open(dir.path().join("revocation.redb")).unwrap());
         let store = Arc::new(RevocationStore::load(db).unwrap());
         store
             .revoke(helion_pqcrypto::revocation::RevocationRecord {
@@ -462,7 +513,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
         });
         addr
     }
@@ -490,7 +546,10 @@ mod tests {
 
     #[tokio::test]
     async fn on_tier_serves_requests_with_a_verified_cert() {
-        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "abcd".into() };
+        let cert = VerifiedPeerCert {
+            cn: "alice@ops".into(),
+            serial_hex: "abcd".into(),
+        };
         let addr = spawn(router(ClientCertTier::On, Some(cert), None)).await;
         let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -499,7 +558,9 @@ mod tests {
     #[tokio::test]
     async fn on_tier_exempts_healthz_and_readyz() {
         let addr = spawn(router(ClientCertTier::On, None, None)).await;
-        let healthz = reqwest::get(format!("http://{addr}/healthz")).await.unwrap();
+        let healthz = reqwest::get(format!("http://{addr}/healthz"))
+            .await
+            .unwrap();
         let readyz = reqwest::get(format!("http://{addr}/readyz")).await.unwrap();
         assert_eq!(healthz.status(), 200);
         assert_eq!(readyz.status(), 200);
@@ -510,7 +571,10 @@ mod tests {
     #[tokio::test]
     async fn on_tier_rejects_revoked_cert() {
         let (_dir, revocation) = revocation_check("abcd");
-        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "abcd".into() };
+        let cert = VerifiedPeerCert {
+            cn: "alice@ops".into(),
+            serial_hex: "abcd".into(),
+        };
         let addr = spawn(router(ClientCertTier::On, Some(cert), Some(revocation))).await;
         let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
         assert_eq!(resp.status(), 401);
@@ -519,7 +583,10 @@ mod tests {
     #[tokio::test]
     async fn on_tier_serves_non_revoked_cert() {
         let (_dir, revocation) = revocation_check("abcd");
-        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "ffff".into() };
+        let cert = VerifiedPeerCert {
+            cn: "alice@ops".into(),
+            serial_hex: "ffff".into(),
+        };
         let addr = spawn(router(ClientCertTier::On, Some(cert), Some(revocation))).await;
         let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -528,7 +595,10 @@ mod tests {
     #[tokio::test]
     async fn warn_tier_serves_revoked_cert_as_cert_less() {
         let (_dir, revocation) = revocation_check("abcd");
-        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "abcd".into() };
+        let cert = VerifiedPeerCert {
+            cn: "alice@ops".into(),
+            serial_hex: "abcd".into(),
+        };
         let addr = spawn(router(ClientCertTier::Warn, Some(cert), Some(revocation))).await;
         let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -537,7 +607,10 @@ mod tests {
     #[tokio::test]
     async fn warn_tier_strips_revoked_cert_extension_from_downstream_extractors() {
         let (_dir, revocation) = revocation_check("abcd");
-        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "abcd".into() };
+        let cert = VerifiedPeerCert {
+            cn: "alice@ops".into(),
+            serial_hex: "abcd".into(),
+        };
         let addr = spawn(router(ClientCertTier::Warn, Some(cert), Some(revocation))).await;
         let resp = reqwest::get(format!("http://{addr}/whoami")).await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -547,7 +620,10 @@ mod tests {
     #[tokio::test]
     async fn on_tier_skips_revocation_check_for_serial_less_cert() {
         let (_dir, revocation) = revocation_check("abcd");
-        let cert = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: String::new() };
+        let cert = VerifiedPeerCert {
+            cn: "alice@ops".into(),
+            serial_hex: String::new(),
+        };
         let addr = spawn(router(ClientCertTier::On, Some(cert), Some(revocation))).await;
         let resp = reqwest::get(format!("http://{addr}/foo")).await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -595,7 +671,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 401, "no X-SSL-Client-Verify header must not be trusted");
+        assert_eq!(
+            resp.status(),
+            401,
+            "no X-SSL-Client-Verify header must not be trusted"
+        );
     }
 
     #[tokio::test]
@@ -613,7 +693,10 @@ mod tests {
 
     #[tokio::test]
     async fn direct_tls_extension_takes_precedence_over_loopback_proxy_headers() {
-        let cert = VerifiedPeerCert { cn: "direct-tls-cn".into(), serial_hex: String::new() };
+        let cert = VerifiedPeerCert {
+            cn: "direct-tls-cn".into(),
+            serial_hex: String::new(),
+        };
         let addr = spawn_with_connect_info(router(ClientCertTier::On, Some(cert), None)).await;
         let resp = reqwest::Client::new()
             .get(format!("http://{addr}/whoami"))
@@ -629,7 +712,8 @@ mod tests {
     #[tokio::test]
     async fn loopback_proxy_serial_header_feeds_the_revocation_check() {
         let (_dir, revocation) = revocation_check("beef");
-        let addr = spawn_with_connect_info(router(ClientCertTier::On, None, Some(revocation))).await;
+        let addr =
+            spawn_with_connect_info(router(ClientCertTier::On, None, Some(revocation))).await;
         let resp = reqwest::Client::new()
             .get(format!("http://{addr}/foo"))
             .header("X-SSL-Client-Verify", "SUCCESS")
@@ -638,7 +722,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 401, "a revoked serial forwarded via X-SSL-Client-Serial must be rejected too");
+        assert_eq!(
+            resp.status(),
+            401,
+            "a revoked serial forwarded via X-SSL-Client-Serial must be rejected too"
+        );
     }
 
     #[tokio::test]
@@ -652,7 +740,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 200, "a malformed serial header must not hard-reject the CN/Verify pair");
+        assert_eq!(
+            resp.status(),
+            200,
+            "a malformed serial header must not hard-reject the CN/Verify pair"
+        );
         assert_eq!(resp.text().await.unwrap(), "alice@ops");
     }
 }

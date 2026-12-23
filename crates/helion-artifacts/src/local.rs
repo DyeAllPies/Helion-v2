@@ -404,7 +404,6 @@ async fn copy_checked(
     Ok(total)
 }
 
-
 fn file_uri(path: &Path) -> Uri {
     let p = path
         .to_string_lossy()

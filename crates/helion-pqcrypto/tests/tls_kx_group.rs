@@ -63,10 +63,14 @@ fn rest_client_handshake_negotiates_x25519mlkem768() {
     ensure_crypto_provider();
     let ca = CA::new(None).unwrap();
     let s = ca.issue_node_cert("coordinator-test", &[]).unwrap();
-    let server_cfg = ca.server_tls_config_with_client_auth(&s.cert_pem, &s.key_pem, false).unwrap();
+    let server_cfg = ca
+        .server_tls_config_with_client_auth(&s.cert_pem, &s.key_pem, false)
+        .unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.cert_der().clone()).unwrap();
-    let client_cfg = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let client_cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let name = ServerName::try_from("localhost").unwrap();
     let client = ClientConnection::new(Arc::new(client_cfg), name).unwrap();
     let server = ServerConnection::new(Arc::new(server_cfg)).unwrap();

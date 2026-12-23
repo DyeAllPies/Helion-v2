@@ -54,9 +54,7 @@ pub fn build_allowlist() -> Result<BpfProgram> {
 ///
 /// Call this inside the `pre_exec` hook (child side, after fork).
 pub fn apply(program: &BpfProgram) -> std::io::Result<()> {
-    seccompiler::apply_filter(program).map_err(|e| {
-        std::io::Error::other(e.to_string())
-    })
+    seccompiler::apply_filter(program).map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 /// Returns the list of allowed syscall numbers for x86-64.
@@ -241,14 +239,21 @@ mod tests {
     fn build_allowlist_compiles() {
         let prog = build_allowlist().expect("build_allowlist should succeed");
         // A valid BPF program is non-empty.
-        assert!(!prog.is_empty(), "BPF program should have at least one instruction");
+        assert!(
+            !prog.is_empty(),
+            "BPF program should have at least one instruction"
+        );
     }
 
     /// Verify the allowed syscalls list is non-trivially populated.
     #[test]
     fn allowed_syscalls_non_empty() {
         let syscalls = allowed_syscalls();
-        assert!(syscalls.len() > 50, "expected >50 allowed syscalls, got {}", syscalls.len());
+        assert!(
+            syscalls.len() > 50,
+            "expected >50 allowed syscalls, got {}",
+            syscalls.len()
+        );
     }
 
     /// Verify there are no duplicate syscall numbers in the allowlist.
@@ -258,14 +263,23 @@ mod tests {
         syscalls.sort();
         let before = syscalls.len();
         syscalls.dedup();
-        assert_eq!(syscalls.len(), before, "duplicate syscall numbers found in allowlist");
+        assert_eq!(
+            syscalls.len(),
+            before,
+            "duplicate syscall numbers found in allowlist"
+        );
     }
 
     /// Verify that common safe syscalls are present.
     #[test]
     fn common_syscalls_allowed() {
         let syscalls = allowed_syscalls();
-        for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_exit_group, libc::SYS_mmap] {
+        for nr in [
+            libc::SYS_read,
+            libc::SYS_write,
+            libc::SYS_exit_group,
+            libc::SYS_mmap,
+        ] {
             assert!(
                 syscalls.contains(&nr),
                 "syscall {} must be in allowlist",
@@ -278,7 +292,11 @@ mod tests {
     #[test]
     fn dangerous_syscalls_blocked() {
         let syscalls = allowed_syscalls();
-        for nr in [libc::SYS_ptrace, libc::SYS_kexec_load, libc::SYS_process_vm_readv] {
+        for nr in [
+            libc::SYS_ptrace,
+            libc::SYS_kexec_load,
+            libc::SYS_process_vm_readv,
+        ] {
             assert!(
                 !syscalls.contains(&nr),
                 "dangerous syscall {} must NOT be in allowlist",
@@ -290,45 +308,94 @@ mod tests {
     #[test]
     fn threading_syscalls_allowed() {
         let syscalls = allowed_syscalls();
-        for nr in [libc::SYS_clone, libc::SYS_clone3, libc::SYS_futex, libc::SYS_set_tid_address] {
-            assert!(syscalls.contains(&nr), "threading syscall {} must be allowed", nr);
+        for nr in [
+            libc::SYS_clone,
+            libc::SYS_clone3,
+            libc::SYS_futex,
+            libc::SYS_set_tid_address,
+        ] {
+            assert!(
+                syscalls.contains(&nr),
+                "threading syscall {} must be allowed",
+                nr
+            );
         }
     }
 
     #[test]
     fn networking_syscalls_allowed() {
         let syscalls = allowed_syscalls();
-        for nr in [libc::SYS_socket, libc::SYS_connect, libc::SYS_bind, libc::SYS_accept, libc::SYS_listen] {
-            assert!(syscalls.contains(&nr), "networking syscall {} must be allowed", nr);
+        for nr in [
+            libc::SYS_socket,
+            libc::SYS_connect,
+            libc::SYS_bind,
+            libc::SYS_accept,
+            libc::SYS_listen,
+        ] {
+            assert!(
+                syscalls.contains(&nr),
+                "networking syscall {} must be allowed",
+                nr
+            );
         }
     }
 
     #[test]
     fn file_io_syscalls_allowed() {
         let syscalls = allowed_syscalls();
-        for nr in [libc::SYS_open, libc::SYS_openat, libc::SYS_close, libc::SYS_read, libc::SYS_write, libc::SYS_lseek] {
-            assert!(syscalls.contains(&nr), "file I/O syscall {} must be allowed", nr);
+        for nr in [
+            libc::SYS_open,
+            libc::SYS_openat,
+            libc::SYS_close,
+            libc::SYS_read,
+            libc::SYS_write,
+            libc::SYS_lseek,
+        ] {
+            assert!(
+                syscalls.contains(&nr),
+                "file I/O syscall {} must be allowed",
+                nr
+            );
         }
     }
 
     #[test]
     fn exec_syscalls_allowed() {
         let syscalls = allowed_syscalls();
-        assert!(syscalls.contains(&libc::SYS_execve), "execve must be allowed for sandbox to work");
-        assert!(syscalls.contains(&libc::SYS_execveat), "execveat must be allowed");
+        assert!(
+            syscalls.contains(&libc::SYS_execve),
+            "execve must be allowed for sandbox to work"
+        );
+        assert!(
+            syscalls.contains(&libc::SYS_execveat),
+            "execveat must be allowed"
+        );
     }
 
     #[test]
     fn signal_syscalls_allowed() {
         let syscalls = allowed_syscalls();
-        for nr in [libc::SYS_rt_sigaction, libc::SYS_rt_sigprocmask, libc::SYS_rt_sigreturn, libc::SYS_kill] {
-            assert!(syscalls.contains(&nr), "signal syscall {} must be allowed", nr);
+        for nr in [
+            libc::SYS_rt_sigaction,
+            libc::SYS_rt_sigprocmask,
+            libc::SYS_rt_sigreturn,
+            libc::SYS_kill,
+        ] {
+            assert!(
+                syscalls.contains(&nr),
+                "signal syscall {} must be allowed",
+                nr
+            );
         }
     }
 
     #[test]
     fn bpf_program_has_multiple_instructions() {
         let prog = build_allowlist().expect("build should succeed");
-        assert!(prog.len() > 10, "BPF program should have many instructions, got {}", prog.len());
+        assert!(
+            prog.len() > 10,
+            "BPF program should have many instructions, got {}",
+            prog.len()
+        );
     }
 }

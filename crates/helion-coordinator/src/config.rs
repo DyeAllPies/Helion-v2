@@ -137,9 +137,7 @@ fn env_positive_f64(key: &str, default: f64, min: f64) -> anyhow::Result<f64> {
     match env::var(key) {
         Ok(v) if !v.is_empty() => match v.trim().parse::<f64>() {
             Ok(n) if n.is_finite() && n >= min => Ok(n),
-            _ => anyhow::bail!(
-                "invalid value for {key}: {v:?} (must be a finite number >= {min})"
-            ),
+            _ => anyhow::bail!("invalid value for {key}: {v:?} (must be a finite number >= {min})"),
         },
         _ => Ok(default),
     }

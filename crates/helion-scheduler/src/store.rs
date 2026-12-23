@@ -230,7 +230,11 @@ impl JobStore {
         self.persist_job(&key, &record)?;
         let id = record.id.clone();
         // Go's `events.JobSubmitted(id, command, priority)` payload (#190).
-        let command = record.spec.as_ref().map(|s| s.command.as_str()).unwrap_or_default();
+        let command = record
+            .spec
+            .as_ref()
+            .map(|s| s.command.as_str())
+            .unwrap_or_default();
         let submitted = json!({"job_id": id, "command": command, "priority": record.priority});
         jobs.insert(id.clone(), record);
         drop(jobs);
@@ -285,7 +289,9 @@ impl JobStore {
     /// index. Does **not** mark anything lost — see [`crate::recovery`]
     /// for the part of crash recovery that does.
     pub fn restore(&self) -> Result<()> {
-        let records: Vec<JobRecord> = self.persistence.list(helion_persistence::PREFIX_JOBS.as_bytes())?;
+        let records: Vec<JobRecord> = self
+            .persistence
+            .list(helion_persistence::PREFIX_JOBS.as_bytes())?;
         let mut jobs = self.jobs.write().expect("jobs lock poisoned");
         for mut r in records {
             secret_env::in_memory_job(&mut r, self.keyring.as_deref())?;
@@ -307,14 +313,20 @@ impl JobStore {
     /// `(0, 0)`) when no keyring is configured, same as Go's `RewrapAll`
     /// short-circuit on a `nil` keyring.
     pub fn rewrap_all(&self) -> Result<(usize, usize)> {
-        let Some(ring) = self.keyring.as_deref() else { return Ok((0, 0)) };
+        let Some(ring) = self.keyring.as_deref() else {
+            return Ok((0, 0));
+        };
         let active = ring.active_version().get();
-        let records: Vec<JobRecord> = self.persistence.list(helion_persistence::PREFIX_JOBS.as_bytes())?;
+        let records: Vec<JobRecord> = self
+            .persistence
+            .list(helion_persistence::PREFIX_JOBS.as_bytes())?;
 
         let mut rewrapped = 0usize;
         let mut scanned = 0usize;
         for mut record in records {
-            let Some(spec) = record.spec.as_mut() else { continue };
+            let Some(spec) = record.spec.as_mut() else {
+                continue;
+            };
             if spec.encrypted_env.is_empty() {
                 continue;
             }
@@ -342,7 +354,12 @@ impl JobStore {
     /// Mirrors `Transition`. Validates against
     /// [`crate::status::is_allowed`], applies the same per-target-status
     /// field mutations as the Go switch statement, persists, then audits.
-    pub fn transition(&self, id: &str, to: JobStatus, opts: TransitionOptions) -> Result<JobRecord> {
+    pub fn transition(
+        &self,
+        id: &str,
+        to: JobStatus,
+        opts: TransitionOptions,
+    ) -> Result<JobRecord> {
         Ok(self
             .transition_inner(id, to, opts, None)?
             .expect("no dispatch mark was given, so the move is never skipped"))
@@ -448,8 +465,16 @@ impl JobStore {
     /// `dispatched_at`. A cancel and re-run while `submit` blocked makes a new
     /// attempt, and the late failure of the old one must not fail it. The check
     /// and the move share one hold of the write lock.
-    pub fn fail_backend_submit(&self, id: &str, dispatched_at: Option<i64>, err_msg: String) -> Result<bool> {
-        let opts = TransitionOptions { err_msg: Some(err_msg), ..Default::default() };
+    pub fn fail_backend_submit(
+        &self,
+        id: &str,
+        dispatched_at: Option<i64>,
+        err_msg: String,
+    ) -> Result<bool> {
+        let opts = TransitionOptions {
+            err_msg: Some(err_msg),
+            ..Default::default()
+        };
         Ok(self
             .transition_inner(id, JobStatus::Failed, opts, Some(dispatched_at))?
             .is_some())
@@ -631,9 +656,7 @@ impl JobStore {
         self.append_audit(
             "job.retry",
             id,
-            &format!(
-                "attempt={attempt} max={max_attempts} delay={delay:?} prev={status:?}"
-            ),
+            &format!("attempt={attempt} max={max_attempts} delay={delay:?} prev={status:?}"),
         );
 
         // Deviation from Go's `events.JobRetrying`, which formats
@@ -683,13 +706,18 @@ impl JobStore {
     /// `created_at_nanos` (ascending, FIFO within same priority).
     pub fn pending_by_priority(&self) -> Vec<JobRecord> {
         let jobs = self.jobs.read().expect("jobs lock poisoned");
-        let mut pending: Vec<JobRecord> = jobs.values().filter(|j| j.status() == JobStatus::Pending).cloned().collect();
+        let mut pending: Vec<JobRecord> = jobs
+            .values()
+            .filter(|j| j.status() == JobStatus::Pending)
+            .cloned()
+            .collect();
         drop(jobs);
 
         pending.sort_by(|a, b| {
             let pa = crate::priority::effective_priority(a);
             let pb = crate::priority::effective_priority(b);
-            pb.cmp(&pa).then_with(|| a.created_at_nanos.cmp(&b.created_at_nanos))
+            pb.cmp(&pa)
+                .then_with(|| a.created_at_nanos.cmp(&b.created_at_nanos))
         });
         pending
     }
@@ -750,7 +778,12 @@ impl JobStore {
     /// `submit`. A cancel and re-run while `submit` blocked can put a second
     /// attempt in `Dispatching` (`attempt` is back to 0, so only this mark tells
     /// them apart); the late handle of the first must not be stored on it.
-    pub fn set_backend_handle(&self, id: &str, handle: &str, dispatched_at: Option<i64>) -> Result<bool> {
+    pub fn set_backend_handle(
+        &self,
+        id: &str,
+        handle: &str,
+        dispatched_at: Option<i64>,
+    ) -> Result<bool> {
         let mut jobs = self.jobs.write().expect("jobs lock poisoned");
         let job = jobs
             .get_mut(id)
@@ -853,12 +886,14 @@ impl JobStore {
         match self.transition(
             id,
             JobStatus::Completed,
-            TransitionOptions { exit_code: 0, ..Default::default() },
+            TransitionOptions {
+                exit_code: 0,
+                ..Default::default()
+            },
         ) {
             Ok(_) => Ok(true),
-            Err(JobStoreError::AlreadyTerminal(..)) | Err(JobStoreError::InvalidTransition { .. }) => {
-                Ok(false)
-            }
+            Err(JobStoreError::AlreadyTerminal(..))
+            | Err(JobStoreError::InvalidTransition { .. }) => Ok(false),
             Err(err) => Err(err),
         }
     }
@@ -1105,7 +1140,11 @@ mod tests {
         assert!(got.dispatched_at_nanos.is_some());
 
         store
-            .transition("job-happy", JobStatus::Running, TransitionOptions::default())
+            .transition(
+                "job-happy",
+                JobStatus::Running,
+                TransitionOptions::default(),
+            )
             .unwrap();
         let got = store
             .transition(
@@ -1150,14 +1189,21 @@ mod tests {
         let err = store
             .transition("j2", JobStatus::Failed, TransitionOptions::default())
             .unwrap_err();
-        assert!(matches!(err, JobStoreError::AlreadyTerminal(_, JobStatus::Completed)));
+        assert!(matches!(
+            err,
+            JobStoreError::AlreadyTerminal(_, JobStatus::Completed)
+        ));
     }
 
     #[test]
     fn unknown_job_returns_not_found() {
         let (_dir, store) = open_temp();
         let err = store
-            .transition("does-not-exist", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "does-not-exist",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap_err();
         assert!(matches!(err, JobStoreError::NotFound(_)));
     }
@@ -1178,36 +1224,54 @@ mod tests {
     fn all_terminal_variants_are_terminal_and_set_finished_at() {
         let cases: &[TerminalCase] = &[
             ("completed", JobStatus::Completed, |s, id| {
-                s.transition(id, JobStatus::Dispatching, TransitionOptions::default()).unwrap();
-                s.transition(id, JobStatus::Running, TransitionOptions::default()).unwrap();
-                s.transition(id, JobStatus::Completed, TransitionOptions::default()).unwrap();
+                s.transition(id, JobStatus::Dispatching, TransitionOptions::default())
+                    .unwrap();
+                s.transition(id, JobStatus::Running, TransitionOptions::default())
+                    .unwrap();
+                s.transition(id, JobStatus::Completed, TransitionOptions::default())
+                    .unwrap();
             }),
             ("failed_from_running", JobStatus::Failed, |s, id| {
-                s.transition(id, JobStatus::Dispatching, TransitionOptions::default()).unwrap();
-                s.transition(id, JobStatus::Running, TransitionOptions::default()).unwrap();
+                s.transition(id, JobStatus::Dispatching, TransitionOptions::default())
+                    .unwrap();
+                s.transition(id, JobStatus::Running, TransitionOptions::default())
+                    .unwrap();
                 s.transition(
                     id,
                     JobStatus::Failed,
-                    TransitionOptions { exit_code: 1, err_msg: Some("exit 1".into()), ..Default::default() },
+                    TransitionOptions {
+                        exit_code: 1,
+                        err_msg: Some("exit 1".into()),
+                        ..Default::default()
+                    },
                 )
                 .unwrap();
             }),
             ("failed_from_dispatching", JobStatus::Failed, |s, id| {
-                s.transition(id, JobStatus::Dispatching, TransitionOptions::default()).unwrap();
+                s.transition(id, JobStatus::Dispatching, TransitionOptions::default())
+                    .unwrap();
                 s.transition(
                     id,
                     JobStatus::Failed,
-                    TransitionOptions { err_msg: Some("dispatch rpc error".into()), ..Default::default() },
+                    TransitionOptions {
+                        err_msg: Some("dispatch rpc error".into()),
+                        ..Default::default()
+                    },
                 )
                 .unwrap();
             }),
             ("timeout", JobStatus::Timeout, |s, id| {
-                s.transition(id, JobStatus::Dispatching, TransitionOptions::default()).unwrap();
-                s.transition(id, JobStatus::Running, TransitionOptions::default()).unwrap();
+                s.transition(id, JobStatus::Dispatching, TransitionOptions::default())
+                    .unwrap();
+                s.transition(id, JobStatus::Running, TransitionOptions::default())
+                    .unwrap();
                 s.transition(
                     id,
                     JobStatus::Timeout,
-                    TransitionOptions { err_msg: Some("exceeded 30s limit".into()), ..Default::default() },
+                    TransitionOptions {
+                        err_msg: Some("exceeded 30s limit".into()),
+                        ..Default::default()
+                    },
                 )
                 .unwrap();
             }),
@@ -1222,7 +1286,10 @@ mod tests {
             let got = store.get(&id).unwrap();
             assert_eq!(got.status(), *terminal, "case {name}");
             assert!(got.status().is_terminal(), "case {name}");
-            assert!(got.finished_at_nanos.is_some(), "case {name}: finished_at not set");
+            assert!(
+                got.finished_at_nanos.is_some(),
+                "case {name}: finished_at not set"
+            );
         }
     }
 
@@ -1231,9 +1298,15 @@ mod tests {
         let (_dir, store) = open_temp();
         store.submit("job-lost").unwrap();
         store
-            .transition("job-lost", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-lost",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
-        store.mark_lost("job-lost", "coordinator restarted").unwrap();
+        store
+            .mark_lost("job-lost", "coordinator restarted")
+            .unwrap();
 
         let got = store.get("job-lost").unwrap();
         assert_eq!(got.status(), JobStatus::Lost);
@@ -1246,13 +1319,25 @@ mod tests {
         let (_dir, store) = open_temp();
         store.submit("job-serve").unwrap();
         store
-            .transition("job-serve", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-serve",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
         store
-            .transition("job-serve", JobStatus::Running, TransitionOptions::default())
+            .transition(
+                "job-serve",
+                JobStatus::Running,
+                TransitionOptions::default(),
+            )
             .unwrap();
         let got = store
-            .transition("job-serve", JobStatus::ServeReady, TransitionOptions::default())
+            .transition(
+                "job-serve",
+                JobStatus::ServeReady,
+                TransitionOptions::default(),
+            )
             .unwrap();
 
         assert_eq!(got.status(), JobStatus::ServeReady);
@@ -1262,7 +1347,10 @@ mod tests {
         let err = store
             .transition("job-serve", JobStatus::Failed, TransitionOptions::default())
             .unwrap_err();
-        assert!(matches!(err, JobStoreError::AlreadyTerminal(_, JobStatus::ServeReady)));
+        assert!(matches!(
+            err,
+            JobStoreError::AlreadyTerminal(_, JobStatus::ServeReady)
+        ));
     }
 
     // ── cancel ───────────────────────────────────────────────────────
@@ -1281,11 +1369,17 @@ mod tests {
         let (_dir, store) = open_temp();
         store.submit("job-cancel-disp").unwrap();
         store
-            .transition("job-cancel-disp", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-cancel-disp",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
         // Dispatching has no direct -> Cancelled edge in the transition
         // table, so this should fall back to the mark-lost bypass.
-        let got = store.cancel_job("job-cancel-disp", "operator abort").unwrap();
+        let got = store
+            .cancel_job("job-cancel-disp", "operator abort")
+            .unwrap();
         assert_eq!(got.status(), JobStatus::Lost);
         assert_eq!(got.error.as_deref(), Some("cancelled: operator abort"));
     }
@@ -1296,7 +1390,10 @@ mod tests {
         store.submit("job-cancel-term").unwrap();
         drive_to_completed(&store, "job-cancel-term");
         let err = store.cancel_job("job-cancel-term", "too late").unwrap_err();
-        assert!(matches!(err, JobStoreError::AlreadyTerminal(_, JobStatus::Completed)));
+        assert!(matches!(
+            err,
+            JobStoreError::AlreadyTerminal(_, JobStatus::Completed)
+        ));
     }
 
     #[test]
@@ -1341,20 +1438,35 @@ mod tests {
     #[test]
     fn retry_if_eligible_transitions_failed_back_to_pending() {
         let (_dir, store) = open_temp();
-        let policy = RetryPolicy { max_attempts: 3, ..Default::default() };
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            ..Default::default()
+        };
         submit_with_policy(&store, "job-retry", policy);
 
         store
-            .transition("job-retry", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-retry",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
         store
-            .transition("job-retry", JobStatus::Running, TransitionOptions::default())
+            .transition(
+                "job-retry",
+                JobStatus::Running,
+                TransitionOptions::default(),
+            )
             .unwrap();
         store
             .transition(
                 "job-retry",
                 JobStatus::Failed,
-                TransitionOptions { exit_code: 1, err_msg: Some("boom".into()), ..Default::default() },
+                TransitionOptions {
+                    exit_code: 1,
+                    err_msg: Some("boom".into()),
+                    ..Default::default()
+                },
             )
             .unwrap();
 
@@ -1371,17 +1483,32 @@ mod tests {
     #[test]
     fn retry_if_eligible_false_when_attempts_exhausted() {
         let (_dir, store) = open_temp();
-        let policy = RetryPolicy { max_attempts: 1, ..Default::default() };
+        let policy = RetryPolicy {
+            max_attempts: 1,
+            ..Default::default()
+        };
         submit_with_policy(&store, "job-retry-exhausted", policy);
 
         store
-            .transition("job-retry-exhausted", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-retry-exhausted",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
         store
-            .transition("job-retry-exhausted", JobStatus::Running, TransitionOptions::default())
+            .transition(
+                "job-retry-exhausted",
+                JobStatus::Running,
+                TransitionOptions::default(),
+            )
             .unwrap();
         store
-            .transition("job-retry-exhausted", JobStatus::Failed, TransitionOptions::default())
+            .transition(
+                "job-retry-exhausted",
+                JobStatus::Failed,
+                TransitionOptions::default(),
+            )
             .unwrap();
 
         assert!(!store.retry_if_eligible("job-retry-exhausted", 0.0));
@@ -1399,20 +1526,34 @@ mod tests {
     #[test]
     fn retry_if_eligible_false_for_permanent_exit_code() {
         let (_dir, store) = open_temp();
-        let policy = RetryPolicy { max_attempts: 5, ..Default::default() };
+        let policy = RetryPolicy {
+            max_attempts: 5,
+            ..Default::default()
+        };
         submit_with_policy(&store, "job-retry-permanent", policy);
 
         store
-            .transition("job-retry-permanent", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-retry-permanent",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
         store
-            .transition("job-retry-permanent", JobStatus::Running, TransitionOptions::default())
+            .transition(
+                "job-retry-permanent",
+                JobStatus::Running,
+                TransitionOptions::default(),
+            )
             .unwrap();
         store
             .transition(
                 "job-retry-permanent",
                 JobStatus::Failed,
-                TransitionOptions { exit_code: 127, ..Default::default() },
+                TransitionOptions {
+                    exit_code: 127,
+                    ..Default::default()
+                },
             )
             .unwrap();
 
@@ -1434,7 +1575,11 @@ mod tests {
         let (_dir, store) = open_temp();
         store.submit("job-prio-2").unwrap();
         store
-            .transition("job-prio-2", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-prio-2",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
         let err = store.update_priority("job-prio-2", 90).unwrap_err();
         assert!(matches!(err, JobStoreError::NotMutable));
@@ -1446,13 +1591,23 @@ mod tests {
     fn set_and_clear_unschedulable_reason() {
         let (_dir, store) = open_temp();
         store.submit("job-unsched").unwrap();
-        store.set_unschedulable_reason("job-unsched", Some("no healthy nodes")).unwrap();
+        store
+            .set_unschedulable_reason("job-unsched", Some("no healthy nodes"))
+            .unwrap();
         assert_eq!(
-            store.get("job-unsched").unwrap().unschedulable_reason.as_deref(),
+            store
+                .get("job-unsched")
+                .unwrap()
+                .unschedulable_reason
+                .as_deref(),
             Some("no healthy nodes")
         );
         store.set_unschedulable_reason("job-unsched", None).unwrap();
-        assert!(store.get("job-unsched").unwrap().unschedulable_reason.is_none());
+        assert!(store
+            .get("job-unsched")
+            .unwrap()
+            .unschedulable_reason
+            .is_none());
     }
 
     // ── pending_by_priority ──────────────────────────────────────────
@@ -1495,7 +1650,11 @@ mod tests {
         store.submit("pending-job").unwrap();
         store.submit("dispatching-job").unwrap();
         store
-            .transition("dispatching-job", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "dispatching-job",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
 
         let pending = store.pending_by_priority();
@@ -1513,7 +1672,10 @@ mod tests {
             .transition(
                 "job-reset",
                 JobStatus::Dispatching,
-                TransitionOptions { node_id: Some("node-1".to_string()), ..Default::default() },
+                TransitionOptions {
+                    node_id: Some("node-1".to_string()),
+                    ..Default::default()
+                },
             )
             .unwrap();
 
@@ -1537,7 +1699,10 @@ mod tests {
         store.submit("job-reset-term").unwrap();
         drive_to_completed(&store, "job-reset-term");
         let err = store.reset_to_pending("job-reset-term").unwrap_err();
-        assert!(matches!(err, JobStoreError::AlreadyTerminal(_, JobStatus::Completed)));
+        assert!(matches!(
+            err,
+            JobStoreError::AlreadyTerminal(_, JobStatus::Completed)
+        ));
     }
 
     // ── concurrency ──────────────────────────────────────────────────
@@ -1635,7 +1800,10 @@ mod tests {
             .transition(
                 "job-isolated",
                 JobStatus::Dispatching,
-                TransitionOptions { node_id: Some("node-9".to_string()), ..Default::default() },
+                TransitionOptions {
+                    node_id: Some("node-9".to_string()),
+                    ..Default::default()
+                },
             )
             .unwrap();
 
@@ -1653,7 +1821,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let bus = helion_events::EventBus::new(0);
         let mut sub = bus.subscribe(["job.*"]);
-        let store = JobStore::open(dir.path().join("db")).unwrap().with_event_bus(bus);
+        let store = JobStore::open(dir.path().join("db"))
+            .unwrap()
+            .with_event_bus(bus);
         store.submit("job-evt").unwrap();
         let evt = sub.recv().await.expect("expected job.submitted");
         assert_eq!(evt.topic, "job.submitted");
@@ -1664,18 +1834,29 @@ mod tests {
             .transition(
                 "job-evt",
                 JobStatus::Dispatching,
-                TransitionOptions { node_id: Some("node-1".to_string()), ..Default::default() },
+                TransitionOptions {
+                    node_id: Some("node-1".to_string()),
+                    ..Default::default()
+                },
             )
             .unwrap();
         let evt = sub.recv().await.expect("expected job.transition");
         assert_eq!(evt.topic, "job.transition");
         assert_eq!(evt.data["to_status"], "Dispatching");
 
-        store.transition("job-evt", JobStatus::Running, TransitionOptions::default()).unwrap();
+        store
+            .transition("job-evt", JobStatus::Running, TransitionOptions::default())
+            .unwrap();
         let evt = sub.recv().await.expect("expected job.transition");
         assert_eq!(evt.topic, "job.transition");
 
-        store.transition("job-evt", JobStatus::Completed, TransitionOptions::default()).unwrap();
+        store
+            .transition(
+                "job-evt",
+                JobStatus::Completed,
+                TransitionOptions::default(),
+            )
+            .unwrap();
         let evt = sub.recv().await.expect("expected job.transition");
         assert_eq!(evt.topic, "job.transition");
         let completed = sub.recv().await.expect("expected job.completed");
@@ -1688,15 +1869,27 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let bus = helion_events::EventBus::new(0);
         let mut sub = bus.subscribe(["job.failed"]);
-        let store = JobStore::open(dir.path().join("db")).unwrap().with_event_bus(bus);
+        let store = JobStore::open(dir.path().join("db"))
+            .unwrap()
+            .with_event_bus(bus);
         store.submit("job-fail-evt").unwrap();
-        store.transition("job-fail-evt", JobStatus::Dispatching, TransitionOptions::default()).unwrap();
+        store
+            .transition(
+                "job-fail-evt",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
+            .unwrap();
 
         store
             .transition(
                 "job-fail-evt",
                 JobStatus::Failed,
-                TransitionOptions { exit_code: 1, err_msg: Some("boom".to_string()), ..Default::default() },
+                TransitionOptions {
+                    exit_code: 1,
+                    err_msg: Some("boom".to_string()),
+                    ..Default::default()
+                },
             )
             .unwrap();
 
@@ -1711,13 +1904,30 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let bus = helion_events::EventBus::new(0);
         let mut sub = bus.subscribe(["job.retrying"]);
-        let store = JobStore::open(dir.path().join("db")).unwrap().with_event_bus(bus);
-        let policy = RetryPolicy { max_attempts: 3, ..Default::default() };
+        let store = JobStore::open(dir.path().join("db"))
+            .unwrap()
+            .with_event_bus(bus);
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            ..Default::default()
+        };
         let mut record = JobRecord::new("job-retry-evt");
         record.retry_policy = Some(policy.into());
         store.submit_record(record).unwrap();
-        store.transition("job-retry-evt", JobStatus::Dispatching, TransitionOptions::default()).unwrap();
-        store.transition("job-retry-evt", JobStatus::Failed, TransitionOptions::default()).unwrap();
+        store
+            .transition(
+                "job-retry-evt",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
+            .unwrap();
+        store
+            .transition(
+                "job-retry-evt",
+                JobStatus::Failed,
+                TransitionOptions::default(),
+            )
+            .unwrap();
 
         assert!(store.retry_if_eligible("job-retry-evt", 0.0));
 
@@ -1733,10 +1943,26 @@ mod tests {
         // No `with_event_bus` call — every publish() call should be a
         // silent no-op, same as Go's `if s.eventBus != nil` guard.
         store
-            .transition("job-no-bus", JobStatus::Dispatching, TransitionOptions::default())
+            .transition(
+                "job-no-bus",
+                JobStatus::Dispatching,
+                TransitionOptions::default(),
+            )
             .unwrap();
-        store.transition("job-no-bus", JobStatus::Running, TransitionOptions::default()).unwrap();
-        store.transition("job-no-bus", JobStatus::Completed, TransitionOptions::default()).unwrap();
+        store
+            .transition(
+                "job-no-bus",
+                JobStatus::Running,
+                TransitionOptions::default(),
+            )
+            .unwrap();
+        store
+            .transition(
+                "job-no-bus",
+                JobStatus::Completed,
+                TransitionOptions::default(),
+            )
+            .unwrap();
     }
 
     // ── restore / persistence round trip ────────────────────────────
@@ -1751,7 +1977,11 @@ mod tests {
             store.submit("job-a").unwrap();
             store.submit("job-b").unwrap();
             store
-                .transition("job-b", JobStatus::Dispatching, TransitionOptions::default())
+                .transition(
+                    "job-b",
+                    JobStatus::Dispatching,
+                    TransitionOptions::default(),
+                )
                 .unwrap();
         }
 
@@ -1768,7 +1998,13 @@ mod tests {
     // ── rewrap_all (feature 30, #149) ────────────────────────────────
 
     fn keyring_v1() -> Arc<KeyRing> {
-        Arc::new(KeyRing::new(std::num::NonZeroU32::new(1).unwrap(), &[7u8; helion_secretstore::KEK_SIZE]).unwrap())
+        Arc::new(
+            KeyRing::new(
+                std::num::NonZeroU32::new(1).unwrap(),
+                &[7u8; helion_secretstore::KEK_SIZE],
+            )
+            .unwrap(),
+        )
     }
 
     fn job_with_secret(id: &str) -> JobRecord {
@@ -1793,7 +2029,9 @@ mod tests {
     fn rewrap_all_with_nothing_encrypted_scans_zero() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ring = keyring_v1();
-        let store = JobStore::open(dir.path().join("db")).unwrap().with_keyring(Some(ring));
+        let store = JobStore::open(dir.path().join("db"))
+            .unwrap()
+            .with_keyring(Some(ring));
         store.submit("job-a").unwrap();
         assert_eq!(store.rewrap_all().unwrap(), (0, 0));
     }
@@ -1805,11 +2043,14 @@ mod tests {
         let ring = keyring_v1();
 
         {
-            let store = JobStore::open(&db_path).unwrap().with_keyring(Some(ring.clone()));
+            let store = JobStore::open(&db_path)
+                .unwrap()
+                .with_keyring(Some(ring.clone()));
             store.submit_record(job_with_secret("job-secret")).unwrap();
 
             let v2 = std::num::NonZeroU32::new(2).unwrap();
-            ring.add_kek(v2, &[9u8; helion_secretstore::KEK_SIZE]).unwrap();
+            ring.add_kek(v2, &[9u8; helion_secretstore::KEK_SIZE])
+                .unwrap();
             ring.set_active(v2).unwrap();
 
             let (rewrapped, scanned) = store.rewrap_all().unwrap();
@@ -1824,7 +2065,13 @@ mod tests {
         let store = JobStore::open(&db_path).unwrap().with_keyring(Some(ring));
         store.restore().unwrap();
         assert_eq!(
-            store.get("job-secret").unwrap().spec.unwrap().env.get("TOKEN"),
+            store
+                .get("job-secret")
+                .unwrap()
+                .spec
+                .unwrap()
+                .env
+                .get("TOKEN"),
             Some(&"s3cr3t".to_string())
         );
     }

@@ -134,8 +134,15 @@ fn note_transient_upload_error(
 /// Fails `job` after its outputs could not be uploaded, then runs the retry
 /// and workflow tail. Only while the record is non-terminal and still holds
 /// the same backend handle.
-fn fail_upload(jobs: &JobStore, workflows: Option<&WorkflowStore>, job: &helion_scheduler::record::JobRecord, msg: &str) {
-    let Ok(record) = jobs.get(&job.id) else { return };
+fn fail_upload(
+    jobs: &JobStore,
+    workflows: Option<&WorkflowStore>,
+    job: &helion_scheduler::record::JobRecord,
+    msg: &str,
+) {
+    let Ok(record) = jobs.get(&job.id) else {
+        return;
+    };
     if record.status().is_terminal() || record.backend_handle != job.backend_handle {
         return;
     }
@@ -341,8 +348,9 @@ impl DispatchLoop {
         let Some(backend) = backend else {
             tracing::warn!(job_id = %job.id, backend = name, "dispatch: backend unavailable, job stays pending");
             if job.unschedulable_reason.as_deref() != Some(REASON_BACKEND_UNAVAILABLE) {
-                if let Err(err) =
-                    self.jobs.set_unschedulable_reason(&job.id, Some(REASON_BACKEND_UNAVAILABLE))
+                if let Err(err) = self
+                    .jobs
+                    .set_unschedulable_reason(&job.id, Some(REASON_BACKEND_UNAVAILABLE))
                 {
                     tracing::warn!(job_id = %job.id, %err, "dispatch: persist unschedulable reason failed");
                 }
@@ -365,7 +373,10 @@ impl DispatchLoop {
         }
 
         let opts = TransitionOptions::default();
-        if let Err(err) = self.jobs.transition(&job.id, JobStatus::Scheduled, opts.clone()) {
+        if let Err(err) = self
+            .jobs
+            .transition(&job.id, JobStatus::Scheduled, opts.clone())
+        {
             tracing::warn!(job_id = %job.id, %err, "dispatch: schedule transition failed");
             return false;
         }
@@ -410,31 +421,35 @@ impl DispatchLoop {
                 }
                 Ok(submit_job) => {
                     let submitted = match backend.submit(&submit_job) {
-                        Ok(handle) if handle.is_empty() => Err("backend returned an empty handle".to_string()),
+                        Ok(handle) if handle.is_empty() => {
+                            Err("backend returned an empty handle".to_string())
+                        }
                         other => other,
                     };
                     let failure = match submitted {
-                        Ok(handle) => match jobs.set_backend_handle(&job.id, &handle, dispatched_at) {
-                            Ok(true) => {
-                                tracing::info!(job_id = %job.id, backend = %name, handle, "job submitted to backend");
-                                None
-                            }
-                            Ok(false) => {
-                                // Cancelled or lost while `submit` ran, or cancelled and
-                                // re-run into a newer attempt: nobody owns this run.
-                                tracing::warn!(job_id = %job.id, backend = %name, handle, "job left Dispatching while submitting; cancelling the orphan run");
-                                if let Err(e) = backend.cancel(&handle) {
-                                    tracing::error!(job_id = %job.id, backend = %name, handle, err = %e, "cancel of orphan backend run failed; the run may still be live");
+                        Ok(handle) => {
+                            match jobs.set_backend_handle(&job.id, &handle, dispatched_at) {
+                                Ok(true) => {
+                                    tracing::info!(job_id = %job.id, backend = %name, handle, "job submitted to backend");
+                                    None
                                 }
-                                None
-                            }
-                            Err(e) => {
-                                if let Err(ce) = backend.cancel(&handle) {
-                                    tracing::error!(job_id = %job.id, backend = %name, handle, err = %ce, "cancel of unrecorded backend run failed; the run may still be live");
+                                Ok(false) => {
+                                    // Cancelled or lost while `submit` ran, or cancelled and
+                                    // re-run into a newer attempt: nobody owns this run.
+                                    tracing::warn!(job_id = %job.id, backend = %name, handle, "job left Dispatching while submitting; cancelling the orphan run");
+                                    if let Err(e) = backend.cancel(&handle) {
+                                        tracing::error!(job_id = %job.id, backend = %name, handle, err = %e, "cancel of orphan backend run failed; the run may still be live");
+                                    }
+                                    None
                                 }
-                                Some(format!("backend {name} handle not recorded: {e}"))
+                                Err(e) => {
+                                    if let Err(ce) = backend.cancel(&handle) {
+                                        tracing::error!(job_id = %job.id, backend = %name, handle, err = %ce, "cancel of unrecorded backend run failed; the run may still be live");
+                                    }
+                                    Some(format!("backend {name} handle not recorded: {e}"))
+                                }
                             }
-                        },
+                        }
                         Err(e) => {
                             tracing::warn!(job_id = %job.id, backend = %name, err = %e, "dispatch: backend submit failed");
                             Some(format!("backend {name} submit failed: {e}"))
@@ -465,7 +480,10 @@ impl DispatchLoop {
 
     /// Runs until `shutdown` is set to `true`: one task, so poll passes never
     /// overlap (#61). Each tick polls every backend job that holds a handle.
-    pub async fn run_backend_poll(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    pub async fn run_backend_poll(
+        self: Arc<Self>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
         let mut ticker = tokio::time::interval(self.backend_poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut errors: HashMap<String, PollErrors> = HashMap::new();
@@ -531,7 +549,10 @@ impl DispatchLoop {
             let result = match polled {
                 Ok(Ok(r)) => r,
                 Ok(Err(join_err)) => Err(format!("poll task failed: {join_err}")),
-                Err(_) => Err(format!("poll timed out after {}s", BACKEND_CALL_TIMEOUT.as_secs())),
+                Err(_) => Err(format!(
+                    "poll timed out after {}s",
+                    BACKEND_CALL_TIMEOUT.as_secs()
+                )),
             };
 
             match result {
@@ -568,8 +589,10 @@ impl DispatchLoop {
 
         errors.retain(|id, _| seen.contains(id));
         if let Ok(mut map) = self.upload_errors.lock() {
-            let live: HashSet<(String, String)> =
-                jobs.iter().map(|j| (j.id.clone(), j.backend_handle.clone())).collect();
+            let live: HashSet<(String, String)> = jobs
+                .iter()
+                .map(|j| (j.id.clone(), j.backend_handle.clone()))
+                .collect();
             map.retain(|k, _| live.contains(k));
         }
     }
@@ -579,7 +602,9 @@ impl DispatchLoop {
     /// handle). Mirrors the node path: terminal status, then retry, then the
     /// workflow tail, and only when the transition itself succeeded.
     fn apply_backend_status(&self, id: &str, handle: &str, status: BackendStatus) {
-        let Ok(record) = self.jobs.get(id) else { return };
+        let Ok(record) = self.jobs.get(id) else {
+            return;
+        };
         if record.status().is_terminal() || record.backend_handle != handle {
             return;
         }
@@ -596,7 +621,8 @@ impl DispatchLoop {
             BackendStatus::Running => {
                 if record.status() == JobStatus::Dispatching {
                     if let Err(err) =
-                        self.jobs.transition(id, JobStatus::Running, TransitionOptions::default())
+                        self.jobs
+                            .transition(id, JobStatus::Running, TransitionOptions::default())
                     {
                         tracing::debug!(job_id = id, %err, "poll: running transition refused");
                     }
@@ -605,11 +631,18 @@ impl DispatchLoop {
             }
             BackendStatus::Succeeded => (
                 JobStatus::Completed,
-                TransitionOptions { exit_code: 0, ..Default::default() },
+                TransitionOptions {
+                    exit_code: 0,
+                    ..Default::default()
+                },
             ),
             BackendStatus::Failed(msg) => (
                 JobStatus::Failed,
-                TransitionOptions { exit_code: 1, err_msg: Some(msg), ..Default::default() },
+                TransitionOptions {
+                    exit_code: 1,
+                    err_msg: Some(msg),
+                    ..Default::default()
+                },
             ),
             BackendStatus::Cancelled => (
                 JobStatus::Cancelled,
@@ -621,7 +654,10 @@ impl DispatchLoop {
         };
 
         if record.status() == JobStatus::Dispatching {
-            if let Err(err) = self.jobs.transition(id, JobStatus::Running, TransitionOptions::default()) {
+            if let Err(err) =
+                self.jobs
+                    .transition(id, JobStatus::Running, TransitionOptions::default())
+            {
                 tracing::debug!(job_id = id, %err, "poll: running transition refused");
                 return;
             }
@@ -640,14 +676,26 @@ impl DispatchLoop {
     fn begin_output_upload(&self, record: &helion_scheduler::record::JobRecord, handle: &str) {
         let id = record.id.as_str();
         if record.status() == JobStatus::Dispatching {
-            if let Err(err) = self.jobs.transition(id, JobStatus::Running, TransitionOptions::default()) {
+            if let Err(err) =
+                self.jobs
+                    .transition(id, JobStatus::Running, TransitionOptions::default())
+            {
                 tracing::debug!(job_id = id, %err, "poll: running transition refused");
                 return;
             }
         }
-        let name = record.spec.as_ref().map(|s| s.backend.as_str()).unwrap_or("");
+        let name = record
+            .spec
+            .as_ref()
+            .map(|s| s.backend.as_str())
+            .unwrap_or("");
         let can_stage = self.stager.is_some()
-            && self.backends.as_ref().and_then(|r| r.get(name)).and_then(|b| b.stage_dirs()).is_some();
+            && self
+                .backends
+                .as_ref()
+                .and_then(|r| r.get(name))
+                .and_then(|b| b.stage_dirs())
+                .is_some();
         if !can_stage {
             let opts = TransitionOptions {
                 exit_code: 1,
@@ -656,17 +704,26 @@ impl DispatchLoop {
             };
             match self.jobs.transition(id, JobStatus::Failed, opts) {
                 Ok(_) => finish_job(&self.jobs, self.workflows.as_deref(), id, JobStatus::Failed),
-                Err(err) => tracing::debug!(job_id = id, %err, "poll: failing the job did not apply"),
+                Err(err) => {
+                    tracing::debug!(job_id = id, %err, "poll: failing the job did not apply")
+                }
             }
             return;
         }
         match self.jobs.mark_backend_finished(id, handle) {
             Ok(true) => match self.jobs.get(id) {
                 Ok(fresh) => self.start_finalize(fresh),
-                Err(err) => tracing::warn!(job_id = id, %err, "poll: re-read after finish mark failed"),
+                Err(err) => {
+                    tracing::warn!(job_id = id, %err, "poll: re-read after finish mark failed")
+                }
             },
-            Ok(false) => tracing::debug!(job_id = id, "poll: finish mark not applied; the next tick retries"),
-            Err(err) => tracing::warn!(job_id = id, %err, "poll: finish mark failed; the next tick retries"),
+            Ok(false) => tracing::debug!(
+                job_id = id,
+                "poll: finish mark not applied; the next tick retries"
+            ),
+            Err(err) => {
+                tracing::warn!(job_id = id, %err, "poll: finish mark failed; the next tick retries")
+            }
         }
     }
 
@@ -674,7 +731,11 @@ impl DispatchLoop {
     /// thread of its own, so no other job's poll waits on it. One upload per
     /// job runs at a time.
     fn start_finalize(&self, job: helion_scheduler::record::JobRecord) {
-        let name = job.spec.as_ref().map(|s| s.backend.clone()).unwrap_or_default();
+        let name = job
+            .spec
+            .as_ref()
+            .map(|s| s.backend.clone())
+            .unwrap_or_default();
         let dirs = self
             .backends
             .as_ref()
@@ -701,7 +762,10 @@ impl DispatchLoop {
             }
             Err(_) => return,
         }
-        let guard = FinalizeGuard { set: Arc::clone(&self.finalizing), id: job.id.clone() };
+        let guard = FinalizeGuard {
+            set: Arc::clone(&self.finalizing),
+            id: job.id.clone(),
+        };
         let jobs = Arc::clone(&self.jobs);
         let workflows = self.workflows.clone();
         let upload_errors = Arc::clone(&self.upload_errors);
@@ -710,30 +774,38 @@ impl DispatchLoop {
             let _guard = guard;
             // A share that is not mounted for a moment makes every output look
             // missing; that must not fail a good job.
-            let result = if !dirs.coordinator.join(backend_stage::job_dir_name(&job)).is_dir() {
-                Err(StageError::Transient("the job's stage directory is not visible".to_string()))
+            let result = if !dirs
+                .coordinator
+                .join(backend_stage::job_dir_name(&job))
+                .is_dir()
+            {
+                Err(StageError::Transient(
+                    "the job's stage directory is not visible".to_string(),
+                ))
             } else {
                 rt.block_on(stager.upload_outputs(&dirs, &job))
             };
             match result {
-                Ok(outputs) => match jobs.complete_backend_job(&job.id, &job.backend_handle, outputs) {
-                    Ok(true) => {
-                        backend_stage::remove_job_dir(&dirs, &job);
-                        if let Ok(mut m) = upload_errors.lock() {
-                            m.remove(&(job.id.clone(), job.backend_handle.clone()));
+                Ok(outputs) => {
+                    match jobs.complete_backend_job(&job.id, &job.backend_handle, outputs) {
+                        Ok(true) => {
+                            backend_stage::remove_job_dir(&dirs, &job);
+                            if let Ok(mut m) = upload_errors.lock() {
+                                m.remove(&(job.id.clone(), job.backend_handle.clone()));
+                            }
+                            finish_job(&jobs, workflows.as_deref(), &job.id, JobStatus::Completed);
                         }
-                        finish_job(&jobs, workflows.as_deref(), &job.id, JobStatus::Completed);
-                    }
-                    Ok(false) => {
-                        if let Ok(mut m) = upload_errors.lock() {
-                            m.remove(&(job.id.clone(), job.backend_handle.clone()));
+                        Ok(false) => {
+                            if let Ok(mut m) = upload_errors.lock() {
+                                m.remove(&(job.id.clone(), job.backend_handle.clone()));
+                            }
+                            tracing::debug!(job_id = %job.id, "upload: job no longer awaiting completion; uploaded objects stay in the store");
                         }
-                        tracing::debug!(job_id = %job.id, "upload: job no longer awaiting completion; uploaded objects stay in the store");
+                        Err(err) => {
+                            tracing::warn!(job_id = %job.id, %err, "upload: completing the job failed; the next tick retries");
+                        }
                     }
-                    Err(err) => {
-                        tracing::warn!(job_id = %job.id, %err, "upload: completing the job failed; the next tick retries");
-                    }
-                },
+                }
                 Err(StageError::Permanent(m)) => {
                     tracing::warn!(job_id = %job.id, err = %m, "upload: permanent error");
                     if let Ok(mut map) = upload_errors.lock() {
@@ -742,7 +814,13 @@ impl DispatchLoop {
                     fail_upload(&jobs, workflows.as_deref(), &job, &m);
                 }
                 Err(StageError::Transient(m)) => {
-                    note_transient_upload_error(&jobs, workflows.as_deref(), &upload_errors, &job, &m);
+                    note_transient_upload_error(
+                        &jobs,
+                        workflows.as_deref(),
+                        &upload_errors,
+                        &job,
+                        &m,
+                    );
                 }
             }
         });
@@ -751,7 +829,9 @@ impl DispatchLoop {
     /// Removes stage directories no live job owns, on a blocking thread per
     /// backend. The age floor protects one made after the `live` snapshot.
     fn sweep_stage_dirs(&self) {
-        let Some(registry) = self.backends.as_ref() else { return };
+        let Some(registry) = self.backends.as_ref() else {
+            return;
+        };
         let live: HashSet<String> = self
             .jobs
             .non_terminal()
@@ -760,7 +840,9 @@ impl DispatchLoop {
             .map(backend_stage::job_dir_name)
             .collect();
         for name in registry.names() {
-            let Some(dirs) = registry.get(&name).and_then(|b| b.stage_dirs()) else { continue };
+            let Some(dirs) = registry.get(&name).and_then(|b| b.stage_dirs()) else {
+                continue;
+            };
             let live = live.clone();
             tokio::task::spawn_blocking(move || {
                 backend_stage::sweep(&dirs, &live, backend_stage::SWEEP_MIN_AGE);
@@ -772,7 +854,8 @@ impl DispatchLoop {
     /// resolution and event-publishing steps — see module doc comment).
     async fn dispatch_pending(&self) {
         let non_terminal = self.jobs.non_terminal();
-        self.scheduler.set_node_usage(compute_node_usage(&non_terminal));
+        self.scheduler
+            .set_node_usage(compute_node_usage(&non_terminal));
         let mut in_flight = helion_scheduler::backend::count_in_flight(&non_terminal);
 
         let eligible = self.build_eligible_set();
@@ -780,8 +863,9 @@ impl DispatchLoop {
         // Backend jobs are re-ordered among their own slots (bigger request
         // first within equal priority); node jobs and their slots stay put.
         let mut pending = self.jobs.pending_by_priority();
-        let is_backend =
-            |j: &helion_scheduler::record::JobRecord| j.spec.as_ref().is_some_and(|s| !s.backend.is_empty());
+        let is_backend = |j: &helion_scheduler::record::JobRecord| {
+            j.spec.as_ref().is_some_and(|s| !s.backend.is_empty())
+        };
         let mut backend_jobs: Vec<_> = pending.iter().filter(|j| is_backend(j)).cloned().collect();
         backend_jobs.sort_by(helion_scheduler::backend::pending_order);
         let mut sorted = backend_jobs.into_iter();
@@ -796,8 +880,10 @@ impl DispatchLoop {
             let workflow_id = spec.and_then(|s| s.workflow_id.as_deref());
             if let Some(workflow_id) = workflow_id {
                 if !workflow_id.is_empty() {
-                    let is_eligible =
-                        eligible.as_ref().map(|e| e.contains(&job.id)).unwrap_or(false);
+                    let is_eligible = eligible
+                        .as_ref()
+                        .map(|e| e.contains(&job.id))
+                        .unwrap_or(false);
                     if !is_eligible {
                         continue;
                     }
@@ -827,7 +913,10 @@ impl DispatchLoop {
 
             let empty_selector = std::collections::HashMap::new();
             let selector = spec.map(|s| &s.node_selector).unwrap_or(&empty_selector);
-            let gpus = spec.and_then(|s| s.resources.as_ref()).map(|r| r.gpus).unwrap_or(0);
+            let gpus = spec
+                .and_then(|s| s.resources.as_ref())
+                .map(|r| r.gpus)
+                .unwrap_or(0);
 
             let node = match self.scheduler.pick_for_job(selector, gpus) {
                 Ok(node) => node,
@@ -847,8 +936,9 @@ impl DispatchLoop {
                 Err(SchedulerError::NoHealthyNodes) => {
                     tracing::debug!(job_id = %job.id, "dispatch: no healthy nodes, will retry");
                     if job.unschedulable_reason.as_deref() != Some(REASON_NO_HEALTHY_NODE) {
-                        if let Err(err) =
-                            self.jobs.set_unschedulable_reason(&job.id, Some(REASON_NO_HEALTHY_NODE))
+                        if let Err(err) = self
+                            .jobs
+                            .set_unschedulable_reason(&job.id, Some(REASON_NO_HEALTHY_NODE))
                         {
                             tracing::warn!(job_id = %job.id, %err, "dispatch: persist unschedulable reason failed");
                         }
@@ -864,8 +954,14 @@ impl DispatchLoop {
                 }
             }
 
-            let opts = TransitionOptions { node_id: Some(node.node_id.clone()), ..Default::default() };
-            if let Err(err) = self.jobs.transition(&job.id, JobStatus::Scheduled, opts.clone()) {
+            let opts = TransitionOptions {
+                node_id: Some(node.node_id.clone()),
+                ..Default::default()
+            };
+            if let Err(err) = self
+                .jobs
+                .transition(&job.id, JobStatus::Scheduled, opts.clone())
+            {
                 tracing::warn!(job_id = %job.id, %err, "dispatch: schedule transition failed");
                 continue;
             }
@@ -904,10 +1000,11 @@ impl DispatchLoop {
     /// holds, because a job held back by the in-flight cap or by an
     /// unschedulable check is resolved again on every tick.
     fn resolve_inputs_for_dispatch(&self, job: &mut helion_scheduler::record::JobRecord) -> bool {
-        let has_from = job
-            .spec
-            .as_ref()
-            .is_some_and(|s| s.inputs.iter().any(|i| i.from.as_deref().is_some_and(|f| !f.is_empty())));
+        let has_from = job.spec.as_ref().is_some_and(|s| {
+            s.inputs
+                .iter()
+                .any(|i| i.from.as_deref().is_some_and(|f| !f.is_empty()))
+        });
         if !has_from {
             return true;
         }
@@ -918,9 +1015,14 @@ impl DispatchLoop {
                 if let Some(bus) = &self.event_bus {
                     let spec = job.spec.as_ref();
                     let from = spec
-                        .and_then(|s| s.inputs.iter().find_map(|i| i.from.as_deref().filter(|f| !f.is_empty())))
+                        .and_then(|s| {
+                            s.inputs
+                                .iter()
+                                .find_map(|i| i.from.as_deref().filter(|f| !f.is_empty()))
+                        })
                         .unwrap_or("");
-                    let (upstream, output_name) = helion_dag::split_dot_ref(from).unwrap_or((from, ""));
+                    let (upstream, output_name) =
+                        helion_dag::split_dot_ref(from).unwrap_or((from, ""));
                     let workflow_id = spec.and_then(|s| s.workflow_id.as_deref()).unwrap_or("");
                     bus.publish(Event::new(
                         topics::ML_RESOLVE_FAILED,
@@ -966,7 +1068,10 @@ impl DispatchLoop {
     /// deterministic (the upstream did not produce the output), so a retry
     /// would fail the same way.
     fn fail_before_dispatch(&self, id: &str, msg: String) {
-        let opts = TransitionOptions { err_msg: Some(msg), ..Default::default() };
+        let opts = TransitionOptions {
+            err_msg: Some(msg),
+            ..Default::default()
+        };
         match self.jobs.transition(id, JobStatus::Failed, opts) {
             Ok(_) => {
                 if let Some(w) = &self.workflows {
@@ -1024,7 +1129,10 @@ fn send_to_node(
         let _ = jobs.transition(
             &job.id,
             JobStatus::Failed,
-            TransitionOptions { err_msg: Some(format!("dispatch failed: {err}")), ..Default::default() },
+            TransitionOptions {
+                err_msg: Some(format!("dispatch failed: {err}")),
+                ..Default::default()
+            },
         );
         return;
     }
@@ -1078,7 +1186,10 @@ mod tests {
         NodeRecord {
             node_id: id.to_string(),
             address: format!("{id}:9000"),
-            labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            labels: labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
             total_gpus: 0,
             ..Default::default()
         }
@@ -1110,9 +1221,10 @@ mod tests {
         let jobs = new_store();
         jobs.submit_record(JobRecord::new("j1")).unwrap();
 
-        let source = Arc::new(FakeSource { nodes: vec![node("n1", &[])] });
-        let scheduler =
-            Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let loop_ = DispatchLoop::new(
             Arc::clone(&jobs),
@@ -1125,7 +1237,10 @@ mod tests {
         // The RPC fires on a spawned blocking task — give it a moment.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        assert_eq!(dispatcher.calls.lock().unwrap().as_slice(), &["j1".to_string()]);
+        assert_eq!(
+            dispatcher.calls.lock().unwrap().as_slice(),
+            &["j1".to_string()]
+        );
         let record = jobs.get("j1").unwrap();
         assert_eq!(record.status(), JobStatus::Dispatching);
         assert_eq!(record.node_id.as_deref(), Some("n1"));
@@ -1140,21 +1255,31 @@ mod tests {
 
         let mut already_dispatched = JobRecord::new("running");
         already_dispatched.spec = Some(helion_scheduler::record::JobSpec {
-            resources: Some(helion_scheduler::record::ResourceRequestRecord { gpus: 1, ..Default::default() }),
+            resources: Some(helion_scheduler::record::ResourceRequestRecord {
+                gpus: 1,
+                ..Default::default()
+            }),
             ..Default::default()
         });
         jobs.submit_record(already_dispatched).unwrap();
         jobs.transition(
             "running",
             JobStatus::Dispatching,
-            TransitionOptions { node_id: Some("n1".to_string()), ..Default::default() },
+            TransitionOptions {
+                node_id: Some("n1".to_string()),
+                ..Default::default()
+            },
         )
         .unwrap();
-        jobs.transition("running", JobStatus::Running, TransitionOptions::default()).unwrap();
+        jobs.transition("running", JobStatus::Running, TransitionOptions::default())
+            .unwrap();
 
         let mut pending = JobRecord::new("j1");
         pending.spec = Some(helion_scheduler::record::JobSpec {
-            resources: Some(helion_scheduler::record::ResourceRequestRecord { gpus: 1, ..Default::default() }),
+            resources: Some(helion_scheduler::record::ResourceRequestRecord {
+                gpus: 1,
+                ..Default::default()
+            }),
             ..Default::default()
         });
         jobs.submit_record(pending).unwrap();
@@ -1162,8 +1287,7 @@ mod tests {
         let mut n1 = node("n1", &[]);
         n1.total_gpus = 1;
         let source = Arc::new(FakeSource { nodes: vec![n1] });
-        let scheduler =
-            Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let loop_ = DispatchLoop::new(
             jobs.clone(),
@@ -1190,9 +1314,10 @@ mod tests {
         });
         jobs.submit_record(record).unwrap();
 
-        let source = Arc::new(FakeSource { nodes: vec![node("n1", &[])] });
-        let scheduler =
-            Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let loop_ = DispatchLoop::new(
             jobs.clone(),
@@ -1206,7 +1331,10 @@ mod tests {
         assert!(dispatcher.calls.lock().unwrap().is_empty());
         let record = jobs.get("j1").unwrap();
         assert_eq!(record.status(), JobStatus::Pending);
-        assert_eq!(record.unschedulable_reason.as_deref(), Some(REASON_NO_MATCHING_LABEL));
+        assert_eq!(
+            record.unschedulable_reason.as_deref(),
+            Some(REASON_NO_MATCHING_LABEL)
+        );
     }
 
     #[tokio::test]
@@ -1215,8 +1343,7 @@ mod tests {
         jobs.submit_record(JobRecord::new("j1")).unwrap();
 
         let source = Arc::new(FakeSource { nodes: vec![] });
-        let scheduler =
-            Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let loop_ = DispatchLoop::new(
             jobs.clone(),
@@ -1246,9 +1373,10 @@ mod tests {
         });
         jobs.submit_record(record).unwrap();
 
-        let source = Arc::new(FakeSource { nodes: vec![node("n1", &[])] });
-        let scheduler =
-            Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let loop_ = DispatchLoop::new(
             jobs.clone(),
@@ -1268,10 +1396,14 @@ mod tests {
         let jobs = new_store();
         jobs.submit_record(JobRecord::new("j1")).unwrap();
 
-        let source = Arc::new(FakeSource { nodes: vec![node("n1", &[])] });
-        let scheduler =
-            Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
-        let dispatcher = Arc::new(RecordingDispatcher { fail: true, ..Default::default() });
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let dispatcher = Arc::new(RecordingDispatcher {
+            fail: true,
+            ..Default::default()
+        });
         let loop_ = DispatchLoop::new(
             jobs.clone(),
             scheduler,
@@ -1297,7 +1429,9 @@ mod tests {
         });
         jobs.submit_record(record).unwrap();
 
-        let source = Arc::new(FakeSource { nodes: vec![node("n1", &[])] });
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
         let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let bus = helion_events::EventBus::new(0);
@@ -1331,7 +1465,9 @@ mod tests {
         });
         jobs.submit_record(record).unwrap();
 
-        let source = Arc::new(FakeSource { nodes: vec![node("n1", &[])] });
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
         let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let bus = helion_events::EventBus::new(4);
@@ -1363,9 +1499,14 @@ mod tests {
         // without waiting for the (long) ticker interval.
         let dir = tempdir().unwrap();
         let bus = helion_events::EventBus::new(0);
-        let jobs = Arc::new(JobStore::open(dir.path().join("jobs.redb")).unwrap().with_event_bus(bus.clone()));
+        let jobs = Arc::new(
+            JobStore::open(dir.path().join("jobs.redb"))
+                .unwrap()
+                .with_event_bus(bus.clone()),
+        );
         let wf_store = Arc::new(
-            helion_scheduler::workflow_store::WorkflowStore::open(dir.path().join("wf.redb")).unwrap(),
+            helion_scheduler::workflow_store::WorkflowStore::open(dir.path().join("wf.redb"))
+                .unwrap(),
         );
         let w = helion_scheduler::workflow::Workflow::new(
             "wf1",
@@ -1380,7 +1521,9 @@ mod tests {
         wf_store.submit(w).unwrap();
         wf_store.start("wf1", &jobs).unwrap();
 
-        let source = Arc::new(FakeSource { nodes: vec![node("n1", &[])] });
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
         let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
         let dispatcher = Arc::new(RecordingDispatcher::default());
         let loop_ = Arc::new(
@@ -1403,8 +1546,10 @@ mod tests {
 
         // Completing "a" publishes job.completed, which run_event_trigger
         // should react to well within the 3600s ticker interval.
-        jobs.transition("wf1/a", JobStatus::Running, Default::default()).unwrap();
-        jobs.transition("wf1/a", JobStatus::Completed, Default::default()).unwrap();
+        jobs.transition("wf1/a", JobStatus::Running, Default::default())
+            .unwrap();
+        jobs.transition("wf1/a", JobStatus::Completed, Default::default())
+            .unwrap();
         wf_store.on_job_completed("wf1/a", JobStatus::Completed, &jobs);
 
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1427,7 +1572,10 @@ mod tests {
         let selector: std::collections::HashMap<String, String> =
             [("gpu".to_string(), "a100".to_string())].into();
 
-        assert_eq!(classify_unschedulable(&[], &selector), REASON_NO_MATCHING_LABEL);
+        assert_eq!(
+            classify_unschedulable(&[], &selector),
+            REASON_NO_MATCHING_LABEL
+        );
         assert_eq!(
             classify_unschedulable(&[node("n1", &[("gpu", "a100")])], &selector),
             REASON_ALL_MATCHING_STALE,

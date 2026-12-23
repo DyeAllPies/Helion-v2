@@ -150,7 +150,12 @@ impl Server {
     /// are logged, never surfaced to the Dispatch caller. Thin wrapper
     /// over the free function so the (detached, `'static`) service-job
     /// background task can call the same logic without borrowing `&self`.
-    async fn report_result_and_logs(&self, job_id: &str, result: &RunResponse, outputs: &[ResolvedOutput]) {
+    async fn report_result_and_logs(
+        &self,
+        job_id: &str,
+        result: &RunResponse,
+        outputs: &[ResolvedOutput],
+    ) {
         report_result_and_logs_with(&self.coordinator, &self.node_id, job_id, result, outputs).await
     }
 
@@ -234,7 +239,11 @@ fn to_coordinator_usage(u: &crate::runtime_proto::JobUsage) -> Option<JobUsage> 
     }
     Some(JobUsage {
         memory_reported: u.memory_reported,
-        peak_memory_bytes: if u.memory_reported { u.peak_memory_bytes } else { 0 },
+        peak_memory_bytes: if u.memory_reported {
+            u.peak_memory_bytes
+        } else {
+            0
+        },
         cpu_reported: u.cpu_reported,
         cpu_time_us: if u.cpu_reported { u.cpu_time_us } else { 0 },
     })
@@ -321,7 +330,13 @@ async fn run_and_report_service(
         }
         Err(e) => {
             tracing::error!(job_id = %job_id, error = %format!("{e:#}"), "runtime error (service)");
-            report_failure_with(&coordinator, &node_id, &job_id, &format!("runtime dispatch failed: {e:#}")).await;
+            report_failure_with(
+                &coordinator,
+                &node_id,
+                &job_id,
+                &format!("runtime dispatch failed: {e:#}"),
+            )
+            .await;
         }
     }
 }
@@ -345,7 +360,8 @@ impl NodeService for Server {
         // with no bindings skips the stager entirely; a stager-less node
         // that receives bindings refuses the job rather than running it
         // blind to its declared I/O.
-        let has_bindings = !req.inputs.is_empty() || !req.outputs.is_empty() || !req.working_dir.is_empty();
+        let has_bindings =
+            !req.inputs.is_empty() || !req.outputs.is_empty() || !req.working_dir.is_empty();
         let prepared = if has_bindings {
             let Some(stager) = &self.stager else {
                 self.running_jobs.fetch_sub(1, Ordering::SeqCst);
@@ -353,7 +369,10 @@ impl NodeService for Server {
                 self.report_failure(&req.job_id, msg).await;
                 return Ok(Response::new(reject(&req.job_id, msg)));
             };
-            match stager.prepare(&req.job_id, &req.working_dir, &req.inputs, &req.outputs).await {
+            match stager
+                .prepare(&req.job_id, &req.working_dir, &req.inputs, &req.outputs)
+                .await
+            {
                 Ok(p) => Some(p),
                 Err(e) => {
                     self.running_jobs.fetch_sub(1, Ordering::SeqCst);
@@ -389,7 +408,8 @@ impl NodeService for Server {
             match self.gpus.allocate(&req.job_id, req.gpus) {
                 Ok(lease) => {
                     if let Some(lease) = &lease {
-                        env = with_cuda_visible_devices(&env, &visible_devices_env(lease.indices()));
+                        env =
+                            with_cuda_visible_devices(&env, &visible_devices_env(lease.indices()));
                     }
                     lease
                 }
@@ -452,7 +472,11 @@ impl NodeService for Server {
                 _gpu_lease,
                 done_tx,
             ));
-            return Ok(Response::new(DispatchAck { job_id: req.job_id, accepted: true, error: String::new() }));
+            return Ok(Response::new(DispatchAck {
+                job_id: req.job_id,
+                accepted: true,
+                error: String::new(),
+            }));
         }
 
         let result = self.runtime.run(run_req).await;
@@ -478,14 +502,23 @@ impl NodeService for Server {
 
         match result {
             Ok(resp) if resp.error.is_empty() => {
-                self.report_result_and_logs(&req.job_id, &resp, &outputs).await;
-                Ok(Response::new(DispatchAck { job_id: req.job_id, accepted: true, error: String::new() }))
+                self.report_result_and_logs(&req.job_id, &resp, &outputs)
+                    .await;
+                Ok(Response::new(DispatchAck {
+                    job_id: req.job_id,
+                    accepted: true,
+                    error: String::new(),
+                }))
             }
             Ok(resp) => {
-                self.report_result_and_logs(&req.job_id, &resp, &outputs).await;
+                self.report_result_and_logs(&req.job_id, &resp, &outputs)
+                    .await;
                 Ok(Response::new(reject(&req.job_id, &resp.error)))
             }
-            Err(e) => Ok(Response::new(reject(&req.job_id, &format!("runtime dispatch failed: {e:#}")))),
+            Err(e) => Ok(Response::new(reject(
+                &req.job_id,
+                &format!("runtime dispatch failed: {e:#}"),
+            ))),
         }
     }
 
@@ -511,7 +544,11 @@ impl NodeService for Server {
 }
 
 fn reject(job_id: &str, error: &str) -> DispatchAck {
-    DispatchAck { job_id: job_id.to_string(), accepted: false, error: error.to_string() }
+    DispatchAck {
+        job_id: job_id.to_string(),
+        accepted: false,
+        error: error.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -524,7 +561,10 @@ mod tests {
     async fn dispatch_rejects_empty_job_id() {
         let server = Server::new("/nonexistent.sock", "node-1");
         let err = server
-            .dispatch(Request::new(DispatchRequest { job_id: String::new(), ..Default::default() }))
+            .dispatch(Request::new(DispatchRequest {
+                job_id: String::new(),
+                ..Default::default()
+            }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -534,7 +574,11 @@ mod tests {
     async fn dispatch_rejects_gpu_jobs_on_cpu_only_node() {
         let server = Server::new("/nonexistent.sock", "node-1");
         let ack = server
-            .dispatch(Request::new(DispatchRequest { job_id: "j1".into(), gpus: 1, ..Default::default() }))
+            .dispatch(Request::new(DispatchRequest {
+                job_id: "j1".into(),
+                gpus: 1,
+                ..Default::default()
+            }))
             .await
             .unwrap()
             .into_inner();
@@ -546,7 +590,11 @@ mod tests {
     async fn dispatch_rejects_gpu_jobs_exceeding_capacity() {
         let server = Server::new("/nonexistent.sock", "node-1").with_total_gpus(2);
         let ack = server
-            .dispatch(Request::new(DispatchRequest { job_id: "j1".into(), gpus: 3, ..Default::default() }))
+            .dispatch(Request::new(DispatchRequest {
+                job_id: "j1".into(),
+                gpus: 3,
+                ..Default::default()
+            }))
             .await
             .unwrap()
             .into_inner();
@@ -559,7 +607,10 @@ mod tests {
     fn gpu_socket_path() -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("helion-node-test-gpu-{}-{n}.sock", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "helion-node-test-gpu-{}-{n}.sock",
+            std::process::id()
+        ))
     }
 
     /// Spins up a minimal fake helion-runtime over UDS that decodes the
@@ -583,10 +634,11 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
 
         let server_task = tokio::spawn(async move {
-            let (mut stream, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
-                .await
-                .expect("no client connected to the fake runtime within 10s")
-                .unwrap();
+            let (mut stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                    .await
+                    .expect("no client connected to the fake runtime within 10s")
+                    .unwrap();
             let mut hdr = [0u8; 8];
             stream.read_exact(&mut hdr).await.unwrap();
             let length = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
@@ -594,7 +646,11 @@ mod tests {
             stream.read_exact(&mut payload).await.unwrap();
             let req = PbRunRequest::decode(payload.as_slice()).unwrap();
 
-            let resp = PbRunResponse { job_id: req.job_id.clone(), exit_code: 0, ..Default::default() };
+            let resp = PbRunResponse {
+                job_id: req.job_id.clone(),
+                exit_code: 0,
+                ..Default::default()
+            };
             let body = resp.encode_to_vec();
             let mut out_hdr = [0u8; 8];
             out_hdr[0..4].copy_from_slice(&2u32.to_be_bytes()); // MSG_RUN_RESPONSE
@@ -605,7 +661,8 @@ mod tests {
             req.env
         });
 
-        let server = Server::new(path.to_string_lossy().into_owned(), "node-1").with_total_gpus(total_gpus);
+        let server =
+            Server::new(path.to_string_lossy().into_owned(), "node-1").with_total_gpus(total_gpus);
         let ack = server
             .dispatch(Request::new(DispatchRequest {
                 job_id: "j1".into(),
@@ -633,14 +690,20 @@ mod tests {
     #[tokio::test]
     async fn dispatch_stamps_cuda_visible_devices_for_gpu_job() {
         let env = capture_run_request_env(2, 4).await;
-        assert_eq!(env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0,1"));
+        assert_eq!(
+            env.get("CUDA_VISIBLE_DEVICES").map(String::as_str),
+            Some("0,1")
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn dispatch_hides_devices_for_cpu_job_on_gpu_node() {
         let env = capture_run_request_env(0, 4).await;
-        assert_eq!(env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some(""));
+        assert_eq!(
+            env.get("CUDA_VISIBLE_DEVICES").map(String::as_str),
+            Some("")
+        );
     }
 
     #[cfg(unix)]
@@ -661,7 +724,11 @@ mod tests {
         let ack = server
             .dispatch(Request::new(DispatchRequest {
                 job_id: "j1".into(),
-                service: Some(ServiceSpec { port: 8080, health_path: "/healthz".into(), health_initial_ms: 0 }),
+                service: Some(ServiceSpec {
+                    port: 8080,
+                    health_path: "/healthz".into(),
+                    health_initial_ms: 0,
+                }),
                 ..Default::default()
             }))
             .await
@@ -671,7 +738,11 @@ mod tests {
         // fail fast too — the real signal that Dispatch didn't block is
         // `accepted` being true (a sync path would reject on connect
         // failure) rather than elapsed time alone.
-        assert!(ack.accepted, "service dispatch should ACK immediately: {}", ack.error);
+        assert!(
+            ack.accepted,
+            "service dispatch should ACK immediately: {}",
+            ack.error
+        );
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
@@ -681,7 +752,11 @@ mod tests {
         let ack = server
             .dispatch(Request::new(DispatchRequest {
                 job_id: "j1".into(),
-                service: Some(ServiceSpec { port: 0, health_path: String::new(), health_initial_ms: 0 }),
+                service: Some(ServiceSpec {
+                    port: 0,
+                    health_path: String::new(),
+                    health_initial_ms: 0,
+                }),
                 ..Default::default()
             }))
             .await
@@ -724,7 +799,9 @@ mod tests {
 
         let artifacts_dir = tempfile::tempdir().unwrap();
         let work_dir = tempfile::tempdir().unwrap();
-        let store = LocalStore::new(artifacts_dir.path().to_str().unwrap()).await.unwrap();
+        let store = LocalStore::new(artifacts_dir.path().to_str().unwrap())
+            .await
+            .unwrap();
 
         // Seed an input artifact the job will download.
         let mut payload = std::io::Cursor::new(b"training-data".to_vec());
@@ -767,7 +844,11 @@ mod tests {
     async fn dispatch_surfaces_runtime_connect_failure() {
         let server = Server::new("/nonexistent.sock", "node-1");
         let ack = server
-            .dispatch(Request::new(DispatchRequest { job_id: "j1".into(), command: "/bin/echo".into(), ..Default::default() }))
+            .dispatch(Request::new(DispatchRequest {
+                job_id: "j1".into(),
+                command: "/bin/echo".into(),
+                ..Default::default()
+            }))
             .await
             .unwrap()
             .into_inner();
@@ -778,7 +859,11 @@ mod tests {
     #[tokio::test]
     async fn get_metrics_reports_zero_when_idle() {
         let server = Server::new("/nonexistent.sock", "node-1");
-        let metrics = server.get_metrics(Request::new(Empty {})).await.unwrap().into_inner();
+        let metrics = server
+            .get_metrics(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(metrics.node_id, "node-1");
         assert_eq!(metrics.running_jobs, 0);
         assert_eq!(metrics.total_jobs, 0);
@@ -803,7 +888,11 @@ mod tests {
         }
 
         type HeartbeatStream = std::pin::Pin<
-            Box<dyn tonic::codegen::tokio_stream::Stream<Item = Result<helion_proto::HeartbeatAck, Status>> + Send>,
+            Box<
+                dyn tonic::codegen::tokio_stream::Stream<
+                        Item = Result<helion_proto::HeartbeatAck, Status>,
+                    > + Send,
+            >,
         >;
 
         async fn heartbeat(
@@ -813,7 +902,10 @@ mod tests {
             unimplemented!()
         }
 
-        async fn report_result(&self, request: Request<JobResult>) -> Result<Response<Ack>, Status> {
+        async fn report_result(
+            &self,
+            request: Request<JobResult>,
+        ) -> Result<Response<Ack>, Status> {
             self.results.lock().unwrap().push(request.into_inner());
             Ok(Response::new(Ack { ok: true }))
         }
@@ -837,7 +929,8 @@ mod tests {
         }
     }
 
-    async fn spawn_recording_coordinator() -> (std::net::SocketAddr, std::sync::Arc<RecordingCoordinator>) {
+    async fn spawn_recording_coordinator(
+    ) -> (std::net::SocketAddr, std::sync::Arc<RecordingCoordinator>) {
         use helion_proto::coordinator_service_server::CoordinatorServiceServer;
 
         let coordinator = std::sync::Arc::new(RecordingCoordinator {

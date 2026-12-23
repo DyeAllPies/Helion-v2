@@ -95,5 +95,7 @@ fn create_parent(dir: &std::path::Path) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir).context("create identity file directory")
+    builder
+        .create(dir)
+        .context("create identity file directory")
 }

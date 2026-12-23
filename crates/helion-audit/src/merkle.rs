@@ -111,7 +111,10 @@ mod tests {
     fn odd_layer_pads_by_duplicating_last_node() {
         let leaves: Vec<Vec<u8>> = vec![sha256_sum(b"a"), sha256_sum(b"b"), sha256_sum(b"c")];
         let root = merkle_root(&leaves).unwrap();
-        let expected = hash_pair(&hash_pair(&leaves[0], &leaves[1]), &hash_pair(&leaves[2], &leaves[2]));
+        let expected = hash_pair(
+            &hash_pair(&leaves[0], &leaves[1]),
+            &hash_pair(&leaves[2], &leaves[2]),
+        );
         assert_eq!(root, expected);
     }
 
@@ -128,7 +131,10 @@ mod tests {
     #[test]
     fn proof_index_out_of_range_errors() {
         let leaves: Vec<Vec<u8>> = vec![sha256_sum(b"a")];
-        assert!(matches!(merkle_proof(&leaves, 1), Err(Error::ProofIndexRange)));
+        assert!(matches!(
+            merkle_proof(&leaves, 1),
+            Err(Error::ProofIndexRange)
+        ));
     }
 
     #[test]

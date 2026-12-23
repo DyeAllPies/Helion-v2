@@ -44,7 +44,9 @@ pub fn validate_url(raw: &str) -> Result<(), ValidationError> {
     }
     let parsed = url::Url::parse(raw).map_err(|e| ValidationError::InvalidUrl(e.to_string()))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(ValidationError::InvalidUrl("scheme must be http or https".to_string()));
+        return Err(ValidationError::InvalidUrl(
+            "scheme must be http or https".to_string(),
+        ));
     }
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(ValidationError::InvalidUrl("missing host".to_string()));
@@ -57,7 +59,8 @@ pub fn validate_url(raw: &str) -> Result<(), ValidationError> {
         };
         if blocked {
             return Err(ValidationError::InvalidUrl(
-                "host resolves to a loopback, link-local, private, or multicast address".to_string(),
+                "host resolves to a loopback, link-local, private, or multicast address"
+                    .to_string(),
             ));
         }
     }
@@ -129,7 +132,10 @@ mod tests {
 
     #[test]
     fn rejects_empty_url() {
-        assert_eq!(validate_url(""), Err(ValidationError::InvalidUrl("empty".to_string())));
+        assert_eq!(
+            validate_url(""),
+            Err(ValidationError::InvalidUrl("empty".to_string()))
+        );
     }
 
     #[test]
@@ -144,7 +150,10 @@ mod tests {
 
     #[test]
     fn rejects_empty_topic() {
-        assert_eq!(validate_topics(&["".to_string()]), Err(ValidationError::EmptyTopic));
+        assert_eq!(
+            validate_topics(&["".to_string()]),
+            Err(ValidationError::EmptyTopic)
+        );
     }
 
     #[test]
@@ -160,8 +169,14 @@ mod tests {
 
     #[test]
     fn rejects_31_byte_secret() {
-        assert_eq!(validate_secret(&"a".repeat(31)), Err(ValidationError::SecretTooShort(31)));
-        assert_eq!(validate_secret("shh"), Err(ValidationError::SecretTooShort(3)));
+        assert_eq!(
+            validate_secret(&"a".repeat(31)),
+            Err(ValidationError::SecretTooShort(31))
+        );
+        assert_eq!(
+            validate_secret("shh"),
+            Err(ValidationError::SecretTooShort(3))
+        );
     }
 
     #[test]
@@ -171,7 +186,10 @@ mod tests {
         // 15 two-byte chars + 1 ASCII = 31 bytes (16 chars): rejected.
         let s = format!("{}a", "\u{e9}".repeat(15));
         assert_eq!(s.chars().count(), 16);
-        assert_eq!(validate_secret(&s), Err(ValidationError::SecretTooShort(31)));
+        assert_eq!(
+            validate_secret(&s),
+            Err(ValidationError::SecretTooShort(31))
+        );
     }
 
     #[test]
@@ -186,9 +204,9 @@ mod tests {
             "172.16.0.1",
             "192.168.1.1",
             "0.0.0.0",
-            "224.0.0.1",  // multicast
-            "fc00::1",    // unique local
-            "fe80::1",    // link-local
+            "224.0.0.1",        // multicast
+            "fc00::1",          // unique local
+            "fe80::1",          // link-local
             "::ffff:127.0.0.1", // IPv4-mapped loopback
         ] {
             let ip: std::net::IpAddr = addr.parse().unwrap();

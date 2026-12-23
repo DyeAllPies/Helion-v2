@@ -60,7 +60,10 @@ pub fn router(state: GroupsApiState) -> Router {
         .route("/admin/groups", post(create_group).get(list_groups))
         .route("/admin/groups/{name}", get(get_group).delete(delete_group))
         .route("/admin/groups/{name}/members", post(add_member))
-        .route("/admin/groups/{name}/members/{principal}", axum::routing::delete(remove_member))
+        .route(
+            "/admin/groups/{name}/members/{principal}",
+            axum::routing::delete(remove_member),
+        )
         .with_state(state)
 }
 
@@ -70,7 +73,13 @@ struct ErrorResponse {
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
-    (status, Json(ErrorResponse { error: message.into() })).into_response()
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
@@ -93,7 +102,9 @@ fn group_error_response(err: GroupError) -> axum::response::Response {
 /// Mirrors `groupToResponse`'s `time.RFC3339` formatting via the `time`
 /// crate already pulled in for `webauthn_handlers`.
 fn iso8601(t: std::time::SystemTime) -> String {
-    time::OffsetDateTime::from(t).format(&time::format_description::well_known::Rfc3339).expect("valid timestamp")
+    time::OffsetDateTime::from(t)
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("valid timestamp")
 }
 
 #[derive(Serialize)]
@@ -136,19 +147,30 @@ struct GroupAddMemberRequest {
 
 async fn create_group(
     State(state): State<GroupsApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Json(req): Json<GroupCreateRequest>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
         return resp;
     }
-    if let Err(resp) =
-        webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), &principal, &auth_method, "/admin/groups")
-            .await
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/admin/groups",
+    )
+    .await
     {
         return resp;
     }
-    match state.groups.create(&req.name, &req.members, &principal.id()) {
+    match state
+        .groups
+        .create(&req.name, &req.members, &principal.id())
+    {
         Ok(g) => (StatusCode::CREATED, Json(group_to_response(&g))).into_response(),
         Err(err) => group_error_response(err),
     }
@@ -156,7 +178,10 @@ async fn create_group(
 
 async fn get_group(
     State(state): State<GroupsApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Path(name): Path<String>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
@@ -181,21 +206,33 @@ async fn get_group(
 
 async fn list_groups(
     State(state): State<GroupsApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
         return resp;
     }
-    if let Err(resp) =
-        webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), &principal, &auth_method, "/admin/groups")
-            .await
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/admin/groups",
+    )
+    .await
     {
         return resp;
     }
     match state.groups.list() {
         Ok(all) => {
             let groups: Vec<GroupResponse> = all.iter().map(group_to_response).collect();
-            Json(GroupListResponse { total: groups.len(), groups }).into_response()
+            Json(GroupListResponse {
+                total: groups.len(),
+                groups,
+            })
+            .into_response()
         }
         Err(err) => group_error_response(err),
     }
@@ -203,7 +240,10 @@ async fn list_groups(
 
 async fn delete_group(
     State(state): State<GroupsApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Path(name): Path<String>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
@@ -228,7 +268,10 @@ async fn delete_group(
 
 async fn add_member(
     State(state): State<GroupsApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Path(name): Path<String>,
     Json(req): Json<GroupAddMemberRequest>,
 ) -> axum::response::Response {
@@ -254,7 +297,10 @@ async fn add_member(
 
 async fn remove_member(
     State(state): State<GroupsApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Path((name, principal_id)): Path<(String, String)>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
@@ -283,14 +329,21 @@ mod tests {
     use std::net::SocketAddr;
     use tempfile::tempdir;
 
-    fn open_state() -> (tempfile::TempDir, GroupsApiState, Arc<helion_auth::TokenManager>) {
+    fn open_state() -> (
+        tempfile::TempDir,
+        GroupsApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         let dir = tempdir().unwrap();
         let groups = Arc::new(GroupStore::open(dir.path().join("groups")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let state = GroupsApiState {
             groups,
-            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            auth: AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
             audit: None,
             webauthn_tier: helion_webauthn::Tier::Off,
         };
@@ -310,15 +363,22 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn create_then_get_round_trips() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -330,7 +390,11 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 201);
 
-        let resp = client.get(format!("http://{addr}/admin/groups/ml-team")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/groups/ml-team"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["name"], "ml-team");
@@ -339,7 +403,9 @@ mod tests {
     #[tokio::test]
     async fn non_admin_is_forbidden() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/admin/groups"))
@@ -353,7 +419,9 @@ mod tests {
     #[tokio::test]
     async fn member_add_and_remove_round_trip() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -371,17 +439,27 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 204);
 
-        let resp = client.get(format!("http://{addr}/admin/groups/ml-team")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/groups/ml-team"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["members"], serde_json::json!(["user:bob"]));
 
         let resp = client
-            .delete(format!("http://{addr}/admin/groups/ml-team/members/user:bob"))
+            .delete(format!(
+                "http://{addr}/admin/groups/ml-team/members/user:bob"
+            ))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), 204);
-        let resp = client.get(format!("http://{addr}/admin/groups/ml-team")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/groups/ml-team"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         // `members` is `skip_serializing_if = "Vec::is_empty"` (mirrors
         // Go's `json:"members,omitempty"`), so an empty list is omitted
@@ -392,7 +470,9 @@ mod tests {
     #[tokio::test]
     async fn delete_group_then_get_is_404() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -402,29 +482,51 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let resp = client.delete(format!("http://{addr}/admin/groups/ml-team")).send().await.unwrap();
+        let resp = client
+            .delete(format!("http://{addr}/admin/groups/ml-team"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 204);
-        let resp = client.get(format!("http://{addr}/admin/groups/ml-team")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/groups/ml-team"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 404);
     }
 
     #[tokio::test]
     async fn create_duplicate_is_409() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
         let body = serde_json::json!({"name": "ml-team"});
 
-        client.post(format!("http://{addr}/admin/groups")).json(&body).send().await.unwrap();
-        let resp = client.post(format!("http://{addr}/admin/groups")).json(&body).send().await.unwrap();
+        client
+            .post(format!("http://{addr}/admin/groups"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let resp = client
+            .post(format!("http://{addr}/admin/groups"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 409);
     }
 
     #[tokio::test]
     async fn list_returns_created_groups() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
         for name in ["a-team", "b-team"] {
@@ -435,7 +537,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let resp = client.get(format!("http://{addr}/admin/groups")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/groups"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 2);
     }

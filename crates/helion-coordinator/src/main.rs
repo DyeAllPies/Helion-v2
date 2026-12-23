@@ -93,14 +93,16 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
-    admin_router, analytics_router, artifact_router, build_webauthn, cluster_router, federation_enrollment_router,
-    groups_router, job_router, log_router, registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
-    service_router, shares_router, webauthn_router, webhook_router, workflow_router, ws_router,
-    AdminApiState, AnalyticsApiState, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
-    DispatchLoop, EnrolledClusters, FederationClusterStore, FederationEnrollmentApiState, GroupsApiState, GrpcNodeDispatcher, JobApiState, NodeDialConfig, LogApiState, RegistryApiState,
-    RevocationApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
-    SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState, RateLimiter,
-    GLOBAL_BURST, GLOBAL_RATE,
+    admin_router, analytics_router, artifact_router, build_webauthn, cluster_router,
+    federation_enrollment_router, groups_router, job_router, log_router, registry_router,
+    revocation_router, secret_policy_router, secretstore_admin_router, service_router,
+    shares_router, webauthn_router, webhook_router, workflow_router, ws_router, AdminApiState,
+    AnalyticsApiState, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
+    DispatchLoop, EnrolledClusters, FederationClusterStore, FederationEnrollmentApiState,
+    GroupsApiState, GrpcNodeDispatcher, JobApiState, LogApiState, NodeDialConfig, RateLimiter,
+    RegistryApiState, RevocationApiState, SecretPolicyApiState, SecretStoreAdminApiState,
+    ServiceApiState, SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState,
+    WsApiState, GLOBAL_BURST, GLOBAL_RATE,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -145,12 +147,16 @@ fn rest_server_config(
     cert_pem: &str,
     key_pem: &str,
     pqc_required: bool,
-) -> Result<(Arc<rustls::ServerConfig>, helion_pqcrypto::strict::KxPosture)> {
+) -> Result<(
+    Arc<rustls::ServerConfig>,
+    helion_pqcrypto::strict::KxPosture,
+)> {
     helion_pqcrypto::ca::ensure_crypto_provider();
     let cfg = ca
         .server_tls_config_with_client_auth(cert_pem, key_pem, false)
         .context("configure REST TLS")?;
-    let posture = helion_pqcrypto::strict::enforce_server_config("REST listener", pqc_required, &cfg)?;
+    let posture =
+        helion_pqcrypto::strict::enforce_server_config("REST listener", pqc_required, &cfg)?;
     Ok((Arc::new(cfg), posture))
 }
 
@@ -166,7 +172,9 @@ fn renew_coordinator_identity(
     grpc_tx: &tokio::sync::watch::Sender<Arc<rustls::ServerConfig>>,
     rest_tls: Option<&axum_server::tls_rustls::RustlsConfig>,
 ) -> Result<String> {
-    let issued = ca.issue_node_cert(identity, &[]).context("issue coordinator certificate")?;
+    let issued = ca
+        .issue_node_cert(identity, &[])
+        .context("issue coordinator certificate")?;
     ca.check_issued_pem(&issued.cert_pem)
         .context("renewed coordinator certificate fails its ML-DSA co-signature check")?;
     let grpc_cfg = grpc_server_config(ca, &issued.cert_pem, &issued.key_pem, pqc_required)?;
@@ -218,7 +226,8 @@ async fn main() -> Result<()> {
 
     // HELION_PQC_REQUIRED (#199): refuse before any store opens.
     let pqc_required = helion_pqcrypto::strict::pqc_required_from_env()?;
-    let grpc_posture = helion_pqcrypto::strict::enforce_process_default("gRPC listener", pqc_required)?;
+    let grpc_posture =
+        helion_pqcrypto::strict::enforce_process_default("gRPC listener", pqc_required)?;
     tracing::info!(
         listener = "grpc",
         first_kx_group = %grpc_posture.first_group,
@@ -228,13 +237,15 @@ async fn main() -> Result<()> {
     );
 
     let db_root = std::path::Path::new(&cfg.db_path);
-    std::fs::create_dir_all(db_root).with_context(|| format!("create db root {}", db_root.display()))?;
+    std::fs::create_dir_all(db_root)
+        .with_context(|| format!("create db root {}", db_root.display()))?;
 
     // ── Secretstore keyring (feature 30 envelope encryption, #131/#148) ──
     // Built before JobStore/WorkflowStore below so it can be threaded into
     // both via `with_keyring` — also wraps the JWT signing secret and root
     // token further down — see `helion_auth::sealed`'s module doc comment.
-    let secret_ring = config::secretstore_keyring_from_env().context("configure secretstore keyring")?;
+    let secret_ring =
+        config::secretstore_keyring_from_env().context("configure secretstore keyring")?;
     match &secret_ring {
         Some(ring) => tracing::info!(
             active_version = ring.active_version().get(),
@@ -259,8 +270,10 @@ async fn main() -> Result<()> {
             .with_keyring(secret_ring.clone())
             .with_event_bus(event_bus.clone()),
     );
-    let registry =
-        Arc::new(NodeRegistry::open(db_root.join("nodes"), cfg.heartbeat_interval).context("open node registry")?);
+    let registry = Arc::new(
+        NodeRegistry::open(db_root.join("nodes"), cfg.heartbeat_interval)
+            .context("open node registry")?,
+    );
     let workflows = Arc::new(
         WorkflowStore::open(db_root.join("workflows"))
             .context("open workflow store")?
@@ -270,9 +283,14 @@ async fn main() -> Result<()> {
     let services = Arc::new(ServiceRegistry::new());
 
     if !cfg.node_pins.is_empty() {
-        tracing::info!(count = cfg.node_pins.len(), "cert pinner: using pre-configured pins");
+        tracing::info!(
+            count = cfg.node_pins.len(),
+            "cert pinner: using pre-configured pins"
+        );
     }
-    registry.set_cert_pinner(CertPinner::with_pins(cfg.node_pins.iter().cloned().collect()));
+    registry.set_cert_pinner(CertPinner::with_pins(
+        cfg.node_pins.iter().cloned().collect(),
+    ));
 
     // Registration and restore refuse the coordinator's own configured identity.
     registry.set_coordinator_identity(&cfg.coordinator_identity);
@@ -294,11 +312,20 @@ async fn main() -> Result<()> {
         let (rewrapped, scanned) = helion_auth::rewrap_auth_secrets(&auth_store, ring)
             .context("re-wrap auth secrets under the active KEK")?;
         if rewrapped > 0 {
-            tracing::info!(rewrapped, scanned, "re-wrapped auth secrets under the active KEK");
+            tracing::info!(
+                rewrapped,
+                scanned,
+                "re-wrapped auth secrets under the active KEK"
+            );
         }
     }
-    let bundle = Bundle::load_or_create_coordinator_bundle(&auth_store, secret_ring.as_deref(), &cfg.coordinator_identity, pqc_params.dsa)
-        .context("load or create mTLS bundle")?;
+    let bundle = Bundle::load_or_create_coordinator_bundle(
+        &auth_store,
+        secret_ring.as_deref(),
+        &cfg.coordinator_identity,
+        pqc_params.dsa,
+    )
+    .context("load or create mTLS bundle")?;
     match bundle.ca_migration {
         helion_auth::CaMigration::None => {}
         helion_auth::CaMigration::MlDsaAdded => tracing::warn!("CA certificate re-issued with the ML-DSA public key (same ECDSA key, subject and validity): nodes must reload HELION_CA_CERT / HELION_CA_FILE; node and operator certs issued before this carry no ML-DSA co-signature and are accepted only while HELION_PQC_REQUIRED is off"),
@@ -330,31 +357,43 @@ async fn main() -> Result<()> {
     // persisted in the auth store, so the exported file stays the same across
     // restarts; without one it changes on every boot. No-op when
     // HELION_CA_FILE is unset.
-    helion_auth::write_ca_file(bundle.ca.cert_pem().as_bytes(), &cfg.ca_file).context("write CA file")?;
+    helion_auth::write_ca_file(bundle.ca.cert_pem().as_bytes(), &cfg.ca_file)
+        .context("write CA file")?;
 
     // `TokenManager::new` below takes the auth store, so the audit signing key loads here.
-    let audit_signer = helion_audit::AuditSigner::load_or_create(&auth_store, secret_ring.as_deref(), pqc_params.dsa)
-        .context("load audit signing key")?
-        .map(Arc::new);
+    let audit_signer = helion_audit::AuditSigner::load_or_create(
+        &auth_store,
+        secret_ring.as_deref(),
+        pqc_params.dsa,
+    )
+    .context("load audit signing key")?
+    .map(Arc::new);
 
     // ── Auth: token manager + root-token rotation ───────────────────────
     let auth_store_for_admin = auth_store.clone();
-    let token_manager =
-        Arc::new(TokenManager::new(auth_store, secret_ring.clone()).context("create token manager")?);
+    let token_manager = Arc::new(
+        TokenManager::new(auth_store, secret_ring.clone()).context("create token manager")?,
+    );
 
     let root_token = if cfg.rotate_token {
-        token_manager.rotate_root_token().context("rotate root token")?
+        token_manager
+            .rotate_root_token()
+            .context("rotate root token")?
     } else {
         match token_manager.get_root_token() {
             Ok(tok) => tok,
-            Err(_) => token_manager.rotate_root_token().context("issue initial root token")?,
+            Err(_) => token_manager
+                .rotate_root_token()
+                .context("issue initial root token")?,
         }
     };
     helion_auth::write_root_token(&root_token, &cfg.token_file).context("write root token")?;
 
     // ── Audit log ─────────────────────────────────────────────────────
     let audit_store = Arc::new(Store::open(db_root.join("audit")).context("open audit store")?);
-    let audit = Arc::new(AuditLogger::new(audit_store, Some(AUDIT_RETENTION)).with_signer(audit_signer.clone()));
+    let audit = Arc::new(
+        AuditLogger::new(audit_store, Some(AUDIT_RETENTION)).with_signer(audit_signer.clone()),
+    );
     match &audit_signer {
         Some(signer) => {
             let pk = signer.public_keys();
@@ -366,27 +405,36 @@ async fn main() -> Result<()> {
                 "audit root signing keys"
             );
         }
-        None => tracing::warn!("HELION_SECRETSTORE_KEK not set, so audit daily roots are not signed"),
+        None => {
+            tracing::warn!("HELION_SECRETSTORE_KEK not set, so audit daily roots are not signed")
+        }
     }
     if let Err(err) = audit.log_coordinator_start(env!("CARGO_PKG_VERSION"), None) {
         tracing::warn!(error = %err, "failed to log coordinator start");
     }
 
     // ── Registry store (dataset/model metadata) ─────────────────────────
-    let registry_store =
-        Arc::new(helion_registry::RegistryStore::open(db_root.join("registry")).context("open registry store")?);
+    let registry_store = Arc::new(
+        helion_registry::RegistryStore::open(db_root.join("registry"))
+            .context("open registry store")?,
+    );
 
     // ── Group store (feature-38 operator groups, #127) ──────────────────
-    let group_store = Arc::new(helion_groups::GroupStore::open(db_root.join("groups")).context("open group store")?);
+    let group_store = Arc::new(
+        helion_groups::GroupStore::open(db_root.join("groups")).context("open group store")?,
+    );
 
     // ── Secret-policy store (per-key secret-ACL rules, #128) ────────────
     let secret_policy_store = Arc::new(
-        helion_secretstore::PolicyStore::open(db_root.join("secret-policy")).context("open secret policy store")?,
+        helion_secretstore::PolicyStore::open(db_root.join("secret-policy"))
+            .context("open secret policy store")?,
     );
 
     // ── Webhook store (issue #9 registration/delivery, #129) ────────────
-    let webhook_store =
-        Arc::new(helion_webhooks::WebhookStore::open(db_root.join("webhooks")).context("open webhook store")?);
+    let webhook_store = Arc::new(
+        helion_webhooks::WebhookStore::open(db_root.join("webhooks"))
+            .context("open webhook store")?,
+    );
 
     // ── Federation cluster enrollment (#196) ────────────────────────────
     // Cluster bearer tokens are only ever stored sealed under the
@@ -398,8 +446,12 @@ async fn main() -> Result<()> {
     let federation_store = match &secret_ring {
         Some(ring) => {
             let store = Arc::new(
-                FederationClusterStore::open(db_root.join("federation"), ring.clone(), enrolled_clusters.clone())
-                    .context("open federation cluster store")?,
+                FederationClusterStore::open(
+                    db_root.join("federation"),
+                    ring.clone(),
+                    enrolled_clusters.clone(),
+                )
+                .context("open federation cluster store")?,
             );
             tracing::info!(
                 clusters = enrolled_clusters.snapshot().len(),
@@ -420,7 +472,8 @@ async fn main() -> Result<()> {
     // then shared as Arc<RevocationStore> (not reloaded per request): a
     // per-request prefix-scan reload stopped being cheap once #151 wired
     // is_revoked into the per-request mTLS hot path.
-    let revocation_db = Arc::new(Store::open(db_root.join("revocation")).context("open revocation store")?);
+    let revocation_db =
+        Arc::new(Store::open(db_root.join("revocation")).context("open revocation store")?);
     let revocation_store = Arc::new(
         helion_pqcrypto::revocation::RevocationStore::load(revocation_db)
             .context("load revocation store")?,
@@ -481,14 +534,26 @@ async fn main() -> Result<()> {
         let policy = policy_from_env_value(cfg.scheduler_policy.as_deref())
             .expect("HELION_SCHEDULER already validated by Config::from_env");
         let scheduler = Scheduler::new(registry.clone(), policy);
-        let dispatcher = GrpcNodeDispatcher::new(tokio::runtime::Handle::current(), node_dial.clone());
+        let dispatcher =
+            GrpcNodeDispatcher::new(tokio::runtime::Handle::current(), node_dial.clone());
         let outcome = tokio::task::spawn_blocking({
             let jobs = jobs.clone();
-            move || recovery::recover_non_terminal_jobs(&jobs, &scheduler, &dispatcher, "coordinator restart")
+            move || {
+                recovery::recover_non_terminal_jobs(
+                    &jobs,
+                    &scheduler,
+                    &dispatcher,
+                    "coordinator restart",
+                )
+            }
         })
         .await
         .context("crash recovery task panicked")?;
-        tracing::info!(dispatched = outcome.dispatched, lost = outcome.lost, "crash recovery complete");
+        tracing::info!(
+            dispatched = outcome.dispatched,
+            lost = outcome.lost,
+            "crash recovery complete"
+        );
     }
 
     // ── gRPC server (mTLS): CoordinatorService (node -> coordinator) ────
@@ -499,7 +564,8 @@ async fn main() -> Result<()> {
     // Once registered, the node reconnects using its coordinator-issued cert.
     // Hand-built (TLS 1.3 only, #204): tonic's `ServerTlsConfig` cannot
     // restrict protocol versions.
-    let grpc_tls_cfg = grpc_server_config(&bundle.ca, &bundle.cert_pem, &bundle.key_pem, pqc_required)?;
+    let grpc_tls_cfg =
+        grpc_server_config(&bundle.ca, &bundle.cert_pem, &bundle.key_pem, pqc_required)?;
     // Renewal replaces the config through this sender; the listener reads the
     // receiver for each accepted connection.
     let (grpc_cfg_tx, grpc_cfg_rx) = tokio::sync::watch::channel(grpc_tls_cfg);
@@ -533,9 +599,12 @@ async fn main() -> Result<()> {
     // but never holds `&CoordinatorServer` itself.
     let stream_registry = coordinator_server.stream_registry();
 
-    let grpc_addr: std::net::SocketAddr = cfg.grpc_addr.parse().context("parse HELION_GRPC_ADDR")?;
+    let grpc_addr: std::net::SocketAddr =
+        cfg.grpc_addr.parse().context("parse HELION_GRPC_ADDR")?;
     let grpc_task = tokio::spawn(async move {
-        let listener = tokio::net::TcpListener::bind(grpc_addr).await.context("bind gRPC listener")?;
+        let listener = tokio::net::TcpListener::bind(grpc_addr)
+            .await
+            .context("bind gRPC listener")?;
         tracing::info!(addr = %grpc_addr, "gRPC server listening (mTLS)");
         // The hand-built config reads the process-default CryptoProvider
         // (see helion_pqcrypto::ca::ensure_crypto_provider, #146).
@@ -557,8 +626,10 @@ async fn main() -> Result<()> {
     });
 
     // ── HTTP API server: mount all ported REST routers ───────────────────
-    let auth_state =
-        helion_api::AuthState { tokens: token_manager.clone(), groups: Some(group_store.clone()) };
+    let auth_state = helion_api::AuthState {
+        tokens: token_manager.clone(),
+        groups: Some(group_store.clone()),
+    };
 
     let cluster_state = ClusterApiState {
         registry: registry.clone(),
@@ -576,7 +647,8 @@ async fn main() -> Result<()> {
     // `ClusterCollector`-backed `Registry` per request today; wiring a
     // persistent `CounterVec` into it is a separate, pre-existing gap
     // this issue doesn't widen into).
-    let event_counters = Arc::new(EventCounters::new().expect("static counter definitions are well-formed"));
+    let event_counters =
+        Arc::new(EventCounters::new().expect("static counter definitions are well-formed"));
     // #61 — one registry shared by the submit handlers and the dispatch
     // loop. It holds the Slurm backend only when HELION_SLURM_URL is set; a
     // bad Slurm setting stops startup here.
@@ -584,7 +656,11 @@ async fn main() -> Result<()> {
     if let Some(slurm_cfg) = helion_slurm::SlurmConfig::from_env()? {
         let name = slurm_cfg.backend_name.clone();
         let max_in_flight = slurm_cfg.max_in_flight;
-        let b = helion_slurm::SlurmBackend::new(slurm_cfg, tokio::runtime::Handle::current(), pqc_required)?;
+        let b = helion_slurm::SlurmBackend::new(
+            slurm_cfg,
+            tokio::runtime::Handle::current(),
+            pqc_required,
+        )?;
         backends.register_with_cap(name.clone(), std::sync::Arc::new(b), max_in_flight);
         tracing::info!(backend = %name, "slurm compute backend registered");
     }
@@ -612,7 +688,10 @@ async fn main() -> Result<()> {
         event_counters: Some(event_counters.clone()),
         backends: backend_registry.clone(),
     };
-    let service_state = ServiceApiState { services: Some(services.clone()), auth: auth_state.clone() };
+    let service_state = ServiceApiState {
+        services: Some(services.clone()),
+        auth: auth_state.clone(),
+    };
     let registry_rate_limiter = Arc::new(helion_api::RateLimiter::new(2.0, 30.0));
     let registry_api_state = RegistryApiState {
         registry: registry_store.clone(),
@@ -621,8 +700,12 @@ async fn main() -> Result<()> {
         events: Some(Arc::new(event_bus.clone())),
         rate_limiter: registry_rate_limiter,
     };
-    let ws_state =
-        WsApiState { jobs: jobs.clone(), auth: auth_state.clone(), event_bus: Some(event_bus.clone()), registry: Some(registry.clone()) };
+    let ws_state = WsApiState {
+        jobs: jobs.clone(),
+        auth: auth_state.clone(),
+        event_bus: Some(event_bus.clone()),
+        registry: Some(registry.clone()),
+    };
     let stage_store: Arc<dyn helion_artifacts::Store> = match &artifact_backend {
         ArtifactBackend::Local(s) => s.clone(),
         ArtifactBackend::S3(s) => s.clone(),
@@ -654,8 +737,10 @@ async fn main() -> Result<()> {
     // #151 — the mTLS/auth-layer revocation gate needs the same store the
     // admin revocation routes use; cloned here (cheap — Arc) since
     // `RevocationApiState` takes its own clone below.
-    let revocation_check =
-        helion_api::RevocationCheck { store: revocation_store.clone(), audit: Some(audit.clone()) };
+    let revocation_check = helion_api::RevocationCheck {
+        store: revocation_store.clone(),
+        audit: Some(audit.clone()),
+    };
     let revocation_state = RevocationApiState {
         store: revocation_store,
         ca: bundle.ca.clone(),
@@ -713,7 +798,8 @@ async fn main() -> Result<()> {
             flush_interval: analytics_cfg.flush_interval,
             buffer_limit: analytics_cfg.buffer_limit,
         };
-        let pg_sink = helion_analytics::PgSink::new(pool.clone(), helion_analytics::PiiConfig::default());
+        let pg_sink =
+            helion_analytics::PgSink::new(pool.clone(), helion_analytics::PiiConfig::default());
         let mut sink = helion_analytics::Sink::new(pg_sink, sink_cfg);
         sink.start(&event_bus);
         analytics_sink = Some(sink);
@@ -737,10 +823,12 @@ async fn main() -> Result<()> {
             let confirmer = helion_analytics::LogConfirmer::new(pool.clone());
             let reconciler_cfg = helion_logstore::ReconcilerConfig {
                 interval: Duration::from_secs(
-                    (config::env_int("HELION_LOGSTORE_RECONCILE_INTERVAL_MIN", 10).max(1) as u64) * 60,
+                    (config::env_int("HELION_LOGSTORE_RECONCILE_INTERVAL_MIN", 10).max(1) as u64)
+                        * 60,
                 ),
                 min_age: Duration::from_secs(
-                    (config::env_int("HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN", 5).max(1) as u64) * 60,
+                    (config::env_int("HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN", 5).max(1) as u64)
+                        * 60,
                 ),
                 batch_size: config::env_int("HELION_LOGSTORE_RECONCILE_BATCH", 200).max(1) as usize,
             };
@@ -759,7 +847,9 @@ async fn main() -> Result<()> {
     let log_state = LogApiState {
         jobs: jobs.clone(),
         auth: auth_state.clone(),
-        log_store: Arc::new(helion_logstore::PersistentLogStore::new(log_store_db.clone())),
+        log_store: Arc::new(helion_logstore::PersistentLogStore::new(
+            log_store_db.clone(),
+        )),
     };
 
     let mut app = axum::Router::new()
@@ -833,9 +923,10 @@ async fn main() -> Result<()> {
     // connected, mirroring Go's `apiSrv.SetAnalyticsDB(pgPool)` in the same
     // opt-in block (#184).
     if let Some(pool) = &analytics_pool {
-        let analytics_state = AnalyticsApiState::new(pool.clone(), auth_state.clone(), Some(audit.clone()))
-            .with_clusters(enrolled_clusters.clone())
-            .with_pqc_required(pqc_required);
+        let analytics_state =
+            AnalyticsApiState::new(pool.clone(), auth_state.clone(), Some(audit.clone()))
+                .with_clusters(enrolled_clusters.clone())
+                .with_pqc_required(pqc_required);
         app = app.merge(analytics_router(analytics_state));
         tracing::info!("analytics query routes mounted");
     }
@@ -857,7 +948,15 @@ async fn main() -> Result<()> {
     // every AuthState. See helion_api::mtls::enforce_client_cert_tier's doc.
     app = app.layer(axum::middleware::from_fn(move |req, next| {
         let revocation_check = revocation_check.clone();
-        async move { helion_api::enforce_client_cert_tier(client_cert_tier, Some(&revocation_check), req, next).await }
+        async move {
+            helion_api::enforce_client_cert_tier(
+                client_cert_tier,
+                Some(&revocation_check),
+                req,
+                next,
+            )
+            .await
+        }
     }));
     // #119 — router-level per-client-IP rate limiting (Go's
     // globalRateLimitMiddleware), applied to every request regardless of
@@ -878,7 +977,9 @@ async fn main() -> Result<()> {
     }));
     // Built here, not inside the task, so a HELION_PQC_REQUIRED refusal stops
     // startup instead of ending a background task (#199).
-    let rest_tls: Option<axum_server::tls_rustls::RustlsConfig> = if client_cert_tier != helion_api::ClientCertTier::Off {
+    let rest_tls: Option<axum_server::tls_rustls::RustlsConfig> = if client_cert_tier
+        != helion_api::ClientCertTier::Off
+    {
         // Feature 27 (#154) — both `warn` and `on` set the TLS layer to
         // verify-if-given (never require) so /healthz, /readyz, and
         // cert-less bearer-token callers keep working; the tier's
@@ -893,7 +994,9 @@ async fn main() -> Result<()> {
             pqc_required,
             "TLS key-exchange posture"
         );
-        Some(axum_server::tls_rustls::RustlsConfig::from_config(rustls_cfg))
+        Some(axum_server::tls_rustls::RustlsConfig::from_config(
+            rustls_cfg,
+        ))
     } else {
         if pqc_required {
             tracing::warn!(
@@ -910,13 +1013,18 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("bind HTTP API listener on {http_addr}"))?;
             tracing::info!(addr = %http_addr, "HTTP API listening (plaintext)");
-            return axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-                .await
-                .context("HTTP server");
+            return axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .context("HTTP server");
         };
-        let acceptor = mtls::ClientCertAcceptor::new(axum_server::tls_rustls::RustlsAcceptor::new(tls_config));
-        let addr: std::net::SocketAddr =
-            http_addr.parse().with_context(|| format!("parse HELION_HTTP_ADDR {http_addr}"))?;
+        let acceptor =
+            mtls::ClientCertAcceptor::new(axum_server::tls_rustls::RustlsAcceptor::new(tls_config));
+        let addr: std::net::SocketAddr = http_addr
+            .parse()
+            .with_context(|| format!("parse HELION_HTTP_ADDR {http_addr}"))?;
         tracing::info!(addr = %http_addr, tier = %client_cert_tier, "HTTP API listening (TLS, client-cert tier active)");
         axum_server::bind(addr)
             .acceptor(acceptor)
@@ -930,13 +1038,21 @@ async fn main() -> Result<()> {
     let dispatch_policy = policy_from_env_value(cfg.scheduler_policy.as_deref())
         .expect("HELION_SCHEDULER already validated by Config::from_env");
     let dispatch_scheduler = Arc::new(Scheduler::new(registry.clone(), dispatch_policy));
-    let node_dispatcher = Arc::new(GrpcNodeDispatcher::new(tokio::runtime::Handle::current(), node_dial.clone()));
+    let node_dispatcher = Arc::new(GrpcNodeDispatcher::new(
+        tokio::runtime::Handle::current(),
+        node_dial.clone(),
+    ));
     let dispatch_loop = Arc::new(
-        DispatchLoop::new(jobs.clone(), dispatch_scheduler, node_dispatcher, Duration::from_secs(2))
-            .with_workflows(workflows.clone())
-            .with_backends(backend_registry.clone())
-            .with_artifact_store(stage_store.clone())
-            .with_event_bus(event_bus.clone()),
+        DispatchLoop::new(
+            jobs.clone(),
+            dispatch_scheduler,
+            node_dispatcher,
+            Duration::from_secs(2),
+        )
+        .with_workflows(workflows.clone())
+        .with_backends(backend_registry.clone())
+        .with_artifact_store(stage_store.clone())
+        .with_event_bus(event_bus.clone()),
     );
     tracing::info!("dispatch loop initialized");
 
@@ -948,7 +1064,10 @@ async fn main() -> Result<()> {
     let (daily_root_stop_tx, daily_root_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let daily_root_task = {
         let daily_root_audit = audit.clone();
-        tokio::spawn(async move { helion_audit::daily_root::run_daily_root_loop(&daily_root_audit, daily_root_stop_rx).await })
+        tokio::spawn(async move {
+            helion_audit::daily_root::run_daily_root_loop(&daily_root_audit, daily_root_stop_rx)
+                .await
+        })
     };
     let dispatch_task = {
         let dispatch_loop = dispatch_loop.clone();
@@ -963,7 +1082,10 @@ async fn main() -> Result<()> {
     };
 
     // ── Background: webhook delivery dispatcher (issue #9, #129) ────────
-    let webhook_dispatcher = Arc::new(helion_webhooks::Dispatcher::with_pqc_required(webhook_store, pqc_required));
+    let webhook_dispatcher = Arc::new(helion_webhooks::Dispatcher::with_pqc_required(
+        webhook_store,
+        pqc_required,
+    ));
     let webhook_task = tokio::spawn(webhook_dispatcher.run(event_bus.clone()));
 
     // ── Background: node-prune loop ─────────────────────────────────────
@@ -1117,16 +1239,26 @@ mod federation_gate_tests {
 
         let gate = concat!("let federation", "_store = match &secret_ring {");
         assert_eq!(count(gate), 1, "store gate");
-        assert_eq!(count(concat!("let federation", "_store")), 1, "single binding");
+        assert_eq!(
+            count(concat!("let federation", "_store")),
+            1,
+            "single binding"
+        );
         let gate_at = src.find(gate).unwrap();
 
         let open = concat!("FederationClusterStore", "::open(");
         assert_eq!(count(open), 1, "single open site");
-        assert!(src.find(open).unwrap() > gate_at, "open must follow the gate");
+        assert!(
+            src.find(open).unwrap() > gate_at,
+            "open must follow the gate"
+        );
 
         let mount_if = concat!("if let Some(store) = ", "federation_store {");
         assert_eq!(count(mount_if), 1, "mount guard");
-        let mount = concat!("federation_enrollment_router", "(FederationEnrollmentApiState {");
+        let mount = concat!(
+            "federation_enrollment_router",
+            "(FederationEnrollmentApiState {"
+        );
         assert_eq!(count(mount), 1, "single mount site");
         assert!(
             src.find(mount).unwrap() > src.find(mount_if).unwrap(),

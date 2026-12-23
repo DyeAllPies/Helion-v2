@@ -77,9 +77,9 @@
 mod admin_handlers;
 mod analytics_handlers;
 mod artifact_handlers;
+mod auth;
 mod backend_handlers;
 pub mod backend_stage;
-mod auth;
 mod cluster_handlers;
 mod coordinator_server;
 mod env_denylist;
@@ -110,7 +110,8 @@ pub use cluster_handlers::{router as cluster_router, ClusterApiState};
 pub use coordinator_server::{CoordinatorServer, StreamRegistry};
 pub use env_denylist::{parse_env_denylist_exceptions, EnvDenylistException};
 pub use federation_enrollment::{
-    router as federation_enrollment_router, EnrolledClusters, FederationClusterStore, FederationEnrollmentApiState,
+    router as federation_enrollment_router, EnrolledClusters, FederationClusterStore,
+    FederationEnrollmentApiState,
 };
 pub use global_rate_limit::{global_rate_limit, GLOBAL_BURST, GLOBAL_RATE};
 pub use groups_handlers::{router as groups_router, GroupsApiState};
@@ -118,14 +119,16 @@ pub use grpc_listener::{peer_interceptor, tls_incoming, PeerAuth};
 pub use job_handlers::{router as job_router, JobApiState};
 pub use log_handlers::{router as log_router, LogApiState};
 pub use mtls::{
-    enforce_client_cert_tier, ClientCertTier, InvalidClientCertTier, MaybeVerifiedPeerCert, RevocationCheck,
-    VerifiedPeerCert,
+    enforce_client_cert_tier, ClientCertTier, InvalidClientCertTier, MaybeVerifiedPeerCert,
+    RevocationCheck, VerifiedPeerCert,
 };
 pub use rate_limit::RateLimiter;
 pub use registry_handlers::{router as registry_router, RegistryApiState};
 pub use revocation_handlers::{router as revocation_router, RevocationApiState};
 pub use secret_policy_handlers::{router as secret_policy_router, SecretPolicyApiState};
-pub use secretstore_admin_handlers::{router as secretstore_admin_router, SecretStoreAdminApiState};
+pub use secretstore_admin_handlers::{
+    router as secretstore_admin_router, SecretStoreAdminApiState,
+};
 pub use service_handlers::{router as service_router, ServiceApiState};
 pub use shares_handlers::{router as shares_router, SharesApiState};
 pub use webauthn_handlers::{build_webauthn, router as webauthn_router, WebAuthnApiState};
@@ -152,7 +155,10 @@ pub use dispatch::DispatchLoop;
 /// bare `job_id`, same as before this field mapping existed.
 fn build_dispatch_request(job: &JobRecord) -> DispatchRequest {
     let Some(spec) = &job.spec else {
-        return DispatchRequest { job_id: job.id.clone(), ..Default::default() };
+        return DispatchRequest {
+            job_id: job.id.clone(),
+            ..Default::default()
+        };
     };
     DispatchRequest {
         job_id: job.id.clone(),
@@ -232,7 +238,11 @@ impl NodeDialConfig {
         let mut cfg =
             helion_pqcrypto::node_tls::coordinator_dial_config(ca_pem, cert_pem, key_pem, cosign)?;
         cfg.alpn_protocols = vec![b"h2".to_vec()];
-        helion_pqcrypto::strict::enforce_client_config("coordinator node dialer", pqc_required, &cfg)?;
+        helion_pqcrypto::strict::enforce_client_config(
+            "coordinator node dialer",
+            pqc_required,
+            &cfg,
+        )?;
         Ok(std::sync::Arc::new(cfg))
     }
 
@@ -240,7 +250,12 @@ impl NodeDialConfig {
     /// this value and all its clones. The new config is fully built and checked
     /// first; on an error the old one stays. Connections already open are not
     /// touched. An error when this config has no TLS half.
-    pub fn replace_identity(&self, ca_pem: &str, cert_pem: &str, key_pem: &str) -> anyhow::Result<()> {
+    pub fn replace_identity(
+        &self,
+        ca_pem: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> anyhow::Result<()> {
         let Some(slot) = &self.tls else {
             anyhow::bail!("node dial config has no TLS half to replace");
         };
@@ -319,7 +334,12 @@ impl GrpcNodeDispatcher {
                 node.address
             ));
         };
-        let hostport = node.address.strip_prefix("https://").unwrap_or(&node.address).trim_end_matches('/').to_string();
+        let hostport = node
+            .address
+            .strip_prefix("https://")
+            .unwrap_or(&node.address)
+            .trim_end_matches('/')
+            .to_string();
         // The certificate must belong to the node meant to be reached: the TLS
         // name is the node's id, never the address host.
         let server_name = rustls::pki_types::ServerName::try_from(id.clone())
@@ -329,12 +349,18 @@ impl GrpcNodeDispatcher {
             let cfg = cfg.clone();
             let server_name = server_name.clone();
             async move {
-                let host = uri.host().unwrap_or_default().trim_matches(|c| c == '[' || c == ']').to_string();
+                let host = uri
+                    .host()
+                    .unwrap_or_default()
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .to_string();
                 let port = uri.port_u16().unwrap_or(443);
                 let handshake = async {
                     let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
                     tcp.set_nodelay(true)?;
-                    let tls = tokio_rustls::TlsConnector::from(cfg).connect(server_name, tcp).await?;
+                    let tls = tokio_rustls::TlsConnector::from(cfg)
+                        .connect(server_name, tcp)
+                        .await?;
                     if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
                         return Err(std::io::Error::other("node did not negotiate ALPN h2"));
                     }
@@ -353,7 +379,11 @@ impl GrpcNodeDispatcher {
             .map_err(|e| format!("node {id}: TLS connect failed: {e}"))
     }
 
-    async fn dispatch_async(node: &NodeRecord, job: &JobRecord, dial: &NodeDialConfig) -> Result<(), String> {
+    async fn dispatch_async(
+        node: &NodeRecord,
+        job: &JobRecord,
+        dial: &NodeDialConfig,
+    ) -> Result<(), String> {
         let channel = Self::connect_channel(node, dial).await?;
 
         let mut client = NodeServiceClient::new(channel);
@@ -364,7 +394,10 @@ impl GrpcNodeDispatcher {
             .into_inner();
 
         if !ack.accepted {
-            return Err(format!("node {} rejected job {}: {}", node.node_id, job.id, ack.error));
+            return Err(format!(
+                "node {} rejected job {}: {}",
+                node.node_id, job.id, ack.error
+            ));
         }
         Ok(())
     }
@@ -372,7 +405,8 @@ impl GrpcNodeDispatcher {
 
 impl NodeDispatcher for GrpcNodeDispatcher {
     fn dispatch_to_node(&self, node: &NodeRecord, job: &JobRecord) -> Result<(), String> {
-        self.runtime.block_on(Self::dispatch_async(node, job, &self.dial))
+        self.runtime
+            .block_on(Self::dispatch_async(node, job, &self.dial))
     }
 }
 
@@ -398,7 +432,11 @@ mod tests {
             Ok(Response::new(helion_proto::DispatchAck {
                 job_id,
                 accepted: self.accept,
-                error: if self.accept { String::new() } else { "no capacity".into() },
+                error: if self.accept {
+                    String::new()
+                } else {
+                    "no capacity".into()
+                },
             }))
         }
 
@@ -406,7 +444,10 @@ mod tests {
             Ok(Response::new(Ack { ok: true }))
         }
 
-        async fn get_metrics(&self, _request: Request<Empty>) -> Result<Response<NodeMetrics>, Status> {
+        async fn get_metrics(
+            &self,
+            _request: Request<Empty>,
+        ) -> Result<Response<NodeMetrics>, Status> {
             Ok(Response::new(NodeMetrics::default()))
         }
     }

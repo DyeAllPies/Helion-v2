@@ -17,8 +17,8 @@
 use helion_audit::{Logger as AuditLogger, Query};
 use helion_events::{topics, Event as BusEvent};
 use serde_json::{Map, Value};
-use time::OffsetDateTime;
 use thiserror::Error;
+use time::OffsetDateTime;
 
 use crate::sink::SinkDb;
 
@@ -74,7 +74,11 @@ fn audit_to_bus_event(ae: &helion_audit::Event) -> BusEvent {
         .unwrap_or_else(|_| OffsetDateTime::now_utc());
 
     BusEvent {
-        id: if ae.id.is_empty() { uuid::Uuid::new_v4().to_string() } else { ae.id.clone() },
+        id: if ae.id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            ae.id.clone()
+        },
         topic,
         timestamp,
         data: Value::Object(data),
@@ -94,7 +98,10 @@ pub async fn backfill(logger: &AuditLogger, db: &impl SinkDb) -> Result<usize, B
     // primary key or ON CONFLICT), so replay order doesn't matter here.
     let events = logger.query_events(Query::default())?;
 
-    tracing::info!(count = events.len(), "analytics backfill: audit entries found");
+    tracing::info!(
+        count = events.len(),
+        "analytics backfill: audit entries found"
+    );
     if events.is_empty() {
         return Ok(0);
     }
@@ -135,14 +142,27 @@ mod tests {
 
     #[test]
     fn maps_known_audit_types_to_bus_topics() {
-        assert_eq!(topic_for_audit_type("node_register"), topics::NODE_REGISTERED);
-        assert_eq!(topic_for_audit_type("job_state_transition"), topics::JOB_TRANSITION);
-        assert_eq!(topic_for_audit_type("something_else"), "audit.something_else");
+        assert_eq!(
+            topic_for_audit_type("node_register"),
+            topics::NODE_REGISTERED
+        );
+        assert_eq!(
+            topic_for_audit_type("job_state_transition"),
+            topics::JOB_TRANSITION
+        );
+        assert_eq!(
+            topic_for_audit_type("something_else"),
+            "audit.something_else"
+        );
     }
 
     #[test]
     fn carries_actor_into_data() {
-        let ae = audit_event(EventType::JobSubmit, "alice", serde_json::json!({"job_id": "j1"}));
+        let ae = audit_event(
+            EventType::JobSubmit,
+            "alice",
+            serde_json::json!({"job_id": "j1"}),
+        );
         let evt = audit_to_bus_event(&ae);
         assert_eq!(evt.data["actor"], "alice");
         assert_eq!(evt.data["job_id"], "j1");

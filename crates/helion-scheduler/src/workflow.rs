@@ -344,7 +344,10 @@ impl Workflow {
     /// Replaces [`Self::shares`] wholesale — mirrors Go's
     /// `wf.Shares = append([]authz.Share(nil), shares...)` copy-in.
     pub fn set_shares(&mut self, shares: &[helion_authz::Share]) {
-        self.shares = shares.iter().map(crate::record::ShareRecord::from).collect();
+        self.shares = shares
+            .iter()
+            .map(crate::record::ShareRecord::from)
+            .collect();
     }
 }
 
@@ -448,6 +451,9 @@ mod tests {
         let decoded = Workflow::decode(bytes.as_slice()).expect("decode");
 
         assert_eq!(decoded.tags.get("team"), Some(&"ml".to_string()));
-        assert_eq!(decoded.params.get("dataset"), Some(&"s3://bucket/data".to_string()));
+        assert_eq!(
+            decoded.params.get("dataset"),
+            Some(&"s3://bucket/data".to_string())
+        );
     }
 }

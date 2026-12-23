@@ -139,7 +139,9 @@ impl ActiveKeyExchange for ActiveHybrid {
         let (point, ciphertext) = peer_pub_key.split_at(P384_POINT_LEN);
         let cl = self.classical.complete(point)?;
         let pq = self.post_quantum.complete(ciphertext)?;
-        Ok(SharedSecret::from([cl.secret_bytes(), pq.secret_bytes()].concat()))
+        Ok(SharedSecret::from(
+            [cl.secret_bytes(), pq.secret_bytes()].concat(),
+        ))
     }
 
     /// Allow the classical computation to be offered and selected separately,

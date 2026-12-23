@@ -70,7 +70,11 @@ impl TokenManager {
             put_sealed_secret(&store, ring.as_deref(), &plain_key, &enc_key, &secret)?;
         }
 
-        Ok(Self { secret, store, ring })
+        Ok(Self {
+            secret,
+            store,
+            ring,
+        })
     }
 
     /// Mints a token with no `required_cn` binding (unbound — works
@@ -181,7 +185,13 @@ impl TokenManager {
         }
 
         let token = self.generate_token("root", "admin", ROOT_TOKEN_EXPIRY)?;
-        put_sealed_secret(&self.store, self.ring.as_deref(), &plain_key, &enc_key, token.as_bytes())?;
+        put_sealed_secret(
+            &self.store,
+            self.ring.as_deref(),
+            &plain_key,
+            &enc_key,
+            token.as_bytes(),
+        )?;
         Ok(token)
     }
 
@@ -256,7 +266,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Arc::new(Store::open(dir.path().join("db")).expect("open"));
         let tm1 = TokenManager::new(Arc::clone(&store), None).unwrap();
-        let tok = tm1.generate_token("subject", "admin", TOKEN_EXPIRY).unwrap();
+        let tok = tm1
+            .generate_token("subject", "admin", TOKEN_EXPIRY)
+            .unwrap();
 
         let tm2 = TokenManager::new(store, None).unwrap();
         assert!(tm2.validate_token(&tok).is_ok());

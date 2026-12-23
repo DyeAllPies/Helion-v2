@@ -29,7 +29,10 @@ pub trait PgLogConfirmer: Send + Sync {
     /// Implementations should run ONE query (ANY/IN) per call —
     /// per-entry queries would make this an N+1 nightmare on a busy
     /// cluster.
-    async fn confirm_log_batch(&self, candidates: &[LogEntryKey]) -> Result<HashMap<LogEntryKey, bool>, ConfirmError>;
+    async fn confirm_log_batch(
+        &self,
+        candidates: &[LogEntryKey],
+    ) -> Result<HashMap<LogEntryKey, bool>, ConfirmError>;
 }
 
 /// A `(job_id, seq)` pair identifying one log entry.
@@ -99,7 +102,9 @@ where
             return 0;
         }
     };
-    let candidates = candidates_lock.into_inner().expect("candidates lock poisoned");
+    let candidates = candidates_lock
+        .into_inner()
+        .expect("candidates lock poisoned");
     if scanned == 0 || candidates.is_empty() {
         return 0;
     }

@@ -134,7 +134,10 @@ impl WebAuthnApiState {
             audit,
             webauthn_tier,
             reg_meta: Arc::new(Mutex::new(HashMap::new())),
-            login_rate_limiter: Arc::new(crate::rate_limit::RateLimiter::new(LOGIN_RATE_PER_SEC, LOGIN_BURST)),
+            login_rate_limiter: Arc::new(crate::rate_limit::RateLimiter::new(
+                LOGIN_RATE_PER_SEC,
+                LOGIN_BURST,
+            )),
         }
     }
 }
@@ -157,7 +160,11 @@ struct RegisterMetadata {
 /// before auth" positioning as Go's `webauthnLoginRateLimitMiddleware`.
 /// Missing `ConnectInfo` fails open, same rationale as
 /// `crate::global_rate_limit::global_rate_limit`.
-async fn webauthn_login_rate_limit(State(state): State<WebAuthnApiState>, req: Request, next: Next) -> axum::response::Response {
+async fn webauthn_login_rate_limit(
+    State(state): State<WebAuthnApiState>,
+    req: Request,
+    next: Next,
+) -> axum::response::Response {
     match req.extensions().get::<ConnectInfo<SocketAddr>>() {
         Some(ConnectInfo(addr)) if !state.login_rate_limiter.allow(&addr.ip().to_string()) => {
             error_response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded")
@@ -166,7 +173,9 @@ async fn webauthn_login_rate_limit(State(state): State<WebAuthnApiState>, req: R
         None => {
             // #164 — same loud-on-purpose posture as
             // `crate::global_rate_limit::global_rate_limit`.
-            tracing::error!("webauthn_login_rate_limit: no ConnectInfo on request — limiter not applied");
+            tracing::error!(
+                "webauthn_login_rate_limit: no ConnectInfo on request — limiter not applied"
+            );
             next.run(req).await
         }
     }
@@ -191,7 +200,10 @@ pub fn router(state: WebAuthnApiState) -> Router {
             )),
         )
         .route("/admin/webauthn/credentials", get(list_credentials))
-        .route("/admin/webauthn/credentials/{id}", axum::routing::delete(revoke_credential))
+        .route(
+            "/admin/webauthn/credentials/{id}",
+            axum::routing::delete(revoke_credential),
+        )
         .with_state(state)
 }
 
@@ -248,7 +260,13 @@ struct LoginFinishResponse {
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
-    (status, Json(ErrorResponse { error: message.into() })).into_response()
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
@@ -275,13 +293,24 @@ async fn webauthn_tier_check(
     auth_method: &str,
     path: &str,
 ) -> Result<(), axum::response::Response> {
-    crate::auth::webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), principal, auth_method, path).await
+    crate::auth::webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        principal,
+        auth_method,
+        path,
+    )
+    .await
 }
 
 fn store_error_response(err: StoreError) -> axum::response::Response {
     match err {
-        StoreError::CredentialNotFound => error_response(StatusCode::NOT_FOUND, "credential not found"),
-        StoreError::AlreadyExists(_) => error_response(StatusCode::CONFLICT, "credential already registered"),
+        StoreError::CredentialNotFound => {
+            error_response(StatusCode::NOT_FOUND, "credential not found")
+        }
+        StoreError::AlreadyExists(_) => {
+            error_response(StatusCode::CONFLICT, "credential already registered")
+        }
         other => {
             tracing::error!(error = %other, "webauthn store error");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -315,7 +344,10 @@ async fn audit_webauthn(
     }
 }
 
-fn existing_passkeys(store: &(dyn CredentialStore + Send + Sync), user_handle: &[u8]) -> Vec<(CredentialRecord, Passkey)> {
+fn existing_passkeys(
+    store: &(dyn CredentialStore + Send + Sync),
+    user_handle: &[u8],
+) -> Vec<(CredentialRecord, Passkey)> {
     let recs = store.list_by_operator(user_handle).unwrap_or_default();
     recs.into_iter()
         .filter_map(|rec| {
@@ -337,43 +369,58 @@ async fn register_begin(
     }
     let subject = principal.display_name().to_string();
 
-    let req: RegisterBeginRequest =
-        if body.is_empty() { RegisterBeginRequest::default() } else {
-            match serde_json::from_slice(&body) {
-                Ok(r) => r,
-                Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid request body"),
-            }
-        };
+    let req: RegisterBeginRequest = if body.is_empty() {
+        RegisterBeginRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid request body"),
+        }
+    };
 
     let existing = existing_passkeys(state.store.as_ref(), &user_handle_for(&subject));
-    let exclude: Vec<_> = existing.iter().map(|(_, pk)| pk.cred_id().clone()).collect();
+    let exclude: Vec<_> = existing
+        .iter()
+        .map(|(_, pk)| pk.cred_id().clone())
+        .collect();
     let user_unique_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, subject.as_bytes());
 
-    let (ccr, reg_state): (CreationChallengeResponse, PasskeyRegistration) =
-        match state.webauthn.start_passkey_registration(user_unique_id, &subject, &subject, Some(exclude)) {
-            Ok(v) => v,
-            Err(err) => {
-                audit_webauthn(
-                    &state,
-                    &principal,
-                    EventType::WebauthnRegisterReject,
-                    &subject,
-                    json!({ "subject": subject, "reason": format!("begin_registration: {err}") }),
-                )
-                .await;
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "begin registration failed");
-            }
-        };
+    let (ccr, reg_state): (CreationChallengeResponse, PasskeyRegistration) = match state
+        .webauthn
+        .start_passkey_registration(user_unique_id, &subject, &subject, Some(exclude))
+    {
+        Ok(v) => v,
+        Err(err) => {
+            audit_webauthn(
+                &state,
+                &principal,
+                EventType::WebauthnRegisterReject,
+                &subject,
+                json!({ "subject": subject, "reason": format!("begin_registration: {err}") }),
+            )
+            .await;
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "begin registration failed",
+            );
+        }
+    };
 
-    state.reg_sessions.put(subject.clone(), SessionPurpose::Register, reg_state);
-    state.reg_meta.lock().expect("reg_meta lock poisoned").insert(
-        subject.clone(),
-        RegisterMetadata {
-            label: req.label.trim().to_string(),
-            bound_cert_cn: req.bound_cert_cn.trim().to_string(),
-            expires: Instant::now() + Duration::from_secs(5 * 60),
-        },
-    );
+    state
+        .reg_sessions
+        .put(subject.clone(), SessionPurpose::Register, reg_state);
+    state
+        .reg_meta
+        .lock()
+        .expect("reg_meta lock poisoned")
+        .insert(
+            subject.clone(),
+            RegisterMetadata {
+                label: req.label.trim().to_string(),
+                bound_cert_cn: req.bound_cert_cn.trim().to_string(),
+                expires: Instant::now() + Duration::from_secs(5 * 60),
+            },
+        );
 
     Json(ccr).into_response()
 }
@@ -401,7 +448,10 @@ async fn register_finish(
                 json!({ "subject": subject, "reason": "session_expired" }),
             )
             .await;
-            return error_response(StatusCode::BAD_REQUEST, "session expired; please start registration over");
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "session expired; please start registration over",
+            );
         }
     };
 
@@ -439,7 +489,11 @@ async fn register_finish(
         }
     };
     let rec = CredentialRecord {
-        credential: WaCredential { id: cred_id_bytes.clone(), public_key, sign_count: 0 },
+        credential: WaCredential {
+            id: cred_id_bytes.clone(),
+            public_key,
+            sign_count: 0,
+        },
         user_handle: user_handle_for(&subject),
         operator_cn: subject.clone(),
         label: label.clone(),
@@ -493,7 +547,10 @@ async fn login_begin(
 
     let existing = existing_passkeys(state.store.as_ref(), &user_handle_for(&subject));
     if existing.is_empty() {
-        return error_response(StatusCode::BAD_REQUEST, "no WebAuthn credentials registered for this operator");
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "no WebAuthn credentials registered for this operator",
+        );
     }
     let passkeys: Vec<Passkey> = existing.into_iter().map(|(_, pk)| pk).collect();
 
@@ -506,7 +563,9 @@ async fn login_begin(
             }
         };
 
-    state.auth_sessions.put(subject, SessionPurpose::Login, auth_state);
+    state
+        .auth_sessions
+        .put(subject, SessionPurpose::Login, auth_state);
     Json(rcr).into_response()
 }
 
@@ -533,7 +592,10 @@ async fn login_finish(
                 json!({ "subject": subject, "reason": "session_expired" }),
             )
             .await;
-            return error_response(StatusCode::BAD_REQUEST, "session expired; please start login over");
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "session expired; please start login over",
+            );
         }
     };
 
@@ -562,7 +624,11 @@ async fn login_finish(
         if let Ok(mut pk) = serde_json::from_slice::<Passkey>(&rec.credential.public_key) {
             if let Some(true) = pk.update_credential(&auth_result) {
                 if let Ok(blob) = serde_json::to_vec(&pk) {
-                    if let Err(err) = state.store.update_credential_data(&cred_id_bytes, blob, auth_result.counter()) {
+                    if let Err(err) = state.store.update_credential_data(
+                        &cred_id_bytes,
+                        blob,
+                        auth_result.counter(),
+                    ) {
                         tracing::warn!(error = %err, "persist updated passkey failed");
                     }
                 }
@@ -612,13 +678,21 @@ async fn login_finish(
 
 async fn list_credentials(
     State(state): State<WebAuthnApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = admin_gate(&principal) {
         return resp;
     }
-    if let Err(resp) =
-        webauthn_tier_check(&state, &principal, &auth_method, "/admin/webauthn/credentials").await
+    if let Err(resp) = webauthn_tier_check(
+        &state,
+        &principal,
+        &auth_method,
+        "/admin/webauthn/credentials",
+    )
+    .await
     {
         return resp;
     }
@@ -635,7 +709,10 @@ async fn list_credentials(
 
 async fn revoke_credential(
     State(state): State<WebAuthnApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Path(id): Path<String>,
     body: Bytes,
 ) -> axum::response::Response {
@@ -656,8 +733,11 @@ async fn revoke_credential(
         Ok(v) => v,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid credential id"),
     };
-    let req: RevokeRequest =
-        if body.is_empty() { RevokeRequest::default() } else { serde_json::from_slice(&body).unwrap_or_default() };
+    let req: RevokeRequest = if body.is_empty() {
+        RevokeRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
 
     let existing = match state.store.get(&cred_id) {
         Ok(r) => r,
@@ -688,13 +768,21 @@ mod tests {
     use helion_webauthn::MemStore;
     use std::net::SocketAddr;
 
-    fn open_state() -> (tempfile::TempDir, WebAuthnApiState, Arc<helion_auth::TokenManager>) {
+    fn open_state() -> (
+        tempfile::TempDir,
+        WebAuthnApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         open_state_with_tier(helion_webauthn::Tier::Off)
     }
 
     fn open_state_with_tier(
         tier: helion_webauthn::Tier,
-    ) -> (tempfile::TempDir, WebAuthnApiState, Arc<helion_auth::TokenManager>) {
+    ) -> (
+        tempfile::TempDir,
+        WebAuthnApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
@@ -703,7 +791,10 @@ mod tests {
             webauthn,
             Arc::new(MemStore::new()),
             Arc::clone(&tokens),
-            AuthState { tokens: Arc::clone(&tokens), groups: None },
+            AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
             None,
             tier,
         );
@@ -726,9 +817,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>())
-                .await
-                .unwrap();
+            axum::serve(
+                listener,
+                router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
         });
         addr
     }
@@ -737,36 +831,65 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn non_admin_gets_403_on_every_route() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.post(format!("http://{addr}/admin/webauthn/register-begin")).send().await.unwrap();
+        let resp = client
+            .post(format!("http://{addr}/admin/webauthn/register-begin"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 403);
-        let resp = client.post(format!("http://{addr}/admin/webauthn/login-begin")).send().await.unwrap();
+        let resp = client
+            .post(format!("http://{addr}/admin/webauthn/login-begin"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 403);
-        let resp = client.get(format!("http://{addr}/admin/webauthn/credentials")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/webauthn/credentials"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 403);
-        let resp = client.delete(format!("http://{addr}/admin/webauthn/credentials/AA")).send().await.unwrap();
+        let resp = client
+            .delete(format!("http://{addr}/admin/webauthn/credentials/AA"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 403);
     }
 
     #[tokio::test]
     async fn admin_register_begin_returns_creation_options() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.post(format!("http://{addr}/admin/webauthn/register-begin")).send().await.unwrap();
+        let resp = client
+            .post(format!("http://{addr}/admin/webauthn/register-begin"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert!(body.get("publicKey").is_some());
@@ -775,7 +898,9 @@ mod tests {
     #[tokio::test]
     async fn login_begin_rate_limits_after_burst_exhausted() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn_with_connect_info(state).await;
         let client = auth_client(&token);
 
@@ -783,32 +908,52 @@ mod tests {
         // admin so every request reaches the rate-limit layer before
         // failing later validation (empty body -> 400 once admitted).
         for _ in 0..10 {
-            let resp = client.post(format!("http://{addr}/admin/webauthn/login-begin")).send().await.unwrap();
+            let resp = client
+                .post(format!("http://{addr}/admin/webauthn/login-begin"))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(resp.status(), 400);
         }
-        let resp = client.post(format!("http://{addr}/admin/webauthn/login-begin")).send().await.unwrap();
+        let resp = client
+            .post(format!("http://{addr}/admin/webauthn/login-begin"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 429);
     }
 
     #[tokio::test]
     async fn login_begin_with_no_credentials_is_400() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.post(format!("http://{addr}/admin/webauthn/login-begin")).send().await.unwrap();
+        let resp = client
+            .post(format!("http://{addr}/admin/webauthn/login-begin"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 400);
     }
 
     #[tokio::test]
     async fn list_credentials_empty_store_is_empty_list() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.get(format!("http://{addr}/admin/webauthn/credentials")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/webauthn/credentials"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 0);
@@ -817,11 +962,17 @@ mod tests {
     #[tokio::test]
     async fn revoke_missing_credential_is_404() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.delete(format!("http://{addr}/admin/webauthn/credentials/AAAA")).send().await.unwrap();
+        let resp = client
+            .delete(format!("http://{addr}/admin/webauthn/credentials/AAAA"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 404);
     }
 
@@ -833,7 +984,9 @@ mod tests {
     #[tokio::test]
     async fn register_finish_with_malformed_body_is_422() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -849,22 +1002,34 @@ mod tests {
     #[tokio::test]
     async fn tier_on_rejects_bearer_only_admin_on_list_credentials() {
         let (_dir, state, tokens) = open_state_with_tier(helion_webauthn::Tier::On);
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.get(format!("http://{addr}/admin/webauthn/credentials")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/webauthn/credentials"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 401);
     }
 
     #[tokio::test]
     async fn tier_on_rejects_bearer_only_admin_on_revoke() {
         let (_dir, state, tokens) = open_state_with_tier(helion_webauthn::Tier::On);
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.delete(format!("http://{addr}/admin/webauthn/credentials/AA")).send().await.unwrap();
+        let resp = client
+            .delete(format!("http://{addr}/admin/webauthn/credentials/AA"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 401);
     }
 
@@ -877,31 +1042,51 @@ mod tests {
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.get(format!("http://{addr}/admin/webauthn/credentials")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/webauthn/credentials"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
     }
 
     #[tokio::test]
     async fn tier_on_still_allows_bearer_only_admin_on_bootstrap_routes() {
         let (_dir, state, tokens) = open_state_with_tier(helion_webauthn::Tier::On);
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.post(format!("http://{addr}/admin/webauthn/register-begin")).send().await.unwrap();
+        let resp = client
+            .post(format!("http://{addr}/admin/webauthn/register-begin"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
-        let resp = client.post(format!("http://{addr}/admin/webauthn/login-begin")).send().await.unwrap();
+        let resp = client
+            .post(format!("http://{addr}/admin/webauthn/login-begin"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 400); // no credentials registered, but not 401 — bootstrap path is exempt
     }
 
     #[tokio::test]
     async fn tier_warn_falls_through_for_bearer_only_admin() {
         let (_dir, state, tokens) = open_state_with_tier(helion_webauthn::Tier::Warn);
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
-        let resp = client.get(format!("http://{addr}/admin/webauthn/credentials")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/admin/webauthn/credentials"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
     }
 

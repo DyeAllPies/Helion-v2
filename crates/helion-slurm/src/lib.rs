@@ -270,7 +270,9 @@ impl SlurmBackend {
 
         if let Some(dir) = &cfg.stage_dir {
             if !dir.is_dir() {
-                return Err(anyhow!("HELION_SLURM_STAGE_DIR is not an existing directory"));
+                return Err(anyhow!(
+                    "HELION_SLURM_STAGE_DIR is not an existing directory"
+                ));
             }
         }
 
@@ -435,8 +437,15 @@ impl SlurmBackend {
 impl ComputeBackend for SlurmBackend {
     fn stage_dirs(&self) -> Option<helion_scheduler::backend::StageDirs> {
         let local = self.cfg.stage_dir.clone()?;
-        let remote = self.cfg.stage_dir_remote.clone().unwrap_or_else(|| local.clone());
-        Some(helion_scheduler::backend::StageDirs { coordinator: local, backend: remote })
+        let remote = self
+            .cfg
+            .stage_dir_remote
+            .clone()
+            .unwrap_or_else(|| local.clone());
+        Some(helion_scheduler::backend::StageDirs {
+            coordinator: local,
+            backend: remote,
+        })
     }
 
     fn submit(&self, job: &JobRecord) -> Result<String, String> {

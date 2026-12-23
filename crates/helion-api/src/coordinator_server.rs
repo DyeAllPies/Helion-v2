@@ -45,12 +45,12 @@ use std::sync::{Arc, Mutex};
 
 use helion_audit::{EventType, Logger as AuditLogger};
 use helion_authz::Principal;
+use helion_pqcrypto::join_token;
 use helion_proto::coordinator_service_server::CoordinatorService;
 use helion_proto::{
     Ack, HeartbeatAck, HeartbeatMessage, JobResult, LogChunk, NodeCommand, RegisterRequest,
     RegisterResponse, ServiceEvent,
 };
-use helion_pqcrypto::join_token;
 use helion_scheduler::join_policy::JoinPolicy;
 use helion_scheduler::record::{ArtifactBindingRecord, ArtifactOutputRecord};
 use helion_scheduler::registry::{HeartbeatCapacity, NodeRegistry, RegisterAuth, RegistryError};
@@ -175,7 +175,9 @@ impl CoordinatorServer {
                 claimed_node = %claimed,
                 "certificate does not match node_id"
             );
-            return Err(Status::permission_denied("certificate does not match node_id"));
+            return Err(Status::permission_denied(
+                "certificate does not match node_id",
+            ));
         }
         if let Some(registry) = &self.registry {
             if registry.is_revoked(&cn) {
@@ -215,7 +217,11 @@ impl CoordinatorServer {
     /// `RegisterResponse` — pass the same value the coordinator configured
     /// its `NodeRegistry`'s `stale_after` from (`heartbeat_interval`, not
     /// the derived `2x` staleness window).
-    pub fn with_registry(mut self, registry: Arc<NodeRegistry>, heartbeat_interval_seconds: i64) -> Self {
+    pub fn with_registry(
+        mut self,
+        registry: Arc<NodeRegistry>,
+        heartbeat_interval_seconds: i64,
+    ) -> Self {
         self.registry = Some(registry);
         self.heartbeat_interval_seconds = heartbeat_interval_seconds;
         self
@@ -244,7 +250,9 @@ impl CoordinatorServer {
     /// Clones out a [`StreamRegistry`] handle sharing this server's stream
     /// map — call before `self` is moved into `tonic`'s service wrapper.
     pub fn stream_registry(&self) -> StreamRegistry {
-        StreamRegistry { streams: Arc::clone(&self.streams) }
+        StreamRegistry {
+            streams: Arc::clone(&self.streams),
+        }
     }
 }
 
@@ -253,7 +261,11 @@ impl CoordinatorServer {
 /// `heartbeat` — which only holds cloned `Arc`s, not `&self` — can share
 /// the exact same cleanup path `CoordinatorServer::cancel_stream` uses.
 fn cancel_stream_in(streams: &Mutex<HashMap<String, StreamHandle>>, node_id: &str) {
-    if let Some(handle) = streams.lock().expect("streams lock poisoned").remove(node_id) {
+    if let Some(handle) = streams
+        .lock()
+        .expect("streams lock poisoned")
+        .remove(node_id)
+    {
         let _ = handle.cancel.send(true);
     }
 }
@@ -271,7 +283,13 @@ fn register_stream_in(
     let (tx, rx) = tokio::sync::watch::channel(false);
     let generation = next_generation.fetch_add(1, Ordering::Relaxed);
     let mut guard = streams.lock().expect("streams lock poisoned");
-    if let Some(old) = guard.insert(node_id.to_string(), StreamHandle { generation, cancel: tx }) {
+    if let Some(old) = guard.insert(
+        node_id.to_string(),
+        StreamHandle {
+            generation,
+            cancel: tx,
+        },
+    ) {
         let _ = old.cancel.send(true);
     }
     (generation, rx)
@@ -280,9 +298,16 @@ fn register_stream_in(
 /// Mirrors `Server.unregisterStream`: removes `node_id`'s entry only if it
 /// still belongs to `generation` — guards against deleting a newer
 /// stream's live entry after a same-node-id reconnect race.
-fn unregister_stream_in(streams: &Mutex<HashMap<String, StreamHandle>>, node_id: &str, generation: u64) {
+fn unregister_stream_in(
+    streams: &Mutex<HashMap<String, StreamHandle>>,
+    node_id: &str,
+    generation: u64,
+) {
     let mut guard = streams.lock().expect("streams lock poisoned");
-    if guard.get(node_id).is_some_and(|h| h.generation == generation) {
+    if guard
+        .get(node_id)
+        .is_some_and(|h| h.generation == generation)
+    {
         guard.remove(node_id);
     }
 }
@@ -332,9 +357,10 @@ fn reported_output_is_well_formed(o: &helion_proto::ArtifactOutput) -> bool {
     if name.is_empty() || name.len() > MAX_REPORTED_NAME_LEN {
         return false;
     }
-    let name_ok = name.iter().enumerate().all(|(i, b)| {
-        b.is_ascii_uppercase() || *b == b'_' || (i > 0 && b.is_ascii_digit())
-    });
+    let name_ok = name
+        .iter()
+        .enumerate()
+        .all(|(i, b)| b.is_ascii_uppercase() || *b == b'_' || (i > 0 && b.is_ascii_digit()));
     if !name_ok {
         return false;
     }
@@ -360,7 +386,10 @@ fn attest_outputs(
     declared: &[ArtifactBindingRecord],
     reported: &[helion_proto::ArtifactOutput],
 ) -> Attested {
-    let mut out = Attested { kept: Vec::new(), violations: Vec::new() };
+    let mut out = Attested {
+        kept: Vec::new(),
+        violations: Vec::new(),
+    };
     for o in reported.iter().take(MAX_REPORTED_OUTPUTS) {
         if !reported_output_is_well_formed(o) {
             tracing::warn!(job_id, name = %o.name, reason = "malformed", "dropping reported output");
@@ -391,7 +420,11 @@ fn attest_outputs(
             name: o.name.clone(),
             uri: o.uri.clone(),
             size: o.size,
-            sha256: if o.sha256.is_empty() { None } else { Some(o.sha256.clone()) },
+            sha256: if o.sha256.is_empty() {
+                None
+            } else {
+                Some(o.sha256.clone())
+            },
         });
     }
     out
@@ -428,13 +461,25 @@ impl CoordinatorService for CoordinatorServer {
         let Some(registry) = &self.registry else {
             // No registry injected — mirrors the Go fallback used by the
             // mTLS-handshake test path.
-            return Ok(Response::new(RegisterResponse { node_id: req.node_id, ..Default::default() }));
+            return Ok(Response::new(RegisterResponse {
+                node_id: req.node_id,
+                ..Default::default()
+            }));
         };
 
         let certificate = (!req.certificate.is_empty()).then_some(req.certificate.as_slice());
-        let register_auth = RegisterAuth { cert_cn: auth.node_cn, admitted };
+        let register_auth = RegisterAuth {
+            cert_cn: auth.node_cn,
+            admitted,
+        };
         let outcome = registry
-            .register(&req.node_id, &req.address, req.labels.clone(), certificate, &register_auth)
+            .register(
+                &req.node_id,
+                &req.address,
+                req.labels.clone(),
+                certificate,
+                &register_auth,
+            )
             .map_err(|err| {
                 match &err {
                     RegistryError::JoinRefused => {
@@ -464,8 +509,9 @@ impl CoordinatorService for CoordinatorServer {
         }))
     }
 
-    type HeartbeatStream =
-        std::pin::Pin<Box<dyn tonic::codegen::tokio_stream::Stream<Item = Result<HeartbeatAck, Status>> + Send>>;
+    type HeartbeatStream = std::pin::Pin<
+        Box<dyn tonic::codegen::tokio_stream::Stream<Item = Result<HeartbeatAck, Status>> + Send>,
+    >;
 
     /// Mirrors `Server.Heartbeat`'s bidi-stream loop: for each inbound
     /// `HeartbeatMessage`, checks the per-node-id rate limiter and the
@@ -503,7 +549,9 @@ impl CoordinatorService for CoordinatorServer {
                 // Every message, before the rate limiter, the stream map and
                 // the registry: the node id must be the certificate's.
                 if msg.node_id.is_empty() {
-                    let _ = tx.send(Err(Status::invalid_argument("node_id required"))).await;
+                    let _ = tx
+                        .send(Err(Status::invalid_argument("node_id required")))
+                        .await;
                     break;
                 }
                 if msg.node_id != cn {
@@ -513,12 +561,16 @@ impl CoordinatorService for CoordinatorServer {
                         "heartbeat node_id does not match certificate"
                     );
                     let _ = tx
-                        .send(Err(Status::permission_denied("certificate does not match node_id")))
+                        .send(Err(Status::permission_denied(
+                            "certificate does not match node_id",
+                        )))
                         .await;
                     break;
                 }
                 if registry.as_ref().is_some_and(|r| r.is_revoked(&cn)) {
-                    let _ = tx.send(Err(Status::unauthenticated("node is revoked"))).await;
+                    let _ = tx
+                        .send(Err(Status::unauthenticated("node is revoked")))
+                        .await;
                     break;
                 }
 
@@ -596,7 +648,10 @@ impl CoordinatorService for CoordinatorServer {
                     }
                 }
 
-                let ack = HeartbeatAck { seq: msg.seq, command: NodeCommand::None as i32 };
+                let ack = HeartbeatAck {
+                    seq: msg.seq,
+                    command: NodeCommand::None as i32,
+                };
                 if tx.send(Ok(ack)).await.is_err() {
                     break; // receiver dropped
                 }
@@ -625,10 +680,7 @@ impl CoordinatorService for CoordinatorServer {
         self.require_enrolled(&cn)?;
         let result = request.into_inner();
 
-        let job = self
-            .jobs
-            .get(&result.job_id)
-            .map_err(store_err_to_status)?;
+        let job = self.jobs.get(&result.job_id).map_err(store_err_to_status)?;
 
         // A job's node_id is pinned at dispatch time. A node reporting a
         // result for a job pinned to a *different* node is either a stale
@@ -700,9 +752,7 @@ impl CoordinatorService for CoordinatorServer {
             }
             if let Some(audit) = &self.audit {
                 for violation in &attested.violations {
-                    if let Err(err) =
-                        audit.log_security_violation(&cn, &result.job_id, violation)
-                    {
+                    if let Err(err) = audit.log_security_violation(&cn, &result.job_id, violation) {
                         tracing::warn!(error = %err, "audit output violation failed");
                     }
                 }
@@ -730,9 +780,7 @@ impl CoordinatorService for CoordinatorServer {
         // Audit security violations (Seccomp, OOMKilled) reported by the node.
         if let Some(audit) = &self.audit {
             if matches!(result.error.as_str(), "Seccomp" | "OOMKilled") {
-                if let Err(err) =
-                    audit.log_security_violation(&cn, &result.job_id, &result.error)
-                {
+                if let Err(err) = audit.log_security_violation(&cn, &result.job_id, &result.error) {
                     tracing::warn!(error = %err, "audit security violation failed");
                 }
             }
@@ -772,7 +820,9 @@ impl CoordinatorService for CoordinatorServer {
         let mut stream = request.into_inner();
         while let Some(chunk) = stream.message().await? {
             if chunk.node_id != cn {
-                return Err(Status::permission_denied("certificate does not match node_id"));
+                return Err(Status::permission_denied(
+                    "certificate does not match node_id",
+                ));
             }
             tracing::debug!(
                 job_id = %chunk.job_id,
@@ -902,7 +952,10 @@ mod tests {
 
     /// Attaches the identity the interceptor would derive from a TLS handshake.
     fn peer<T>(mut r: Request<T>, cn: Option<&str>) -> Request<T> {
-        r.extensions_mut().insert(PeerAuth { tls: true, node_cn: cn.map(str::to_string) });
+        r.extensions_mut().insert(PeerAuth {
+            tls: true,
+            node_cn: cn.map(str::to_string),
+        });
         r
     }
 
@@ -920,7 +973,10 @@ mod tests {
         jobs.transition(
             id,
             Status_::Dispatching,
-            TransitionOptions { node_id: Some(node_id.to_string()), ..Default::default() },
+            TransitionOptions {
+                node_id: Some(node_id.to_string()),
+                ..Default::default()
+            },
         )
         .unwrap();
     }
@@ -1041,7 +1097,10 @@ mod tests {
 
         let resp = server
             .register(peer(
-                Request::new(RegisterRequest { node_id: "node-1".into(), ..Default::default() }),
+                Request::new(RegisterRequest {
+                    node_id: "node-1".into(),
+                    ..Default::default()
+                }),
                 None,
             ))
             .await
@@ -1089,7 +1148,10 @@ mod tests {
 
         let err = server
             .register(peer(
-                Request::new(RegisterRequest { node_id: "-bad".into(), ..Default::default() }),
+                Request::new(RegisterRequest {
+                    node_id: "-bad".into(),
+                    ..Default::default()
+                }),
                 None,
             ))
             .await
@@ -1118,8 +1180,10 @@ mod tests {
                 .add_service(CoordinatorServiceServer::with_interceptor(
                     server,
                     |mut r: Request<()>| -> Result<Request<()>, Status> {
-                        r.extensions_mut()
-                            .insert(PeerAuth { tls: true, node_cn: Some("node-1".into()) });
+                        r.extensions_mut().insert(PeerAuth {
+                            tls: true,
+                            node_cn: Some("node-1".into()),
+                        });
                         Ok(r)
                     },
                 ))
@@ -1128,9 +1192,11 @@ mod tests {
                 .unwrap();
         });
 
-        helion_proto::coordinator_service_client::CoordinatorServiceClient::connect(format!("http://{addr}"))
-            .await
-            .unwrap()
+        helion_proto::coordinator_service_client::CoordinatorServiceClient::connect(format!(
+            "http://{addr}"
+        ))
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1150,7 +1216,12 @@ mod tests {
         let server = CoordinatorServer::new(jobs).with_registry(registry.clone(), 10);
         let mut client = serve_heartbeat(server).await;
 
-        let msgs = vec![HeartbeatMessage { node_id: "node-1".into(), seq: 1, running_jobs: 2, ..Default::default() }];
+        let msgs = vec![HeartbeatMessage {
+            node_id: "node-1".into(),
+            seq: 1,
+            running_jobs: 2,
+            ..Default::default()
+        }];
         let mut stream = client
             .heartbeat(tokio_stream::iter(msgs))
             .await
@@ -1172,8 +1243,11 @@ mod tests {
 
         // The certificate is node-1's and node-1 never registered: identity
         // passes, the registry answers NotRegistered.
-        let msgs =
-            vec![HeartbeatMessage { node_id: "node-1".into(), seq: 1, ..Default::default() }];
+        let msgs = vec![HeartbeatMessage {
+            node_id: "node-1".into(),
+            seq: 1,
+            ..Default::default()
+        }];
         let mut stream = client
             .heartbeat(tokio_stream::iter(msgs))
             .await
@@ -1263,7 +1337,11 @@ mod tests {
             .into_inner();
 
         msg_tx
-            .send(HeartbeatMessage { node_id: "node-1".into(), seq: 1, ..Default::default() })
+            .send(HeartbeatMessage {
+                node_id: "node-1".into(),
+                seq: 1,
+                ..Default::default()
+            })
             .await
             .unwrap();
         let ack = stream.message().await.unwrap().unwrap();
@@ -1274,7 +1352,11 @@ mod tests {
         cancel_stream_in(&streams, "node-1");
 
         msg_tx
-            .send(HeartbeatMessage { node_id: "node-1".into(), seq: 2, ..Default::default() })
+            .send(HeartbeatMessage {
+                node_id: "node-1".into(),
+                seq: 2,
+                ..Default::default()
+            })
             .await
             .unwrap();
         let err = stream.message().await.unwrap_err();
@@ -1297,12 +1379,22 @@ mod tests {
             .unwrap();
         // burst 1: the second message in the same instant exceeds it.
         let limiter = Arc::new(RateLimiter::new(0.001, 1.0));
-        let server = CoordinatorServer::new(jobs).with_registry(registry, 10).with_heartbeat_rate_limiter(limiter);
+        let server = CoordinatorServer::new(jobs)
+            .with_registry(registry, 10)
+            .with_heartbeat_rate_limiter(limiter);
         let mut client = serve_heartbeat(server).await;
 
         let msgs = vec![
-            HeartbeatMessage { node_id: "node-1".into(), seq: 1, ..Default::default() },
-            HeartbeatMessage { node_id: "node-1".into(), seq: 2, ..Default::default() },
+            HeartbeatMessage {
+                node_id: "node-1".into(),
+                seq: 1,
+                ..Default::default()
+            },
+            HeartbeatMessage {
+                node_id: "node-1".into(),
+                seq: 2,
+                ..Default::default()
+            },
         ];
         let mut stream = client
             .heartbeat(tokio_stream::iter(msgs))
@@ -1338,7 +1430,10 @@ mod tests {
 
         let events = audit.query_events(helion_audit::Query::default()).unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, helion_audit::EventType::SecurityViolation);
+        assert_eq!(
+            events[0].event_type,
+            helion_audit::EventType::SecurityViolation
+        );
     }
 
     #[tokio::test]
@@ -1364,7 +1459,10 @@ mod tests {
 
         let events = audit.query_events(helion_audit::Query::default()).unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, helion_audit::EventType::SecurityViolation);
+        assert_eq!(
+            events[0].event_type,
+            helion_audit::EventType::SecurityViolation
+        );
     }
 
     #[tokio::test]
@@ -1388,7 +1486,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(audit.query_events(helion_audit::Query::default()).unwrap().is_empty());
+        assert!(audit
+            .query_events(helion_audit::Query::default())
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -1406,7 +1507,10 @@ mod tests {
             "pipeline",
             "owner-1",
             50,
-            vec![WorkflowJob::new("a"), WorkflowJob::new("b").depends_on(["a"])],
+            vec![
+                WorkflowJob::new("a"),
+                WorkflowJob::new("b").depends_on(["a"]),
+            ],
         );
         workflows.submit(wf).unwrap();
         workflows.start("wf-1", &jobs).unwrap();
@@ -1414,7 +1518,10 @@ mod tests {
         jobs.transition(
             "wf-1/a",
             JobStatus::Dispatching,
-            TransitionOptions { node_id: Some("node-1".to_string()), ..Default::default() },
+            TransitionOptions {
+                node_id: Some("node-1".to_string()),
+                ..Default::default()
+            },
         )
         .unwrap();
 
@@ -1433,7 +1540,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(workflows.eligible_jobs("wf-1", &jobs), vec!["wf-1/b".to_string()]);
+        assert_eq!(
+            workflows.eligible_jobs("wf-1", &jobs),
+            vec!["wf-1/b".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -1464,8 +1574,7 @@ mod tests {
     #[tokio::test]
     async fn report_service_event_rejects_blank_job_id() {
         let (_dir, jobs) = open_store();
-        let server =
-            CoordinatorServer::new(jobs).with_services(Arc::new(ServiceRegistry::new()));
+        let server = CoordinatorServer::new(jobs).with_services(Arc::new(ServiceRegistry::new()));
 
         let err = server
             .report_service_event(peer(Request::new(ServiceEvent::default()), Some("node-1")))
@@ -1482,7 +1591,10 @@ mod tests {
         jobs.transition(
             "job-1",
             Status_::Running,
-            TransitionOptions { node_id: Some("node-1".to_string()), ..Default::default() },
+            TransitionOptions {
+                node_id: Some("node-1".to_string()),
+                ..Default::default()
+            },
         )
         .unwrap();
         let services = Arc::new(ServiceRegistry::new());
@@ -1520,7 +1632,10 @@ mod tests {
         jobs.transition(
             "job-1",
             Status_::Running,
-            TransitionOptions { node_id: Some("node-1".to_string()), ..Default::default() },
+            TransitionOptions {
+                node_id: Some("node-1".to_string()),
+                ..Default::default()
+            },
         )
         .unwrap();
         let services = Arc::new(ServiceRegistry::new());
@@ -1594,7 +1709,10 @@ mod tests {
 
         let events = audit.query_events(helion_audit::Query::default()).unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, helion_audit::EventType::ServiceUnhealthy);
+        assert_eq!(
+            events[0].event_type,
+            helion_audit::EventType::ServiceUnhealthy
+        );
     }
 
     /// `Request<Streaming<T>>` can't be constructed directly outside the
@@ -1618,8 +1736,10 @@ mod tests {
                 .add_service(CoordinatorServiceServer::with_interceptor(
                     server,
                     |mut r: Request<()>| -> Result<Request<()>, Status> {
-                        r.extensions_mut()
-                            .insert(PeerAuth { tls: true, node_cn: Some("node-1".into()) });
+                        r.extensions_mut().insert(PeerAuth {
+                            tls: true,
+                            node_cn: Some("node-1".into()),
+                        });
                         Ok(r)
                     },
                 ))
@@ -1632,8 +1752,20 @@ mod tests {
             .await
             .unwrap();
         let chunks = vec![
-            LogChunk { job_id: "job-1".into(), node_id: "node-1".into(), data: b"out".to_vec(), seq: 1, sent_at: None },
-            LogChunk { job_id: "job-1".into(), node_id: "node-1".into(), data: b"err".to_vec(), seq: 2, sent_at: None },
+            LogChunk {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                data: b"out".to_vec(),
+                seq: 1,
+                sent_at: None,
+            },
+            LogChunk {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                data: b"err".to_vec(),
+                seq: 2,
+                sent_at: None,
+            },
         ];
         let resp = client
             .stream_logs(tokio_stream::iter(chunks))

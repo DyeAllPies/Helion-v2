@@ -102,7 +102,9 @@ impl KeyRing {
     pub fn set_active(&self, version: KekVersion) -> Result<()> {
         let mut inner = self.inner.write().expect("keyring lock poisoned");
         if !inner.keks.contains_key(&version) {
-            return Err(Error::InvalidKek(format!("version {version} not in keyring")));
+            return Err(Error::InvalidKek(format!(
+                "version {version} not in keyring"
+            )));
         }
         inner.active = version;
         Ok(())
@@ -120,7 +122,11 @@ impl KeyRing {
         }
         match inner.keks.get_mut(&version) {
             Some(kek) => kek.fill(0),
-            None => return Err(Error::InvalidKek(format!("version {version} not in keyring"))),
+            None => {
+                return Err(Error::InvalidKek(format!(
+                    "version {version} not in keyring"
+                )))
+            }
         }
         inner.keks.remove(&version);
         Ok(())
@@ -180,8 +186,8 @@ impl KeyRing {
     /// Unwraps an envelope and returns the plaintext. No plaintext bytes are
     /// returned when this errors.
     pub fn decrypt(&self, env: &EncryptedEnvValue) -> Result<Vec<u8>> {
-        let version = NonZeroU32::new(env.kek_version)
-            .ok_or(Error::KekVersionUnknown(env.kek_version))?;
+        let version =
+            NonZeroU32::new(env.kek_version).ok_or(Error::KekVersionUnknown(env.kek_version))?;
         let kek = {
             let inner = self.inner.read().expect("keyring lock poisoned");
             inner
@@ -218,7 +224,13 @@ fn gcm_seal(key: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     getrandom(&mut nonce_bytes)?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, Payload { msg: plaintext, aad: &[] })
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: &[],
+            },
+        )
         .map_err(|_| Error::EnvelopeCorrupt)?;
     Ok((nonce_bytes.to_vec(), ciphertext))
 }
@@ -230,7 +242,13 @@ fn gcm_open(key: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     let nonce = Nonce::from_slice(nonce);
     cipher
-        .decrypt(nonce, Payload { msg: ciphertext, aad: &[] })
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: &[],
+            },
+        )
         .map_err(|_| Error::EnvelopeCorrupt)
 }
 

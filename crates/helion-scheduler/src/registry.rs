@@ -105,12 +105,18 @@ pub struct RegisterAuth {
 impl RegisterAuth {
     /// The join policy accepted the request; no certificate.
     pub fn admitted() -> Self {
-        Self { cert_cn: None, admitted: true }
+        Self {
+            cert_cn: None,
+            admitted: true,
+        }
     }
 
     /// The caller presented a node certificate whose CN is `cn`.
     pub fn with_cert(cn: &str) -> Self {
-        Self { cert_cn: Some(cn.to_string()), admitted: false }
+        Self {
+            cert_cn: Some(cn.to_string()),
+            admitted: false,
+        }
     }
 }
 
@@ -130,7 +136,10 @@ pub struct HeartbeatCapacity {
 
 impl HeartbeatCapacity {
     fn is_reported(&self) -> bool {
-        self.cpu_millicores > 0 || self.total_mem_bytes > 0 || self.max_slots > 0 || self.total_gpus > 0
+        self.cpu_millicores > 0
+            || self.total_mem_bytes > 0
+            || self.max_slots > 0
+            || self.total_gpus > 0
     }
 }
 
@@ -240,7 +249,10 @@ impl NodeRegistry {
 
     fn persist_node(&self, record: &NodeRecord) {
         let key = helion_persistence::node_key(&record.address);
-        if let Err(err) = self.persistence.put_with_ttl(&key, record, self.stale_after) {
+        if let Err(err) = self
+            .persistence
+            .put_with_ttl(&key, record, self.stale_after)
+        {
             tracing::error!(node_id = %record.node_id, %err, "registry: persist node failed");
         }
     }
@@ -323,7 +335,9 @@ impl NodeRegistry {
         }
 
         let is_new = !nodes.contains_key(node_id);
-        let entry = nodes.entry(node_id.to_string()).or_insert_with(|| NodeRecord::new(node_id, address));
+        let entry = nodes
+            .entry(node_id.to_string())
+            .or_insert_with(|| NodeRecord::new(node_id, address));
         entry.address = address.to_string();
         entry.labels = labels.clone();
         entry.last_seen_nanos = Some(crate::node_record::now_nanos());
@@ -337,13 +351,18 @@ impl NodeRegistry {
         self.append_audit(
             "node.registered",
             node_id,
-            &format!("address={address} new={is_new} labels={}", format_labels_for_audit(&labels)),
+            &format!(
+                "address={address} new={is_new} labels={}",
+                format_labels_for_audit(&labels)
+            ),
         );
 
         let signed_certificate = match self.ca.read().expect("ca lock poisoned").as_ref() {
             None => None,
             Some(ca) => match ca.issue_node_cert(node_id, &[]) {
-                Ok(issued) => Some([issued.cert_pem.as_bytes(), issued.key_pem.as_bytes()].concat()),
+                Ok(issued) => {
+                    Some([issued.cert_pem.as_bytes(), issued.key_pem.as_bytes()].concat())
+                }
                 Err(err) => {
                     tracing::error!(node_id, %err, "registry: issue node cert failed");
                     if created_enrolment {
@@ -354,7 +373,10 @@ impl NodeRegistry {
             },
         };
 
-        Ok(RegisterOutcome { record: snapshot, signed_certificate })
+        Ok(RegisterOutcome {
+            record: snapshot,
+            signed_certificate,
+        })
     }
 
     /// Removes a node and its enrolment record again (a failed registration).
@@ -365,7 +387,10 @@ impl NodeRegistry {
         enrolled.remove(node_id);
         // Under both locks, and never over a revocation record a revoke wrote.
         if !self.is_revoked(node_id) {
-            if let Err(err) = self.persistence.delete(&helion_persistence::enrolled_key(node_id)) {
+            if let Err(err) = self
+                .persistence
+                .delete(&helion_persistence::enrolled_key(node_id))
+            {
                 tracing::error!(node_id, %err, "registry: delete enrolment record failed");
             }
             let ids: HashSet<String> = std::iter::once(node_id.to_string()).collect();
@@ -380,10 +405,15 @@ impl NodeRegistry {
     /// address, so this scans rather than deriving the key. Returns the first
     /// store error (later records are still attempted).
     fn delete_node_records(&self, ids: &HashSet<String>) -> Result<()> {
-        let records: Vec<NodeRecord> = self.persistence.list(helion_persistence::PREFIX_NODES.as_bytes())?;
+        let records: Vec<NodeRecord> = self
+            .persistence
+            .list(helion_persistence::PREFIX_NODES.as_bytes())?;
         let mut first_err: Option<RegistryError> = None;
         for rec in records.iter().filter(|r| ids.contains(&r.node_id)) {
-            if let Err(err) = self.persistence.delete(&helion_persistence::node_key(&rec.address)) {
+            if let Err(err) = self
+                .persistence
+                .delete(&helion_persistence::node_key(&rec.address))
+            {
                 if first_err.is_none() {
                     first_err = Some(err.into());
                 }
@@ -419,7 +449,12 @@ impl NodeRegistry {
         drop(enrolled);
         drop(nodes);
 
-        if let Some(pinner) = self.cert_pinner.read().expect("cert_pinner lock poisoned").as_ref() {
+        if let Some(pinner) = self
+            .cert_pinner
+            .read()
+            .expect("cert_pinner lock poisoned")
+            .as_ref()
+        {
             pinner.delete_pin(node_id);
         }
         self.append_audit("node.forgotten", node_id, "");
@@ -432,7 +467,10 @@ impl NodeRegistry {
         if nodes.contains_key(node_id) {
             return true;
         }
-        self.enrolled.read().expect("enrolled lock poisoned").contains(node_id)
+        self.enrolled
+            .read()
+            .expect("enrolled lock poisoned")
+            .contains(node_id)
     }
 
     fn enforce_cert_pin(&self, node_id: &str, der: &[u8]) -> Result<()> {
@@ -458,7 +496,12 @@ impl NodeRegistry {
     /// node bypass the credential exchange. Always uses the coordinator's
     /// wall clock for last-seen; trusting a node-reported timestamp would
     /// let it spoof its own health.
-    pub fn handle_heartbeat(&self, node_id: &str, running_jobs: i32, capacity: HeartbeatCapacity) -> Result<()> {
+    pub fn handle_heartbeat(
+        &self,
+        node_id: &str,
+        running_jobs: i32,
+        capacity: HeartbeatCapacity,
+    ) -> Result<()> {
         let mut nodes = self.nodes.write().expect("nodes lock poisoned");
         let entry = nodes
             .get_mut(node_id)
@@ -516,7 +559,12 @@ impl NodeRegistry {
 
     /// Mirrors `Snapshot`: every node, healthy or not.
     pub fn snapshot(&self) -> Vec<NodeRecord> {
-        self.nodes.read().expect("nodes lock poisoned").values().cloned().collect()
+        self.nodes
+            .read()
+            .expect("nodes lock poisoned")
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Mirrors `HealthyNodes`, used by the scheduler.
@@ -532,7 +580,11 @@ impl NodeRegistry {
 
     /// Mirrors `Lookup`.
     pub fn lookup(&self, node_id: &str) -> Option<NodeRecord> {
-        self.nodes.read().expect("nodes lock poisoned").get(node_id).cloned()
+        self.nodes
+            .read()
+            .expect("nodes lock poisoned")
+            .get(node_id)
+            .cloned()
     }
 
     /// Mirrors `Len`.
@@ -567,8 +619,12 @@ impl NodeRegistry {
     /// Restored nodes start unhealthy — `last_seen_nanos` is cleared, so
     /// they must send a heartbeat to become healthy again.
     pub fn restore(&self) -> Result<()> {
-        let records: Vec<NodeRecord> = self.persistence.list(helion_persistence::PREFIX_NODES.as_bytes())?;
-        let markers = self.persistence.scan_raw(helion_persistence::PREFIX_ENROLLED.as_bytes(), 0)?;
+        let records: Vec<NodeRecord> = self
+            .persistence
+            .list(helion_persistence::PREFIX_NODES.as_bytes())?;
+        let markers = self
+            .persistence
+            .scan_raw(helion_persistence::PREFIX_ENROLLED.as_bytes(), 0)?;
 
         // The coordinator's own identity is never enrolled, exactly as `register`
         // compares it. Unset: nothing is skipped.
@@ -579,7 +635,9 @@ impl NodeRegistry {
             .clone();
         let mut warned: HashSet<String> = HashSet::new();
         let mut reserved = |id: &str| -> bool {
-            let hit = identity.as_deref().is_some_and(|i| id.eq_ignore_ascii_case(i));
+            let hit = identity
+                .as_deref()
+                .is_some_and(|i| id.eq_ignore_ascii_case(i));
             if hit && warned.insert(id.to_string()) {
                 tracing::warn!(node_id = %id, "registry: restore skipped a record under the coordinator's identity");
             }
@@ -668,7 +726,10 @@ impl NodeRegistry {
                 continue;
             }
             to_delete.insert(id.clone());
-            if let Err(err) = self.persistence.delete(&helion_persistence::enrolled_key(id)) {
+            if let Err(err) = self
+                .persistence
+                .delete(&helion_persistence::enrolled_key(id))
+            {
                 tracing::error!(node_id = %id, %err, "registry: delete enrolment record failed");
             }
         }
@@ -695,7 +756,10 @@ impl NodeRegistry {
     /// has been done, so the caller can tell the operator it will be lost at
     /// the next restart.
     pub fn revoke_node(&self, node_id: &str, reason: &str) -> Result<()> {
-        self.revoked.write().expect("revoked lock poisoned").insert(node_id.to_string());
+        self.revoked
+            .write()
+            .expect("revoked lock poisoned")
+            .insert(node_id.to_string());
 
         // Both locks are held across the durable write, so a register that took
         // them first is overwritten here and a later one sees `revoked`.
@@ -712,7 +776,12 @@ impl NodeRegistry {
         drop(enrolled);
         drop(nodes);
 
-        if let Some(pinner) = self.cert_pinner.read().expect("cert_pinner lock poisoned").as_ref() {
+        if let Some(pinner) = self
+            .cert_pinner
+            .read()
+            .expect("cert_pinner lock poisoned")
+            .as_ref()
+        {
             pinner.delete_pin(node_id);
         }
 
@@ -722,7 +791,10 @@ impl NodeRegistry {
 
     /// Mirrors `IsRevoked`.
     pub fn is_revoked(&self, node_id: &str) -> bool {
-        self.revoked.read().expect("revoked lock poisoned").contains(node_id)
+        self.revoked
+            .read()
+            .expect("revoked lock poisoned")
+            .contains(node_id)
     }
 }
 
@@ -732,7 +804,11 @@ fn format_labels_for_audit(m: &HashMap<String, String>) -> String {
     }
     let mut keys: Vec<&String> = m.keys().collect();
     keys.sort();
-    let body = keys.iter().map(|k| format!("{k}={}", m[*k])).collect::<Vec<_>>().join(",");
+    let body = keys
+        .iter()
+        .map(|k| format!("{k}={}", m[*k]))
+        .collect::<Vec<_>>()
+        .join(",");
     format!("{{{body}}}")
 }
 
@@ -762,7 +838,8 @@ mod tests {
 
     fn open_temp() -> (tempfile::TempDir, NodeRegistry) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let registry = NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).expect("open");
+        let registry =
+            NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).expect("open");
         (dir, registry)
     }
 
@@ -776,7 +853,9 @@ mod tests {
     #[test]
     fn register_new_node_is_healthy_after_register() {
         let (_dir, reg) = open_temp();
-        let got = reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        let got = reg
+            .register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         assert_eq!(got.node_id, "node-1");
         assert!(got.healthy(Duration::from_secs(10)));
         assert_eq!(reg.len(), 1);
@@ -794,7 +873,8 @@ mod tests {
     #[test]
     fn register_rejects_revoked_node() {
         let (_dir, reg) = open_temp();
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         reg.revoke_node("node-1", "compromised").expect("revoke");
         let err = reg
             .register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
@@ -805,11 +885,14 @@ mod tests {
     #[test]
     fn register_re_registration_updates_address_and_labels() {
         let (_dir, reg) = open_temp();
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         let mut labels = HashMap::new();
         labels.insert("gpu".to_string(), "a100".to_string());
         let own = RegisterAuth::with_cert("node-1");
-        let got = reg.register("node-1", "10.0.0.2:9090", labels, None, &own).unwrap();
+        let got = reg
+            .register("node-1", "10.0.0.2:9090", labels, None, &own)
+            .unwrap();
         assert_eq!(got.address, "10.0.0.2:9090");
         assert_eq!(got.labels.get("gpu"), Some(&"a100".to_string()));
         assert_eq!(reg.len(), 1);
@@ -821,7 +904,9 @@ mod tests {
         let mut labels = HashMap::new();
         labels.insert("bad=key".to_string(), "v".to_string());
         labels.insert("ok".to_string(), "v".to_string());
-        let got = reg.register("node-1", "10.0.0.1:9090", labels, None, &adm()).unwrap();
+        let got = reg
+            .register("node-1", "10.0.0.1:9090", labels, None, &adm())
+            .unwrap();
         assert_eq!(got.labels.len(), 1);
         assert!(got.labels.contains_key("ok"));
     }
@@ -831,7 +916,9 @@ mod tests {
     #[test]
     fn register_without_ca_has_no_signed_certificate() {
         let (_dir, reg) = open_temp();
-        let got = reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        let got = reg
+            .register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         assert!(got.signed_certificate.is_none());
     }
 
@@ -844,7 +931,9 @@ mod tests {
         let ca = Arc::new(CA::new(None).unwrap());
         reg.set_ca(ca);
         reg.set_coordinator_identity("helion-coordinator");
-        let got = reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        let got = reg
+            .register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         let signed = got.signed_certificate.as_ref().expect("signed cert issued");
         assert!(String::from_utf8_lossy(signed).contains("BEGIN CERTIFICATE"));
     }
@@ -852,15 +941,16 @@ mod tests {
     #[test]
     fn register_with_ca_mldsa_enabled_accepts_ca_issued_cert() {
         let (_dir, reg) = open_temp();
-        let ca = Arc::new(
-            CA::new_with_mldsa(None, helion_pqcrypto::paramset::PqcDsa::MlDsa65).unwrap(),
-        );
+        let ca =
+            Arc::new(CA::new_with_mldsa(None, helion_pqcrypto::paramset::PqcDsa::MlDsa65).unwrap());
         // First register (no certificate presented) issues a coordinator
         // cert carrying its ML-DSA co-signature — present that cert's
         // DER back on a re-register to exercise the verification path.
         reg.set_ca(ca.clone());
         reg.set_coordinator_identity("helion-coordinator");
-        let first = reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        let first = reg
+            .register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         let cert_pem = std::str::from_utf8(first.signed_certificate.as_ref().unwrap()).unwrap();
         let block = pem::parse(cert_pem).unwrap();
         let der = block.contents();
@@ -875,16 +965,14 @@ mod tests {
     #[test]
     fn register_with_ca_mldsa_enabled_rejects_foreign_cert() {
         let (_dir, reg) = open_temp();
-        let ca = Arc::new(
-            CA::new_with_mldsa(None, helion_pqcrypto::paramset::PqcDsa::MlDsa65).unwrap(),
-        );
+        let ca =
+            Arc::new(CA::new_with_mldsa(None, helion_pqcrypto::paramset::PqcDsa::MlDsa65).unwrap());
         reg.set_ca(ca);
         reg.set_coordinator_identity("helion-coordinator");
 
         // A cert co-signed by another CA's ML-DSA key does not verify under
         // this CA's key — verification must reject it, not silently pass.
-        let foreign =
-            CA::new_with_mldsa(None, helion_pqcrypto::paramset::PqcDsa::MlDsa65).unwrap();
+        let foreign = CA::new_with_mldsa(None, helion_pqcrypto::paramset::PqcDsa::MlDsa65).unwrap();
         let issued = foreign.issue_node_cert("node-1", &[]).unwrap();
         let block = pem::parse(&issued.cert_pem).unwrap();
 
@@ -907,7 +995,13 @@ mod tests {
         let (_dir, reg) = open_temp();
         reg.set_cert_pinner(CertPinner::new());
         let got = reg
-            .register("node-1", "10.0.0.1:9090", HashMap::new(), Some(b"cert-bytes"), &adm())
+            .register(
+                "node-1",
+                "10.0.0.1:9090",
+                HashMap::new(),
+                Some(b"cert-bytes"),
+                &adm(),
+            )
             .unwrap();
         assert_eq!(got.node_id, "node-1");
     }
@@ -916,11 +1010,23 @@ mod tests {
     fn register_mismatched_cert_is_rejected() {
         let (_dir, reg) = open_temp();
         reg.set_cert_pinner(CertPinner::new());
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), Some(b"cert-v1"), &adm())
-            .unwrap();
+        reg.register(
+            "node-1",
+            "10.0.0.1:9090",
+            HashMap::new(),
+            Some(b"cert-v1"),
+            &adm(),
+        )
+        .unwrap();
         let own = RegisterAuth::with_cert("node-1");
         let err = reg
-            .register("node-1", "10.0.0.1:9090", HashMap::new(), Some(b"cert-v2"), &own)
+            .register(
+                "node-1",
+                "10.0.0.1:9090",
+                HashMap::new(),
+                Some(b"cert-v2"),
+                &own,
+            )
             .unwrap_err();
         assert!(matches!(err, RegistryError::FingerprintMismatch(_)));
     }
@@ -929,11 +1035,23 @@ mod tests {
     fn register_same_cert_on_re_register_is_allowed() {
         let (_dir, reg) = open_temp();
         reg.set_cert_pinner(CertPinner::new());
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), Some(b"cert-v1"), &adm())
-            .unwrap();
+        reg.register(
+            "node-1",
+            "10.0.0.1:9090",
+            HashMap::new(),
+            Some(b"cert-v1"),
+            &adm(),
+        )
+        .unwrap();
         let own = RegisterAuth::with_cert("node-1");
         let got = reg
-            .register("node-1", "10.0.0.2:9090", HashMap::new(), Some(b"cert-v1"), &own)
+            .register(
+                "node-1",
+                "10.0.0.2:9090",
+                HashMap::new(),
+                Some(b"cert-v1"),
+                &own,
+            )
             .unwrap();
         assert_eq!(got.address, "10.0.0.2:9090");
     }
@@ -943,14 +1061,17 @@ mod tests {
     #[test]
     fn heartbeat_from_unregistered_node_is_rejected() {
         let (_dir, reg) = open_temp();
-        let err = reg.handle_heartbeat("nope", 0, HeartbeatCapacity::default()).unwrap_err();
+        let err = reg
+            .handle_heartbeat("nope", 0, HeartbeatCapacity::default())
+            .unwrap_err();
         assert!(matches!(err, RegistryError::NotRegistered(_)));
     }
 
     #[test]
     fn heartbeat_updates_running_jobs_and_capacity() {
         let (_dir, reg) = open_temp();
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         reg.handle_heartbeat(
             "node-1",
             3,
@@ -973,14 +1094,19 @@ mod tests {
     #[test]
     fn heartbeat_with_zero_capacity_does_not_clear_previous_capacity() {
         let (_dir, reg) = open_temp();
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         reg.handle_heartbeat(
             "node-1",
             1,
-            HeartbeatCapacity { cpu_millicores: 4000, ..Default::default() },
+            HeartbeatCapacity {
+                cpu_millicores: 4000,
+                ..Default::default()
+            },
         )
         .unwrap();
-        reg.handle_heartbeat("node-1", 2, HeartbeatCapacity::default()).unwrap();
+        reg.handle_heartbeat("node-1", 2, HeartbeatCapacity::default())
+            .unwrap();
         let got = reg.lookup("node-1").unwrap();
         assert_eq!(got.running_jobs, 2);
         assert_eq!(got.cpu_millicores, 4000);
@@ -992,7 +1118,8 @@ mod tests {
     fn prune_stale_nodes_finds_nodes_past_stale_after() {
         let dir = tempfile::tempdir().expect("tempdir");
         let reg = NodeRegistry::open(dir.path().join("db"), Duration::from_nanos(1)).unwrap();
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         std::thread::sleep(Duration::from_millis(5));
         let stale = reg.prune_stale_nodes();
         assert_eq!(stale, vec!["node-1".to_string()]);
@@ -1001,7 +1128,8 @@ mod tests {
     #[test]
     fn prune_stale_nodes_skips_healthy_nodes() {
         let (_dir, reg) = open_temp();
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         assert!(reg.prune_stale_nodes().is_empty());
     }
 
@@ -1013,7 +1141,8 @@ mod tests {
         let db_path = dir.path().join("db");
         {
             let reg = NodeRegistry::open(&db_path, Duration::from_secs(30)).unwrap();
-            reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+            reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+                .unwrap();
         }
         let reg = NodeRegistry::open(&db_path, Duration::from_secs(30)).unwrap();
         reg.restore().unwrap();
@@ -1031,8 +1160,10 @@ mod tests {
     #[test]
     fn count_healthy_reflects_only_healthy_nodes() {
         let (_dir, reg) = open_temp();
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
-        reg.register("node-2", "10.0.0.2:9090", HashMap::new(), None, &adm()).unwrap();
+        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
+        reg.register("node-2", "10.0.0.2:9090", HashMap::new(), None, &adm())
+            .unwrap();
         assert_eq!(reg.count_healthy(), 2);
     }
 
@@ -1041,7 +1172,8 @@ mod tests {
     #[test]
     fn revoke_node_removes_from_active_map() {
         let (_dir, reg) = open_temp();
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         reg.revoke_node("node-1", "compromised").expect("revoke");
         assert!(reg.lookup("node-1").is_none());
         assert!(reg.is_revoked("node-1"));
@@ -1051,8 +1183,14 @@ mod tests {
     fn revoke_node_clears_cert_pin() {
         let (_dir, reg) = open_temp();
         reg.set_cert_pinner(CertPinner::new());
-        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), Some(b"cert-v1"), &adm())
-            .unwrap();
+        reg.register(
+            "node-1",
+            "10.0.0.1:9090",
+            HashMap::new(),
+            Some(b"cert-v1"),
+            &adm(),
+        )
+        .unwrap();
         reg.revoke_node("node-1", "compromised").expect("revoke");
 
         // Pin cleared: a different node ID may re-use the same cert
@@ -1061,7 +1199,10 @@ mod tests {
         // cleared).
         let pinner_check = CertPinner::new();
         pinner_check.set_pin("node-1", &cert_fingerprint(b"cert-v1"));
-        assert_eq!(pinner_check.get_pin("node-1"), Some(cert_fingerprint(b"cert-v1")));
+        assert_eq!(
+            pinner_check.get_pin("node-1"),
+            Some(cert_fingerprint(b"cert-v1"))
+        );
     }
 
     // ── restore / persistence round trip ────────────────────────────
@@ -1072,8 +1213,10 @@ mod tests {
         let db_path = dir.path().join("db");
         {
             let reg = NodeRegistry::open(&db_path, Duration::from_secs(30)).unwrap();
-            reg.register("node-a", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
-            reg.register("node-b", "10.0.0.2:9090", HashMap::new(), None, &adm()).unwrap();
+            reg.register("node-a", "10.0.0.1:9090", HashMap::new(), None, &adm())
+                .unwrap();
+            reg.register("node-b", "10.0.0.2:9090", HashMap::new(), None, &adm())
+                .unwrap();
         }
 
         let reg = NodeRegistry::open(&db_path, Duration::from_secs(30)).unwrap();
@@ -1113,7 +1256,9 @@ mod tests {
     fn registered_at_is_set_on_first_register() {
         let (_dir, reg) = open_temp();
         let before = SystemTime::now();
-        let got = reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
+        let got = reg
+            .register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
         let registered_at_nanos = got.registered_at_nanos;
         let before_nanos = before
             .duration_since(SystemTime::UNIX_EPOCH)

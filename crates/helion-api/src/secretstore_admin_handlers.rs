@@ -108,7 +108,10 @@ struct StatusResponse {
 /// triggered.
 async fn rotate(
     State(state): State<SecretStoreAdminApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
         return resp;
@@ -133,7 +136,8 @@ async fn rotate(
             None => (0, 0),
         };
         let (auth_rewrapped, auth_scanned) =
-            helion_auth::rewrap_auth_secrets(&state.auth_store, &state.keyring).map_err(|e| e.to_string())?;
+            helion_auth::rewrap_auth_secrets(&state.auth_store, &state.keyring)
+                .map_err(|e| e.to_string())?;
         Ok((
             jobs_rewrapped + wf_rewrapped + fed_rewrapped + auth_rewrapped,
             jobs_scanned + wf_scanned + fed_scanned + auth_scanned,
@@ -186,7 +190,10 @@ async fn rotate(
 /// entry (mirrors Go's `handleSecretStoreStatus`).
 async fn status(
     State(state): State<SecretStoreAdminApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
         return resp;
@@ -217,12 +224,23 @@ mod tests {
     use std::num::NonZeroU32;
     use tempfile::tempdir;
 
-    fn open_state() -> (tempfile::TempDir, SecretStoreAdminApiState, Arc<helion_auth::TokenManager>) {
+    fn open_state() -> (
+        tempfile::TempDir,
+        SecretStoreAdminApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         let dir = tempdir().unwrap();
-        let keyring =
-            Arc::new(KeyRing::new(NonZeroU32::new(1).unwrap(), &[7u8; helion_secretstore::KEK_SIZE]).unwrap());
+        let keyring = Arc::new(
+            KeyRing::new(
+                NonZeroU32::new(1).unwrap(),
+                &[7u8; helion_secretstore::KEK_SIZE],
+            )
+            .unwrap(),
+        );
         let jobs = Arc::new(
-            JobStore::open(dir.path().join("jobs")).unwrap().with_keyring(Some(keyring.clone())),
+            JobStore::open(dir.path().join("jobs"))
+                .unwrap()
+                .with_keyring(Some(keyring.clone())),
         );
         let workflows = Arc::new(
             WorkflowStore::open(dir.path().join("workflows"))
@@ -230,7 +248,8 @@ mod tests {
                 .with_keyring(Some(keyring.clone())),
         );
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
-        let auth_store = Arc::new(helion_persistence::Store::open(dir.path().join("auth-sealed")).unwrap());
+        let auth_store =
+            Arc::new(helion_persistence::Store::open(dir.path().join("auth-sealed")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let state = SecretStoreAdminApiState {
             jobs,
@@ -239,7 +258,10 @@ mod tests {
             keyring,
             auth_store,
             audit: None,
-            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            auth: AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
             webauthn_tier: helion_webauthn::Tier::Off,
         };
         (dir, state, tokens)
@@ -258,15 +280,22 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn status_reports_active_and_loaded_versions() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .get(format!("http://{addr}/admin/secretstore/status"))
@@ -283,7 +312,9 @@ mod tests {
     #[tokio::test]
     async fn rotate_with_nothing_to_rewrap_reports_zero_counts() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/admin/secretstore/rotate"))
@@ -310,10 +341,21 @@ mod tests {
         record = record.with_spec(spec);
         state.jobs.submit_record(record).unwrap();
 
-        state.keyring.add_kek(NonZeroU32::new(2).unwrap(), &[9u8; helion_secretstore::KEK_SIZE]).unwrap();
-        state.keyring.set_active(NonZeroU32::new(2).unwrap()).unwrap();
+        state
+            .keyring
+            .add_kek(
+                NonZeroU32::new(2).unwrap(),
+                &[9u8; helion_secretstore::KEK_SIZE],
+            )
+            .unwrap();
+        state
+            .keyring
+            .set_active(NonZeroU32::new(2).unwrap())
+            .unwrap();
 
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/admin/secretstore/rotate"))
@@ -350,13 +392,30 @@ mod tests {
     async fn rotate_rewraps_a_federation_cluster_token_under_the_new_kek() {
         let (dir, mut state, tokens) = open_state();
         let (live, fed) = add_federation(&dir, &mut state);
-        fed.enroll("edge-1", "https://edge-1.example.com", "tok-abc123", "alice").unwrap();
+        fed.enroll(
+            "edge-1",
+            "https://edge-1.example.com",
+            "tok-abc123",
+            "alice",
+        )
+        .unwrap();
 
-        state.keyring.add_kek(NonZeroU32::new(2).unwrap(), &[9u8; helion_secretstore::KEK_SIZE]).unwrap();
-        state.keyring.set_active(NonZeroU32::new(2).unwrap()).unwrap();
+        state
+            .keyring
+            .add_kek(
+                NonZeroU32::new(2).unwrap(),
+                &[9u8; helion_secretstore::KEK_SIZE],
+            )
+            .unwrap();
+        state
+            .keyring
+            .set_active(NonZeroU32::new(2).unwrap())
+            .unwrap();
         let keyring = state.keyring.clone();
 
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/admin/secretstore/rotate"))
@@ -379,13 +438,33 @@ mod tests {
     async fn rotate_fails_when_a_federation_token_kek_is_not_loaded() {
         let (dir, mut state, tokens) = open_state();
         let (_live, fed) = add_federation(&dir, &mut state);
-        fed.enroll("edge-1", "https://edge-1.example.com", "tok-abc123", "alice").unwrap();
+        fed.enroll(
+            "edge-1",
+            "https://edge-1.example.com",
+            "tok-abc123",
+            "alice",
+        )
+        .unwrap();
 
-        state.keyring.add_kek(NonZeroU32::new(2).unwrap(), &[9u8; helion_secretstore::KEK_SIZE]).unwrap();
-        state.keyring.set_active(NonZeroU32::new(2).unwrap()).unwrap();
-        state.keyring.remove_kek(NonZeroU32::new(1).unwrap()).unwrap();
+        state
+            .keyring
+            .add_kek(
+                NonZeroU32::new(2).unwrap(),
+                &[9u8; helion_secretstore::KEK_SIZE],
+            )
+            .unwrap();
+        state
+            .keyring
+            .set_active(NonZeroU32::new(2).unwrap())
+            .unwrap();
+        state
+            .keyring
+            .remove_kek(NonZeroU32::new(1).unwrap())
+            .unwrap();
 
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/admin/secretstore/rotate"))
@@ -401,7 +480,9 @@ mod tests {
     #[tokio::test]
     async fn non_admin_is_forbidden() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .get(format!("http://{addr}/admin/secretstore/status"))

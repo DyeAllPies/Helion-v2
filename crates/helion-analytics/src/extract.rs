@@ -16,7 +16,10 @@ use serde_json::Value;
 /// Pulls a string field, defaulting to `""` when absent, non-string, or
 /// `data` isn't an object.
 pub fn extract_str(data: &Value, key: &str) -> String {
-    data.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+    data.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Pulls an `i32`-range integer field, tolerating a whole-number float.

@@ -201,8 +201,10 @@ impl Logger {
                 if rebuilt != dr.root {
                     res.valid = false;
                     res.broken_at = Some(dr.date.clone());
-                    res.reason =
-                        Some("recomputed root does not match persisted root (events tampered with)".to_string());
+                    res.reason = Some(
+                        "recomputed root does not match persisted root (events tampered with)"
+                            .to_string(),
+                    );
                     return Ok(res);
                 }
             }
@@ -292,16 +294,28 @@ impl Logger {
 /// event's day).
 pub fn verify_event_proof(proof: &EventProof, expected_root_hex: &str) -> Result<bool> {
     let leaf = hex::decode(&proof.leaf)?;
-    let path: Vec<Vec<u8>> = proof.path.iter().map(hex::decode).collect::<std::result::Result<_, _>>()?;
+    let path: Vec<Vec<u8>> = proof
+        .path
+        .iter()
+        .map(hex::decode)
+        .collect::<std::result::Result<_, _>>()?;
     let expected_root = hex::decode(expected_root_hex)?;
-    Ok(verify_merkle_proof(&leaf, &path, proof.index, &expected_root))
+    Ok(verify_merkle_proof(
+        &leaf,
+        &path,
+        proof.index,
+        &expected_root,
+    ))
 }
 
 /// Computes and persists yesterday's daily root once per day (first at the
 /// next UTC midnight, then every 24h) until `shutdown` resolves. Yesterday
 /// rather than "today so far" so the root covers a day's events in full
 /// instead of racing new writes still landing under today's date.
-pub async fn run_daily_root_loop(logger: &Logger, mut shutdown: tokio::sync::oneshot::Receiver<()>) {
+pub async fn run_daily_root_loop(
+    logger: &Logger,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+) {
     loop {
         let now = OffsetDateTime::now_utc();
         let next_midnight = (now.date() + TimeDuration::days(1)).midnight().assume_utc();
@@ -390,7 +404,10 @@ mod tests {
         let mut tampered = dr2.clone();
         tampered.previous_root_hash = "deadbeef".to_string();
         let data = serde_json::to_vec(&tampered).unwrap();
-        logger.store().put_raw(&daily_root_key(&tampered.date), &data).unwrap();
+        logger
+            .store()
+            .put_raw(&daily_root_key(&tampered.date), &data)
+            .unwrap();
 
         let result = logger.verify_root_chain(false).unwrap();
         assert!(!result.valid);
@@ -406,11 +423,17 @@ mod tests {
 
         // Mutate the stored event directly so the persisted root no longer
         // matches what recompute rebuilds from raw events.
-        let raw = logger.store().scan_raw(helion_persistence::PREFIX_AUDIT.as_bytes(), 0).unwrap();
+        let raw = logger
+            .store()
+            .scan_raw(helion_persistence::PREFIX_AUDIT.as_bytes(), 0)
+            .unwrap();
         let mut event: crate::event::Event = serde_json::from_slice(&raw[0]).unwrap();
         event.actor = "tampered".to_string();
         let key = helion_persistence::audit_key(event.timestamp, &event.id);
-        logger.store().put_raw(&key, &serde_json::to_vec(&event).unwrap()).unwrap();
+        logger
+            .store()
+            .put_raw(&key, &serde_json::to_vec(&event).unwrap())
+            .unwrap();
 
         let result = logger.verify_root_chain(true).unwrap();
         assert!(!result.valid);

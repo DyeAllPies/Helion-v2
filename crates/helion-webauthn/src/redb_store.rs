@@ -21,7 +21,9 @@ use std::path::Path;
 use helion_persistence::Store as PersistenceStore;
 use prost::Message;
 
-use crate::credential::{encode_credential_id, sort_by_registered, verify_not_replay, CredentialRecord};
+use crate::credential::{
+    encode_credential_id, sort_by_registered, verify_not_replay, CredentialRecord,
+};
 use crate::error::{Error, Result};
 use crate::store::CredentialStore;
 
@@ -50,11 +52,17 @@ fn by_operator_key(user_handle: &[u8], id: &[u8]) -> String {
 }
 
 fn by_operator_prefix(user_handle: &[u8]) -> String {
-    format!("{}{}/", BY_OPERATOR_KEY_PREFIX, encode_credential_id(user_handle))
+    format!(
+        "{}{}/",
+        BY_OPERATOR_KEY_PREFIX,
+        encode_credential_id(user_handle)
+    )
 }
 
 fn encode_record(rec: &CredentialRecord) -> Result<RawJson> {
-    Ok(RawJson { body: serde_json::to_vec(rec)? })
+    Ok(RawJson {
+        body: serde_json::to_vec(rec)?,
+    })
 }
 
 fn decode_all(raws: Vec<RawJson>) -> Result<Vec<CredentialRecord>> {
@@ -80,7 +88,9 @@ pub struct RedbStore {
 
 impl RedbStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self { db: PersistenceStore::open(path)? })
+        Ok(Self {
+            db: PersistenceStore::open(path)?,
+        })
     }
 
     pub fn with_persistence(db: PersistenceStore) -> Self {
@@ -102,7 +112,9 @@ impl CredentialStore for RedbStore {
         }
         let ckey = credential_key(&rec.credential.id);
         if self.db.get::<RawJson>(ckey.as_bytes()).is_ok() {
-            return Err(Error::AlreadyExists(encode_credential_id(&rec.credential.id)));
+            return Err(Error::AlreadyExists(encode_credential_id(
+                &rec.credential.id,
+            )));
         }
         let okey = by_operator_key(&rec.user_handle, &rec.credential.id);
         let raw = encode_record(&rec)?;
@@ -113,10 +125,13 @@ impl CredentialStore for RedbStore {
 
     fn get(&self, credential_id: &[u8]) -> Result<CredentialRecord> {
         let key = credential_key(credential_id);
-        let raw = self.db.get::<RawJson>(key.as_bytes()).map_err(|e| match e {
-            helion_persistence::Error::NotFound => Error::CredentialNotFound,
-            other => Error::Persistence(other),
-        })?;
+        let raw = self
+            .db
+            .get::<RawJson>(key.as_bytes())
+            .map_err(|e| match e {
+                helion_persistence::Error::NotFound => Error::CredentialNotFound,
+                other => Error::Persistence(other),
+            })?;
         Ok(serde_json::from_slice(&raw.body)?)
     }
 
@@ -152,10 +167,13 @@ impl CredentialStore for RedbStore {
 
     fn update_sign_count(&self, credential_id: &[u8], sign_count: u32) -> Result<()> {
         let ckey = credential_key(credential_id);
-        let raw = self.db.get::<RawJson>(ckey.as_bytes()).map_err(|e| match e {
-            helion_persistence::Error::NotFound => Error::CredentialNotFound,
-            other => Error::Persistence(other),
-        })?;
+        let raw = self
+            .db
+            .get::<RawJson>(ckey.as_bytes())
+            .map_err(|e| match e {
+                helion_persistence::Error::NotFound => Error::CredentialNotFound,
+                other => Error::Persistence(other),
+            })?;
         let mut rec: CredentialRecord = serde_json::from_slice(&raw.body)?;
         verify_not_replay(rec.credential.sign_count, sign_count)?;
         rec.credential.sign_count = sign_count;
@@ -166,12 +184,20 @@ impl CredentialStore for RedbStore {
         Ok(())
     }
 
-    fn update_credential_data(&self, credential_id: &[u8], public_key: Vec<u8>, sign_count: u32) -> Result<()> {
+    fn update_credential_data(
+        &self,
+        credential_id: &[u8],
+        public_key: Vec<u8>,
+        sign_count: u32,
+    ) -> Result<()> {
         let ckey = credential_key(credential_id);
-        let raw = self.db.get::<RawJson>(ckey.as_bytes()).map_err(|e| match e {
-            helion_persistence::Error::NotFound => Error::CredentialNotFound,
-            other => Error::Persistence(other),
-        })?;
+        let raw = self
+            .db
+            .get::<RawJson>(ckey.as_bytes())
+            .map_err(|e| match e {
+                helion_persistence::Error::NotFound => Error::CredentialNotFound,
+                other => Error::Persistence(other),
+            })?;
         let mut rec: CredentialRecord = serde_json::from_slice(&raw.body)?;
         rec.credential.public_key = public_key;
         rec.credential.sign_count = sign_count;
@@ -184,10 +210,13 @@ impl CredentialStore for RedbStore {
 
     fn touch_last_used(&self, credential_id: &[u8]) -> Result<()> {
         let ckey = credential_key(credential_id);
-        let raw = self.db.get::<RawJson>(ckey.as_bytes()).map_err(|e| match e {
-            helion_persistence::Error::NotFound => Error::CredentialNotFound,
-            other => Error::Persistence(other),
-        })?;
+        let raw = self
+            .db
+            .get::<RawJson>(ckey.as_bytes())
+            .map_err(|e| match e {
+                helion_persistence::Error::NotFound => Error::CredentialNotFound,
+                other => Error::Persistence(other),
+            })?;
         let mut rec: CredentialRecord = serde_json::from_slice(&raw.body)?;
         rec.last_used_at = Some(time::OffsetDateTime::now_utc());
         let updated = encode_record(&rec)?;

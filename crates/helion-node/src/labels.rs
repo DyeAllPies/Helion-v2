@@ -20,7 +20,9 @@ pub fn gather_node_labels() -> HashMap<String, String> {
 
     const PREFIX: &str = "HELION_LABEL_";
     for (key, value) in std::env::vars() {
-        let Some(suffix) = key.strip_prefix(PREFIX) else { continue };
+        let Some(suffix) = key.strip_prefix(PREFIX) else {
+            continue;
+        };
         let key = suffix.to_ascii_lowercase();
         if key.is_empty() {
             continue;
@@ -58,8 +60,14 @@ mod tests {
     #[test]
     fn gather_node_labels_includes_os_and_arch() {
         let labels = gather_node_labels();
-        assert_eq!(labels.get("os").map(String::as_str), Some(std::env::consts::OS));
-        assert_eq!(labels.get("arch").map(String::as_str), Some(std::env::consts::ARCH));
+        assert_eq!(
+            labels.get("os").map(String::as_str),
+            Some(std::env::consts::OS)
+        );
+        assert_eq!(
+            labels.get("arch").map(String::as_str),
+            Some(std::env::consts::ARCH)
+        );
     }
 
     #[test]

@@ -65,7 +65,9 @@ pub struct RetryContext {
 /// when the job actually ran and exited (`status_is_failed`); a timeout
 /// never carries a meaningful exit code and is always transient.
 pub fn should_retry(ctx: &RetryContext) -> bool {
-    let Some(policy) = ctx.retry_policy else { return false };
+    let Some(policy) = ctx.retry_policy else {
+        return false;
+    };
     if ctx.status_is_failed && is_permanent_failure(ctx.exit_code) {
         return false;
     }
@@ -77,11 +79,25 @@ pub fn should_retry(ctx: &RetryContext) -> bool {
 /// be in `[0.0, 1.0)` — callers inject it (rather than this function
 /// calling into an RNG) so tests stay deterministic, mirroring the Go
 /// version's pattern of taking jitter as an explicit input.
-pub fn next_retry_delay(policy: Option<&RetryPolicy>, attempt: u32, jitter_fraction: f64) -> Duration {
-    let Some(policy) = policy else { return Duration::ZERO };
+pub fn next_retry_delay(
+    policy: Option<&RetryPolicy>,
+    attempt: u32,
+    jitter_fraction: f64,
+) -> Duration {
+    let Some(policy) = policy else {
+        return Duration::ZERO;
+    };
 
-    let initial_delay_ms = if policy.initial_delay_ms == 0 { 1000 } else { policy.initial_delay_ms };
-    let max_delay_ms = if policy.max_delay_ms == 0 { 60000 } else { policy.max_delay_ms };
+    let initial_delay_ms = if policy.initial_delay_ms == 0 {
+        1000
+    } else {
+        policy.initial_delay_ms
+    };
+    let max_delay_ms = if policy.max_delay_ms == 0 {
+        60000
+    } else {
+        policy.max_delay_ms
+    };
 
     let base = Duration::from_millis(initial_delay_ms);
     let mut delay = match policy.backoff {
@@ -110,7 +126,12 @@ mod tests {
     use super::*;
 
     fn ctx(attempt: u32, policy: Option<RetryPolicy>) -> RetryContext {
-        RetryContext { status_is_failed: false, attempt, exit_code: 0, retry_policy: policy }
+        RetryContext {
+            status_is_failed: false,
+            attempt,
+            exit_code: 0,
+            retry_policy: policy,
+        }
     }
 
     #[test]
@@ -120,19 +141,31 @@ mod tests {
 
     #[test]
     fn should_retry_attempts_remaining() {
-        let policy = RetryPolicy { max_attempts: 3, ..Default::default() };
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            ..Default::default()
+        };
         assert!(should_retry(&ctx(1, Some(policy))));
     }
 
     #[test]
     fn should_retry_attempts_exhausted() {
-        let policy = RetryPolicy { max_attempts: 3, ..Default::default() };
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            ..Default::default()
+        };
         assert!(!should_retry(&ctx(3, Some(policy))));
     }
 
     #[test]
     fn should_retry_permanent_exit_code_not_found() {
-        let mut c = ctx(1, Some(RetryPolicy { max_attempts: 3, ..Default::default() }));
+        let mut c = ctx(
+            1,
+            Some(RetryPolicy {
+                max_attempts: 3,
+                ..Default::default()
+            }),
+        );
         c.status_is_failed = true;
         c.exit_code = 127;
         assert!(!should_retry(&c));
@@ -140,7 +173,13 @@ mod tests {
 
     #[test]
     fn should_retry_permanent_exit_code_permission_denied() {
-        let mut c = ctx(1, Some(RetryPolicy { max_attempts: 3, ..Default::default() }));
+        let mut c = ctx(
+            1,
+            Some(RetryPolicy {
+                max_attempts: 3,
+                ..Default::default()
+            }),
+        );
         c.status_is_failed = true;
         c.exit_code = 126;
         assert!(!should_retry(&c));
@@ -148,7 +187,13 @@ mod tests {
 
     #[test]
     fn should_retry_unknown_nonzero_exit_code_still_retries() {
-        let mut c = ctx(1, Some(RetryPolicy { max_attempts: 3, ..Default::default() }));
+        let mut c = ctx(
+            1,
+            Some(RetryPolicy {
+                max_attempts: 3,
+                ..Default::default()
+            }),
+        );
         c.status_is_failed = true;
         c.exit_code = 1;
         assert!(should_retry(&c));
@@ -158,7 +203,13 @@ mod tests {
     fn should_retry_timeout_with_permanent_looking_exit_code_still_retries() {
         // status_is_failed = false models JobStatusTimeout: classification
         // only applies to JobStatusFailed.
-        let mut c = ctx(1, Some(RetryPolicy { max_attempts: 3, ..Default::default() }));
+        let mut c = ctx(
+            1,
+            Some(RetryPolicy {
+                max_attempts: 3,
+                ..Default::default()
+            }),
+        );
         c.exit_code = 127;
         assert!(should_retry(&c));
     }
@@ -231,7 +282,11 @@ mod tests {
 
     #[test]
     fn next_retry_delay_default_values() {
-        let p = RetryPolicy { backoff: Backoff::None, jitter: false, ..Default::default() };
+        let p = RetryPolicy {
+            backoff: Backoff::None,
+            jitter: false,
+            ..Default::default()
+        };
         assert_eq!(next_retry_delay(Some(&p), 1, 0.0), Duration::from_secs(1));
     }
 

@@ -22,8 +22,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::store::{
-    sanitize_key, ArtifactError, CompletedPart, KeyUrier, Metadata, Multiparter, Presigner,
-    Result, Store, Uri, MAX_MULTIPART_PARTS,
+    sanitize_key, ArtifactError, CompletedPart, KeyUrier, Metadata, Multiparter, Presigner, Result,
+    Store, Uri, MAX_MULTIPART_PARTS,
 };
 
 /// Describes an S3-compatible backend. `access_key`/`secret_key` may be
@@ -61,8 +61,7 @@ trait S3Client: Send + Sync {
         key: &str,
         body: &mut (dyn AsyncRead + Send + Unpin),
     ) -> Result<()>;
-    async fn get_object(&self, bucket: &str, key: &str)
-        -> Result<Pin<Box<dyn AsyncRead + Send>>>;
+    async fn get_object(&self, bucket: &str, key: &str) -> Result<Pin<Box<dyn AsyncRead + Send>>>;
     async fn stat_object(&self, bucket: &str, key: &str) -> Result<ObjectInfo>;
     async fn remove_object(&self, bucket: &str, key: &str) -> Result<()>;
     async fn presigned_put_object(
@@ -87,8 +86,7 @@ trait S3Client: Send + Sync {
         upload_id: &str,
         parts: &[CompletedPart],
     ) -> Result<()>;
-    async fn abort_multipart_upload(&self, bucket: &str, key: &str, upload_id: &str)
-        -> Result<()>;
+    async fn abort_multipart_upload(&self, bucket: &str, key: &str, upload_id: &str) -> Result<()>;
 }
 
 /// Size of each chunk read into memory by [`AwsS3Client::put_object`]'s
@@ -99,7 +97,10 @@ const PUT_STREAM_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Reads up to `chunk_size` bytes from `body`, looping on short reads.
 /// Returns fewer than `chunk_size` bytes only at EOF.
-async fn read_chunk(body: &mut (dyn AsyncRead + Send + Unpin), chunk_size: usize) -> Result<Vec<u8>> {
+async fn read_chunk(
+    body: &mut (dyn AsyncRead + Send + Unpin),
+    chunk_size: usize,
+) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; chunk_size];
     let mut len = 0usize;
     while len < buf.len() {
@@ -220,7 +221,10 @@ impl S3Client for AwsS3Client {
             })?
             .to_string();
 
-        match self.upload_parts(bucket, key, &upload_id, first, body).await {
+        match self
+            .upload_parts(bucket, key, &upload_id, first, body)
+            .await
+        {
             Ok(parts) => {
                 let completed = aws_sdk_s3::types::CompletedMultipartUpload::builder()
                     .set_parts(Some(parts))
@@ -252,11 +256,7 @@ impl S3Client for AwsS3Client {
         }
     }
 
-    async fn get_object(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
+    async fn get_object(&self, bucket: &str, key: &str) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
         let out = self
             .client
             .get_object()
@@ -334,9 +334,9 @@ impl S3Client for AwsS3Client {
             .send()
             .await
             .map_err(|e| ArtifactError::Other(format!("artifacts: s3 multipart init: {e}")))?;
-        out.upload_id()
-            .map(str::to_string)
-            .ok_or_else(|| ArtifactError::Other("artifacts: s3 multipart init: no upload id".into()))
+        out.upload_id().map(str::to_string).ok_or_else(|| {
+            ArtifactError::Other("artifacts: s3 multipart init: no upload id".into())
+        })
     }
 
     async fn presign_upload_part(
@@ -393,12 +393,7 @@ impl S3Client for AwsS3Client {
         Ok(())
     }
 
-    async fn abort_multipart_upload(
-        &self,
-        bucket: &str,
-        key: &str,
-        upload_id: &str,
-    ) -> Result<()> {
+    async fn abort_multipart_upload(&self, bucket: &str, key: &str, upload_id: &str) -> Result<()> {
         self.client
             .abort_multipart_upload()
             .bucket(bucket)
@@ -423,7 +418,9 @@ impl S3Store {
     /// verifies the bucket at startup; `S3Store` itself is oblivious.
     pub async fn new(cfg: S3Config) -> Result<Self> {
         if cfg.endpoint.is_empty() {
-            return Err(ArtifactError::Other("artifacts: s3 endpoint required".into()));
+            return Err(ArtifactError::Other(
+                "artifacts: s3 endpoint required".into(),
+            ));
         }
         if cfg.bucket.is_empty() {
             return Err(ArtifactError::Other("artifacts: s3 bucket required".into()));
@@ -468,9 +465,9 @@ impl S3Store {
             .behavior_version(aws_config::BehaviorVersion::latest())
             .region(aws_config::Region::new(region))
             .endpoint_url(endpoint_url)
-            .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(
-                creds,
-            ))
+            .credentials_provider(
+                aws_credential_types::provider::SharedCredentialsProvider::new(creds),
+            )
             .build();
         let s3_config = aws_sdk_s3::config::Builder::from(&sdk_config)
             // Path-style addressing (https://endpoint/bucket/key) is what
@@ -493,7 +490,10 @@ impl S3Store {
     }
 
     fn key_for_uri(&self, uri: &Uri) -> Result<String> {
-        let rest = uri.0.strip_prefix("s3://").ok_or(ArtifactError::InvalidUri)?;
+        let rest = uri
+            .0
+            .strip_prefix("s3://")
+            .ok_or(ArtifactError::InvalidUri)?;
         let (bucket, key) = rest.split_once('/').ok_or(ArtifactError::InvalidUri)?;
         if bucket != self.bucket || key.is_empty() {
             return Err(ArtifactError::InvalidUri);
@@ -606,7 +606,9 @@ impl S3Store {
 impl Multiparter for S3Store {
     async fn create_multipart_upload(&self, key: &str) -> Result<String> {
         let rel = sanitize_key(key)?;
-        self.client.create_multipart_upload(&self.bucket, &rel).await
+        self.client
+            .create_multipart_upload(&self.bucket, &rel)
+            .await
     }
 
     async fn complete_multipart_upload(
@@ -753,7 +755,10 @@ mod tests {
         }
 
         async fn remove_object(&self, bucket: &str, key: &str) -> Result<()> {
-            self.objects.lock().unwrap().remove(&Self::obj_key(bucket, key));
+            self.objects
+                .lock()
+                .unwrap()
+                .remove(&Self::obj_key(bucket, key));
             Ok(())
         }
 
@@ -763,14 +768,19 @@ mod tests {
             key: &str,
             _expiry: Duration,
         ) -> Result<String> {
-            Ok(format!("https://example-s3.test/{bucket}/{key}?presigned=1"))
+            Ok(format!(
+                "https://example-s3.test/{bucket}/{key}?presigned=1"
+            ))
         }
 
         async fn create_multipart_upload(&self, _bucket: &str, _key: &str) -> Result<String> {
             let mut next_id = self.next_id.lock().unwrap();
             *next_id += 1;
             let id = format!("upload-{next_id}");
-            self.uploads.lock().unwrap().insert(id.clone(), HashMap::new());
+            self.uploads
+                .lock()
+                .unwrap()
+                .insert(id.clone(), HashMap::new());
             Ok(id)
         }
 
@@ -841,7 +851,11 @@ mod tests {
         let (s, _) = new_s3();
         let payload = b"hello s3".to_vec();
         let uri = s
-            .put("run/1/model.pt", &mut std::io::Cursor::new(payload.clone()), Some(8))
+            .put(
+                "run/1/model.pt",
+                &mut std::io::Cursor::new(payload.clone()),
+                Some(8),
+            )
             .await
             .unwrap();
         assert_eq!(uri.0, "s3://helion/run/1/model.pt");
@@ -893,7 +907,11 @@ mod tests {
     async fn put_empty_payload_round_trips() {
         let (s, _) = new_s3();
         let uri = s
-            .put("empty", &mut std::io::Cursor::new(Vec::<u8>::new()), Some(0))
+            .put(
+                "empty",
+                &mut std::io::Cursor::new(Vec::<u8>::new()),
+                Some(0),
+            )
             .await
             .unwrap();
         let mut rc = s.get(&uri).await.unwrap();
@@ -995,12 +1013,18 @@ mod tests {
         let (s, _) = new_s3();
         let upload_id = s.create_multipart_upload("k").await.unwrap();
         assert!(matches!(
-            s.presign_upload_part("k", &upload_id, 0, Duration::from_secs(60)).await,
+            s.presign_upload_part("k", &upload_id, 0, Duration::from_secs(60))
+                .await,
             Err(ArtifactError::InvalidPart)
         ));
         assert!(matches!(
-            s.presign_upload_part("k", &upload_id, MAX_MULTIPART_PARTS + 1, Duration::from_secs(60))
-                .await,
+            s.presign_upload_part(
+                "k",
+                &upload_id,
+                MAX_MULTIPART_PARTS + 1,
+                Duration::from_secs(60)
+            )
+            .await,
             Err(ArtifactError::InvalidPart)
         ));
     }
@@ -1009,7 +1033,11 @@ mod tests {
     async fn put_rejects_invalid_key() {
         let (s, _) = new_s3();
         let result = s
-            .put("../escape", &mut std::io::Cursor::new(Vec::<u8>::new()), Some(0))
+            .put(
+                "../escape",
+                &mut std::io::Cursor::new(Vec::<u8>::new()),
+                Some(0),
+            )
             .await;
         assert!(matches!(result, Err(ArtifactError::InvalidKey)));
     }

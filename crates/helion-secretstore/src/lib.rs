@@ -11,7 +11,10 @@ mod policy_record;
 pub use error::{Error, Result};
 pub use keyring::{EncryptedEnvValue, KekVersion, KeyRing, KEK_SIZE};
 pub use parse::parse_kek;
-pub use policy::{check as check_policy, match_key, validate_key_pattern, PolicyAction, PolicyError, PolicyRule, PolicyStore};
+pub use policy::{
+    check as check_policy, match_key, validate_key_pattern, PolicyAction, PolicyError, PolicyRule,
+    PolicyStore,
+};
 
 #[cfg(test)]
 mod tests {
@@ -58,7 +61,10 @@ mod tests {
         let ring = KeyRing::new(NonZeroU32::new(1).unwrap(), &kek(1)).unwrap();
         let mut env = ring.encrypt(b"super secret").unwrap();
         env.kek_version = 99;
-        assert!(matches!(ring.decrypt(&env), Err(Error::KekVersionUnknown(99))));
+        assert!(matches!(
+            ring.decrypt(&env),
+            Err(Error::KekVersionUnknown(99))
+        ));
     }
 
     #[test]

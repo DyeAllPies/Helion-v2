@@ -193,7 +193,9 @@ mod tests {
         use crate::proto::CancelRequest;
         use prost::Message;
 
-        let req = CancelRequest { job_id: "cancel-me".into() };
+        let req = CancelRequest {
+            job_id: "cancel-me".into(),
+        };
         let encoded = req.encode_to_vec();
         let decoded = CancelRequest::decode(encoded.as_slice()).expect("decode");
         assert_eq!(decoded.job_id, "cancel-me");
@@ -204,7 +206,10 @@ mod tests {
         use crate::proto::CancelResponse;
         use prost::Message;
 
-        let resp = CancelResponse { ok: true, error: String::new() };
+        let resp = CancelResponse {
+            ok: true,
+            error: String::new(),
+        };
         let encoded = resp.encode_to_vec();
         let decoded = CancelResponse::decode(encoded.as_slice()).expect("decode");
         assert!(decoded.ok);
@@ -219,7 +224,9 @@ mod tests {
         let mut reader = server;
 
         let payload = b"test-payload";
-        write_frame(&mut writer, MSG_RUN_REQUEST, payload).await.unwrap();
+        write_frame(&mut writer, MSG_RUN_REQUEST, payload)
+            .await
+            .unwrap();
 
         let (msg_type, data) = read_frame(&mut reader).await.unwrap();
         assert_eq!(msg_type, MSG_RUN_REQUEST);
@@ -235,7 +242,9 @@ mod tests {
         hdr[0..4].copy_from_slice(&MSG_RUN_REQUEST.to_be_bytes());
         let huge_len: u32 = MAX_FRAME_BYTES + 1;
         hdr[4..8].copy_from_slice(&huge_len.to_be_bytes());
-        tokio::io::AsyncWriteExt::write_all(&mut writer, &hdr).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut writer, &hdr)
+            .await
+            .unwrap();
 
         let result = read_frame(&mut reader).await;
         assert!(result.is_err());
@@ -274,7 +283,9 @@ mod tests {
             is_service: false,
         };
         let encoded = req.encode_to_vec();
-        write_frame(&mut client, MSG_RUN_REQUEST, &encoded).await.unwrap();
+        write_frame(&mut client, MSG_RUN_REQUEST, &encoded)
+            .await
+            .unwrap();
 
         handle_connection(server, executor).await.unwrap();
 
@@ -291,9 +302,13 @@ mod tests {
         let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
         let executor = Arc::new(Executor::new());
 
-        let req = CancelRequest { job_id: "no-such-job".into() };
+        let req = CancelRequest {
+            job_id: "no-such-job".into(),
+        };
         let encoded = req.encode_to_vec();
-        write_frame(&mut client, MSG_CANCEL_REQUEST, &encoded).await.unwrap();
+        write_frame(&mut client, MSG_CANCEL_REQUEST, &encoded)
+            .await
+            .unwrap();
 
         handle_connection(server, executor).await.unwrap();
 

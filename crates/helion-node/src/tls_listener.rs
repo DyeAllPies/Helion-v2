@@ -16,7 +16,8 @@ use tokio_stream::Stream;
 pub fn tls_incoming(
     listener: tokio::net::TcpListener,
     cfg: tokio::sync::watch::Receiver<Arc<rustls::ServerConfig>>,
-) -> impl Stream<Item = Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, std::io::Error>> {
+) -> impl Stream<Item = Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, std::io::Error>>
+{
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
         loop {
@@ -43,7 +44,9 @@ pub fn tls_incoming(
                     Ok(Ok(tls)) => {
                         let _ = tx.send(Ok(tls)).await;
                     }
-                    Ok(Err(err)) => tracing::debug!(%peer, error = %err, "gRPC TLS handshake failed"),
+                    Ok(Err(err)) => {
+                        tracing::debug!(%peer, error = %err, "gRPC TLS handshake failed")
+                    }
                     Err(_) => tracing::debug!(%peer, "gRPC TLS handshake timed out"),
                 }
             });

@@ -53,7 +53,9 @@ impl FromRef<ServiceApiState> for AuthState {
 }
 
 pub fn router(state: ServiceApiState) -> Router {
-    Router::new().route("/services/{*job_id}", get(get_service)).with_state(state)
+    Router::new()
+        .route("/services/{*job_id}", get(get_service))
+        .with_state(state)
 }
 
 #[derive(Serialize)]
@@ -74,7 +76,13 @@ struct ErrorResponse {
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
-    (status, Json(ErrorResponse { error: message.into() })).into_response()
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 async fn get_service(
@@ -192,12 +200,18 @@ mod tests {
     #[test]
     fn build_upstream_url_falls_back_on_ambiguous_address() {
         let ep = endpoint("job-1", "not a host port pair", "");
-        assert_eq!(build_upstream_url(&ep), "http://not a host port pair:8080/healthz");
+        assert_eq!(
+            build_upstream_url(&ep),
+            "http://not a host port pair:8080/healthz"
+        );
     }
 
     #[test]
     fn split_host_handles_hostname() {
-        assert_eq!(split_host("example.internal:443"), Some("example.internal".to_string()));
+        assert_eq!(
+            split_host("example.internal:443"),
+            Some("example.internal".to_string())
+        );
     }
 
     #[test]
@@ -208,11 +222,23 @@ mod tests {
 
     // ── Handler-level tests ──────────────────────────────────────────────
 
-    fn open_state(services: Option<Arc<ServiceRegistry>>) -> (tempfile::TempDir, ServiceApiState, Arc<helion_auth::TokenManager>) {
+    fn open_state(
+        services: Option<Arc<ServiceRegistry>>,
+    ) -> (
+        tempfile::TempDir,
+        ServiceApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let state = ServiceApiState { services, auth: AuthState { tokens: Arc::clone(&tokens), groups: None } };
+        let state = ServiceApiState {
+            services,
+            auth: AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
+        };
         (dir, state, tokens)
     }
 
@@ -229,18 +255,29 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn get_service_returns_404_when_registry_not_configured() {
         let (_dir, state, tokens) = open_state(None);
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/services/job-1")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/services/job-1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 404);
     }
 
@@ -248,10 +285,16 @@ mod tests {
     async fn get_service_returns_404_for_unknown_job() {
         let registry = Arc::new(ServiceRegistry::new());
         let (_dir, state, tokens) = open_state(Some(registry));
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/services/job-1")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/services/job-1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 404);
     }
 
@@ -260,10 +303,16 @@ mod tests {
         let registry = Arc::new(ServiceRegistry::new());
         registry.upsert(endpoint("job-1", "10.0.0.5:9090", "user:alice"));
         let (_dir, state, tokens) = open_state(Some(registry));
-        let token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/services/job-1")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/services/job-1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 403);
     }
 
@@ -272,10 +321,16 @@ mod tests {
         let registry = Arc::new(ServiceRegistry::new());
         registry.upsert(endpoint("job-1", "10.0.0.5:9090", "user:alice"));
         let (_dir, state, tokens) = open_state(Some(registry));
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/services/job-1")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/services/job-1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["job_id"], "job-1");
@@ -287,10 +342,16 @@ mod tests {
         let registry = Arc::new(ServiceRegistry::new());
         registry.upsert(endpoint("wf-1/leaf", "10.0.0.5:9090", "user:alice"));
         let (_dir, state, tokens) = open_state(Some(registry));
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/services/wf-1/leaf")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/services/wf-1/leaf"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["job_id"], "wf-1/leaf");
@@ -303,7 +364,11 @@ mod tests {
         let (_dir, state, _tokens) = open_state(Some(registry));
         let addr = spawn(state).await;
 
-        let resp = reqwest::Client::new().get(format!("http://{addr}/services/job-1")).send().await.unwrap();
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/services/job-1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 401);
     }
 }

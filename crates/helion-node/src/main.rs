@@ -107,7 +107,11 @@ struct Args {
     /// otherwise. Only needs setting when more than one coordinator
     /// identity exists (e.g. this node dials a non-default coordinator in
     /// an active/standby or sharded-control-plane deployment).
-    #[arg(long, env = "HELION_COORDINATOR_IDENTITY", default_value = "helion-coordinator")]
+    #[arg(
+        long,
+        env = "HELION_COORDINATOR_IDENTITY",
+        default_value = "helion-coordinator"
+    )]
     coordinator_identity: String,
 
     /// File where this node keeps the key and certificate the coordinator
@@ -127,7 +131,11 @@ async fn wait_for_node_bundle(ca_path: &str) -> Result<Bundle> {
         match helion_auth::new_node_bundle_from_ca_file(ca_path) {
             Ok(bundle) => return Ok(bundle),
             Err(err) => {
-                tracing::info!(path = ca_path, attempt, "waiting for coordinator CA cert file");
+                tracing::info!(
+                    path = ca_path,
+                    attempt,
+                    "waiting for coordinator CA cert file"
+                );
                 last_err = Some(err);
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -182,21 +190,30 @@ fn mtls_channel(
     cfg: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ClientConfig>>,
     expected_coordinator_identity: &str,
 ) -> Result<Channel> {
-    let server_name = rustls::pki_types::ServerName::try_from(expected_coordinator_identity.to_string())
-        .context("invalid coordinator identity as TLS server name")?;
+    let server_name =
+        rustls::pki_types::ServerName::try_from(expected_coordinator_identity.to_string())
+            .context("invalid coordinator identity as TLS server name")?;
 
     let connector = tower::service_fn(move |uri: tonic::transport::Uri| {
         // Cloned out before the async block: no watch borrow lives across an await.
         let cfg: std::sync::Arc<rustls::ClientConfig> = std::sync::Arc::clone(&cfg.borrow());
         let server_name = server_name.clone();
         async move {
-            let host = uri.host().unwrap_or_default().trim_matches(|c| c == '[' || c == ']').to_string();
+            let host = uri
+                .host()
+                .unwrap_or_default()
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_string();
             let port = uri.port_u16().unwrap_or(443);
             let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
             tcp.set_nodelay(true)?;
-            let tls = tokio_rustls::TlsConnector::from(cfg).connect(server_name, tcp).await?;
+            let tls = tokio_rustls::TlsConnector::from(cfg)
+                .connect(server_name, tcp)
+                .await?;
             if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
-                return Err(std::io::Error::other("coordinator did not negotiate ALPN h2"));
+                return Err(std::io::Error::other(
+                    "coordinator did not negotiate ALPN h2",
+                ));
             }
             Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
         }
@@ -222,7 +239,10 @@ fn node_listener_server_config(
     coordinator_identity: &str,
     pqc_required: bool,
     cosign: &helion_pqcrypto::cosign_tls::CosignPolicy,
-) -> Result<(std::sync::Arc<rustls::ServerConfig>, helion_pqcrypto::strict::KxPosture)> {
+) -> Result<(
+    std::sync::Arc<rustls::ServerConfig>,
+    helion_pqcrypto::strict::KxPosture,
+)> {
     let mut cfg = helion_pqcrypto::node_tls::node_listener_config(
         ca_pem,
         cert_pem,
@@ -231,7 +251,8 @@ fn node_listener_server_config(
         cosign,
     )?;
     cfg.alpn_protocols = vec![b"h2".to_vec()];
-    let posture = helion_pqcrypto::strict::enforce_server_config("node listener", pqc_required, &cfg)?;
+    let posture =
+        helion_pqcrypto::strict::enforce_server_config("node listener", pqc_required, &cfg)?;
     Ok((std::sync::Arc::new(cfg), posture))
 }
 
@@ -290,7 +311,8 @@ fn with_join_token<T>(
         let mut value = tonic::metadata::AsciiMetadataValue::try_from(token.expose_for_header())
             .context("join token is not a valid metadata value")?;
         value.set_sensitive(true);
-        req.metadata_mut().insert(helion_pqcrypto::join_token::METADATA_KEY, value);
+        req.metadata_mut()
+            .insert(helion_pqcrypto::join_token::METADATA_KEY, value);
     }
     Ok(req)
 }
@@ -346,10 +368,18 @@ async fn register_with_saved(
     key_pem: &str,
     req: RegisterRequest,
 ) -> Result<helion_proto::RegisterResponse> {
-    let cfg = coordinator_client_config(&ctx.ca_cert_pem, Some((cert_pem, key_pem)), ctx.pqc_required, &ctx.cosign)?;
+    let cfg = coordinator_client_config(
+        &ctx.ca_cert_pem,
+        Some((cert_pem, key_pem)),
+        ctx.pqc_required,
+        &ctx.cosign,
+    )?;
     let (_tx, rx) = tokio::sync::watch::channel(cfg);
     let channel = mtls_channel(&ctx.endpoint, rx, &ctx.coordinator_identity)?;
-    Ok(CoordinatorServiceClient::new(channel).register(req).await?.into_inner())
+    Ok(CoordinatorServiceClient::new(channel)
+        .register(req)
+        .await?
+        .into_inner())
 }
 
 /// Checks the certificate the coordinator issued to this node against the
@@ -441,7 +471,12 @@ async fn register_and_start_heartbeat(
             let (cert_pem, key_pem) = split_signed_certificate(&register_resp.signed_certificate)?;
             check_issued_certificate(&ctx, &cert_pem)?;
             save_identity(&ctx, &register_resp.signed_certificate);
-            let cfg = coordinator_client_config(&ctx.ca_cert_pem, Some((&cert_pem, &key_pem)), ctx.pqc_required, &ctx.cosign)?;
+            let cfg = coordinator_client_config(
+                &ctx.ca_cert_pem,
+                Some((&cert_pem, &key_pem)),
+                ctx.pqc_required,
+                &ctx.cosign,
+            )?;
             let (tx, rx) = tokio::sync::watch::channel(cfg);
             let channel = mtls_channel(&ctx.endpoint, rx, &ctx.coordinator_identity)?;
             client_cfg_tx = Some(tx);
@@ -449,7 +484,9 @@ async fn register_and_start_heartbeat(
             issued = Some((cert_pem, key_pem));
             tracing::info!("reconnected to coordinator with issued certificate");
         } else {
-            tracing::warn!("coordinator issued no signed_certificate — staying on bootstrap channel");
+            tracing::warn!(
+                "coordinator issued no signed_certificate — staying on bootstrap channel"
+            );
         }
     }
 
@@ -485,7 +522,9 @@ async fn register_and_start_heartbeat(
                             address: advertise_address.clone(),
                             running_jobs: running_jobs.load(Ordering::SeqCst),
                             seq,
-                            sent_at: Some(prost_types::Timestamp::from(std::time::SystemTime::now())),
+                            sent_at: Some(prost_types::Timestamp::from(
+                                std::time::SystemTime::now(),
+                            )),
                             cpu_millicores: capacity.cpu_millicores,
                             total_memory_bytes: capacity.total_mem_bytes,
                             max_slots: capacity.max_slots,
@@ -503,7 +542,8 @@ async fn register_and_start_heartbeat(
             loop {
                 match inbound.message().await {
                     Ok(Some(ack)) => {
-                        let command = NodeCommand::try_from(ack.command).unwrap_or(NodeCommand::None);
+                        let command =
+                            NodeCommand::try_from(ack.command).unwrap_or(NodeCommand::None);
                         if command != NodeCommand::None {
                             tracing::info!(?command, "coordinator command");
                         }
@@ -546,7 +586,9 @@ async fn register_for_renewal(
         let (_tx, rx) = tokio::sync::watch::channel(cfg);
         let channel = mtls_channel(&ctx.endpoint, rx, &ctx.coordinator_identity)?;
         let request = with_join_token(req, &ctx.join_token)?;
-        CoordinatorServiceClient::new(channel).register(request).await
+        CoordinatorServiceClient::new(channel)
+            .register(request)
+            .await
     } else {
         client.register(req).await
     };
@@ -614,7 +656,8 @@ async fn renew_node_certificate_loop(
         }
         let renewed = async {
             let (new_cert, new_key, signed) =
-                register_for_renewal(&ctx, &node_id, &advertise_address, &cert_pem, &mut client).await?;
+                register_for_renewal(&ctx, &node_id, &advertise_address, &cert_pem, &mut client)
+                    .await?;
             // Checked before any config is built or swapped: a renewal whose
             // certificate fails stays on the old configs and retries.
             check_issued_certificate(&ctx, &new_cert)?;
@@ -647,7 +690,8 @@ async fn renew_node_certificate_loop(
                 tracing::info!(expires_unix = ?expires, "node certificate renewed");
                 cert_pem = new_cert;
                 due = None;
-                if matches!(renewal::renew_at(&cert_pem), Ok(at) if at <= std::time::SystemTime::now()) {
+                if matches!(renewal::renew_at(&cert_pem), Ok(at) if at <= std::time::SystemTime::now())
+                {
                     tracing::warn!("renewed node certificate is already due on this node's clock — waiting before the next renewal");
                     tokio::time::sleep(renewal::RENEWAL_RETRY).await;
                 }
@@ -751,7 +795,10 @@ async fn main() -> Result<()> {
             } else {
                 tracing::warn!("HELION_PQC_REQUIRED off: certificates without an ML-DSA co-signature are still accepted (logged once per serial); a forger of the ECDSA signature can omit it");
             }
-            let posture = helion_pqcrypto::strict::enforce_process_default("node coordinator client", pqc_required)?;
+            let posture = helion_pqcrypto::strict::enforce_process_default(
+                "node coordinator client",
+                pqc_required,
+            )?;
             tracing::info!(
                 listener = "node-client",
                 first_kx_group = %posture.first_group,
@@ -766,7 +813,10 @@ async fn main() -> Result<()> {
         }
     }
     let addr = args.listen.parse()?;
-    let advertise_address = args.advertise_address.clone().unwrap_or_else(|| args.listen.clone());
+    let advertise_address = args
+        .advertise_address
+        .clone()
+        .unwrap_or_else(|| args.listen.clone());
     let node_id = args.node_id.clone();
     let listener_coordinator_identity = args.coordinator_identity.clone();
     let mut node_ca_pem: Option<String> = None;
@@ -803,12 +853,9 @@ async fn main() -> Result<()> {
                 // cert against its own CA, so it presents none at all and
                 // relies on client_auth_optional + app-level pinning).
                 // The sender is dropped at once: the bootstrap config never changes.
-                let (_bootstrap_tx, bootstrap_rx) = tokio::sync::watch::channel(coordinator_client_config(
-                    ca_cert_pem.as_str(),
-                    None,
-                    pqc_required,
-                    &cosign,
-                )?);
+                let (_bootstrap_tx, bootstrap_rx) = tokio::sync::watch::channel(
+                    coordinator_client_config(ca_cert_pem.as_str(), None, pqc_required, &cosign)?,
+                );
                 let channel = mtls_channel(&endpoint, bootstrap_rx, &args.coordinator_identity)?;
                 (
                     channel,
@@ -871,8 +918,14 @@ async fn main() -> Result<()> {
         // The CA is pinned from the file read at startup (#193): a coordinator
         // restarted with a fresh CA is refused by this listener until the node
         // restarts and reads the new CA file; no hot reload yet.
-        let (cfg, posture) =
-            node_listener_server_config(&ca_pem, &cert_pem, &key_pem, &listener_coordinator_identity, pqc_required, &cosign)?;
+        let (cfg, posture) = node_listener_server_config(
+            &ca_pem,
+            &cert_pem,
+            &key_pem,
+            &listener_coordinator_identity,
+            pqc_required,
+            &cosign,
+        )?;
         tracing::info!(
             listener = "node-grpc",
             first_kx_group = %posture.first_group,
@@ -921,7 +974,9 @@ async fn main() -> Result<()> {
              Set HELION_ALLOW_PLAINTEXT_DISPATCH=1 only for development"
         );
     }
-    tracing::warn!("node listener is plaintext and unauthenticated (HELION_ALLOW_PLAINTEXT_DISPATCH is set)");
+    tracing::warn!(
+        "node listener is plaintext and unauthenticated (HELION_ALLOW_PLAINTEXT_DISPATCH is set)"
+    );
     tracing::info!(%addr, "helion-node listening");
     tonic::transport::Server::builder()
         .add_service(NodeServiceServer::new(server))
@@ -943,6 +998,9 @@ mod tests {
         // helion-coordinator's own default (`HELION_COORDINATOR_IDENTITY`
         // unset) actually issues certs for.
         let args = Args::parse_from(["helion-node", "--node-id", "n1"]);
-        assert_eq!(args.coordinator_identity, helion_auth::DEFAULT_COORDINATOR_IDENTITY);
+        assert_eq!(
+            args.coordinator_identity,
+            helion_auth::DEFAULT_COORDINATOR_IDENTITY
+        );
     }
 }

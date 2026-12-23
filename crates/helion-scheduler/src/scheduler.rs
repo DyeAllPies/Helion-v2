@@ -121,7 +121,10 @@ impl RoundRobinPolicy {
     fn counter_for(&self, nodes: &[NodeRecord]) -> Arc<AtomicI64> {
         let key = candidate_set_key(nodes);
         let mut counters = self.counters.lock().expect("counters lock poisoned");
-        counters.entry(key).or_insert_with(|| Arc::new(AtomicI64::new(0))).clone()
+        counters
+            .entry(key)
+            .or_insert_with(|| Arc::new(AtomicI64::new(0)))
+            .clone()
     }
 }
 
@@ -207,8 +210,15 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn new(source: Arc<dyn NodeSource + Send + Sync>, policy: Box<dyn Policy + Send + Sync>) -> Self {
-        Self { source, policy, usage: RwLock::new(None) }
+    pub fn new(
+        source: Arc<dyn NodeSource + Send + Sync>,
+        policy: Box<dyn Policy + Send + Sync>,
+    ) -> Self {
+        Self {
+            source,
+            policy,
+            usage: RwLock::new(None),
+        }
     }
 
     /// Updates the per-node resource usage subtracted from reported node
@@ -240,7 +250,11 @@ impl Scheduler {
     /// Applies label-selector and GPU-capacity filtering before
     /// delegating to the policy. `gpus_requested == 0` disables the GPU
     /// filter. Mirrors `PickForJob`.
-    pub fn pick_for_job(&self, selector: &HashMap<String, String>, gpus_requested: u32) -> Result<NodeRecord> {
+    pub fn pick_for_job(
+        &self,
+        selector: &HashMap<String, String>,
+        gpus_requested: u32,
+    ) -> Result<NodeRecord> {
         let nodes = self.source.healthy_nodes();
         if nodes.is_empty() {
             return Err(SchedulerError::NoHealthyNodes);
@@ -275,12 +289,20 @@ impl Scheduler {
 /// Mirrors `filterByGPU`. `candidates` are assumed already passed through
 /// `apply_usage`, so `total_gpus` reflects devices free right now.
 fn filter_by_gpu(nodes: &[NodeRecord], gpus_requested: u32) -> Vec<NodeRecord> {
-    nodes.iter().filter(|n| n.total_gpus >= gpus_requested).cloned().collect()
+    nodes
+        .iter()
+        .filter(|n| n.total_gpus >= gpus_requested)
+        .cloned()
+        .collect()
 }
 
 /// Mirrors `filterBySelector`.
 fn filter_by_selector(nodes: &[NodeRecord], selector: &HashMap<String, String>) -> Vec<NodeRecord> {
-    nodes.iter().filter(|n| node_matches_selector(n, selector)).cloned().collect()
+    nodes
+        .iter()
+        .filter(|n| node_matches_selector(n, selector))
+        .cloned()
+        .collect()
 }
 
 /// True iff every selector key is present in the node's labels with the
@@ -383,7 +405,9 @@ mod tests {
     #[test]
     fn pick_for_selector_filters_by_label() {
         let mut gpu_node = node("gpu-1");
-        gpu_node.labels.insert("gpu".to_string(), "true".to_string());
+        gpu_node
+            .labels
+            .insert("gpu".to_string(), "true".to_string());
         let cpu_node = node("cpu-1");
 
         let sched = scheduler_with(vec![gpu_node, cpu_node], Box::new(RoundRobinPolicy::new()));
@@ -401,7 +425,10 @@ mod tests {
         let mut selector = HashMap::new();
         selector.insert("gpu".to_string(), "true".to_string());
 
-        assert_eq!(sched.pick_for_selector(&selector).unwrap_err(), SchedulerError::NoNodeMatchesSelector);
+        assert_eq!(
+            sched.pick_for_selector(&selector).unwrap_err(),
+            SchedulerError::NoNodeMatchesSelector
+        );
     }
 
     #[test]
@@ -439,10 +466,19 @@ mod tests {
         let sched = scheduler_with(vec![n1], Box::new(RoundRobinPolicy::new()));
 
         let mut usage = HashMap::new();
-        usage.insert("n1".to_string(), NodeUsage { gpus: 2, ..Default::default() });
+        usage.insert(
+            "n1".to_string(),
+            NodeUsage {
+                gpus: 2,
+                ..Default::default()
+            },
+        );
         sched.set_node_usage(usage);
 
         // n1's 2 GPUs are fully claimed, so a 1-GPU job no longer fits.
-        assert_eq!(sched.pick_for_job(&HashMap::new(), 1).unwrap_err(), SchedulerError::NoNodeMatchesSelector);
+        assert_eq!(
+            sched.pick_for_job(&HashMap::new(), 1).unwrap_err(),
+            SchedulerError::NoNodeMatchesSelector
+        );
     }
 }

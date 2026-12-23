@@ -120,7 +120,9 @@ pub fn validate_key_pattern(pattern: &str) -> Result<()> {
         ));
     }
     if !body.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-        return Err(PolicyError::InvalidKeyPattern(format!("{pattern:?} contains a disallowed char")));
+        return Err(PolicyError::InvalidKeyPattern(format!(
+            "{pattern:?} contains a disallowed char"
+        )));
     }
     Ok(())
 }
@@ -155,7 +157,9 @@ pub struct PolicyStore {
 
 impl PolicyStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self { persistence: PersistenceStore::open(path)? })
+        Ok(Self {
+            persistence: PersistenceStore::open(path)?,
+        })
     }
 
     pub fn with_persistence(persistence: PersistenceStore) -> Self {
@@ -163,7 +167,13 @@ impl PolicyStore {
     }
 
     /// Mirrors `Create`: assigns a fresh ID, rejects malformed input.
-    pub fn create(&self, action: PolicyAction, key_pattern: &str, group: &str, created_by: &str) -> Result<PolicyRule> {
+    pub fn create(
+        &self,
+        action: PolicyAction,
+        key_pattern: &str,
+        group: &str,
+        created_by: &str,
+    ) -> Result<PolicyRule> {
         validate_rule(action, key_pattern, group)?;
         let record = PolicyRuleRecord {
             id: new_rule_id(),
@@ -173,33 +183,42 @@ impl PolicyStore {
             created_at_nanos: now_nanos(),
             created_by: created_by.to_string(),
         };
-        self.persistence.put(&helion_persistence::secret_policy_key(&record.id), &record)?;
+        self.persistence
+            .put(&helion_persistence::secret_policy_key(&record.id), &record)?;
         record_to_rule(record)
     }
 
     /// Mirrors `Get`.
     pub fn get(&self, id: &str) -> Result<PolicyRule> {
-        let record = self.persistence.get::<PolicyRuleRecord>(&helion_persistence::secret_policy_key(id)).map_err(|err| match err {
-            helion_persistence::Error::NotFound => PolicyError::NotFound,
-            other => PolicyError::Persistence(other),
-        })?;
+        let record = self
+            .persistence
+            .get::<PolicyRuleRecord>(&helion_persistence::secret_policy_key(id))
+            .map_err(|err| match err {
+                helion_persistence::Error::NotFound => PolicyError::NotFound,
+                other => PolicyError::Persistence(other),
+            })?;
         record_to_rule(record)
     }
 
     /// Mirrors `List`: every rule, newest first.
     pub fn list(&self) -> Result<Vec<PolicyRule>> {
-        let mut records = self.persistence.list::<PolicyRuleRecord>(helion_persistence::PREFIX_SECRET_POLICY.as_bytes())?;
+        let mut records = self
+            .persistence
+            .list::<PolicyRuleRecord>(helion_persistence::PREFIX_SECRET_POLICY.as_bytes())?;
         records.sort_by_key(|r| std::cmp::Reverse(r.created_at_nanos));
         records.into_iter().map(record_to_rule).collect()
     }
 
     /// Mirrors `Delete`.
     pub fn delete(&self, id: &str) -> Result<()> {
-        self.persistence.get::<PolicyRuleRecord>(&helion_persistence::secret_policy_key(id)).map_err(|err| match err {
-            helion_persistence::Error::NotFound => PolicyError::NotFound,
-            other => PolicyError::Persistence(other),
-        })?;
-        self.persistence.delete(&helion_persistence::secret_policy_key(id))?;
+        self.persistence
+            .get::<PolicyRuleRecord>(&helion_persistence::secret_policy_key(id))
+            .map_err(|err| match err {
+                helion_persistence::Error::NotFound => PolicyError::NotFound,
+                other => PolicyError::Persistence(other),
+            })?;
+        self.persistence
+            .delete(&helion_persistence::secret_policy_key(id))?;
         Ok(())
     }
 
@@ -226,7 +245,12 @@ impl PolicyStore {
 /// `store: None` means no policy is configured at all — every call is
 /// allowed, preserving pre-#48 behaviour for deployments that haven't
 /// opted into key-level ACLs.
-pub fn check(store: Option<&PolicyStore>, action: PolicyAction, key: &str, groups: &[String]) -> Result<bool> {
+pub fn check(
+    store: Option<&PolicyStore>,
+    action: PolicyAction,
+    key: &str,
+    groups: &[String],
+) -> Result<bool> {
     let Some(store) = store else {
         return Ok(true);
     };
@@ -234,7 +258,9 @@ pub fn check(store: Option<&PolicyStore>, action: PolicyAction, key: &str, group
     if rules.is_empty() {
         return Ok(true);
     }
-    Ok(rules.iter().any(|rule| groups.iter().any(|g| g == &rule.group)))
+    Ok(rules
+        .iter()
+        .any(|rule| groups.iter().any(|g| g == &rule.group)))
 }
 
 #[cfg(test)]
@@ -251,7 +277,9 @@ mod tests {
     #[test]
     fn create_then_get_round_trips() {
         let (_dir, store) = open();
-        let rule = store.create(PolicyAction::Set, "AWS_*", "sre", "user:admin").unwrap();
+        let rule = store
+            .create(PolicyAction::Set, "AWS_*", "sre", "user:admin")
+            .unwrap();
         assert_eq!(rule.group, "sre");
         let got = store.get(&rule.id).unwrap();
         assert_eq!(got.key_pattern, "AWS_*");
@@ -261,10 +289,22 @@ mod tests {
     #[test]
     fn create_rejects_bad_pattern_and_group() {
         let (_dir, store) = open();
-        assert!(matches!(store.create(PolicyAction::Set, "", "sre", "user:admin").unwrap_err(), PolicyError::InvalidKeyPattern(_)));
-        assert!(matches!(store.create(PolicyAction::Set, "*", "sre", "user:admin").unwrap_err(), PolicyError::InvalidKeyPattern(_)));
         assert!(matches!(
-            store.create(PolicyAction::Set, "AWS_*", "bad/name", "user:admin").unwrap_err(),
+            store
+                .create(PolicyAction::Set, "", "sre", "user:admin")
+                .unwrap_err(),
+            PolicyError::InvalidKeyPattern(_)
+        ));
+        assert!(matches!(
+            store
+                .create(PolicyAction::Set, "*", "sre", "user:admin")
+                .unwrap_err(),
+            PolicyError::InvalidKeyPattern(_)
+        ));
+        assert!(matches!(
+            store
+                .create(PolicyAction::Set, "AWS_*", "bad/name", "user:admin")
+                .unwrap_err(),
             PolicyError::InvalidGroup(_)
         ));
     }
@@ -272,30 +312,50 @@ mod tests {
     #[test]
     fn get_unknown_rule_not_found() {
         let (_dir, store) = open();
-        assert!(matches!(store.get("nope").unwrap_err(), PolicyError::NotFound));
+        assert!(matches!(
+            store.get("nope").unwrap_err(),
+            PolicyError::NotFound
+        ));
     }
 
     #[test]
     fn delete_removes_rule() {
         let (_dir, store) = open();
-        let rule = store.create(PolicyAction::Reveal, "TOKEN", "sre", "user:admin").unwrap();
+        let rule = store
+            .create(PolicyAction::Reveal, "TOKEN", "sre", "user:admin")
+            .unwrap();
         store.delete(&rule.id).unwrap();
-        assert!(matches!(store.get(&rule.id).unwrap_err(), PolicyError::NotFound));
+        assert!(matches!(
+            store.get(&rule.id).unwrap_err(),
+            PolicyError::NotFound
+        ));
     }
 
     #[test]
     fn delete_unknown_rule_not_found() {
         let (_dir, store) = open();
-        assert!(matches!(store.delete("nope").unwrap_err(), PolicyError::NotFound));
+        assert!(matches!(
+            store.delete("nope").unwrap_err(),
+            PolicyError::NotFound
+        ));
     }
 
     #[test]
     fn list_is_newest_first() {
         let (_dir, store) = open();
-        store.create(PolicyAction::Set, "A_KEY", "sre", "user:admin").unwrap();
+        store
+            .create(PolicyAction::Set, "A_KEY", "sre", "user:admin")
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        store.create(PolicyAction::Set, "B_KEY", "sre", "user:admin").unwrap();
-        let patterns: Vec<_> = store.list().unwrap().into_iter().map(|r| r.key_pattern).collect();
+        store
+            .create(PolicyAction::Set, "B_KEY", "sre", "user:admin")
+            .unwrap();
+        let patterns: Vec<_> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key_pattern)
+            .collect();
         assert_eq!(patterns, vec!["B_KEY".to_string(), "A_KEY".to_string()]);
     }
 
@@ -315,23 +375,46 @@ mod tests {
     #[test]
     fn check_default_allows_unmatched_key() {
         let (_dir, store) = open();
-        store.create(PolicyAction::Set, "AWS_*", "sre", "user:admin").unwrap();
+        store
+            .create(PolicyAction::Set, "AWS_*", "sre", "user:admin")
+            .unwrap();
         assert!(check(Some(&store), PolicyAction::Set, "OTHER_KEY", &[]).unwrap());
     }
 
     #[test]
     fn check_denies_non_member_and_allows_member() {
         let (_dir, store) = open();
-        store.create(PolicyAction::Reveal, "AWS_SECRET_ACCESS_KEY", "sre", "user:admin").unwrap();
+        store
+            .create(
+                PolicyAction::Reveal,
+                "AWS_SECRET_ACCESS_KEY",
+                "sre",
+                "user:admin",
+            )
+            .unwrap();
 
-        assert!(!check(Some(&store), PolicyAction::Reveal, "AWS_SECRET_ACCESS_KEY", &["ml-team".to_string()]).unwrap());
-        assert!(check(Some(&store), PolicyAction::Reveal, "AWS_SECRET_ACCESS_KEY", &["sre".to_string()]).unwrap());
+        assert!(!check(
+            Some(&store),
+            PolicyAction::Reveal,
+            "AWS_SECRET_ACCESS_KEY",
+            &["ml-team".to_string()]
+        )
+        .unwrap());
+        assert!(check(
+            Some(&store),
+            PolicyAction::Reveal,
+            "AWS_SECRET_ACCESS_KEY",
+            &["sre".to_string()]
+        )
+        .unwrap());
     }
 
     #[test]
     fn check_matches_only_the_governed_action() {
         let (_dir, store) = open();
-        store.create(PolicyAction::Set, "TOKEN", "sre", "user:admin").unwrap();
+        store
+            .create(PolicyAction::Set, "TOKEN", "sre", "user:admin")
+            .unwrap();
         // "reveal" is ungoverned for this key, so it stays default-allow
         // even though "set" is restricted.
         assert!(check(Some(&store), PolicyAction::Reveal, "TOKEN", &[]).unwrap());
@@ -344,7 +427,9 @@ mod tests {
         // even when the caller has already gated the surface to admins at
         // the HTTP layer (that gate happens above `check`, not inside it).
         let (_dir, store) = open();
-        store.create(PolicyAction::Reveal, "TOKEN", "sre", "user:admin").unwrap();
+        store
+            .create(PolicyAction::Reveal, "TOKEN", "sre", "user:admin")
+            .unwrap();
         assert!(!check(Some(&store), PolicyAction::Reveal, "TOKEN", &[]).unwrap());
     }
 }

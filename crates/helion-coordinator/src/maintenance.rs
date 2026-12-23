@@ -54,8 +54,7 @@ pub async fn run(argv: &[String]) -> Result<usize> {
 
     tracing::info!(db_path = %db_path, "analytics backfill: opening audit store");
     let db_root = std::path::Path::new(&db_path);
-    let audit_store =
-        Arc::new(Store::open(db_root.join("audit")).context("open audit store")?);
+    let audit_store = Arc::new(Store::open(db_root.join("audit")).context("open audit store")?);
     let audit = AuditLogger::new(audit_store, None);
 
     tracing::info!("analytics backfill: connecting to PostgreSQL");
@@ -89,7 +88,11 @@ mod tests {
 
     #[test]
     fn recognizes_analytics_backfill() {
-        assert!(is_backfill_subcommand(&argv(&["helion-coordinator", "analytics", "backfill"])));
+        assert!(is_backfill_subcommand(&argv(&[
+            "helion-coordinator",
+            "analytics",
+            "backfill"
+        ])));
         assert!(is_backfill_subcommand(&argv(&[
             "helion-coordinator",
             "analytics",
@@ -101,8 +104,19 @@ mod tests {
     #[test]
     fn rejects_other_argv_shapes() {
         assert!(!is_backfill_subcommand(&argv(&["helion-coordinator"])));
-        assert!(!is_backfill_subcommand(&argv(&["helion-coordinator", "analytics"])));
-        assert!(!is_backfill_subcommand(&argv(&["helion-coordinator", "other", "backfill"])));
-        assert!(!is_backfill_subcommand(&argv(&["helion-coordinator", "analytics", "other"])));
+        assert!(!is_backfill_subcommand(&argv(&[
+            "helion-coordinator",
+            "analytics"
+        ])));
+        assert!(!is_backfill_subcommand(&argv(&[
+            "helion-coordinator",
+            "other",
+            "backfill"
+        ])));
+        assert!(!is_backfill_subcommand(&argv(&[
+            "helion-coordinator",
+            "analytics",
+            "other"
+        ])));
     }
 }

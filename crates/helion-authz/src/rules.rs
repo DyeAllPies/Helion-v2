@@ -41,12 +41,11 @@ pub(crate) fn service_allowed(name: &str, action: Action, kind: ResourceKind) ->
         // log_ingester — per-job log capture.
         | ("log_ingester", Job, Read)
         // log_reconciler — Badger-to-PG log flusher.
-        | ("log_reconciler", Job, Read)
-        // "retention" and "coordinator" are intentionally absent: retention
-        // operates on its own analytics tables (not coordinator resources),
-        // and coordinator-lifecycle events target the system resource,
-        // which only admin principals may act on. Both names are still
-        // valid Principal::service() values; they simply have no REST
-        // allow-list entry.
+        | ("log_reconciler", Job, Read) // "retention" and "coordinator" are intentionally absent: retention
+                                        // operates on its own analytics tables (not coordinator resources),
+                                        // and coordinator-lifecycle events target the system resource,
+                                        // which only admin principals may act on. Both names are still
+                                        // valid Principal::service() values; they simply have no REST
+                                        // allow-list entry.
     )
 }

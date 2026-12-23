@@ -116,11 +116,15 @@ pub fn rewrap_auth_secrets(store: &Store, ring: &KeyRing) -> Result<(usize, usiz
             Err(e) => return Err(Error::Rewrap(name, e.to_string())),
         };
         scanned += 1;
-        let new = ring.rewrap(&env).map_err(|e| Error::Rewrap(name.clone(), e.to_string()))?;
+        let new = ring
+            .rewrap(&env)
+            .map_err(|e| Error::Rewrap(name.clone(), e.to_string()))?;
         if new.kek_version == env.kek_version {
             continue;
         }
-        store.put(&key, &new).map_err(|e| Error::Rewrap(name, e.to_string()))?;
+        store
+            .put(&key, &new)
+            .map_err(|e| Error::Rewrap(name, e.to_string()))?;
         rewrapped += 1;
     }
     Ok((rewrapped, scanned))

@@ -41,9 +41,13 @@ const DELIVERY_BASE_BACKOFF: Duration = Duration::from_secs(1);
 fn delivery_client(pqc_required: bool) -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(std::sync::Arc::new(crate::egress::BlockedTargetFilterResolver))
+        .dns_resolver(std::sync::Arc::new(
+            crate::egress::BlockedTargetFilterResolver,
+        ))
         .timeout(DELIVERY_TIMEOUT)
-        .use_preconfigured_tls(helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"))
+        .use_preconfigured_tls(
+            helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"),
+        )
         .build()
         .expect("build reqwest client")
 }
@@ -65,7 +69,10 @@ impl Dispatcher {
     /// config. With `pqc_required` the client offers only X25519MLKEM768, so
     /// a classical-only receiver fails closed. Panics like [`Self::new`].
     pub fn with_pqc_required(store: Arc<WebhookStore>, pqc_required: bool) -> Self {
-        Self { store, client: delivery_client(pqc_required) }
+        Self {
+            store,
+            client: delivery_client(pqc_required),
+        }
     }
 
     /// Subscribes to every topic and delivers matching events to enabled
@@ -114,11 +121,18 @@ impl Dispatcher {
         let mut backoff = DELIVERY_BASE_BACKOFF;
         let mut last_err = None;
         for attempt in 1..=MAX_DELIVERY_ATTEMPTS {
-            match self.deliver_once(&webhook.url, &signature, body.clone()).await {
+            match self
+                .deliver_once(&webhook.url, &signature, body.clone())
+                .await
+            {
                 Ok(()) => {
                     let _ = self.store.record_delivery(
                         &webhook.id,
-                        DeliveryOutcome { success: true, error: None, at: std::time::SystemTime::now() },
+                        DeliveryOutcome {
+                            success: true,
+                            error: None,
+                            at: std::time::SystemTime::now(),
+                        },
                     );
                     return;
                 }
@@ -135,7 +149,11 @@ impl Dispatcher {
         tracing::warn!(webhook_id = %webhook.id, url = %webhook.url, event_type = %event.topic, error = %err, "webhooks: delivery exhausted retries");
         let _ = self.store.record_delivery(
             &webhook.id,
-            DeliveryOutcome { success: false, error: Some(err), at: std::time::SystemTime::now() },
+            DeliveryOutcome {
+                success: false,
+                error: Some(err),
+                at: std::time::SystemTime::now(),
+            },
         );
     }
 
@@ -172,7 +190,8 @@ impl Dispatcher {
 
 /// Computes the hex-encoded HMAC-SHA256 of `body` using `secret`.
 fn sign(secret: &str, body: &[u8]) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
 }
@@ -212,7 +231,10 @@ mod tests {
     #[derive(Clone, Default)]
     struct Received(Arc<AtomicUsize>);
 
-    async fn handler(State(state): State<ReceiverState>, headers: HeaderMap) -> axum::http::StatusCode {
+    async fn handler(
+        State(state): State<ReceiverState>,
+        headers: HeaderMap,
+    ) -> axum::http::StatusCode {
         assert!(headers.get("X-Helion-Signature").is_some());
         state.count.fetch_add(1, Ordering::SeqCst);
         state.status
@@ -220,8 +242,13 @@ mod tests {
 
     async fn spawn_receiver(status: axum::http::StatusCode) -> (std::net::SocketAddr, Received) {
         let received = Received::default();
-        let state = ReceiverState { count: received.0.clone(), status };
-        let app = axum::Router::new().route("/hook", post(handler)).with_state(state);
+        let state = ReceiverState {
+            count: received.0.clone(),
+            status,
+        };
+        let app = axum::Router::new()
+            .route("/hook", post(handler))
+            .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -232,10 +259,22 @@ mod tests {
     async fn delivers_matching_event_and_records_success() {
         let (_dir, store) = store();
         let (addr, received) = spawn_receiver(axum::http::StatusCode::OK).await;
-        let webhook = store.create(&format!("http://{addr}/hook"), &["job.*".to_string()], TEST_SECRET, "user:admin").unwrap();
+        let webhook = store
+            .create(
+                &format!("http://{addr}/hook"),
+                &["job.*".to_string()],
+                TEST_SECRET,
+                "user:admin",
+            )
+            .unwrap();
 
         let dispatcher = Arc::new(Dispatcher::new(store.clone()));
-        dispatcher.deliver_with_retry(webhook.clone(), Event::new("job.completed", json!({"job_id": "1"}))).await;
+        dispatcher
+            .deliver_with_retry(
+                webhook.clone(),
+                Event::new("job.completed", json!({"job_id": "1"})),
+            )
+            .await;
 
         assert_eq!(received.0.load(Ordering::SeqCst), 1);
         let got = store.get(&webhook.id).unwrap();
@@ -247,10 +286,19 @@ mod tests {
     async fn non_2xx_is_recorded_as_failure() {
         let (_dir, store) = store();
         let (addr, _received) = spawn_receiver(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
-        let webhook = store.create(&format!("http://{addr}/hook"), &["*".to_string()], TEST_SECRET, "user:admin").unwrap();
+        let webhook = store
+            .create(
+                &format!("http://{addr}/hook"),
+                &["*".to_string()],
+                TEST_SECRET,
+                "user:admin",
+            )
+            .unwrap();
 
         let dispatcher = Arc::new(Dispatcher::new(store.clone()));
-        dispatcher.deliver_with_retry(webhook.clone(), Event::new("anything", json!({}))).await;
+        dispatcher
+            .deliver_with_retry(webhook.clone(), Event::new("anything", json!({})))
+            .await;
 
         let got = store.get(&webhook.id).unwrap();
         assert_eq!(got.consecutive_failures, 1);
@@ -261,10 +309,19 @@ mod tests {
     async fn fan_out_skips_disabled_and_non_matching() {
         let (_dir, store) = store();
         let (addr, received) = spawn_receiver(axum::http::StatusCode::OK).await;
-        store.create(&format!("http://{addr}/hook"), &["node.*".to_string()], TEST_SECRET, "user:admin").unwrap();
+        store
+            .create(
+                &format!("http://{addr}/hook"),
+                &["node.*".to_string()],
+                TEST_SECRET,
+                "user:admin",
+            )
+            .unwrap();
 
         let dispatcher = Arc::new(Dispatcher::new(store.clone()));
-        dispatcher.fan_out(Event::new("job.completed", json!({}))).await;
+        dispatcher
+            .fan_out(Event::new("job.completed", json!({})))
+            .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert_eq!(received.0.load(Ordering::SeqCst), 0);

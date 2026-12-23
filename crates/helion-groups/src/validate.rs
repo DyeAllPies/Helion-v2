@@ -19,11 +19,18 @@ pub fn validate_name(name: &str) -> Result<(), ValidationError> {
     if name.len() > 64 {
         return Err(ValidationError::InvalidName("over 64 chars".into()));
     }
-    if !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')) {
-        return Err(ValidationError::InvalidName(format!("{name:?} contains a disallowed char")));
+    if !name
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+    {
+        return Err(ValidationError::InvalidName(format!(
+            "{name:?} contains a disallowed char"
+        )));
     }
     if name.starts_with('.') {
-        return Err(ValidationError::InvalidName("must not start with '.'".into()));
+        return Err(ValidationError::InvalidName(
+            "must not start with '.'".into(),
+        ));
     }
     Ok(())
 }
@@ -44,10 +51,14 @@ pub fn validate_principal_id(id: &str) -> Result<(), ValidationError> {
         )));
     };
     if colon == id.len() - 1 {
-        return Err(ValidationError::InvalidPrincipal(format!("{id:?} has empty subject")));
+        return Err(ValidationError::InvalidPrincipal(format!(
+            "{id:?} has empty subject"
+        )));
     }
     if &id[..colon] == "group" {
-        return Err(ValidationError::InvalidPrincipal(format!("{id:?} nested groups are not supported")));
+        return Err(ValidationError::InvalidPrincipal(format!(
+            "{id:?} nested groups are not supported"
+        )));
     }
     Ok(())
 }

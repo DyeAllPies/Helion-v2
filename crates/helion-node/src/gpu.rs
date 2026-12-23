@@ -51,7 +51,10 @@ pub struct Lease {
 
 impl std::fmt::Debug for Lease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Lease").field("job_id", &self.job_id).field("indices", &self.indices).finish()
+        f.debug_struct("Lease")
+            .field("job_id", &self.job_id)
+            .field("indices", &self.indices)
+            .finish()
     }
 }
 
@@ -72,7 +75,10 @@ impl GpuAllocator {
     /// of 0 is legal (CPU-only node); callers that request GPUs on such
     /// an allocator get an error, never a partial allocation.
     pub fn new(total: u32) -> Self {
-        Self { total, busy: Mutex::new(HashMap::with_capacity(total as usize)) }
+        Self {
+            total,
+            busy: Mutex::new(HashMap::with_capacity(total as usize)),
+        }
     }
 
     /// Claims `n` whole GPUs for `job_id` and returns a `Lease` holding
@@ -84,7 +90,11 @@ impl GpuAllocator {
     /// partial allocation is recorded. Requesting 0 devices returns
     /// `None` — callers that never request GPUs can skip the allocator
     /// entirely.
-    pub fn allocate(self: &Arc<Self>, job_id: &str, n: u32) -> Result<Option<Lease>, InsufficientDevices> {
+    pub fn allocate(
+        self: &Arc<Self>,
+        job_id: &str,
+        n: u32,
+    ) -> Result<Option<Lease>, InsufficientDevices> {
         if n == 0 {
             return Ok(None);
         }
@@ -92,7 +102,11 @@ impl GpuAllocator {
 
         let in_use = busy.len() as u32;
         if in_use + n > self.total {
-            return Err(InsufficientDevices { want: n, free: self.total - in_use, total: self.total });
+            return Err(InsufficientDevices {
+                want: n,
+                free: self.total - in_use,
+                total: self.total,
+            });
         }
 
         let mut picked = Vec::with_capacity(n as usize);
@@ -106,7 +120,11 @@ impl GpuAllocator {
         }
         drop(busy);
 
-        Ok(Some(Lease { allocator: self.clone(), job_id: job_id.to_string(), indices: picked }))
+        Ok(Some(Lease {
+            allocator: self.clone(),
+            job_id: job_id.to_string(),
+            indices: picked,
+        }))
     }
 
     fn release(&self, job_id: &str) {
@@ -133,7 +151,11 @@ impl GpuAllocator {
 /// means "see every GPU", which we want to avoid for CPU jobs — that
 /// decision lives at the call site, see [`with_cuda_visible_devices`]).
 pub fn visible_devices_env(indices: &[u32]) -> String {
-    indices.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+    indices
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Returns a copy of `base` with `CUDA_VISIBLE_DEVICES` set to `value`,
@@ -141,7 +163,10 @@ pub fn visible_devices_env(indices: &[u32]) -> String {
 /// string for the "hide all GPUs from this CPU job" case — the value is
 /// preserved verbatim, so the subprocess sees `CUDA_VISIBLE_DEVICES=""`,
 /// which the CUDA runtime treats as "no devices visible."
-pub fn with_cuda_visible_devices(base: &HashMap<String, String>, value: &str) -> HashMap<String, String> {
+pub fn with_cuda_visible_devices(
+    base: &HashMap<String, String>,
+    value: &str,
+) -> HashMap<String, String> {
     let mut out = base.clone();
     out.insert("CUDA_VISIBLE_DEVICES".to_string(), value.to_string());
     out
@@ -249,7 +274,10 @@ mod tests {
         let mut base = HashMap::new();
         base.insert("PATH".to_string(), "/usr/bin".to_string());
         let out = with_cuda_visible_devices(&base, "0,1");
-        assert_eq!(out.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0,1"));
+        assert_eq!(
+            out.get("CUDA_VISIBLE_DEVICES").map(String::as_str),
+            Some("0,1")
+        );
         assert_eq!(out.get("PATH").map(String::as_str), Some("/usr/bin"));
         assert!(!base.contains_key("CUDA_VISIBLE_DEVICES"));
     }

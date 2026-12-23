@@ -25,8 +25,9 @@ use axum::routing::get;
 use axum::Router;
 use helion_audit::{Event as AuditEvent, EventType, Logger as AuditLogger, Query as AuditQuery};
 use helion_metrics::{
-    build_registry, ClusterCollector, ClusterMetrics, DurationSource, ExtraJobStatusCounts, GpuUsageSource,
-    JobCounter, JobStatusKind, JobUsageSample, NodeCounter, Provider as MetricsProvider, UsageSource,
+    build_registry, ClusterCollector, ClusterMetrics, DurationSource, ExtraJobStatusCounts,
+    GpuUsageSource, JobCounter, JobStatusKind, JobUsageSample, NodeCounter,
+    Provider as MetricsProvider, UsageSource,
 };
 use helion_scheduler::registry::NodeRegistry;
 use helion_scheduler::status::JobStatus;
@@ -118,7 +119,12 @@ impl UsageSource for JobStoreUsage {
         self.0
             .list()
             .into_iter()
-            .filter(|j| matches!(j.status(), JobStatus::Completed | JobStatus::Failed | JobStatus::Timeout))
+            .filter(|j| {
+                matches!(
+                    j.status(),
+                    JobStatus::Completed | JobStatus::Failed | JobStatus::Timeout
+                )
+            })
             .filter(|j| j.peak_memory_bytes.is_some() || j.cpu_time_us.is_some())
             .map(|j| JobUsageSample {
                 priority: j.priority,
@@ -254,7 +260,11 @@ async fn readyz(State(state): State<ClusterApiState>) -> impl IntoResponse {
         format!("{node_count} registered")
     };
 
-    let status_code = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let status_code = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
     let body = ReadyzResponse {
         status: if ready { "ready" } else { "not_ready" },
         checks: ReadyzChecks { persistence, nodes },
@@ -321,8 +331,15 @@ async fn list_nodes(
         .into_iter()
         .map(|n| NodeInfo {
             id: n.node_id.clone(),
-            health: if n.healthy(stale_after) { "healthy" } else { "unhealthy" },
-            last_seen: n.last_seen_nanos.map(rfc3339_from_nanos).unwrap_or_else(|| GO_ZERO_TIME.to_string()),
+            health: if n.healthy(stale_after) {
+                "healthy"
+            } else {
+                "unhealthy"
+            },
+            last_seen: n
+                .last_seen_nanos
+                .map(rfc3339_from_nanos)
+                .unwrap_or_else(|| GO_ZERO_TIME.to_string()),
             registered_at: rfc3339_from_nanos(n.registered_at_nanos),
             running_jobs: n.running_jobs,
             address: n.address.clone(),
@@ -349,7 +366,12 @@ struct AuditErrorResponse {
 }
 
 fn audit_error(status: StatusCode, message: &str) -> (StatusCode, Json<AuditErrorResponse>) {
-    (status, Json(AuditErrorResponse { error: message.to_string() }))
+    (
+        status,
+        Json(AuditErrorResponse {
+            error: message.to_string(),
+        }),
+    )
 }
 
 #[derive(Serialize)]
@@ -371,14 +393,18 @@ async fn get_audit(
     QueryParams(params): QueryParams<AuditQueryParams>,
 ) -> axum::response::Response {
     let Some(audit) = &state.audit else {
-        return audit_error(StatusCode::NOT_IMPLEMENTED, "audit logging not configured").into_response();
+        return audit_error(StatusCode::NOT_IMPLEMENTED, "audit logging not configured")
+            .into_response();
     };
 
     let page: usize = match params.page.as_deref() {
         None | Some("") => 1,
         Some(s) => match s.parse::<usize>() {
             Ok(p) if p >= 1 => p,
-            _ => return audit_error(StatusCode::BAD_REQUEST, "page must be a positive integer").into_response(),
+            _ => {
+                return audit_error(StatusCode::BAD_REQUEST, "page must be a positive integer")
+                    .into_response()
+            }
         },
     };
 
@@ -387,26 +413,39 @@ async fn get_audit(
         Some(s) => match s.parse::<usize>() {
             Ok(sz) if (1..=100).contains(&sz) => sz,
             _ => {
-                return audit_error(StatusCode::BAD_REQUEST, "size must be an integer between 1 and 100")
-                    .into_response()
+                return audit_error(
+                    StatusCode::BAD_REQUEST,
+                    "size must be an integer between 1 and 100",
+                )
+                .into_response()
             }
         },
     };
 
     let event_type = match params.event_type.as_deref() {
         None | Some("") => None,
-        Some(s) => match serde_json::from_value::<EventType>(serde_json::Value::String(s.to_string())) {
-            Ok(t) => Some(t),
-            Err(_) => return audit_error(StatusCode::BAD_REQUEST, "unknown audit event type").into_response(),
-        },
+        Some(s) => {
+            match serde_json::from_value::<EventType>(serde_json::Value::String(s.to_string())) {
+                Ok(t) => Some(t),
+                Err(_) => {
+                    return audit_error(StatusCode::BAD_REQUEST, "unknown audit event type")
+                        .into_response()
+                }
+            }
+        }
     };
 
-    let query = AuditQuery { event_type, limit: size, ..Default::default() };
+    let query = AuditQuery {
+        event_type,
+        limit: size,
+        ..Default::default()
+    };
     let mut events = match audit.query_events(query) {
         Ok(events) => events,
         Err(err) => {
             tracing::error!(error = %err, "query audit log failed");
-            return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+            return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                .into_response();
         }
     };
 
@@ -419,7 +458,13 @@ async fn get_audit(
     }
 
     let total = events.len();
-    Json(AuditListResponse { events, total, page, size }).into_response()
+    Json(AuditListResponse {
+        events,
+        total,
+        page,
+        size,
+    })
+    .into_response()
 }
 
 /// Mirrors `handleGetMetrics`: 501 when no job store is wired (the Go
@@ -433,7 +478,11 @@ async fn get_metrics(
     AuthenticatedPrincipal(_principal): AuthenticatedPrincipal,
 ) -> axum::response::Response {
     let Some(jobs) = &state.jobs else {
-        return audit_error(StatusCode::NOT_IMPLEMENTED, "metrics provider not configured").into_response();
+        return audit_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "metrics provider not configured",
+        )
+        .into_response();
     };
 
     let jobs_counter = JobStoreCounter(jobs);
@@ -463,17 +512,25 @@ async fn get_metrics_prometheus(
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     if let Some(expected) = &state.prometheus_scrape_token {
-        let supplied = headers.get("X-Prometheus-Scrape-Token").and_then(|v| v.to_str().ok());
+        let supplied = headers
+            .get("X-Prometheus-Scrape-Token")
+            .and_then(|v| v.to_str().ok());
         if supplied != Some(expected.as_str()) {
-            return audit_error(StatusCode::UNAUTHORIZED, "missing or invalid scrape token").into_response();
+            return audit_error(StatusCode::UNAUTHORIZED, "missing or invalid scrape token")
+                .into_response();
         }
     }
     let Some(jobs) = &state.jobs else {
-        return audit_error(StatusCode::NOT_IMPLEMENTED, "metrics provider not configured").into_response();
+        return audit_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "metrics provider not configured",
+        )
+        .into_response();
     };
 
     let jobs_counter: Arc<dyn JobCounter> = Arc::new(JobStoreCounterOwned(jobs.clone()));
-    let nodes_counter: Arc<dyn NodeCounter> = Arc::new(NodeRegistryCounterOwned(state.registry.clone()));
+    let nodes_counter: Arc<dyn NodeCounter> =
+        Arc::new(NodeRegistryCounterOwned(state.registry.clone()));
     let extra: Arc<dyn ExtraJobStatusCounts> = Arc::new(NoExtraJobStatusCounts);
     let gpu_usage: Arc<dyn GpuUsageSource> = Arc::new(NodeRegistryGpuUsage(state.registry.clone()));
     let usage: Arc<dyn UsageSource> = Arc::new(JobStoreUsage(jobs.clone()));
@@ -487,7 +544,8 @@ async fn get_metrics_prometheus(
         Ok(built) => built,
         Err(err) => {
             tracing::error!(error = %err, "build prometheus registry failed");
-            return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+            return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                .into_response();
         }
     };
 
@@ -500,7 +558,12 @@ async fn get_metrics_prometheus(
         return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
     }
 
-    (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, encoder.format_type())], buf).into_response()
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, encoder.format_type())],
+        buf,
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -518,10 +581,26 @@ mod tests {
     /// auth store's so each test only needs to track the one it cares about.
     fn auth_state(registry: Arc<NodeRegistry>) -> (tempfile::TempDir, ClusterApiState, String) {
         let auth_dir = tempdir().unwrap();
-        let store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
+        let store =
+            Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
-        (auth_dir, ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: None, jobs: None, prometheus_scrape_token: None }, token)
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        (
+            auth_dir,
+            ClusterApiState {
+                registry,
+                auth: AuthState {
+                    tokens,
+                    groups: None,
+                },
+                audit: None,
+                jobs: None,
+                prometheus_scrape_token: None,
+            },
+            token,
+        )
     }
 
     /// Like [`auth_state`] but with an audit logger wired, for `/audit` tests.
@@ -529,14 +608,27 @@ mod tests {
         registry: Arc<NodeRegistry>,
     ) -> (tempfile::TempDir, ClusterApiState, String, Arc<AuditLogger>) {
         let auth_dir = tempdir().unwrap();
-        let store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
+        let store =
+            Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
-        let audit_store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("audit")).unwrap());
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let audit_store =
+            Arc::new(helion_persistence::Store::open(auth_dir.path().join("audit")).unwrap());
         let audit = Arc::new(AuditLogger::new(audit_store, None));
         (
             auth_dir,
-            ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: Some(audit.clone()), jobs: None, prometheus_scrape_token: None },
+            ClusterApiState {
+                registry,
+                auth: AuthState {
+                    tokens,
+                    groups: None,
+                },
+                audit: Some(audit.clone()),
+                jobs: None,
+                prometheus_scrape_token: None,
+            },
             token,
             audit,
         )
@@ -547,13 +639,25 @@ mod tests {
         registry: Arc<NodeRegistry>,
     ) -> (tempfile::TempDir, ClusterApiState, String, Arc<JobStore>) {
         let auth_dir = tempdir().unwrap();
-        let store = Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
+        let store =
+            Arc::new(helion_persistence::Store::open(auth_dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let jobs = Arc::new(JobStore::open(auth_dir.path().join("jobs")).unwrap());
         (
             auth_dir,
-            ClusterApiState { registry, auth: AuthState { tokens, groups: None }, audit: None, jobs: Some(jobs.clone()), prometheus_scrape_token: None },
+            ClusterApiState {
+                registry,
+                auth: AuthState {
+                    tokens,
+                    groups: None,
+                },
+                audit: None,
+                jobs: Some(jobs.clone()),
+                prometheus_scrape_token: None,
+            },
             token,
             jobs,
         )
@@ -563,9 +667,14 @@ mod tests {
         let mut headers = header::HeaderMap::new();
         headers.insert(
             header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     async fn spawn(state: ClusterApiState) -> SocketAddr {
@@ -580,18 +689,22 @@ mod tests {
     #[tokio::test]
     async fn healthz_always_ok() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, _token) = auth_state(registry);
         let addr = spawn(state).await;
 
-        let resp = reqwest::get(format!("http://{addr}/healthz")).await.unwrap();
+        let resp = reqwest::get(format!("http://{addr}/healthz"))
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
     }
 
     #[tokio::test]
     async fn readyz_unready_with_no_nodes() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, _token) = auth_state(registry);
         let addr = spawn(state).await;
 
@@ -602,9 +715,16 @@ mod tests {
     #[tokio::test]
     async fn readyz_ready_once_a_node_is_registered() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         registry
-            .register("node-1", "127.0.0.1:9000", HashMap::new(), None, &RegisterAuth::admitted())
+            .register(
+                "node-1",
+                "127.0.0.1:9000",
+                HashMap::new(),
+                None,
+                &RegisterAuth::admitted(),
+            )
             .unwrap();
         let (_auth_dir, state, _token) = auth_state(registry);
         let addr = spawn(state).await;
@@ -616,7 +736,8 @@ mod tests {
     #[tokio::test]
     async fn list_nodes_requires_a_bearer_token() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, _token) = auth_state(registry);
         let addr = spawn(state).await;
 
@@ -627,21 +748,37 @@ mod tests {
     #[tokio::test]
     async fn list_nodes_reports_health_and_capacity() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         registry
-            .register("node-1", "127.0.0.1:9000", HashMap::new(), None, &RegisterAuth::admitted())
+            .register(
+                "node-1",
+                "127.0.0.1:9000",
+                HashMap::new(),
+                None,
+                &RegisterAuth::admitted(),
+            )
             .unwrap();
         registry
             .handle_heartbeat(
                 "node-1",
                 2,
-                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, ..Default::default() },
+                HeartbeatCapacity {
+                    cpu_millicores: 4000,
+                    total_mem_bytes: 8_000_000_000,
+                    max_slots: 4,
+                    ..Default::default()
+                },
             )
             .unwrap();
         let (_auth_dir, state, token) = auth_state(registry);
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/nodes")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/nodes"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 1);
@@ -654,11 +791,16 @@ mod tests {
     #[tokio::test]
     async fn list_nodes_empty_when_no_nodes_registered() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, token) = auth_state(registry);
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/nodes")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/nodes"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 0);
         assert!(body["nodes"].as_array().unwrap().is_empty());
@@ -667,18 +809,24 @@ mod tests {
     #[tokio::test]
     async fn audit_returns_501_when_not_configured() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, token) = auth_state(registry);
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/audit")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 501);
     }
 
     #[tokio::test]
     async fn audit_requires_a_bearer_token() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, _token, _audit) = auth_state_with_audit(registry);
         let addr = spawn(state).await;
 
@@ -689,13 +837,18 @@ mod tests {
     #[tokio::test]
     async fn audit_returns_recent_events_newest_first() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, token, audit) = auth_state_with_audit(registry);
         audit.log_job_submit("alice", "job-1", "echo hi").unwrap();
         audit.log_job_submit("alice", "job-2", "echo hi").unwrap();
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/audit")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 2);
@@ -708,7 +861,8 @@ mod tests {
     #[tokio::test]
     async fn audit_filters_by_type() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, token, audit) = auth_state_with_audit(registry);
         audit.log_job_submit("alice", "job-1", "echo hi").unwrap();
         audit.log_auth_failure("bad token", "1.2.3.4").unwrap();
@@ -728,7 +882,8 @@ mod tests {
     #[tokio::test]
     async fn audit_rejects_unknown_type() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, token, _audit) = auth_state_with_audit(registry);
         let addr = spawn(state).await;
 
@@ -743,14 +898,23 @@ mod tests {
     #[tokio::test]
     async fn audit_rejects_invalid_page_and_size() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, token, _audit) = auth_state_with_audit(registry);
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/audit?page=0")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit?page=0"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 400);
 
-        let resp = auth_client(&token).get(format!("http://{addr}/audit?size=101")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit?size=101"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 400);
     }
 
@@ -760,10 +924,13 @@ mod tests {
         // skipping (page-1)*size into that batch returns nothing for any
         // page > 1 — preserved for REST response parity.
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, token, audit) = auth_state_with_audit(registry);
         for i in 0..5 {
-            audit.log_job_submit("alice", &format!("job-{i}"), "cmd").unwrap();
+            audit
+                .log_job_submit("alice", &format!("job-{i}"), "cmd")
+                .unwrap();
         }
         let addr = spawn(state).await;
 
@@ -781,47 +948,81 @@ mod tests {
     #[tokio::test]
     async fn metrics_returns_501_when_not_configured() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, token) = auth_state(registry);
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/metrics")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 501);
     }
 
     #[tokio::test]
     async fn metrics_requires_a_bearer_token() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, _token, _jobs) = auth_state_with_jobs(registry);
         let addr = spawn(state).await;
 
-        let resp = reqwest::get(format!("http://{addr}/metrics")).await.unwrap();
+        let resp = reqwest::get(format!("http://{addr}/metrics"))
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 401);
     }
 
     #[tokio::test]
     async fn metrics_reports_job_and_node_counts() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         registry
-            .register("node-1", "127.0.0.1:9000", HashMap::new(), None, &RegisterAuth::admitted())
+            .register(
+                "node-1",
+                "127.0.0.1:9000",
+                HashMap::new(),
+                None,
+                &RegisterAuth::admitted(),
+            )
             .unwrap();
         registry
             .handle_heartbeat(
                 "node-1",
                 0,
-                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, ..Default::default() },
+                HeartbeatCapacity {
+                    cpu_millicores: 4000,
+                    total_mem_bytes: 8_000_000_000,
+                    max_slots: 4,
+                    ..Default::default()
+                },
             )
             .unwrap();
         let (_auth_dir, state, token, jobs) = auth_state_with_jobs(registry);
         jobs.submit("job-1").unwrap();
         jobs.submit("job-2").unwrap();
-        jobs.transition("job-2", helion_scheduler::status::JobStatus::Dispatching, Default::default()).unwrap();
-        jobs.transition("job-2", helion_scheduler::status::JobStatus::Running, Default::default()).unwrap();
+        jobs.transition(
+            "job-2",
+            helion_scheduler::status::JobStatus::Dispatching,
+            Default::default(),
+        )
+        .unwrap();
+        jobs.transition(
+            "job-2",
+            helion_scheduler::status::JobStatus::Running,
+            Default::default(),
+        )
+        .unwrap();
         let addr = spawn(state).await;
 
-        let resp = auth_client(&token).get(format!("http://{addr}/metrics")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["nodes"]["total"], 1);
@@ -835,26 +1036,41 @@ mod tests {
     #[tokio::test]
     async fn prometheus_metrics_returns_501_when_not_configured() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, state, _token) = auth_state(registry);
         let addr = spawn(state).await;
 
-        let resp = reqwest::get(format!("http://{addr}/metrics/prometheus")).await.unwrap();
+        let resp = reqwest::get(format!("http://{addr}/metrics/prometheus"))
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 501);
     }
 
     #[tokio::test]
     async fn prometheus_metrics_requires_no_auth_and_exposes_text_format() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         registry
-            .register("node-1", "127.0.0.1:9000", HashMap::new(), None, &RegisterAuth::admitted())
+            .register(
+                "node-1",
+                "127.0.0.1:9000",
+                HashMap::new(),
+                None,
+                &RegisterAuth::admitted(),
+            )
             .unwrap();
         registry
             .handle_heartbeat(
                 "node-1",
                 0,
-                HeartbeatCapacity { cpu_millicores: 4000, total_mem_bytes: 8_000_000_000, max_slots: 4, ..Default::default() },
+                HeartbeatCapacity {
+                    cpu_millicores: 4000,
+                    total_mem_bytes: 8_000_000_000,
+                    max_slots: 4,
+                    ..Default::default()
+                },
             )
             .unwrap();
         let (_auth_dir, state, _token, jobs) = auth_state_with_jobs(registry);
@@ -862,10 +1078,21 @@ mod tests {
         let addr = spawn(state).await;
 
         // No Authorization header — scrapers must work without a bearer token.
-        let resp = reqwest::get(format!("http://{addr}/metrics/prometheus")).await.unwrap();
+        let resp = reqwest::get(format!("http://{addr}/metrics/prometheus"))
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
-        let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap().to_str().unwrap().to_string();
-        assert!(content_type.contains("text/plain"), "unexpected content-type: {content_type}");
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            content_type.contains("text/plain"),
+            "unexpected content-type: {content_type}"
+        );
 
         let body = resp.text().await.unwrap();
         assert!(body.contains("helion_total_nodes"));
@@ -875,12 +1102,15 @@ mod tests {
     #[tokio::test]
     async fn prometheus_metrics_with_scrape_token_configured_requires_matching_header() {
         let dir = tempdir().unwrap();
-        let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
         let (_auth_dir, mut state, _token, _jobs) = auth_state_with_jobs(registry);
         state.prometheus_scrape_token = Some("shh-scrape-secret".to_string());
         let addr = spawn(state).await;
 
-        let no_header = reqwest::get(format!("http://{addr}/metrics/prometheus")).await.unwrap();
+        let no_header = reqwest::get(format!("http://{addr}/metrics/prometheus"))
+            .await
+            .unwrap();
         assert_eq!(no_header.status(), 401);
 
         let wrong_header = reqwest::Client::new()

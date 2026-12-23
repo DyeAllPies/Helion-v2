@@ -83,9 +83,13 @@ const FEDERATION_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// checks only the first URL, so a 3xx must surface as an HTTP error.
 fn federation_http_client(pqc_required: bool) -> reqwest::Client {
     reqwest::Client::builder()
-        .use_preconfigured_tls(helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"))
+        .use_preconfigured_tls(
+            helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"),
+        )
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(std::sync::Arc::new(helion_webhooks::BlockedTargetFilterResolver))
+        .dns_resolver(std::sync::Arc::new(
+            helion_webhooks::BlockedTargetFilterResolver,
+        ))
         .timeout(FEDERATION_REQUEST_TIMEOUT)
         .build()
         .expect("build federation http client")
@@ -101,7 +105,10 @@ impl AnalyticsApiState {
             db,
             auth,
             audit,
-            rate_limiter: Arc::new(RateLimiter::new(ANALYTICS_QUERY_RATE, ANALYTICS_QUERY_BURST)),
+            rate_limiter: Arc::new(RateLimiter::new(
+                ANALYTICS_QUERY_RATE,
+                ANALYTICS_QUERY_BURST,
+            )),
             clusters: Arc::new(crate::federation_enrollment::EnrolledClusters::empty()),
             http: federation_http_client(false),
         }
@@ -110,7 +117,10 @@ impl AnalyticsApiState {
     /// Shares the enrollment store's live cluster list, so an admin
     /// enroll/rotate/remove reaches the federation routes on the next
     /// request.
-    pub fn with_clusters(mut self, clusters: Arc<crate::federation_enrollment::EnrolledClusters>) -> Self {
+    pub fn with_clusters(
+        mut self,
+        clusters: Arc<crate::federation_enrollment::EnrolledClusters>,
+    ) -> Self {
         self.clusters = clusters;
         self
     }
@@ -130,7 +140,10 @@ impl AnalyticsApiState {
         if self.rate_limiter.allow(&principal.id()) {
             Ok(())
         } else {
-            Err(err(StatusCode::TOO_MANY_REQUESTS, "analytics query rate limit exceeded"))
+            Err(err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "analytics query rate limit exceeded",
+            ))
         }
     }
 }
@@ -145,7 +158,10 @@ pub fn router(state: AnalyticsApiState) -> Router {
     Router::new()
         .route("/api/analytics/throughput", get(throughput))
         .route("/api/analytics/node-reliability", get(node_reliability))
-        .route("/api/analytics/retry-effectiveness", get(retry_effectiveness))
+        .route(
+            "/api/analytics/retry-effectiveness",
+            get(retry_effectiveness),
+        )
         .route("/api/analytics/queue-wait", get(queue_wait))
         .route("/api/analytics/workflow-outcomes", get(workflow_outcomes))
         .route("/api/analytics/events", get(events))
@@ -154,17 +170,41 @@ pub fn router(state: AnalyticsApiState) -> Router {
         .route("/api/analytics/unschedulable", get(unschedulable))
         .route("/api/analytics/registry-growth", get(registry_growth))
         .route("/api/analytics/service-probe", get(service_probe))
-        .route("/api/analytics/artifact-throughput", get(artifact_throughput))
+        .route(
+            "/api/analytics/artifact-throughput",
+            get(artifact_throughput),
+        )
         .route("/api/analytics/job-logs", get(job_logs))
         .route("/api/analytics/ml-runs", get(ml_runs))
         .route("/api/analytics/federation-export", get(federation_export))
-        .route("/api/analytics/federation-aggregate", get(federation_aggregate))
-        .route("/api/analytics/federation-clusters", get(federation_clusters))
-        .route("/api/analytics/federation/throughput", get(throughput_federation_aggregate))
-        .route("/api/analytics/federation/queue-wait", get(queue_wait_federation_aggregate))
-        .route("/api/analytics/federation/node-reliability", get(node_reliability_federation_aggregate))
-        .route("/api/analytics/federation/retry-effectiveness", get(retry_effectiveness_federation_aggregate))
-        .route("/api/analytics/federation/workflow-outcomes", get(workflow_outcomes_federation_aggregate))
+        .route(
+            "/api/analytics/federation-aggregate",
+            get(federation_aggregate),
+        )
+        .route(
+            "/api/analytics/federation-clusters",
+            get(federation_clusters),
+        )
+        .route(
+            "/api/analytics/federation/throughput",
+            get(throughput_federation_aggregate),
+        )
+        .route(
+            "/api/analytics/federation/queue-wait",
+            get(queue_wait_federation_aggregate),
+        )
+        .route(
+            "/api/analytics/federation/node-reliability",
+            get(node_reliability_federation_aggregate),
+        )
+        .route(
+            "/api/analytics/federation/retry-effectiveness",
+            get(retry_effectiveness_federation_aggregate),
+        )
+        .route(
+            "/api/analytics/federation/workflow-outcomes",
+            get(workflow_outcomes_federation_aggregate),
+        )
         .with_state(state)
 }
 
@@ -176,7 +216,13 @@ struct ErrorBody {
 }
 
 fn err(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
-    (status, Json(ErrorBody { error: message.into() })).into_response()
+    (
+        status,
+        Json(ErrorBody {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 fn internal_error(context: &str, cause: sqlx::Error) -> axum::response::Response {
@@ -238,23 +284,36 @@ fn rfc3339(t: OffsetDateTime) -> String {
 /// Mirrors `parseTimeRange`: defaults to the last 7 days, rejects malformed/
 /// inverted ranges or ranges wider than [`MAX_RANGE_DAYS`].
 #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
-fn parse_time_range(params: &std::collections::HashMap<String, String>) -> Result<(OffsetDateTime, OffsetDateTime), axum::response::Response> {
+fn parse_time_range(
+    params: &std::collections::HashMap<String, String>,
+) -> Result<(OffsetDateTime, OffsetDateTime), axum::response::Response> {
     let now = OffsetDateTime::now_utc();
     let from = match params.get("from") {
-        Some(v) if !v.is_empty() => OffsetDateTime::parse(v, &Rfc3339)
-            .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid 'from' timestamp: must be RFC3339"))?,
+        Some(v) if !v.is_empty() => OffsetDateTime::parse(v, &Rfc3339).map_err(|_| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "invalid 'from' timestamp: must be RFC3339",
+            )
+        })?,
         _ => now - Duration::days(7),
     };
     let to = match params.get("to") {
-        Some(v) if !v.is_empty() => OffsetDateTime::parse(v, &Rfc3339)
-            .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid 'to' timestamp: must be RFC3339"))?,
+        Some(v) if !v.is_empty() => OffsetDateTime::parse(v, &Rfc3339).map_err(|_| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "invalid 'to' timestamp: must be RFC3339",
+            )
+        })?,
         _ => now,
     };
     if to <= from {
         return Err(err(StatusCode::BAD_REQUEST, "'to' must be after 'from'"));
     }
     if to - from > Duration::days(MAX_RANGE_DAYS) {
-        return Err(err(StatusCode::BAD_REQUEST, "time range exceeds 365-day maximum"));
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "time range exceeds 365-day maximum",
+        ));
     }
     Ok((from, to))
 }
@@ -263,7 +322,12 @@ fn parse_time_range(params: &std::collections::HashMap<String, String>) -> Resul
 /// falls back to `def` on anything non-numeric or non-positive rather than
 /// 400ing (matches the Go originals' "never fail a query over a bad limit"
 /// stance for this endpoint family).
-fn parse_limit(params: &std::collections::HashMap<String, String>, key: &str, def: i64, max: i64) -> i64 {
+fn parse_limit(
+    params: &std::collections::HashMap<String, String>,
+    key: &str,
+    def: i64,
+    max: i64,
+) -> i64 {
     params
         .get(key)
         .and_then(|v| v.parse::<i64>().ok())
@@ -274,7 +338,13 @@ fn parse_limit(params: &std::collections::HashMap<String, String>, key: &str, de
 
 /// Audits an analytics read, mirroring `analyticsPreflight`'s step 4. Errors
 /// are logged, not surfaced — an audit-write failure shouldn't 500 a read.
-async fn audit_query(state: &AnalyticsApiState, principal: &Principal, event: EventType, actor: &str, details: serde_json::Value) {
+async fn audit_query(
+    state: &AnalyticsApiState,
+    principal: &Principal,
+    event: EventType,
+    actor: &str,
+    details: serde_json::Value,
+) {
     let Some(audit) = &state.audit else { return };
     if let Err(e) = audit.log(event, actor, details, Some(principal)) {
         tracing::warn!(error = %e, "analytics audit log failed");
@@ -305,7 +375,14 @@ async fn throughput(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "throughput"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "throughput"}),
+    )
+    .await;
 
     let bucket = Bucket::from_query(&params, Bucket::Hour).as_sql();
     let sql = format!(
@@ -324,7 +401,12 @@ async fn throughput(
         ORDER BY 1
         "#
     );
-    let rows: Vec<ThroughputRow> = match sqlx::query_as(&sql).bind(from).bind(to).fetch_all(&state.db).await {
+    let rows: Vec<ThroughputRow> = match sqlx::query_as(&sql)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&state.db)
+        .await
+    {
         Ok(r) => r,
         Err(e) => return internal_error("throughput", e),
     };
@@ -351,7 +433,14 @@ async fn node_reliability(
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "node-reliability"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "node-reliability"}),
+    )
+    .await;
 
     let rows: Vec<NodeReliabilityRow> = match sqlx::query_as(
         r#"
@@ -395,7 +484,14 @@ async fn retry_effectiveness(
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "retry-effectiveness"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "retry-effectiveness"}),
+    )
+    .await;
 
     let rows: Vec<RetryEffectivenessRow> = match sqlx::query_as(
         r#"
@@ -441,7 +537,14 @@ async fn queue_wait(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "queue-wait"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "queue-wait"}),
+    )
+    .await;
 
     let bucket = Bucket::from_query(&params, Bucket::Hour).as_sql();
     let sql = format!(
@@ -461,7 +564,12 @@ async fn queue_wait(
         ORDER BY 1
         "#
     );
-    let rows: Vec<QueueWaitRow> = match sqlx::query_as(&sql).bind(from).bind(to).fetch_all(&state.db).await {
+    let rows: Vec<QueueWaitRow> = match sqlx::query_as(&sql)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&state.db)
+        .await
+    {
         Ok(r) => r,
         Err(e) => return internal_error("queue-wait", e),
     };
@@ -490,7 +598,14 @@ async fn workflow_outcomes(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "workflow-outcomes"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "workflow-outcomes"}),
+    )
+    .await;
 
     let rows: Vec<WorkflowOutcomeRow> = match sqlx::query_as(
         r#"
@@ -553,7 +668,14 @@ async fn events(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "events"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "events"}),
+    )
+    .await;
 
     let limit = parse_limit(&params, "limit", 100, MAX_EVENTS_LIMIT);
     let offset = parse_limit(&params, "offset", 0, i64::MAX);
@@ -597,7 +719,9 @@ async fn events(
         Ok(r) => r,
         Err(e) => return internal_error("events", e),
     };
-    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "limit": limit, "offset": offset, "data": rows}))
+    ok_json(
+        json!({"from": rfc3339(from), "to": rfc3339(to), "limit": limit, "offset": offset, "data": rows}),
+    )
 }
 
 // ── submission-history ───────────────────────────────────────────────────────
@@ -638,11 +762,20 @@ async fn submission_history(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.submission_history"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "analytics.submission_history"}),
+    )
+    .await;
 
     let limit = parse_limit(&params, "limit", 50, 500);
     let actor_filter = params.get("actor").filter(|v| !v.is_empty());
-    let kind_filter = params.get("kind").filter(|v| v.as_str() == "job" || v.as_str() == "workflow");
+    let kind_filter = params
+        .get("kind")
+        .filter(|v| v.as_str() == "job" || v.as_str() == "workflow");
     let accepted_filter = params.get("accepted").and_then(|v| match v.as_str() {
         "true" => Some(true),
         "false" => Some(false),
@@ -672,7 +805,9 @@ async fn submission_history(
     }
     sql += &format!(" ORDER BY submitted_at DESC LIMIT ${idx}");
 
-    let mut query = sqlx::query_as::<_, SubmissionHistoryRow>(&sql).bind(from).bind(to);
+    let mut query = sqlx::query_as::<_, SubmissionHistoryRow>(&sql)
+        .bind(from)
+        .bind(to);
     if let Some(a) = actor_filter {
         query = query.bind(a);
     }
@@ -693,10 +828,16 @@ async fn submission_history(
     let mut next_cursor = None;
     if rows.len() > limit {
         rows.truncate(limit);
-        next_cursor = rows.last().map(|r| r.submitted_at.format(&Rfc3339).unwrap_or_default());
+        next_cursor = rows
+            .last()
+            .map(|r| r.submitted_at.format(&Rfc3339).unwrap_or_default());
     }
     let total = rows.len();
-    ok_json(SubmissionHistoryResponse { rows, total, next_cursor })
+    ok_json(SubmissionHistoryResponse {
+        rows,
+        total,
+        next_cursor,
+    })
 }
 
 // ── auth-events ───────────────────────────────────────────────────────────────
@@ -724,7 +865,14 @@ async fn auth_events(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.auth_events"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "analytics.auth_events"}),
+    )
+    .await;
 
     let limit = parse_limit(&params, "limit", 100, 1000);
     let event_type_filter = params.get("event_type").filter(|v| !v.is_empty());
@@ -796,7 +944,14 @@ async fn unschedulable(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.unschedulable"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "analytics.unschedulable"}),
+    )
+    .await;
 
     let limit = parse_limit(&params, "limit", 100, 500);
     let rows: Vec<UnschedulableRow> = match sqlx::query_as(
@@ -843,7 +998,14 @@ async fn registry_growth(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.registry_growth"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "analytics.registry_growth"}),
+    )
+    .await;
 
     let rows: Vec<RegistryGrowthRow> = match sqlx::query_as(
         r#"
@@ -891,7 +1053,14 @@ async fn service_probe(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.service_probe"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "analytics.service_probe"}),
+    )
+    .await;
 
     let limit = parse_limit(&params, "limit", 100, 500);
     let job_id_filter = params.get("job_id").filter(|v| !v.is_empty());
@@ -961,7 +1130,14 @@ async fn artifact_throughput(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.artifact_throughput"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "analytics.artifact_throughput"}),
+    )
+    .await;
 
     let bucket = Bucket::from_query(&params, Bucket::Minute).as_sql();
     let sql = format!(
@@ -976,7 +1152,12 @@ async fn artifact_throughput(
         ORDER BY bucket ASC, direction ASC
         "#
     );
-    let rows: Vec<ArtifactThroughputRow> = match sqlx::query_as(&sql).bind(from).bind(to).fetch_all(&state.db).await {
+    let rows: Vec<ArtifactThroughputRow> = match sqlx::query_as(&sql)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&state.db)
+        .await
+    {
         Ok(r) => r,
         Err(e) => return internal_error("artifact-throughput", e),
     };
@@ -1001,7 +1182,14 @@ async fn job_logs(
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.job_logs"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "analytics.job_logs"}),
+    )
+    .await;
 
     let Some(job_id) = params.get("job_id").filter(|v| !v.is_empty()) else {
         return err(StatusCode::BAD_REQUEST, "job_id is required");
@@ -1056,7 +1244,14 @@ async fn ml_runs(
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    audit_query(&state, &principal, EventType::AnalyticsQuery, &principal.id(), json!({"endpoint": "analytics.ml_runs"})).await;
+    audit_query(
+        &state,
+        &principal,
+        EventType::AnalyticsQuery,
+        &principal.id(),
+        json!({"endpoint": "analytics.ml_runs"}),
+    )
+    .await;
 
     let limit = parse_limit(&params, "limit", 50, 500);
 
@@ -1142,7 +1337,12 @@ async fn federation_export(
     let cursor = match params.get("cursor").filter(|v| !v.is_empty()) {
         Some(v) => match OffsetDateTime::parse(v, &Rfc3339) {
             Ok(t) => t,
-            Err(_) => return err(StatusCode::BAD_REQUEST, "invalid 'cursor': must be RFC3339Nano"),
+            Err(_) => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid 'cursor': must be RFC3339Nano",
+                )
+            }
         },
         None => OffsetDateTime::UNIX_EPOCH,
     };
@@ -1182,10 +1382,16 @@ async fn federation_export(
     let mut next_cursor = None;
     if rows.len() > limit {
         rows.truncate(limit);
-        next_cursor = rows.last().map(|r| r.submitted_at.format(&Rfc3339).unwrap_or_default());
+        next_cursor = rows
+            .last()
+            .map(|r| r.submitted_at.format(&Rfc3339).unwrap_or_default());
     }
     let total = rows.len();
-    ok_json(FederationExportResponse { rows, total, next_cursor })
+    ok_json(FederationExportResponse {
+        rows,
+        total,
+        next_cursor,
+    })
 }
 
 // ── federation-aggregate (#42) ──────────────────────────────────────────────
@@ -1262,7 +1468,9 @@ async fn fetch_cluster_json<T: serde::de::DeserializeOwned>(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<T>().await.map_err(|e| e.without_url().to_string())
+    resp.json::<T>()
+        .await
+        .map_err(|e| e.without_url().to_string())
 }
 
 /// Fetches one cluster's `federation-export` page. Networking is isolated
@@ -1278,9 +1486,14 @@ async fn fetch_cluster_rows(
     if let Some(c) = cursor {
         query.push(("cursor", c.to_string()));
     }
-    fetch_cluster_json::<RemoteFederationExportResponse>(http, cluster, "/api/analytics/federation-export", &query)
-        .await
-        .map(|r| r.rows)
+    fetch_cluster_json::<RemoteFederationExportResponse>(
+        http,
+        cluster,
+        "/api/analytics/federation-export",
+        &query,
+    )
+    .await
+    .map(|r| r.rows)
 }
 
 /// Merges per-cluster row batches into one list, sorted ascending by
@@ -1290,7 +1503,12 @@ async fn fetch_cluster_rows(
 fn merge_cluster_rows(batches: Vec<(String, Vec<FederationExportRow>)>) -> Vec<ClusterTaggedRow> {
     let mut merged: Vec<ClusterTaggedRow> = batches
         .into_iter()
-        .flat_map(|(cluster, rows)| rows.into_iter().map(move |row| ClusterTaggedRow { cluster: cluster.clone(), row }))
+        .flat_map(|(cluster, rows)| {
+            rows.into_iter().map(move |row| ClusterTaggedRow {
+                cluster: cluster.clone(),
+                row,
+            })
+        })
         .collect();
     merged.sort_by_key(|r| r.row.submitted_at);
     merged
@@ -1313,11 +1531,17 @@ async fn federation_aggregate(
     }
     let clusters = state.clusters.snapshot();
     if clusters.is_empty() {
-        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+        return err(
+            StatusCode::NOT_IMPLEMENTED,
+            "no clusters enrolled for federation",
+        );
     }
 
     let limit = parse_limit(&params, "limit", 100, MAX_EVENTS_LIMIT);
-    let cursor = params.get("cursor").filter(|v| !v.is_empty()).map(String::as_str);
+    let cursor = params
+        .get("cursor")
+        .filter(|v| !v.is_empty())
+        .map(String::as_str);
 
     audit_query(
         &state,
@@ -1350,7 +1574,11 @@ async fn federation_aggregate(
     let mut rows = merge_cluster_rows(batches);
     rows.truncate(limit as usize);
     let total = rows.len();
-    ok_json(FederationAggregateResponse { rows, total, cluster_errors })
+    ok_json(FederationAggregateResponse {
+        rows,
+        total,
+        cluster_errors,
+    })
 }
 
 #[derive(Serialize)]
@@ -1370,7 +1598,9 @@ async fn federation_clusters(
         return resp;
     }
     let clusters = state.clusters.snapshot();
-    ok_json(FederationClustersResponse { clusters: clusters.iter().map(|c| c.name.clone()).collect() })
+    ok_json(FederationClustersResponse {
+        clusters: clusters.iter().map(|c| c.name.clone()).collect(),
+    })
 }
 
 // ── federation: bucketed panels (#173) ───────────────────────────────────────
@@ -1414,7 +1644,9 @@ fn merge_throughput_rows(batches: Vec<(String, Vec<ThroughputRow>)>) -> Vec<Thro
     let mut groups: BTreeMap<(i64, String), Acc> = BTreeMap::new();
     for (_cluster, rows) in batches {
         for row in rows {
-            let acc = groups.entry((row.hour.unix_timestamp(), row.final_status.clone())).or_default();
+            let acc = groups
+                .entry((row.hour.unix_timestamp(), row.final_status.clone()))
+                .or_default();
             acc.weighted_duration += row.avg_duration_ms * row.job_count as f64;
             acc.job_count += row.job_count;
             acc.p95 = acc.p95.max(row.p95_duration_ms);
@@ -1426,7 +1658,11 @@ fn merge_throughput_rows(batches: Vec<(String, Vec<ThroughputRow>)>) -> Vec<Thro
             hour: OffsetDateTime::from_unix_timestamp(ts).unwrap_or(OffsetDateTime::UNIX_EPOCH),
             final_status,
             job_count: acc.job_count,
-            avg_duration_ms: if acc.job_count > 0 { acc.weighted_duration / acc.job_count as f64 } else { 0.0 },
+            avg_duration_ms: if acc.job_count > 0 {
+                acc.weighted_duration / acc.job_count as f64
+            } else {
+                0.0
+            },
             p95_duration_ms: acc.p95,
         })
         .collect()
@@ -1445,7 +1681,10 @@ async fn throughput_federation_aggregate(
     }
     let clusters = state.clusters.snapshot();
     if clusters.is_empty() {
-        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+        return err(
+            StatusCode::NOT_IMPLEMENTED,
+            "no clusters enrolled for federation",
+        );
     }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
@@ -1463,14 +1702,25 @@ async fn throughput_federation_aggregate(
     let query = [
         ("from", from.format(&Rfc3339).unwrap_or_default()),
         ("to", to.format(&Rfc3339).unwrap_or_default()),
-        ("bucket", Bucket::from_query(&params, Bucket::Hour).as_sql().to_string()),
+        (
+            "bucket",
+            Bucket::from_query(&params, Bucket::Hour)
+                .as_sql()
+                .to_string(),
+        ),
     ];
     let fetches = clusters.iter().map(|cluster| {
         let cluster = cluster.clone();
         let http = state.http.clone();
         let query = query.clone();
         async move {
-            let result = fetch_cluster_json::<RemoteThroughputResponse>(&http, &cluster, "/api/analytics/throughput", &query).await;
+            let result = fetch_cluster_json::<RemoteThroughputResponse>(
+                &http,
+                &cluster,
+                "/api/analytics/throughput",
+                &query,
+            )
+            .await;
             (cluster.name, result.map(|r| r.data))
         }
     });
@@ -1483,7 +1733,9 @@ async fn throughput_federation_aggregate(
             Err(e) => cluster_errors.push(format!("{name}: {e}")),
         }
     }
-    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "data": merge_throughput_rows(batches), "cluster_errors": cluster_errors}))
+    ok_json(
+        json!({"from": rfc3339(from), "to": rfc3339(to), "data": merge_throughput_rows(batches), "cluster_errors": cluster_errors}),
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -1515,7 +1767,11 @@ fn merge_queue_wait_rows(batches: Vec<(String, Vec<QueueWaitRow>)>) -> Vec<Queue
         .into_iter()
         .map(|(ts, acc)| QueueWaitRow {
             hour: OffsetDateTime::from_unix_timestamp(ts).unwrap_or(OffsetDateTime::UNIX_EPOCH),
-            avg_wait_ms: if acc.job_count > 0 { acc.weighted_wait / acc.job_count as f64 } else { 0.0 },
+            avg_wait_ms: if acc.job_count > 0 {
+                acc.weighted_wait / acc.job_count as f64
+            } else {
+                0.0
+            },
             p95_wait_ms: acc.p95,
             job_count: acc.job_count,
         })
@@ -1535,7 +1791,10 @@ async fn queue_wait_federation_aggregate(
     }
     let clusters = state.clusters.snapshot();
     if clusters.is_empty() {
-        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+        return err(
+            StatusCode::NOT_IMPLEMENTED,
+            "no clusters enrolled for federation",
+        );
     }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
@@ -1553,14 +1812,25 @@ async fn queue_wait_federation_aggregate(
     let query = [
         ("from", from.format(&Rfc3339).unwrap_or_default()),
         ("to", to.format(&Rfc3339).unwrap_or_default()),
-        ("bucket", Bucket::from_query(&params, Bucket::Hour).as_sql().to_string()),
+        (
+            "bucket",
+            Bucket::from_query(&params, Bucket::Hour)
+                .as_sql()
+                .to_string(),
+        ),
     ];
     let fetches = clusters.iter().map(|cluster| {
         let cluster = cluster.clone();
         let http = state.http.clone();
         let query = query.clone();
         async move {
-            let result = fetch_cluster_json::<RemoteQueueWaitResponse>(&http, &cluster, "/api/analytics/queue-wait", &query).await;
+            let result = fetch_cluster_json::<RemoteQueueWaitResponse>(
+                &http,
+                &cluster,
+                "/api/analytics/queue-wait",
+                &query,
+            )
+            .await;
             (cluster.name, result.map(|r| r.data))
         }
     });
@@ -1573,7 +1843,9 @@ async fn queue_wait_federation_aggregate(
             Err(e) => cluster_errors.push(format!("{name}: {e}")),
         }
     }
-    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "data": merge_queue_wait_rows(batches), "cluster_errors": cluster_errors}))
+    ok_json(
+        json!({"from": rfc3339(from), "to": rfc3339(to), "data": merge_queue_wait_rows(batches), "cluster_errors": cluster_errors}),
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -1583,12 +1855,16 @@ struct RemoteWorkflowOutcomeResponse {
 
 /// Sums `count` across clusters for the same `(day, event_type)` bucket —
 /// no averaged field on this row, so there's nothing to weight.
-fn merge_workflow_outcome_rows(batches: Vec<(String, Vec<WorkflowOutcomeRow>)>) -> Vec<WorkflowOutcomeRow> {
+fn merge_workflow_outcome_rows(
+    batches: Vec<(String, Vec<WorkflowOutcomeRow>)>,
+) -> Vec<WorkflowOutcomeRow> {
     use std::collections::BTreeMap;
     let mut groups: BTreeMap<(i64, String), i64> = BTreeMap::new();
     for (_cluster, rows) in batches {
         for row in rows {
-            *groups.entry((row.day.unix_timestamp(), row.event_type.clone())).or_insert(0) += row.count;
+            *groups
+                .entry((row.day.unix_timestamp(), row.event_type.clone()))
+                .or_insert(0) += row.count;
         }
     }
     groups
@@ -1614,7 +1890,10 @@ async fn workflow_outcomes_federation_aggregate(
     }
     let clusters = state.clusters.snapshot();
     if clusters.is_empty() {
-        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+        return err(
+            StatusCode::NOT_IMPLEMENTED,
+            "no clusters enrolled for federation",
+        );
     }
     let (from, to) = match parse_time_range(&params) {
         Ok(r) => r,
@@ -1629,14 +1908,22 @@ async fn workflow_outcomes_federation_aggregate(
     )
     .await;
 
-    let query = [("from", from.format(&Rfc3339).unwrap_or_default()), ("to", to.format(&Rfc3339).unwrap_or_default())];
+    let query = [
+        ("from", from.format(&Rfc3339).unwrap_or_default()),
+        ("to", to.format(&Rfc3339).unwrap_or_default()),
+    ];
     let fetches = clusters.iter().map(|cluster| {
         let cluster = cluster.clone();
         let http = state.http.clone();
         let query = query.clone();
         async move {
-            let result =
-                fetch_cluster_json::<RemoteWorkflowOutcomeResponse>(&http, &cluster, "/api/analytics/workflow-outcomes", &query).await;
+            let result = fetch_cluster_json::<RemoteWorkflowOutcomeResponse>(
+                &http,
+                &cluster,
+                "/api/analytics/workflow-outcomes",
+                &query,
+            )
+            .await;
             (cluster.name, result.map(|r| r.data))
         }
     });
@@ -1649,7 +1936,9 @@ async fn workflow_outcomes_federation_aggregate(
             Err(e) => cluster_errors.push(format!("{name}: {e}")),
         }
     }
-    ok_json(json!({"from": rfc3339(from), "to": rfc3339(to), "data": merge_workflow_outcome_rows(batches), "cluster_errors": cluster_errors}))
+    ok_json(
+        json!({"from": rfc3339(from), "to": rfc3339(to), "data": merge_workflow_outcome_rows(batches), "cluster_errors": cluster_errors}),
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -1660,7 +1949,9 @@ struct RemoteRetryEffectivenessResponse {
 /// Sums `job_count` and recomputes `avg_duration_ms` as a count-weighted
 /// average across clusters for the same `(category, final_status)` group —
 /// no time bucket on this row, just the retry/first-attempt split.
-fn merge_retry_effectiveness_rows(batches: Vec<(String, Vec<RetryEffectivenessRow>)>) -> Vec<RetryEffectivenessRow> {
+fn merge_retry_effectiveness_rows(
+    batches: Vec<(String, Vec<RetryEffectivenessRow>)>,
+) -> Vec<RetryEffectivenessRow> {
     use std::collections::BTreeMap;
     #[derive(Default)]
     struct Acc {
@@ -1670,7 +1961,9 @@ fn merge_retry_effectiveness_rows(batches: Vec<(String, Vec<RetryEffectivenessRo
     let mut groups: BTreeMap<(String, String), Acc> = BTreeMap::new();
     for (_cluster, rows) in batches {
         for row in rows {
-            let acc = groups.entry((row.category.clone(), row.final_status.clone())).or_default();
+            let acc = groups
+                .entry((row.category.clone(), row.final_status.clone()))
+                .or_default();
             acc.weighted_duration += row.avg_duration_ms * row.job_count as f64;
             acc.job_count += row.job_count;
         }
@@ -1681,7 +1974,11 @@ fn merge_retry_effectiveness_rows(batches: Vec<(String, Vec<RetryEffectivenessRo
             category,
             final_status,
             job_count: acc.job_count,
-            avg_duration_ms: if acc.job_count > 0 { acc.weighted_duration / acc.job_count as f64 } else { 0.0 },
+            avg_duration_ms: if acc.job_count > 0 {
+                acc.weighted_duration / acc.job_count as f64
+            } else {
+                0.0
+            },
         })
         .collect()
 }
@@ -1698,7 +1995,10 @@ async fn retry_effectiveness_federation_aggregate(
     }
     let clusters = state.clusters.snapshot();
     if clusters.is_empty() {
-        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+        return err(
+            StatusCode::NOT_IMPLEMENTED,
+            "no clusters enrolled for federation",
+        );
     }
     audit_query(
         &state,
@@ -1713,8 +2013,13 @@ async fn retry_effectiveness_federation_aggregate(
         let cluster = cluster.clone();
         let http = state.http.clone();
         async move {
-            let result =
-                fetch_cluster_json::<RemoteRetryEffectivenessResponse>(&http, &cluster, "/api/analytics/retry-effectiveness", &[]).await;
+            let result = fetch_cluster_json::<RemoteRetryEffectivenessResponse>(
+                &http,
+                &cluster,
+                "/api/analytics/retry-effectiveness",
+                &[],
+            )
+            .await;
             (cluster.name, result.map(|r| r.data))
         }
     });
@@ -1727,7 +2032,9 @@ async fn retry_effectiveness_federation_aggregate(
             Err(e) => cluster_errors.push(format!("{name}: {e}")),
         }
     }
-    ok_json(json!({"data": merge_retry_effectiveness_rows(batches), "cluster_errors": cluster_errors}))
+    ok_json(
+        json!({"data": merge_retry_effectiveness_rows(batches), "cluster_errors": cluster_errors}),
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -1759,7 +2066,10 @@ async fn node_reliability_federation_aggregate(
     }
     let clusters = state.clusters.snapshot();
     if clusters.is_empty() {
-        return err(StatusCode::NOT_IMPLEMENTED, "no clusters enrolled for federation");
+        return err(
+            StatusCode::NOT_IMPLEMENTED,
+            "no clusters enrolled for federation",
+        );
     }
     audit_query(
         &state,
@@ -1774,8 +2084,13 @@ async fn node_reliability_federation_aggregate(
         let cluster = cluster.clone();
         let http = state.http.clone();
         async move {
-            let result =
-                fetch_cluster_json::<RemoteNodeReliabilityResponse>(&http, &cluster, "/api/analytics/node-reliability", &[]).await;
+            let result = fetch_cluster_json::<RemoteNodeReliabilityResponse>(
+                &http,
+                &cluster,
+                "/api/analytics/node-reliability",
+                &[],
+            )
+            .await;
             (cluster.name, result.map(|r| r.data))
         }
     });
@@ -1785,7 +2100,14 @@ async fn node_reliability_federation_aggregate(
     for (name, result) in results {
         match result {
             Ok(cluster_rows) => {
-                rows.extend(cluster_rows.into_iter().map(|row| ClusterTaggedNodeReliabilityRow { cluster: name.clone(), row }))
+                rows.extend(
+                    cluster_rows
+                        .into_iter()
+                        .map(|row| ClusterTaggedNodeReliabilityRow {
+                            cluster: name.clone(),
+                            row,
+                        }),
+                )
             }
             Err(e) => cluster_errors.push(format!("{name}: {e}")),
         }
@@ -1799,7 +2121,10 @@ mod tests {
     use super::*;
 
     fn params(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[tokio::test]
@@ -1810,42 +2135,73 @@ mod tests {
             base_url: "https://localhost:1".into(),
             bearer_token: "tok-secret-176".into(),
         };
-        let err = fetch_cluster_json::<serde_json::Value>(&http, &cluster, "/x", &[]).await.unwrap_err();
+        let err = fetch_cluster_json::<serde_json::Value>(&http, &cluster, "/x", &[])
+            .await
+            .unwrap_err();
         assert_eq!(err, helion_webhooks::BLOCKED_TARGET_MSG);
         assert!(!err.contains("localhost") && !err.contains("tok-secret-176"));
     }
 
     #[test]
     fn bucket_from_query_falls_back_to_default_on_unknown() {
-        assert!(matches!(Bucket::from_query(&params(&[("bucket", "fortnight")]), Bucket::Hour), Bucket::Hour));
-        assert!(matches!(Bucket::from_query(&params(&[]), Bucket::Minute), Bucket::Minute));
-        assert!(matches!(Bucket::from_query(&params(&[("bucket", "day")]), Bucket::Hour), Bucket::Day));
+        assert!(matches!(
+            Bucket::from_query(&params(&[("bucket", "fortnight")]), Bucket::Hour),
+            Bucket::Hour
+        ));
+        assert!(matches!(
+            Bucket::from_query(&params(&[]), Bucket::Minute),
+            Bucket::Minute
+        ));
+        assert!(matches!(
+            Bucket::from_query(&params(&[("bucket", "day")]), Bucket::Hour),
+            Bucket::Day
+        ));
     }
 
     #[test]
     fn parse_limit_clamps_and_defaults() {
-        assert_eq!(parse_limit(&params(&[("limit", "10")]), "limit", 50, 500), 10);
-        assert_eq!(parse_limit(&params(&[("limit", "9999")]), "limit", 50, 500), 500);
-        assert_eq!(parse_limit(&params(&[("limit", "-5")]), "limit", 50, 500), 50);
-        assert_eq!(parse_limit(&params(&[("limit", "nope")]), "limit", 50, 500), 50);
+        assert_eq!(
+            parse_limit(&params(&[("limit", "10")]), "limit", 50, 500),
+            10
+        );
+        assert_eq!(
+            parse_limit(&params(&[("limit", "9999")]), "limit", 50, 500),
+            500
+        );
+        assert_eq!(
+            parse_limit(&params(&[("limit", "-5")]), "limit", 50, 500),
+            50
+        );
+        assert_eq!(
+            parse_limit(&params(&[("limit", "nope")]), "limit", 50, 500),
+            50
+        );
         assert_eq!(parse_limit(&params(&[]), "limit", 50, 500), 50);
     }
 
     #[test]
     fn parse_time_range_defaults_to_last_7_days() {
         let (from, to) = parse_time_range(&params(&[])).unwrap();
-        assert!(to - from >= Duration::days(6) && to - from <= Duration::days(7) + Duration::minutes(1));
+        assert!(
+            to - from >= Duration::days(6) && to - from <= Duration::days(7) + Duration::minutes(1)
+        );
     }
 
     #[test]
     fn parse_time_range_rejects_inverted_range() {
-        let p = params(&[("from", "2026-01-02T00:00:00Z"), ("to", "2026-01-01T00:00:00Z")]);
+        let p = params(&[
+            ("from", "2026-01-02T00:00:00Z"),
+            ("to", "2026-01-01T00:00:00Z"),
+        ]);
         assert!(parse_time_range(&p).is_err());
     }
 
     #[test]
     fn parse_time_range_rejects_range_over_365_days() {
-        let p = params(&[("from", "2020-01-01T00:00:00Z"), ("to", "2026-01-01T00:00:00Z")]);
+        let p = params(&[
+            ("from", "2020-01-01T00:00:00Z"),
+            ("to", "2026-01-01T00:00:00Z"),
+        ]);
         assert!(parse_time_range(&p).is_err());
     }
 
@@ -1880,10 +2236,16 @@ mod tests {
             ("eu".to_string(), vec![row_at(20)]),
         ];
         let merged = merge_cluster_rows(batches);
-        let seconds: Vec<i64> =
-            merged.iter().map(|r| (r.row.submitted_at - OffsetDateTime::UNIX_EPOCH).whole_seconds()).collect();
+        let seconds: Vec<i64> = merged
+            .iter()
+            .map(|r| (r.row.submitted_at - OffsetDateTime::UNIX_EPOCH).whole_seconds())
+            .collect();
         assert_eq!(seconds, vec![10, 20, 30]);
-        assert_eq!(merged.len(), 3, "no dedupe across clusters, per #42's scope");
+        assert_eq!(
+            merged.len(),
+            3,
+            "no dedupe across clusters, per #42's scope"
+        );
         assert_eq!(merged[0].cluster, "us");
         assert_eq!(merged[1].cluster, "eu");
     }
@@ -1902,13 +2264,19 @@ mod tests {
             "http://10.0.0.5:8080",
             "http://[::1]:8080",
         ] {
-            let cluster =
-                ClusterConfig { name: "evil".into(), base_url: base_url.into(), bearer_token: "t".into() };
+            let cluster = ClusterConfig {
+                name: "evil".into(),
+                base_url: base_url.into(),
+                bearer_token: "t".into(),
+            };
             let err = match fetch_cluster_rows(&http, &cluster, 10, None).await {
                 Ok(_) => panic!("{base_url}: expected blocked-target error, got Ok"),
                 Err(e) => e,
             };
-            assert!(err.contains("blocked network target"), "{base_url}: unexpected error {err}");
+            assert!(
+                err.contains("blocked network target"),
+                "{base_url}: unexpected error {err}"
+            );
         }
     }
 
@@ -1942,7 +2310,10 @@ mod tests {
         assert_eq!(merged[0].job_count, 4);
         // (3*100 + 1*300) / 4 = 150
         assert!((merged[0].avg_duration_ms - 150.0).abs() < 1e-9);
-        assert_eq!(merged[0].p95_duration_ms, 150.0, "p95 takes the max across clusters");
+        assert_eq!(
+            merged[0].p95_duration_ms, 150.0,
+            "p95 takes the max across clusters"
+        );
     }
 
     #[test]
@@ -1951,8 +2322,20 @@ mod tests {
         let batches = vec![(
             "us".to_string(),
             vec![
-                ThroughputRow { hour, final_status: "completed".into(), job_count: 1, avg_duration_ms: 10.0, p95_duration_ms: 10.0 },
-                ThroughputRow { hour, final_status: "failed".into(), job_count: 1, avg_duration_ms: 20.0, p95_duration_ms: 20.0 },
+                ThroughputRow {
+                    hour,
+                    final_status: "completed".into(),
+                    job_count: 1,
+                    avg_duration_ms: 10.0,
+                    p95_duration_ms: 10.0,
+                },
+                ThroughputRow {
+                    hour,
+                    final_status: "failed".into(),
+                    job_count: 1,
+                    avg_duration_ms: 20.0,
+                    p95_duration_ms: 20.0,
+                },
             ],
         )];
         assert_eq!(merge_throughput_rows(batches).len(), 2);
@@ -1962,8 +2345,24 @@ mod tests {
     fn merge_queue_wait_rows_sums_counts_and_weighs_average_by_count() {
         let hour = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
         let batches = vec![
-            ("us".to_string(), vec![QueueWaitRow { hour, avg_wait_ms: 100.0, p95_wait_ms: 200.0, job_count: 2 }]),
-            ("eu".to_string(), vec![QueueWaitRow { hour, avg_wait_ms: 400.0, p95_wait_ms: 150.0, job_count: 2 }]),
+            (
+                "us".to_string(),
+                vec![QueueWaitRow {
+                    hour,
+                    avg_wait_ms: 100.0,
+                    p95_wait_ms: 200.0,
+                    job_count: 2,
+                }],
+            ),
+            (
+                "eu".to_string(),
+                vec![QueueWaitRow {
+                    hour,
+                    avg_wait_ms: 400.0,
+                    p95_wait_ms: 150.0,
+                    job_count: 2,
+                }],
+            ),
         ];
         let merged = merge_queue_wait_rows(batches);
         assert_eq!(merged.len(), 1);
@@ -1993,7 +2392,9 @@ mod tests {
             workflow_id: None,
         };
         let v = serde_json::to_value(&row).unwrap();
-        let raw = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap()).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(v["data"].as_str().unwrap())
+            .unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(payload["job_id"], "j1");
     }
@@ -2001,7 +2402,12 @@ mod tests {
     #[test]
     fn row_timestamps_serialize_as_rfc3339_and_round_trip() {
         let hour = OffsetDateTime::UNIX_EPOCH + Duration::hours(3);
-        let row = QueueWaitRow { hour, avg_wait_ms: 1.5, p95_wait_ms: 2.0, job_count: 1 };
+        let row = QueueWaitRow {
+            hour,
+            avg_wait_ms: 1.5,
+            p95_wait_ms: 2.0,
+            job_count: 1,
+        };
         let v = serde_json::to_value(&row).unwrap();
         assert_eq!(v["hour"], "1970-01-01T03:00:00Z");
         let back: QueueWaitRow = serde_json::from_value(v).unwrap();
@@ -2013,15 +2419,42 @@ mod tests {
     fn merge_workflow_outcome_rows_sums_counts_per_bucket() {
         let day = OffsetDateTime::UNIX_EPOCH + Duration::days(2);
         let batches = vec![
-            ("us".to_string(), vec![WorkflowOutcomeRow { event_type: "workflow.completed".into(), day, count: 5 }]),
-            ("eu".to_string(), vec![WorkflowOutcomeRow { event_type: "workflow.completed".into(), day, count: 7 }]),
-            ("apac".to_string(), vec![WorkflowOutcomeRow { event_type: "workflow.failed".into(), day, count: 1 }]),
+            (
+                "us".to_string(),
+                vec![WorkflowOutcomeRow {
+                    event_type: "workflow.completed".into(),
+                    day,
+                    count: 5,
+                }],
+            ),
+            (
+                "eu".to_string(),
+                vec![WorkflowOutcomeRow {
+                    event_type: "workflow.completed".into(),
+                    day,
+                    count: 7,
+                }],
+            ),
+            (
+                "apac".to_string(),
+                vec![WorkflowOutcomeRow {
+                    event_type: "workflow.failed".into(),
+                    day,
+                    count: 1,
+                }],
+            ),
         ];
         let merged = merge_workflow_outcome_rows(batches);
         assert_eq!(merged.len(), 2, "distinct event_type buckets stay separate");
-        let completed = merged.iter().find(|r| r.event_type == "workflow.completed").unwrap();
+        let completed = merged
+            .iter()
+            .find(|r| r.event_type == "workflow.completed")
+            .unwrap();
         assert_eq!(completed.count, 12);
-        let failed = merged.iter().find(|r| r.event_type == "workflow.failed").unwrap();
+        let failed = merged
+            .iter()
+            .find(|r| r.event_type == "workflow.failed")
+            .unwrap();
         assert_eq!(failed.count, 1);
     }
 
@@ -2059,7 +2492,12 @@ mod tests {
         let batches = vec![(
             "us".to_string(),
             vec![
-                RetryEffectivenessRow { category: "retried".into(), final_status: "completed".into(), job_count: 1, avg_duration_ms: 1.0 },
+                RetryEffectivenessRow {
+                    category: "retried".into(),
+                    final_status: "completed".into(),
+                    job_count: 1,
+                    avg_duration_ms: 1.0,
+                },
                 RetryEffectivenessRow {
                     category: "first_attempt".into(),
                     final_status: "completed".into(),

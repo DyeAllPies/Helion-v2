@@ -69,7 +69,9 @@ pub struct GroupStore {
 
 impl GroupStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self { persistence: PersistenceStore::open(path)? })
+        Ok(Self {
+            persistence: PersistenceStore::open(path)?,
+        })
     }
 
     pub fn with_persistence(persistence: PersistenceStore) -> Self {
@@ -77,10 +79,12 @@ impl GroupStore {
     }
 
     fn load(&self, name: &str) -> Result<GroupRecord> {
-        self.persistence.get::<GroupRecord>(&helion_persistence::group_key(name)).map_err(|err| match err {
-            helion_persistence::Error::NotFound => GroupError::NotFound,
-            other => GroupError::Persistence(other),
-        })
+        self.persistence
+            .get::<GroupRecord>(&helion_persistence::group_key(name))
+            .map_err(|err| match err {
+                helion_persistence::Error::NotFound => GroupError::NotFound,
+                other => GroupError::Persistence(other),
+            })
     }
 
     /// Mirrors `Create`: fails closed on a duplicate name or malformed
@@ -114,7 +118,9 @@ impl GroupStore {
 
     /// Mirrors `List`: every group, newest first.
     pub fn list(&self) -> Result<Vec<Group>> {
-        let mut records = self.persistence.list::<GroupRecord>(helion_persistence::PREFIX_GROUPS.as_bytes())?;
+        let mut records = self
+            .persistence
+            .list::<GroupRecord>(helion_persistence::PREFIX_GROUPS.as_bytes())?;
         records.sort_by_key(|r| std::cmp::Reverse(r.created_at_nanos));
         Ok(records.into_iter().map(record_to_group).collect())
     }
@@ -129,7 +135,8 @@ impl GroupStore {
         }
         record.members.push(principal_id.to_string());
         record.updated_at_nanos = now_nanos();
-        self.persistence.put(&helion_persistence::group_key(name), &record)?;
+        self.persistence
+            .put(&helion_persistence::group_key(name), &record)?;
         Ok(())
     }
 
@@ -144,7 +151,8 @@ impl GroupStore {
             return Ok(());
         }
         record.updated_at_nanos = now_nanos();
-        self.persistence.put(&helion_persistence::group_key(name), &record)?;
+        self.persistence
+            .put(&helion_persistence::group_key(name), &record)?;
         Ok(())
     }
 
@@ -153,7 +161,8 @@ impl GroupStore {
     pub fn delete(&self, name: &str) -> Result<()> {
         validate_name(name)?;
         self.load(name)?; // NotFound on a missing group, matching the Go original.
-        self.persistence.delete(&helion_persistence::group_key(name))?;
+        self.persistence
+            .delete(&helion_persistence::group_key(name))?;
         Ok(())
     }
 
@@ -188,7 +197,9 @@ mod tests {
     #[test]
     fn create_then_get_round_trips() {
         let (_dir, store) = open();
-        let g = store.create("ml-team", &["user:bob".into()], "user:admin").unwrap();
+        let g = store
+            .create("ml-team", &["user:bob".into()], "user:admin")
+            .unwrap();
         assert_eq!(g.members, vec!["user:bob".to_string()]);
 
         let got = store.get("ml-team").unwrap();
@@ -200,15 +211,23 @@ mod tests {
     fn create_rejects_duplicate_name() {
         let (_dir, store) = open();
         store.create("ml-team", &[], "user:admin").unwrap();
-        assert!(matches!(store.create("ml-team", &[], "user:admin").unwrap_err(), GroupError::AlreadyExists));
+        assert!(matches!(
+            store.create("ml-team", &[], "user:admin").unwrap_err(),
+            GroupError::AlreadyExists
+        ));
     }
 
     #[test]
     fn create_rejects_invalid_name_and_member() {
         let (_dir, store) = open();
-        assert!(matches!(store.create("bad/name", &[], "user:admin").unwrap_err(), GroupError::Validation(_)));
         assert!(matches!(
-            store.create("ml-team", &["bob".into()], "user:admin").unwrap_err(),
+            store.create("bad/name", &[], "user:admin").unwrap_err(),
+            GroupError::Validation(_)
+        ));
+        assert!(matches!(
+            store
+                .create("ml-team", &["bob".into()], "user:admin")
+                .unwrap_err(),
             GroupError::Validation(_)
         ));
     }
@@ -216,7 +235,10 @@ mod tests {
     #[test]
     fn get_unknown_group_not_found() {
         let (_dir, store) = open();
-        assert!(matches!(store.get("nope").unwrap_err(), GroupError::NotFound));
+        assert!(matches!(
+            store.get("nope").unwrap_err(),
+            GroupError::NotFound
+        ));
     }
 
     #[test]
@@ -225,19 +247,27 @@ mod tests {
         store.create("ml-team", &[], "user:admin").unwrap();
         store.add_member("ml-team", "user:bob").unwrap();
         store.add_member("ml-team", "user:bob").unwrap();
-        assert_eq!(store.get("ml-team").unwrap().members, vec!["user:bob".to_string()]);
+        assert_eq!(
+            store.get("ml-team").unwrap().members,
+            vec!["user:bob".to_string()]
+        );
     }
 
     #[test]
     fn add_member_unknown_group_not_found() {
         let (_dir, store) = open();
-        assert!(matches!(store.add_member("nope", "user:bob").unwrap_err(), GroupError::NotFound));
+        assert!(matches!(
+            store.add_member("nope", "user:bob").unwrap_err(),
+            GroupError::NotFound
+        ));
     }
 
     #[test]
     fn remove_member_is_idempotent() {
         let (_dir, store) = open();
-        store.create("ml-team", &["user:bob".into()], "user:admin").unwrap();
+        store
+            .create("ml-team", &["user:bob".into()], "user:admin")
+            .unwrap();
         store.remove_member("ml-team", "user:bob").unwrap();
         store.remove_member("ml-team", "user:bob").unwrap();
         assert!(store.get("ml-team").unwrap().members.is_empty());
@@ -248,13 +278,19 @@ mod tests {
         let (_dir, store) = open();
         store.create("ml-team", &[], "user:admin").unwrap();
         store.delete("ml-team").unwrap();
-        assert!(matches!(store.get("ml-team").unwrap_err(), GroupError::NotFound));
+        assert!(matches!(
+            store.get("ml-team").unwrap_err(),
+            GroupError::NotFound
+        ));
     }
 
     #[test]
     fn delete_unknown_group_not_found() {
         let (_dir, store) = open();
-        assert!(matches!(store.delete("nope").unwrap_err(), GroupError::NotFound));
+        assert!(matches!(
+            store.delete("nope").unwrap_err(),
+            GroupError::NotFound
+        ));
     }
 
     #[test]
@@ -270,11 +306,23 @@ mod tests {
     #[test]
     fn groups_for_returns_sorted_membership() {
         let (_dir, store) = open();
-        store.create("z-team", &["user:bob".into()], "user:admin").unwrap();
-        store.create("a-team", &["user:bob".into()], "user:admin").unwrap();
-        store.create("other", &["user:alice".into()], "user:admin").unwrap();
+        store
+            .create("z-team", &["user:bob".into()], "user:admin")
+            .unwrap();
+        store
+            .create("a-team", &["user:bob".into()], "user:admin")
+            .unwrap();
+        store
+            .create("other", &["user:alice".into()], "user:admin")
+            .unwrap();
 
-        assert_eq!(store.groups_for("user:bob").unwrap(), vec!["a-team".to_string(), "z-team".to_string()]);
-        assert_eq!(store.groups_for("user:nobody").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            store.groups_for("user:bob").unwrap(),
+            vec!["a-team".to_string(), "z-team".to_string()]
+        );
+        assert_eq!(
+            store.groups_for("user:nobody").unwrap(),
+            Vec::<String>::new()
+        );
     }
 }

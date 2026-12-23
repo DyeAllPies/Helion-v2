@@ -58,7 +58,10 @@ pub enum ResolveError {
     /// here means the dependency condition was `on_failure`/`on_complete`
     /// and the upstream is not ready to attest its outputs.
     #[error("resolve: upstream not completed: {upstream_id} is {status:?}")]
-    UpstreamNotCompleted { upstream_id: String, status: JobStatus },
+    UpstreamNotCompleted {
+        upstream_id: String,
+        status: JobStatus,
+    },
 
     /// The upstream completed but its `resolved_outputs` carries no entry
     /// with the requested name.
@@ -78,7 +81,10 @@ pub type Result<T> = std::result::Result<T, ResolveError>;
 /// unchanged (still a copy, to keep the signature uniform — the early-exit
 /// optimization is in not touching the persisted record, not in avoiding
 /// this clone, which is cheap relative to the lookups below).
-pub fn resolve_job_inputs(job: &JobRecord, jobs: &dyn JobLookup) -> Result<Vec<ArtifactBindingRecord>> {
+pub fn resolve_job_inputs(
+    job: &JobRecord,
+    jobs: &dyn JobLookup,
+) -> Result<Vec<ArtifactBindingRecord>> {
     let spec = job.spec.as_ref();
     let inputs: &[ArtifactBindingRecord] = spec.map(|s| s.inputs.as_slice()).unwrap_or(&[]);
 
@@ -101,13 +107,17 @@ pub fn resolve_job_inputs(job: &JobRecord, jobs: &dyn JobLookup) -> Result<Vec<A
         }
 
         let Some((upstream_name, output_name)) = helion_dag::split_dot_ref(from) else {
-            return Err(ResolveError::MalformedFrom { input: binding.name.clone() });
+            return Err(ResolveError::MalformedFrom {
+                input: binding.name.clone(),
+            });
         };
 
         let upstream_id = format!("{workflow_id}/{upstream_name}");
         let upstream = jobs
             .get(&upstream_id)
-            .ok_or_else(|| ResolveError::UpstreamMissing { upstream_id: upstream_id.clone() })?;
+            .ok_or_else(|| ResolveError::UpstreamMissing {
+                upstream_id: upstream_id.clone(),
+            })?;
 
         if upstream.status() != JobStatus::Completed {
             return Err(ResolveError::UpstreamNotCompleted {
@@ -116,10 +126,16 @@ pub fn resolve_job_inputs(job: &JobRecord, jobs: &dyn JobLookup) -> Result<Vec<A
             });
         }
 
-        let upstream_outputs: &[ArtifactOutputRecord] =
-            upstream.spec.as_ref().map(|s| s.resolved_outputs.as_slice()).unwrap_or(&[]);
+        let upstream_outputs: &[ArtifactOutputRecord] = upstream
+            .spec
+            .as_ref()
+            .map(|s| s.resolved_outputs.as_slice())
+            .unwrap_or(&[]);
         let found = find_resolved_output(upstream_outputs, output_name).ok_or_else(|| {
-            ResolveError::OutputMissing { upstream_id: upstream_id.clone(), output: output_name.to_string() }
+            ResolveError::OutputMissing {
+                upstream_id: upstream_id.clone(),
+                output: output_name.to_string(),
+            }
         })?;
 
         // Copy the upstream's committed SHA-256 onto the downstream's
@@ -138,7 +154,9 @@ pub fn resolve_job_inputs(job: &JobRecord, jobs: &dyn JobLookup) -> Result<Vec<A
 /// Cheap early-exit: most jobs don't carry any `from` references, so avoid
 /// the defensive `Vec` copy when none are present.
 fn has_any_from_ref(bindings: &[ArtifactBindingRecord]) -> bool {
-    bindings.iter().any(|b| b.from.as_deref().is_some_and(|f| !f.is_empty()))
+    bindings
+        .iter()
+        .any(|b| b.from.as_deref().is_some_and(|f| !f.is_empty()))
 }
 
 /// Returns the first `resolved_outputs` entry whose name matches, or
@@ -146,7 +164,10 @@ fn has_any_from_ref(bindings: &[ArtifactBindingRecord]) -> bool {
 /// reported two outputs with the same name (allowed upstream of this
 /// function) — first-wins is the conservative choice, matching the Go
 /// original's `findResolvedOutput`.
-fn find_resolved_output<'a>(outs: &'a [ArtifactOutputRecord], name: &str) -> Option<&'a ArtifactOutputRecord> {
+fn find_resolved_output<'a>(
+    outs: &'a [ArtifactOutputRecord],
+    name: &str,
+) -> Option<&'a ArtifactOutputRecord> {
     outs.iter().find(|o| o.name == name)
 }
 
@@ -179,16 +200,33 @@ mod tests {
     use std::collections::HashMap;
 
     fn binding(name: &str, from: Option<&str>) -> ArtifactBindingRecord {
-        ArtifactBindingRecord { name: name.to_string(), uri: None, from: from.map(str::to_string), local_path: None, sha256: None }
+        ArtifactBindingRecord {
+            name: name.to_string(),
+            uri: None,
+            from: from.map(str::to_string),
+            local_path: None,
+            sha256: None,
+        }
     }
 
-    fn job_with_inputs(id: &str, workflow_id: Option<&str>, inputs: Vec<ArtifactBindingRecord>) -> JobRecord {
-        let spec = JobSpec { inputs, workflow_id: workflow_id.map(str::to_string), ..Default::default() };
+    fn job_with_inputs(
+        id: &str,
+        workflow_id: Option<&str>,
+        inputs: Vec<ArtifactBindingRecord>,
+    ) -> JobRecord {
+        let spec = JobSpec {
+            inputs,
+            workflow_id: workflow_id.map(str::to_string),
+            ..Default::default()
+        };
         JobRecord::new(id).with_spec(spec)
     }
 
     fn completed_upstream(id: &str, outputs: Vec<ArtifactOutputRecord>) -> JobRecord {
-        let spec = JobSpec { resolved_outputs: outputs, ..Default::default() };
+        let spec = JobSpec {
+            resolved_outputs: outputs,
+            ..Default::default()
+        };
         let mut j = JobRecord::new(id).with_spec(spec);
         j.set_status(JobStatus::Completed);
         j
@@ -220,23 +258,45 @@ mod tests {
 
     #[test]
     fn malformed_from_ref_errors() {
-        let job = job_with_inputs("wf-1/train", Some("wf-1"), vec![binding("data", Some("no-dot"))]);
+        let job = job_with_inputs(
+            "wf-1/train",
+            Some("wf-1"),
+            vec![binding("data", Some("no-dot"))],
+        );
         let jobs = FakeJobLookup(HashMap::new());
         let err = resolve_job_inputs(&job, &jobs).unwrap_err();
-        assert_eq!(err, ResolveError::MalformedFrom { input: "data".to_string() });
+        assert_eq!(
+            err,
+            ResolveError::MalformedFrom {
+                input: "data".to_string()
+            }
+        );
     }
 
     #[test]
     fn missing_upstream_errors() {
-        let job = job_with_inputs("wf-1/train", Some("wf-1"), vec![binding("data", Some("preprocess.OUT"))]);
+        let job = job_with_inputs(
+            "wf-1/train",
+            Some("wf-1"),
+            vec![binding("data", Some("preprocess.OUT"))],
+        );
         let jobs = FakeJobLookup(HashMap::new());
         let err = resolve_job_inputs(&job, &jobs).unwrap_err();
-        assert_eq!(err, ResolveError::UpstreamMissing { upstream_id: "wf-1/preprocess".to_string() });
+        assert_eq!(
+            err,
+            ResolveError::UpstreamMissing {
+                upstream_id: "wf-1/preprocess".to_string()
+            }
+        );
     }
 
     #[test]
     fn upstream_not_completed_errors() {
-        let job = job_with_inputs("wf-1/train", Some("wf-1"), vec![binding("data", Some("preprocess.OUT"))]);
+        let job = job_with_inputs(
+            "wf-1/train",
+            Some("wf-1"),
+            vec![binding("data", Some("preprocess.OUT"))],
+        );
         let mut upstream = job_with_inputs("wf-1/preprocess", Some("wf-1"), vec![]);
         upstream.set_status(JobStatus::Running);
         let mut map = HashMap::new();
@@ -246,13 +306,20 @@ mod tests {
         let err = resolve_job_inputs(&job, &jobs).unwrap_err();
         assert_eq!(
             err,
-            ResolveError::UpstreamNotCompleted { upstream_id: "wf-1/preprocess".to_string(), status: JobStatus::Running }
+            ResolveError::UpstreamNotCompleted {
+                upstream_id: "wf-1/preprocess".to_string(),
+                status: JobStatus::Running
+            }
         );
     }
 
     #[test]
     fn output_missing_errors() {
-        let job = job_with_inputs("wf-1/train", Some("wf-1"), vec![binding("data", Some("preprocess.OUT"))]);
+        let job = job_with_inputs(
+            "wf-1/train",
+            Some("wf-1"),
+            vec![binding("data", Some("preprocess.OUT"))],
+        );
         let upstream = completed_upstream("wf-1/preprocess", vec![]);
         let mut map = HashMap::new();
         map.insert("wf-1/preprocess".to_string(), upstream);
@@ -261,13 +328,20 @@ mod tests {
         let err = resolve_job_inputs(&job, &jobs).unwrap_err();
         assert_eq!(
             err,
-            ResolveError::OutputMissing { upstream_id: "wf-1/preprocess".to_string(), output: "OUT".to_string() }
+            ResolveError::OutputMissing {
+                upstream_id: "wf-1/preprocess".to_string(),
+                output: "OUT".to_string()
+            }
         );
     }
 
     #[test]
     fn successful_resolution_copies_uri_and_sha256_and_keeps_from() {
-        let job = job_with_inputs("wf-1/train", Some("wf-1"), vec![binding("data", Some("preprocess.OUT"))]);
+        let job = job_with_inputs(
+            "wf-1/train",
+            Some("wf-1"),
+            vec![binding("data", Some("preprocess.OUT"))],
+        );
         let upstream = completed_upstream(
             "wf-1/preprocess",
             vec![ArtifactOutputRecord {
@@ -299,7 +373,12 @@ mod tests {
         );
         let upstream = completed_upstream(
             "wf-1/preprocess",
-            vec![ArtifactOutputRecord { name: "OUT".to_string(), uri: "s3://bucket/out".to_string(), size: 0, sha256: None }],
+            vec![ArtifactOutputRecord {
+                name: "OUT".to_string(),
+                uri: "s3://bucket/out".to_string(),
+                size: 0,
+                sha256: None,
+            }],
         );
         let mut map = HashMap::new();
         map.insert("wf-1/preprocess".to_string(), upstream);
@@ -312,10 +391,19 @@ mod tests {
 
     #[test]
     fn does_not_mutate_original_job() {
-        let job = job_with_inputs("wf-1/train", Some("wf-1"), vec![binding("data", Some("preprocess.OUT"))]);
+        let job = job_with_inputs(
+            "wf-1/train",
+            Some("wf-1"),
+            vec![binding("data", Some("preprocess.OUT"))],
+        );
         let upstream = completed_upstream(
             "wf-1/preprocess",
-            vec![ArtifactOutputRecord { name: "OUT".to_string(), uri: "s3://bucket/out".to_string(), size: 0, sha256: None }],
+            vec![ArtifactOutputRecord {
+                name: "OUT".to_string(),
+                uri: "s3://bucket/out".to_string(),
+                size: 0,
+                sha256: None,
+            }],
         );
         let mut map = HashMap::new();
         map.insert("wf-1/preprocess".to_string(), upstream);

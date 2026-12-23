@@ -60,7 +60,11 @@ impl CertPinner {
     }
 
     pub fn get_pin(&self, node_id: &str) -> Option<String> {
-        self.pins.read().expect("pins lock poisoned").get(node_id).cloned()
+        self.pins
+            .read()
+            .expect("pins lock poisoned")
+            .get(node_id)
+            .cloned()
     }
 
     pub fn set_pin(&self, node_id: &str, fingerprint: &str) {
@@ -71,7 +75,10 @@ impl CertPinner {
     }
 
     pub fn delete_pin(&self, node_id: &str) {
-        self.pins.write().expect("pins lock poisoned").remove(node_id);
+        self.pins
+            .write()
+            .expect("pins lock poisoned")
+            .remove(node_id);
     }
 }
 

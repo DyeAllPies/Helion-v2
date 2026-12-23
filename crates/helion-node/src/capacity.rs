@@ -13,7 +13,9 @@ pub struct NodeCapacity {
 }
 
 pub fn detect() -> NodeCapacity {
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as u32;
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1) as u32;
     NodeCapacity {
         cpu_millicores: cpus * 1000,
         total_mem_bytes: total_memory_bytes(),
@@ -28,7 +30,12 @@ fn total_memory_bytes() -> u64 {
     };
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.trim().trim_end_matches(" kB").trim().parse().unwrap_or(0);
+            let kb: u64 = rest
+                .trim()
+                .trim_end_matches(" kB")
+                .trim()
+                .parse()
+                .unwrap_or(0);
             return kb * 1024;
         }
     }

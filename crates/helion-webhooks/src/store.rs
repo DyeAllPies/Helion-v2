@@ -9,7 +9,9 @@ use std::path::Path;
 use helion_persistence::Store as PersistenceStore;
 
 use crate::record::{now_nanos, WebhookRecord};
-use crate::validate::{validate_secret, validate_topics, validate_url, ValidationError, MIN_SECRET_BYTES};
+use crate::validate::{
+    validate_secret, validate_topics, validate_url, ValidationError, MIN_SECRET_BYTES,
+};
 
 /// Threshold at which a webhook is auto-disabled. Matches the spec in
 /// issue #9 ("auto-disable after 50 consecutive failures").
@@ -61,7 +63,9 @@ fn nanos_to_time(nanos: i64) -> std::time::SystemTime {
 }
 
 fn time_to_nanos(t: std::time::SystemTime) -> i64 {
-    t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
 }
 
 fn record_to_webhook(r: WebhookRecord) -> Webhook {
@@ -72,7 +76,11 @@ fn record_to_webhook(r: WebhookRecord) -> Webhook {
         secret: r.secret,
         enabled: r.enabled,
         consecutive_failures: r.consecutive_failures,
-        last_delivery_at: if r.last_delivery_at_nanos == 0 { None } else { Some(nanos_to_time(r.last_delivery_at_nanos)) },
+        last_delivery_at: if r.last_delivery_at_nanos == 0 {
+            None
+        } else {
+            Some(nanos_to_time(r.last_delivery_at_nanos))
+        },
         last_error: r.last_error,
         created_at: nanos_to_time(r.created_at_nanos),
         created_by: r.created_by,
@@ -86,7 +94,9 @@ pub struct WebhookStore {
 
 impl WebhookStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let store = Self { persistence: PersistenceStore::open(path)? };
+        let store = Self {
+            persistence: PersistenceStore::open(path)?,
+        };
         store.warn_weak_secrets();
         Ok(store)
     }
@@ -101,7 +111,12 @@ impl WebhookStore {
     /// [`MIN_SECRET_BYTES`]. These keep signing unchanged; they are only
     /// reported so an operator can re-register them.
     pub fn weak_secret_ids(&self) -> Result<Vec<String>> {
-        Ok(self.list()?.into_iter().filter(|w| w.secret.len() < MIN_SECRET_BYTES).map(|w| w.id).collect())
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|w| w.secret.len() < MIN_SECRET_BYTES)
+            .map(|w| w.id)
+            .collect())
     }
 
     /// Best effort: a list error is ignored, never fails open.
@@ -118,15 +133,23 @@ impl WebhookStore {
     }
 
     fn load(&self, id: &str) -> Result<WebhookRecord> {
-        self.persistence.get::<WebhookRecord>(&helion_persistence::webhook_key(id)).map_err(|err| match err {
-            helion_persistence::Error::NotFound => WebhookError::NotFound,
-            other => WebhookError::Persistence(other),
-        })
+        self.persistence
+            .get::<WebhookRecord>(&helion_persistence::webhook_key(id))
+            .map_err(|err| match err {
+                helion_persistence::Error::NotFound => WebhookError::NotFound,
+                other => WebhookError::Persistence(other),
+            })
     }
 
     /// Mirrors `handleCreateWebhook`: validates the URL/topics/secret,
     /// assigns a fresh ID, and persists an enabled webhook.
-    pub fn create(&self, url: &str, topics: &[String], secret: &str, created_by: &str) -> Result<Webhook> {
+    pub fn create(
+        &self,
+        url: &str,
+        topics: &[String],
+        secret: &str,
+        created_by: &str,
+    ) -> Result<Webhook> {
         validate_url(url)?;
         validate_topics(topics)?;
         validate_secret(secret)?;
@@ -144,7 +167,8 @@ impl WebhookStore {
             created_by: created_by.to_string(),
             updated_at_nanos: now,
         };
-        self.persistence.put(&helion_persistence::webhook_key(&record.id), &record)?;
+        self.persistence
+            .put(&helion_persistence::webhook_key(&record.id), &record)?;
         Ok(record_to_webhook(record))
     }
 
@@ -155,7 +179,9 @@ impl WebhookStore {
 
     /// Mirrors `List`: every webhook, newest first.
     pub fn list(&self) -> Result<Vec<Webhook>> {
-        let mut records = self.persistence.list::<WebhookRecord>(helion_persistence::PREFIX_WEBHOOKS.as_bytes())?;
+        let mut records = self
+            .persistence
+            .list::<WebhookRecord>(helion_persistence::PREFIX_WEBHOOKS.as_bytes())?;
         records.sort_by_key(|r| std::cmp::Reverse(r.created_at_nanos));
         Ok(records.into_iter().map(record_to_webhook).collect())
     }
@@ -163,7 +189,8 @@ impl WebhookStore {
     /// Mirrors `Delete`.
     pub fn delete(&self, id: &str) -> Result<()> {
         self.load(id)?; // NotFound on a missing webhook, matching the Go original.
-        self.persistence.delete(&helion_persistence::webhook_key(id))?;
+        self.persistence
+            .delete(&helion_persistence::webhook_key(id))?;
         Ok(())
     }
 
@@ -187,7 +214,8 @@ impl WebhookStore {
             }
         }
         record.updated_at_nanos = time_to_nanos(outcome.at);
-        self.persistence.put(&helion_persistence::webhook_key(id), &record)?;
+        self.persistence
+            .put(&helion_persistence::webhook_key(id), &record)?;
         Ok(())
     }
 }
@@ -212,7 +240,14 @@ mod tests {
     #[test]
     fn create_then_get_round_trips() {
         let (_dir, store) = open();
-        let w = store.create("https://example.com/hook", &topics(), TEST_SECRET, "user:admin").unwrap();
+        let w = store
+            .create(
+                "https://example.com/hook",
+                &topics(),
+                TEST_SECRET,
+                "user:admin",
+            )
+            .unwrap();
         assert!(w.enabled);
         assert_eq!(w.consecutive_failures, 0);
         assert!(w.last_delivery_at.is_none());
@@ -225,17 +260,35 @@ mod tests {
     #[test]
     fn create_rejects_invalid_url_topics_secret() {
         let (_dir, store) = open();
-        assert!(matches!(store.create("", &topics(), TEST_SECRET, "a").unwrap_err(), WebhookError::Validation(_)));
-        assert!(matches!(store.create("https://x", &[], TEST_SECRET, "a").unwrap_err(), WebhookError::Validation(_)));
-        assert!(matches!(store.create("https://x", &topics(), "", "a").unwrap_err(), WebhookError::Validation(_)));
+        assert!(matches!(
+            store.create("", &topics(), TEST_SECRET, "a").unwrap_err(),
+            WebhookError::Validation(_)
+        ));
+        assert!(matches!(
+            store
+                .create("https://x", &[], TEST_SECRET, "a")
+                .unwrap_err(),
+            WebhookError::Validation(_)
+        ));
+        assert!(matches!(
+            store.create("https://x", &topics(), "", "a").unwrap_err(),
+            WebhookError::Validation(_)
+        ));
     }
 
     #[test]
     fn create_rejects_short_secret() {
         let (_dir, store) = open();
-        let err = store.create("https://x", &topics(), &"a".repeat(31), "a").unwrap_err();
-        assert!(matches!(err, WebhookError::Validation(ValidationError::SecretTooShort(31))));
-        assert!(store.create("https://x", &topics(), &"a".repeat(32), "a").is_ok());
+        let err = store
+            .create("https://x", &topics(), &"a".repeat(31), "a")
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WebhookError::Validation(ValidationError::SecretTooShort(31))
+        ));
+        assert!(store
+            .create("https://x", &topics(), &"a".repeat(32), "a")
+            .is_ok());
     }
 
     fn put_short_record(store: &WebhookStore, id: &str, secret: &str) {
@@ -252,16 +305,24 @@ mod tests {
             created_by: "legacy".to_string(),
             updated_at_nanos: 1,
         };
-        store.persistence.put(&helion_persistence::webhook_key(id), &record).unwrap();
+        store
+            .persistence
+            .put(&helion_persistence::webhook_key(id), &record)
+            .unwrap();
     }
 
     #[test]
     fn weak_secret_ids_reports_pre_existing_short_secret() {
         let (_dir, store) = open();
         put_short_record(&store, "legacy-1", "shh");
-        let strong = store.create("https://example.com/hook", &topics(), TEST_SECRET, "a").unwrap();
+        let strong = store
+            .create("https://example.com/hook", &topics(), TEST_SECRET, "a")
+            .unwrap();
 
-        assert_eq!(store.weak_secret_ids().unwrap(), vec!["legacy-1".to_string()]);
+        assert_eq!(
+            store.weak_secret_ids().unwrap(),
+            vec!["legacy-1".to_string()]
+        );
         assert!(!store.weak_secret_ids().unwrap().contains(&strong.id));
         // The stored short secret is still readable unchanged.
         assert_eq!(store.get("legacy-1").unwrap().secret, "shh");
@@ -283,29 +344,59 @@ mod tests {
     #[test]
     fn get_unknown_not_found() {
         let (_dir, store) = open();
-        assert!(matches!(store.get("nope").unwrap_err(), WebhookError::NotFound));
+        assert!(matches!(
+            store.get("nope").unwrap_err(),
+            WebhookError::NotFound
+        ));
     }
 
     #[test]
     fn delete_removes_webhook() {
         let (_dir, store) = open();
-        let w = store.create("https://example.com/hook", &topics(), TEST_SECRET, "user:admin").unwrap();
+        let w = store
+            .create(
+                "https://example.com/hook",
+                &topics(),
+                TEST_SECRET,
+                "user:admin",
+            )
+            .unwrap();
         store.delete(&w.id).unwrap();
-        assert!(matches!(store.get(&w.id).unwrap_err(), WebhookError::NotFound));
+        assert!(matches!(
+            store.get(&w.id).unwrap_err(),
+            WebhookError::NotFound
+        ));
     }
 
     #[test]
     fn delete_unknown_not_found() {
         let (_dir, store) = open();
-        assert!(matches!(store.delete("nope").unwrap_err(), WebhookError::NotFound));
+        assert!(matches!(
+            store.delete("nope").unwrap_err(),
+            WebhookError::NotFound
+        ));
     }
 
     #[test]
     fn list_is_newest_first() {
         let (_dir, store) = open();
-        store.create("https://a.example.com", &topics(), TEST_SECRET, "user:admin").unwrap();
+        store
+            .create(
+                "https://a.example.com",
+                &topics(),
+                TEST_SECRET,
+                "user:admin",
+            )
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let b = store.create("https://b.example.com", &topics(), TEST_SECRET, "user:admin").unwrap();
+        let b = store
+            .create(
+                "https://b.example.com",
+                &topics(),
+                TEST_SECRET,
+                "user:admin",
+            )
+            .unwrap();
         let ids: Vec<_> = store.list().unwrap().into_iter().map(|w| w.id).collect();
         assert_eq!(ids[0], b.id);
     }
@@ -313,15 +404,33 @@ mod tests {
     #[test]
     fn record_delivery_success_resets_failures() {
         let (_dir, store) = open();
-        let w = store.create("https://example.com", &topics(), TEST_SECRET, "user:admin").unwrap();
+        let w = store
+            .create("https://example.com", &topics(), TEST_SECRET, "user:admin")
+            .unwrap();
         for _ in 0..3 {
             store
-                .record_delivery(&w.id, DeliveryOutcome { success: false, error: Some("boom".into()), at: std::time::SystemTime::now() })
+                .record_delivery(
+                    &w.id,
+                    DeliveryOutcome {
+                        success: false,
+                        error: Some("boom".into()),
+                        at: std::time::SystemTime::now(),
+                    },
+                )
                 .unwrap();
         }
         assert_eq!(store.get(&w.id).unwrap().consecutive_failures, 3);
 
-        store.record_delivery(&w.id, DeliveryOutcome { success: true, error: None, at: std::time::SystemTime::now() }).unwrap();
+        store
+            .record_delivery(
+                &w.id,
+                DeliveryOutcome {
+                    success: true,
+                    error: None,
+                    at: std::time::SystemTime::now(),
+                },
+            )
+            .unwrap();
         let got = store.get(&w.id).unwrap();
         assert_eq!(got.consecutive_failures, 0);
         assert_eq!(got.last_error, "");
@@ -331,10 +440,19 @@ mod tests {
     #[test]
     fn record_delivery_auto_disables_after_threshold() {
         let (_dir, store) = open();
-        let w = store.create("https://example.com", &topics(), TEST_SECRET, "user:admin").unwrap();
+        let w = store
+            .create("https://example.com", &topics(), TEST_SECRET, "user:admin")
+            .unwrap();
         for _ in 0..MAX_CONSECUTIVE_FAILURES {
             store
-                .record_delivery(&w.id, DeliveryOutcome { success: false, error: Some("boom".into()), at: std::time::SystemTime::now() })
+                .record_delivery(
+                    &w.id,
+                    DeliveryOutcome {
+                        success: false,
+                        error: Some("boom".into()),
+                        at: std::time::SystemTime::now(),
+                    },
+                )
                 .unwrap();
         }
         assert!(!store.get(&w.id).unwrap().enabled);
@@ -344,7 +462,16 @@ mod tests {
     fn record_delivery_missing_webhook_not_found() {
         let (_dir, store) = open();
         assert!(matches!(
-            store.record_delivery("nope", DeliveryOutcome { success: true, error: None, at: std::time::SystemTime::now() }).unwrap_err(),
+            store
+                .record_delivery(
+                    "nope",
+                    DeliveryOutcome {
+                        success: true,
+                        error: None,
+                        at: std::time::SystemTime::now()
+                    }
+                )
+                .unwrap_err(),
             WebhookError::NotFound
         ));
     }

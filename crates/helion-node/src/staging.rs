@@ -97,7 +97,11 @@ impl Stager {
         } else {
             work_root
         };
-        Self { store, work_root, keep: keep_workdir }
+        Self {
+            store,
+            work_root,
+            keep: keep_workdir,
+        }
     }
 
     /// Creates the working directory (if `working_dir` is empty) and
@@ -132,9 +136,10 @@ impl Stager {
             if let Err(e) = self.download(input, &dest).await {
                 return Err(other(format!("input {}: {e}", input.name)));
             }
-            prepared
-                .env_additions
-                .insert(format!("HELION_INPUT_{}", input.name), path_to_string(&dest));
+            prepared.env_additions.insert(
+                format!("HELION_INPUT_{}", input.name),
+                path_to_string(&dest),
+            );
         }
 
         for output in outputs {
@@ -147,9 +152,10 @@ impl Stager {
                     .await
                     .map_err(|e| other(format!("output {}: mkdir: {e}", output.name)))?;
             }
-            prepared
-                .env_additions
-                .insert(format!("HELION_OUTPUT_{}", output.name), path_to_string(&dest));
+            prepared.env_additions.insert(
+                format!("HELION_OUTPUT_{}", output.name),
+                path_to_string(&dest),
+            );
         }
 
         Ok(prepared)
@@ -185,7 +191,11 @@ impl Stager {
     /// run concurrently with active `Stager`s on the same root — only
     /// stale-mtime entries are touched.
     pub fn sweep_stale_workdirs(&self, max_age: Duration) -> Result<usize> {
-        let max_age = if max_age.is_zero() { DEFAULT_SWEEP_AGE } else { max_age };
+        let max_age = if max_age.is_zero() {
+            DEFAULT_SWEEP_AGE
+        } else {
+            max_age
+        };
         let entries = match std::fs::read_dir(&self.work_root) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -195,8 +205,12 @@ impl Stager {
         let cutoff = std::time::SystemTime::now() - max_age;
         let mut removed = 0;
         for entry in entries.flatten() {
-            let Ok(metadata) = entry.metadata() else { continue };
-            let Ok(modified) = metadata.modified() else { continue };
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
             if modified > cutoff {
                 continue;
             }
@@ -269,7 +283,9 @@ impl Stager {
         )
         .await?;
         if written > MAX_INPUT_DOWNLOAD_BYTES {
-            return Err(other(format!("input exceeds {MAX_INPUT_DOWNLOAD_BYTES}-byte cap")));
+            return Err(other(format!(
+                "input exceeds {MAX_INPUT_DOWNLOAD_BYTES}-byte cap"
+            )));
         }
         Ok(())
     }
@@ -291,8 +307,10 @@ impl Stager {
         let rel = full
             .strip_prefix(workdir)
             .map_err(|_| other("output path escapes working directory"))?;
-        let parts: Vec<String> =
-            rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
 
         let wd = workdir.to_path_buf();
         let joined = tokio::task::spawn_blocking(move || open_output_nofollow(&wd, &parts));
@@ -301,7 +319,10 @@ impl Stager {
 
         let metadata = std_file.metadata()?;
         if !metadata.is_file() {
-            return Err(other(format!("output {:?} is not a regular file", binding.local_path)));
+            return Err(other(format!(
+                "output {:?} is not a regular file",
+                binding.local_path
+            )));
         }
         if metadata.len() > MAX_OUTPUT_UPLOAD_BYTES {
             return Err(other(format!(
@@ -325,7 +346,10 @@ impl Stager {
 
         let mut file = File::from_std(std_file);
         let key = format!("jobs/{job_id}/{}", binding.local_path.replace('\\', "/"));
-        let uri = self.store.put(&key, &mut file, Some(metadata.len())).await?;
+        let uri = self
+            .store
+            .put(&key, &mut file, Some(metadata.len()))
+            .await?;
         let stat = self.store.stat(&uri).await?;
 
         Ok(ResolvedOutput {
@@ -550,7 +574,9 @@ mod tests {
     async fn fixture() -> (tempfile::TempDir, tempfile::TempDir, Stager) {
         let artifacts_dir = tempfile::tempdir().unwrap();
         let work_dir = tempfile::tempdir().unwrap();
-        let store = LocalStore::new(artifacts_dir.path().to_str().unwrap()).await.unwrap();
+        let store = LocalStore::new(artifacts_dir.path().to_str().unwrap())
+            .await
+            .unwrap();
         let stager = Stager::new(Arc::new(store), work_dir.path().to_path_buf(), false);
         (artifacts_dir, work_dir, stager)
     }
@@ -572,30 +598,49 @@ mod tests {
         assert!(safe_join(root, "../escape").is_err());
         assert!(safe_join(root, "in/../../escape").is_err());
         assert!(safe_join(root, "c:\\windows").is_err());
-        assert_eq!(safe_join(root, "in/train").unwrap(), root.join("in").join("train"));
+        assert_eq!(
+            safe_join(root, "in/train").unwrap(),
+            root.join("in").join("train")
+        );
     }
 
     #[tokio::test]
     async fn prepare_downloads_input_and_exposes_env() {
         let (_artifacts_dir, _work_dir, stager) = fixture().await;
         let mut payload = Cursor::new(b"training-data".to_vec());
-        let uri = stager.store.put("seed/train.bin", &mut payload, Some(13)).await.unwrap();
+        let uri = stager
+            .store
+            .put("seed/train.bin", &mut payload, Some(13))
+            .await
+            .unwrap();
 
         let inputs = vec![binding("DATA", &uri.0, "in/train.bin", "")];
         let prepared = stager.prepare("job-1", "", &inputs, &[]).await.unwrap();
 
         let dest = prepared.working_dir.join("in").join("train.bin");
         assert_eq!(std::fs::read(&dest).unwrap(), b"training-data");
-        assert_eq!(prepared.env_additions.get("HELION_INPUT_DATA").unwrap(), &path_to_string(&dest));
+        assert_eq!(
+            prepared.env_additions.get("HELION_INPUT_DATA").unwrap(),
+            &path_to_string(&dest)
+        );
     }
 
     #[tokio::test]
     async fn prepare_verifies_input_checksum_and_rejects_mismatch() {
         let (_artifacts_dir, _work_dir, stager) = fixture().await;
         let mut payload = Cursor::new(b"training-data".to_vec());
-        let uri = stager.store.put("seed/train.bin", &mut payload, Some(13)).await.unwrap();
+        let uri = stager
+            .store
+            .put("seed/train.bin", &mut payload, Some(13))
+            .await
+            .unwrap();
 
-        let inputs = vec![binding("DATA", &uri.0, "in/train.bin", "0000000000000000000000000000000000000000000000000000000000000000")];
+        let inputs = vec![binding(
+            "DATA",
+            &uri.0,
+            "in/train.bin",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )];
         let err = stager.prepare("job-2", "", &inputs, &[]).await.unwrap_err();
         assert!(err.to_string().contains("checksum") || err.to_string().contains("store"));
     }
@@ -616,7 +661,10 @@ mod tests {
         assert!(result.is_err());
 
         let entries: Vec<_> = std::fs::read_dir(work_dir.path()).unwrap().collect();
-        assert!(entries.is_empty(), "expected no leftover workdir after a failed prepare");
+        assert!(
+            entries.is_empty(),
+            "expected no leftover workdir after a failed prepare"
+        );
     }
 
     #[tokio::test]
@@ -624,7 +672,11 @@ mod tests {
         let (_artifacts_dir, _work_dir, stager) = fixture().await;
         let outputs = vec![binding("MODEL", "", "out/model.bin", "")];
         let prepared = stager.prepare("job-5", "", &[], &outputs).await.unwrap();
-        std::fs::write(prepared.working_dir.join("out").join("model.bin"), b"weights").unwrap();
+        std::fs::write(
+            prepared.working_dir.join("out").join("model.bin"),
+            b"weights",
+        )
+        .unwrap();
 
         let resolved = stager.finalize(prepared, true).await.unwrap();
         assert_eq!(resolved.len(), 1);
@@ -643,7 +695,10 @@ mod tests {
         assert!(resolved.is_empty());
 
         let entries: Vec<_> = std::fs::read_dir(work_dir.path()).unwrap().collect();
-        assert!(entries.is_empty(), "expected workdir removed after finalize");
+        assert!(
+            entries.is_empty(),
+            "expected workdir removed after finalize"
+        );
     }
 
     #[tokio::test]
@@ -655,7 +710,8 @@ mod tests {
             let prepared = stager.prepare("job-7", "", &[], &outputs).await.unwrap();
             let target = prepared.working_dir.join("target.bin");
             std::fs::write(&target, b"weights").unwrap();
-            std::os::unix::fs::symlink(&target, prepared.working_dir.join("out").join("model.bin")).unwrap();
+            std::os::unix::fs::symlink(&target, prepared.working_dir.join("out").join("model.bin"))
+                .unwrap();
 
             let err = stager.finalize(prepared, true).await.unwrap_err();
             assert!(err.to_string().contains("symlink"));
@@ -680,7 +736,9 @@ mod tests {
             work_root: work_dir.path().to_path_buf(),
             keep: false,
         };
-        let removed = stager.sweep_stale_workdirs(Duration::from_secs(3600)).unwrap();
+        let removed = stager
+            .sweep_stale_workdirs(Duration::from_secs(3600))
+            .unwrap();
         assert_eq!(removed, 1);
         assert!(!stale.exists());
         assert!(fresh.exists());
@@ -693,7 +751,12 @@ mod tests {
             work_root: PathBuf::from("/does/not/exist/helion-jobs-test"),
             keep: false,
         };
-        assert_eq!(stager.sweep_stale_workdirs(Duration::from_secs(3600)).unwrap(), 0);
+        assert_eq!(
+            stager
+                .sweep_stale_workdirs(Duration::from_secs(3600))
+                .unwrap(),
+            0
+        );
     }
 
     // Minimal Store stub so sweep tests don't need a real backend.

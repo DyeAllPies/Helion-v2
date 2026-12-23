@@ -67,7 +67,11 @@ impl From<&ShareRecord> for Share {
     fn from(r: &ShareRecord) -> Self {
         Self {
             grantee: r.grantee.clone(),
-            actions: r.actions.iter().filter_map(|&v| action_from_i32(v)).collect(),
+            actions: r
+                .actions
+                .iter()
+                .filter_map(|&v| action_from_i32(v))
+                .collect(),
             granted_by: r.granted_by.clone(),
             granted_at: UNIX_EPOCH + Duration::from_nanos(r.granted_at_nanos.max(0) as u64),
         }

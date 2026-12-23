@@ -109,7 +109,10 @@ fn opt_i64(n: i64) -> Option<i64> {
 
 /// Batch-inserts rows into the `events` table via a single multi-row
 /// `INSERT ... ON CONFLICT (id) DO NOTHING`.
-async fn insert_events(tx: &mut Transaction<'_, Postgres>, batch: &[BusEvent]) -> Result<(), sqlx::Error> {
+async fn insert_events(
+    tx: &mut Transaction<'_, Postgres>,
+    batch: &[BusEvent],
+) -> Result<(), sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(
         "INSERT INTO events (id, event_type, timestamp, data, job_id, node_id, workflow_id) ",
     );
@@ -128,7 +131,11 @@ async fn insert_events(tx: &mut Transaction<'_, Postgres>, batch: &[BusEvent]) -
 }
 
 impl PgSink {
-    async fn upsert_summary(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_summary(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         match evt.topic.as_str() {
             topics::JOB_SUBMITTED => self.upsert_job_submitted(tx, evt).await,
             topics::JOB_TRANSITION => self.upsert_job_transition(tx, evt).await,
@@ -143,10 +150,22 @@ impl PgSink {
             topics::WORKFLOW_FAILED => self.upsert_workflow_outcome(tx, evt, "failed").await,
             topics::JOB_UNSCHEDULABLE => self.upsert_unschedulable(tx, evt).await,
             topics::ML_RESOLVE_FAILED => Ok(()), // raw event is enough for the Pipelines view today
-            topics::DATASET_REGISTERED => self.upsert_registry_mutation(tx, evt, "dataset", "registered").await,
-            topics::DATASET_DELETED => self.upsert_registry_mutation(tx, evt, "dataset", "deleted").await,
-            topics::MODEL_REGISTERED => self.upsert_registry_mutation(tx, evt, "model", "registered").await,
-            topics::MODEL_DELETED => self.upsert_registry_mutation(tx, evt, "model", "deleted").await,
+            topics::DATASET_REGISTERED => {
+                self.upsert_registry_mutation(tx, evt, "dataset", "registered")
+                    .await
+            }
+            topics::DATASET_DELETED => {
+                self.upsert_registry_mutation(tx, evt, "dataset", "deleted")
+                    .await
+            }
+            topics::MODEL_REGISTERED => {
+                self.upsert_registry_mutation(tx, evt, "model", "registered")
+                    .await
+            }
+            topics::MODEL_DELETED => {
+                self.upsert_registry_mutation(tx, evt, "model", "deleted")
+                    .await
+            }
 
             topics::SUBMISSION_RECORDED => self.upsert_submission_history(tx, evt).await,
             topics::AUTH_OK => self.upsert_auth_event(tx, evt, "login").await,
@@ -164,7 +183,11 @@ impl PgSink {
 
     // ── job summary ──────────────────────────────────────────────────
 
-    async fn upsert_job_submitted(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_job_submitted(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let job_id = extract_str(&evt.data, "job_id");
         if job_id.is_empty() {
             return Ok(());
@@ -188,7 +211,11 @@ impl PgSink {
         Ok(())
     }
 
-    async fn upsert_job_transition(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_job_transition(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let job_id = extract_str(&evt.data, "job_id");
         if job_id.is_empty() {
             return Ok(());
@@ -233,7 +260,11 @@ impl PgSink {
         Ok(())
     }
 
-    async fn upsert_job_completed(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_job_completed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let job_id = extract_str(&evt.data, "job_id");
         if job_id.is_empty() {
             return Ok(());
@@ -276,7 +307,11 @@ impl PgSink {
         Ok(())
     }
 
-    async fn upsert_job_failed(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_job_failed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let job_id = extract_str(&evt.data, "job_id");
         if job_id.is_empty() {
             return Ok(());
@@ -321,7 +356,11 @@ impl PgSink {
         Ok(())
     }
 
-    async fn upsert_job_retrying(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_job_retrying(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let job_id = extract_str(&evt.data, "job_id");
         if job_id.is_empty() {
             return Ok(());
@@ -344,7 +383,11 @@ impl PgSink {
 
     // ── node summary ─────────────────────────────────────────────────
 
-    async fn upsert_node_registered(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_node_registered(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let node_id = extract_str(&evt.data, "node_id");
         if node_id.is_empty() {
             return Ok(());
@@ -366,7 +409,11 @@ impl PgSink {
         Ok(())
     }
 
-    async fn upsert_node_stale(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_node_stale(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let node_id = extract_str(&evt.data, "node_id");
         if node_id.is_empty() {
             return Ok(());
@@ -387,7 +434,11 @@ impl PgSink {
         Ok(())
     }
 
-    async fn upsert_node_revoked(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_node_revoked(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let node_id = extract_str(&evt.data, "node_id");
         if node_id.is_empty() {
             return Ok(());
@@ -426,11 +477,19 @@ impl PgSink {
         let owner_principal = opt(extract_str(&evt.data, "owner_principal"));
         let failed_job = opt(extract_str(&evt.data, "failed_job"));
 
-        let tags = evt.data.get("tags").cloned().filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
+        let tags = evt
+            .data
+            .get("tags")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| json!({}));
 
         let started_at_raw = extract_str(&evt.data, "started_at");
-        let started_at: Option<OffsetDateTime> =
-            if started_at_raw.is_empty() { None } else { OffsetDateTime::parse(&started_at_raw, &Rfc3339).ok() };
+        let started_at: Option<OffsetDateTime> = if started_at_raw.is_empty() {
+            None
+        } else {
+            OffsetDateTime::parse(&started_at_raw, &Rfc3339).ok()
+        };
 
         let duration_ms = opt_i64(extract_i64(&evt.data, "duration_ms"));
 
@@ -472,7 +531,11 @@ impl PgSink {
         Ok(())
     }
 
-    async fn upsert_unschedulable(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_unschedulable(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let job_id = extract_str(&evt.data, "job_id");
         if job_id.is_empty() {
             return Ok(());
@@ -515,7 +578,9 @@ impl PgSink {
             return Ok(());
         }
         let uri = opt(extract_str(&evt.data, "uri"));
-        let actor = opt(self.pii.hash_actor_if_enabled(&extract_str(&evt.data, "actor")));
+        let actor = opt(self
+            .pii
+            .hash_actor_if_enabled(&extract_str(&evt.data, "actor")));
         let size_bytes = opt_i64(extract_i64(&evt.data, "size_bytes"));
 
         sqlx::query(
@@ -538,14 +603,22 @@ impl PgSink {
         Ok(())
     }
 
-    async fn upsert_submission_history(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_submission_history(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let resource_id = extract_str(&evt.data, "resource_id");
         let kind = extract_str(&evt.data, "kind");
         if resource_id.is_empty() || kind.is_empty() {
             return Ok(());
         }
-        let actor = self.pii.hash_actor_if_enabled(&extract_str(&evt.data, "actor"));
-        let operator_cn = opt(self.pii.hash_actor_if_enabled(&extract_str(&evt.data, "operator_cn")));
+        let actor = self
+            .pii
+            .hash_actor_if_enabled(&extract_str(&evt.data, "actor"));
+        let operator_cn = opt(self
+            .pii
+            .hash_actor_if_enabled(&extract_str(&evt.data, "operator_cn")));
         let mut source = extract_str(&evt.data, "source");
         if source.is_empty() {
             source = topics::submission_source::UNKNOWN.to_string();
@@ -586,7 +659,9 @@ impl PgSink {
         evt: &BusEvent,
         event_type: &str,
     ) -> Result<(), sqlx::Error> {
-        let actor = opt(self.pii.hash_actor_if_enabled(&extract_str(&evt.data, "actor")));
+        let actor = opt(self
+            .pii
+            .hash_actor_if_enabled(&extract_str(&evt.data, "actor")));
         let remote_ip = opt(sanitise_ip(&extract_str(&evt.data, "remote_ip")));
         let user_agent = opt(truncate(&extract_str(&evt.data, "user_agent"), 256));
         let reason = opt(extract_str(&evt.data, "reason"));
@@ -647,7 +722,11 @@ impl PgSink {
         Ok(())
     }
 
-    async fn upsert_service_probe_event(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_service_probe_event(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let job_id = extract_str(&evt.data, "job_id");
         let new_state = extract_str(&evt.data, "new_state");
         if job_id.is_empty() || new_state.is_empty() {
@@ -671,7 +750,11 @@ impl PgSink {
         Ok(())
     }
 
-    async fn upsert_job_log(&self, tx: &mut Transaction<'_, Postgres>, evt: &BusEvent) -> Result<(), sqlx::Error> {
+    async fn upsert_job_log(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        evt: &BusEvent,
+    ) -> Result<(), sqlx::Error> {
         let job_id = extract_str(&evt.data, "job_id");
         if job_id.is_empty() {
             return Ok(());
@@ -708,17 +791,23 @@ mod tests {
 
     #[test]
     fn hash_actor_hashes_when_enabled() {
-        let pii = PiiConfig { mode: PII_MODE_HASH_ACTOR.to_string(), salt: "pepper".to_string() };
+        let pii = PiiConfig {
+            mode: PII_MODE_HASH_ACTOR.to_string(),
+            salt: "pepper".to_string(),
+        };
         let hashed = pii.hash_actor_if_enabled("alice");
         assert_ne!(hashed, "alice");
         assert_eq!(hashed.len(), 64); // sha256 hex
-        // deterministic for the same salt+actor
+                                      // deterministic for the same salt+actor
         assert_eq!(hashed, pii.hash_actor_if_enabled("alice"));
     }
 
     #[test]
     fn hash_actor_empty_stays_empty() {
-        let pii = PiiConfig { mode: PII_MODE_HASH_ACTOR.to_string(), salt: "s".to_string() };
+        let pii = PiiConfig {
+            mode: PII_MODE_HASH_ACTOR.to_string(),
+            salt: "s".to_string(),
+        };
         assert_eq!(pii.hash_actor_if_enabled(""), "");
     }
 
@@ -726,7 +815,10 @@ mod tests {
     fn event_uuid_falls_back_on_invalid_id() {
         let u1 = event_uuid("not-a-uuid");
         let u2 = event_uuid("not-a-uuid");
-        assert_ne!(u1, u2, "invalid ids should each get a fresh uuid, not collide");
+        assert_ne!(
+            u1, u2,
+            "invalid ids should each get a fresh uuid, not collide"
+        );
     }
 
     #[test]

@@ -37,7 +37,9 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
 use helion_events::EventBus;
-use helion_metrics::{ClusterMetrics, JobCounter, JobStatusKind, NodeCounter, Provider as MetricsProvider};
+use helion_metrics::{
+    ClusterMetrics, JobCounter, JobStatusKind, NodeCounter, Provider as MetricsProvider,
+};
 use helion_scheduler::registry::NodeRegistry;
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::JobStore;
@@ -126,7 +128,11 @@ struct WsAuthMsg {
 /// should continue using `socket`), `false` on failure (caller should stop
 /// — the close frame has already been sent). Also enforces the token's
 /// cert-CN binding against the connection's verified peer cert.
-async fn authenticate(socket: &mut WebSocket, auth: &AuthState, peer_cert: Option<&VerifiedPeerCert>) -> bool {
+async fn authenticate(
+    socket: &mut WebSocket,
+    auth: &AuthState,
+    peer_cert: Option<&VerifiedPeerCert>,
+) -> bool {
     let Some(Ok(Message::Text(raw))) = socket.recv().await else {
         return false;
     };
@@ -155,7 +161,9 @@ async fn authenticate(socket: &mut WebSocket, auth: &AuthState, peer_cert: Optio
 }
 
 async fn reject(socket: &mut WebSocket, message: &str) -> bool {
-    let _ = socket.send(text_json(json!({"type": "auth_error", "message": message}))).await;
+    let _ = socket
+        .send(text_json(json!({"type": "auth_error", "message": message})))
+        .await;
     let _ = socket
         .send(Message::Close(Some(axum::extract::ws::CloseFrame {
             code: 4001,
@@ -238,7 +246,11 @@ async fn handle_event_stream(
         };
 
         let mut sub = bus.subscribe(topics);
-        if socket.send(text_json(json!({"type": "subscribed"}))).await.is_err() {
+        if socket
+            .send(text_json(json!({"type": "subscribed"})))
+            .await
+            .is_err()
+        {
             return;
         }
 
@@ -270,7 +282,11 @@ async fn handle_metrics_stream(
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
     let Some(registry) = state.registry.clone() else {
-        return (StatusCode::NOT_IMPLEMENTED, "metrics provider not configured").into_response();
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "metrics provider not configured",
+        )
+            .into_response();
     };
 
     ws.on_upgrade(move |mut socket| async move {
@@ -338,7 +354,10 @@ mod tests {
         addr
     }
 
-    async fn spawn_with_peer(state: WsApiState, peer: Option<VerifiedPeerCert>) -> std::net::SocketAddr {
+    async fn spawn_with_peer(
+        state: WsApiState,
+        peer: Option<VerifiedPeerCert>,
+    ) -> std::net::SocketAddr {
         let app = router(state).layer(axum::Extension(peer));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -354,7 +373,9 @@ mod tests {
         peer: Option<VerifiedPeerCert>,
     ) -> (
         tempfile::TempDir,
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
@@ -363,22 +384,35 @@ mod tests {
         let token = tokens
             .generate_token_with_cn("alice", "admin", "alice@ops", Duration::from_secs(60))
             .unwrap();
-        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: None,
+            registry: None,
+        };
         let addr = spawn_with_peer(state, peer).await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
-            .await
-            .unwrap();
-        ws.send(TMessage::Text(json!({"type": "auth", "token": token}).to_string()))
-            .await
-            .unwrap();
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
+                .await
+                .unwrap();
+        ws.send(TMessage::Text(
+            json!({"type": "auth", "token": token}).to_string(),
+        ))
+        .await
+        .unwrap();
         // Keep the job store's tempdir alive for the connection's lifetime.
         std::mem::forget(_jdir);
         (dir, ws)
     }
 
     async fn assert_auth_refused(
-        ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
     ) {
         let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
         let body: serde_json::Value = serde_json::from_str(&first).unwrap();
@@ -398,17 +432,37 @@ mod tests {
 
     #[tokio::test]
     async fn ws_rejects_cert_bound_token_with_other_cn() {
-        let peer = VerifiedPeerCert { cn: "mallory@ops".into(), serial_hex: "deadbeef".into() };
+        let peer = VerifiedPeerCert {
+            cn: "mallory@ops".into(),
+            serial_hex: "deadbeef".into(),
+        };
         let (_dir, mut ws) = connect_bound(Some(peer)).await;
         assert_auth_refused(&mut ws).await;
     }
 
     #[tokio::test]
     async fn ws_accepts_cert_bound_token_with_matching_cert() {
-        let peer = VerifiedPeerCert { cn: "alice@ops".into(), serial_hex: "deadbeef".into() };
+        let peer = VerifiedPeerCert {
+            cn: "alice@ops".into(),
+            serial_hex: "deadbeef".into(),
+        };
         let (_dir, mut ws) = connect_bound(Some(peer)).await;
-        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("auth_ok"));
-        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("not yet implemented"));
+        assert!(ws
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .contains("auth_ok"));
+        assert!(ws
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .contains("not yet implemented"));
     }
 
     #[tokio::test]
@@ -417,17 +471,37 @@ mod tests {
         let (_jdir, jobs) = open_store();
         jobs.submit("job-1").unwrap();
         let tokens = token_manager(dir.path());
-        let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
-        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
+        let token = tokens
+            .generate_token("user-1", "user", Duration::from_secs(60))
+            .unwrap();
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: None,
+            registry: None,
+        };
         let addr = spawn_with_peer(state, None).await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
+                .await
+                .unwrap();
+        ws.send(TMessage::Text(
+            json!({"type": "auth", "token": token}).to_string(),
+        ))
+        .await
+        .unwrap();
+        assert!(ws
+            .next()
             .await
-            .unwrap();
-        ws.send(TMessage::Text(json!({"type": "auth", "token": token}).to_string()))
-            .await
-            .unwrap();
-        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("auth_ok"));
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .contains("auth_ok"));
     }
 
     #[tokio::test]
@@ -435,7 +509,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: None,
+            registry: None,
+        };
         let addr = spawn(state).await;
 
         let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/missing/logs"))
@@ -453,16 +535,29 @@ mod tests {
         let (_jdir, jobs) = open_store();
         jobs.submit("job-1").unwrap();
         let tokens = token_manager(dir.path());
-        let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
-        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
+        let token = tokens
+            .generate_token("user-1", "user", Duration::from_secs(60))
+            .unwrap();
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: None,
+            registry: None,
+        };
         let addr = spawn(state).await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
-            .await
-            .unwrap();
-        ws.send(TMessage::Text(json!({"type": "auth", "token": token}).to_string()))
-            .await
-            .unwrap();
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
+                .await
+                .unwrap();
+        ws.send(TMessage::Text(
+            json!({"type": "auth", "token": token}).to_string(),
+        ))
+        .await
+        .unwrap();
         let auth_ok = ws.next().await.unwrap().unwrap();
         assert!(auth_ok.into_text().unwrap().contains("auth_ok"));
 
@@ -476,15 +571,26 @@ mod tests {
         let (_jdir, jobs) = open_store();
         jobs.submit("job-1").unwrap();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: None,
+            registry: None,
+        };
         let addr = spawn(state).await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
-            .await
-            .unwrap();
-        ws.send(TMessage::Text(json!({"type": "auth", "token": "garbage"}).to_string()))
-            .await
-            .unwrap();
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/job-1/logs"))
+                .await
+                .unwrap();
+        ws.send(TMessage::Text(
+            json!({"type": "auth", "token": "garbage"}).to_string(),
+        ))
+        .await
+        .unwrap();
         let err = ws.next().await.unwrap().unwrap();
         assert!(err.into_text().unwrap().contains("auth_error"));
         let close = ws.next().await.unwrap().unwrap();
@@ -496,7 +602,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: None,
+            registry: None,
+        };
         let addr = spawn(state).await;
 
         let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
@@ -513,27 +627,56 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
+        let token = tokens
+            .generate_token("user-1", "user", Duration::from_secs(60))
+            .unwrap();
         let bus = EventBus::new(0);
-        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: Some(bus.clone()), registry: None };
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: Some(bus.clone()),
+            registry: None,
+        };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
             .await
             .unwrap();
-        ws.send(TMessage::Text(json!({"type": "auth", "token": token}).to_string()))
+        ws.send(TMessage::Text(
+            json!({"type": "auth", "token": token}).to_string(),
+        ))
+        .await
+        .unwrap();
+        assert!(ws
+            .next()
             .await
-            .unwrap();
-        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("auth_ok"));
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .contains("auth_ok"));
 
         ws.send(TMessage::Text(json!({"subscribe": ["job.*"]}).to_string()))
             .await
             .unwrap();
-        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("subscribed"));
+        assert!(ws
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .contains("subscribed"));
 
         // Give the subscription a beat to register before publishing.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        bus.publish(helion_events::Event::new("job.completed", json!({"job_id": "1"})));
+        bus.publish(helion_events::Event::new(
+            "job.completed",
+            json!({"job_id": "1"}),
+        ));
 
         let received = ws.next().await.unwrap().unwrap().into_text().unwrap();
         assert!(received.contains("job.completed"));
@@ -544,18 +687,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
+        let token = tokens
+            .generate_token("user-1", "user", Duration::from_secs(60))
+            .unwrap();
         let bus = EventBus::new(0);
-        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: Some(bus), registry: None };
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: Some(bus),
+            registry: None,
+        };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
             .await
             .unwrap();
-        ws.send(TMessage::Text(json!({"type": "auth", "token": token}).to_string()))
+        ws.send(TMessage::Text(
+            json!({"type": "auth", "token": token}).to_string(),
+        ))
+        .await
+        .unwrap();
+        assert!(ws
+            .next()
             .await
-            .unwrap();
-        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("auth_ok"));
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .contains("auth_ok"));
 
         ws.send(TMessage::Text(json!({"subscribe": []}).to_string()))
             .await
@@ -566,7 +728,8 @@ mod tests {
 
     fn open_registry() -> (tempfile::TempDir, Arc<NodeRegistry>) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let registry = NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).expect("open");
+        let registry =
+            NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).expect("open");
         (dir, Arc::new(registry))
     }
 
@@ -575,7 +738,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: None };
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: None,
+            registry: None,
+        };
         let addr = spawn(state).await;
 
         let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/metrics"))
@@ -603,17 +774,36 @@ mod tests {
             )
             .unwrap();
         let tokens = token_manager(dir.path());
-        let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
-        let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: Some(registry) };
+        let token = tokens
+            .generate_token("user-1", "user", Duration::from_secs(60))
+            .unwrap();
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: None,
+            registry: Some(registry),
+        };
         let addr = spawn(state).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/metrics"))
             .await
             .unwrap();
-        ws.send(TMessage::Text(json!({"type": "auth", "token": token}).to_string()))
+        ws.send(TMessage::Text(
+            json!({"type": "auth", "token": token}).to_string(),
+        ))
+        .await
+        .unwrap();
+        assert!(ws
+            .next()
             .await
-            .unwrap();
-        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("auth_ok"));
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .contains("auth_ok"));
 
         // Paused virtual time auto-advances to the next timer once every
         // task is idle, so this resolves as soon as the 5s ticker fires

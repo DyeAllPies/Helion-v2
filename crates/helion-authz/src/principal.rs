@@ -131,9 +131,7 @@ impl Principal {
     /// The JWT role claim, for the kinds that carry one.
     pub fn role(&self) -> Option<&str> {
         match &self.kind {
-            PrincipalKind::User { role, .. } | PrincipalKind::Operator { role, .. } => {
-                Some(role)
-            }
+            PrincipalKind::User { role, .. } | PrincipalKind::Operator { role, .. } => Some(role),
             PrincipalKind::Job { .. } => Some("job"),
             _ => None,
         }
@@ -220,7 +218,10 @@ mod tests {
     fn ids_are_prefixed_and_distinct() {
         assert_eq!(Principal::user("alice", "admin").id(), "user:alice");
         assert_eq!(Principal::node("alice").id(), "node:alice");
-        assert_ne!(Principal::user("alice", "admin").id(), Principal::node("alice").id());
+        assert_ne!(
+            Principal::user("alice", "admin").id(),
+            Principal::node("alice").id()
+        );
     }
 
     #[test]

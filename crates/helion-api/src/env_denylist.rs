@@ -14,8 +14,13 @@ use std::collections::{HashMap, HashSet};
 
 const ENV_KEY_BLOCKED_PREFIXES: &[&str] = &["LD_", "DYLD_"];
 
-const ENV_KEY_BLOCKED_EXACT: &[&str] =
-    &["GCONV_PATH", "GIO_EXTRA_MODULES", "HOSTALIASES", "NLSPATH", "RES_OPTIONS"];
+const ENV_KEY_BLOCKED_EXACT: &[&str] = &[
+    "GCONV_PATH",
+    "GIO_EXTRA_MODULES",
+    "HOSTALIASES",
+    "NLSPATH",
+    "RES_OPTIONS",
+];
 
 /// Reports whether `key` is a known dynamic-loader or glibc module-loading
 /// variable. Matches verbatim (uppercase-only is correct — the Linux
@@ -23,7 +28,9 @@ const ENV_KEY_BLOCKED_EXACT: &[&str] =
 fn env_key_blocked(key: &str) -> Option<String> {
     for prefix in ENV_KEY_BLOCKED_PREFIXES {
         if key.starts_with(prefix) {
-            return Some(format!("dynamic-loader injection vector ({prefix}* prefix)"));
+            return Some(format!(
+                "dynamic-loader injection vector ({prefix}* prefix)"
+            ));
         }
     }
     if ENV_KEY_BLOCKED_EXACT.contains(&key) {
@@ -64,33 +71,41 @@ pub fn parse_env_denylist_exceptions(raw: &str) -> Result<Vec<EnvDenylistExcepti
         if rule.is_empty() {
             continue;
         }
-        let (selector, env_csv) = rule
-            .split_once(':')
-            .ok_or_else(|| format!("env denylist exception {rule:?}: expected '<selector>:<env_key>[,env_key]*'"))?;
+        let (selector, env_csv) = rule.split_once(':').ok_or_else(|| {
+            format!("env denylist exception {rule:?}: expected '<selector>:<env_key>[,env_key]*'")
+        })?;
         let selector = selector.trim();
         let env_csv = env_csv.trim();
 
-        let (sel_key, sel_val) = selector
-            .split_once('=')
-            .ok_or_else(|| format!("env denylist exception {rule:?}: selector must be '<key>=<value>'"))?;
+        let (sel_key, sel_val) = selector.split_once('=').ok_or_else(|| {
+            format!("env denylist exception {rule:?}: selector must be '<key>=<value>'")
+        })?;
         let sel_key = sel_key.trim();
         let sel_val = sel_val.trim();
         if sel_key.is_empty() || sel_val.is_empty() {
-            return Err(format!("env denylist exception {rule:?}: selector key and value must both be non-empty"));
+            return Err(format!(
+                "env denylist exception {rule:?}: selector key and value must both be non-empty"
+            ));
         }
         if sel_key.contains('\0') || sel_val.contains('\0') {
-            return Err(format!("env denylist exception {rule:?}: NUL byte in selector"));
+            return Err(format!(
+                "env denylist exception {rule:?}: NUL byte in selector"
+            ));
         }
 
         if env_csv.is_empty() {
-            return Err(format!("env denylist exception {rule:?}: at least one env key must follow ':'"));
+            return Err(format!(
+                "env denylist exception {rule:?}: at least one env key must follow ':'"
+            ));
         }
 
         let mut allowed = HashSet::new();
         for raw_key in env_csv.split(',') {
             let k = raw_key.trim();
             if k.is_empty() {
-                return Err(format!("env denylist exception {rule:?}: empty env key in list"));
+                return Err(format!(
+                    "env denylist exception {rule:?}: empty env key in list"
+                ));
             }
             if env_key_blocked(k).is_none() {
                 return Err(format!(
@@ -125,7 +140,10 @@ fn env_key_allowed_by_exception(
         return false;
     }
     exceptions.iter().any(|ex| {
-        selector.get(&ex.selector_key).is_some_and(|v| v == &ex.selector_value) && ex.allowed_keys.contains(key)
+        selector
+            .get(&ex.selector_key)
+            .is_some_and(|v| v == &ex.selector_value)
+            && ex.allowed_keys.contains(key)
     })
 }
 
@@ -155,7 +173,9 @@ pub fn denylist_check(
 ) -> EnvValidationResult {
     let mut r = EnvValidationResult::default();
     for k in env.keys() {
-        let Some(reason) = env_key_blocked(k) else { continue };
+        let Some(reason) = env_key_blocked(k) else {
+            continue;
+        };
         if env_key_allowed_by_exception(k, selector, exceptions) {
             r.overridden_keys.push(k.clone());
             continue;
@@ -223,7 +243,11 @@ fn is_dangerous_system_path(abs_path: &str) -> Option<&'static str> {
         return None;
     }
     let clean = clean_absolute_posix_path(abs_path);
-    let cmp = if clean.ends_with('/') { clean.clone() } else { format!("{clean}/") };
+    let cmp = if clean.ends_with('/') {
+        clean.clone()
+    } else {
+        format!("{clean}/")
+    };
     DANGEROUS_SYSTEM_PATH_PREFIXES
         .iter()
         .find(|p| cmp.starts_with(*p))
@@ -314,14 +338,18 @@ pub fn check_dangerous_artifact_binding(uri: &str, local_path: &str) -> Result<(
     if !uri.is_empty() {
         if let Some(p) = artifact_uri_path(uri) {
             if let Some(matched) = is_dangerous_system_path(p) {
-                return Err(format!("uri refuses to reference system path {matched}* (feature 25)"));
+                return Err(format!(
+                    "uri refuses to reference system path {matched}* (feature 25)"
+                ));
             }
         }
     }
     let base = last_path_segment(local_path);
     if !base.is_empty() {
         if let Some(reason) = is_dangerous_library_basename(base) {
-            return Err(format!("local_path basename \"{base}\" is a {reason} (feature 25)"));
+            return Err(format!(
+                "local_path basename \"{base}\" is a {reason} (feature 25)"
+            ));
         }
     }
     Ok(())
@@ -332,7 +360,10 @@ mod tests {
     use super::*;
 
     fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
@@ -352,7 +383,13 @@ mod tests {
 
     #[test]
     fn blocks_exact_match_keys() {
-        for k in ["GCONV_PATH", "GIO_EXTRA_MODULES", "HOSTALIASES", "NLSPATH", "RES_OPTIONS"] {
+        for k in [
+            "GCONV_PATH",
+            "GIO_EXTRA_MODULES",
+            "HOSTALIASES",
+            "NLSPATH",
+            "RES_OPTIONS",
+        ] {
             let env = map(&[(k, "x")]);
             let r = denylist_check(&env, &HashMap::new(), &[]);
             assert_eq!(r.blocked_key.as_deref(), Some(k), "expected {k} blocked");
@@ -378,8 +415,10 @@ mod tests {
 
     #[test]
     fn parses_multiple_rules_and_keys() {
-        let exceptions =
-            parse_env_denylist_exceptions("role=gpu:LD_LIBRARY_PATH;pool=build:LD_LIBRARY_PATH,GCONV_PATH").unwrap();
+        let exceptions = parse_env_denylist_exceptions(
+            "role=gpu:LD_LIBRARY_PATH;pool=build:LD_LIBRARY_PATH,GCONV_PATH",
+        )
+        .unwrap();
         assert_eq!(exceptions.len(), 2);
         assert_eq!(exceptions[1].allowed_keys.len(), 2);
     }
@@ -450,7 +489,11 @@ mod tests {
             selector_value: "gpu".to_string(),
             allowed_keys: allowed,
         }];
-        assert!(!env_key_allowed_by_exception("PATH", &map(&[("role", "gpu")]), &exceptions));
+        assert!(!env_key_allowed_by_exception(
+            "PATH",
+            &map(&[("role", "gpu")]),
+            &exceptions
+        ));
     }
 
     // ── layer 3: dangerous system paths ─────────────────────────────────
@@ -475,7 +518,10 @@ mod tests {
             "/libexec/sudo/sudoers.so",
         ];
         for p in cases {
-            assert!(is_dangerous_system_path(p).is_some(), "{p} should be blocked");
+            assert!(
+                is_dangerous_system_path(p).is_some(),
+                "{p} should be blocked"
+            );
         }
     }
 
@@ -494,7 +540,10 @@ mod tests {
             "/systemd/log",
         ];
         for p in safe {
-            assert!(is_dangerous_system_path(p).is_none(), "{p} should be allowed");
+            assert!(
+                is_dangerous_system_path(p).is_none(),
+                "{p} should be allowed"
+            );
         }
     }
 
@@ -506,7 +555,10 @@ mod tests {
     #[test]
     fn dangerous_system_path_ignores_relative_and_empty() {
         for p in ["", "lib/libc.so", "./proc/self"] {
-            assert!(is_dangerous_system_path(p).is_none(), "{p} should be allowed");
+            assert!(
+                is_dangerous_system_path(p).is_none(),
+                "{p} should be allowed"
+            );
         }
     }
 
@@ -515,7 +567,10 @@ mod tests {
     #[test]
     fn dangerous_library_basename_exact_matches() {
         for b in ["libc.so", "libpthread.so", "libdl.so", "ld.so"] {
-            assert!(is_dangerous_library_basename(b).is_some(), "{b} should be blocked");
+            assert!(
+                is_dangerous_library_basename(b).is_some(),
+                "{b} should be blocked"
+            );
         }
     }
 
@@ -534,7 +589,10 @@ mod tests {
             "libc-2.31.so",
         ];
         for b in cases {
-            assert!(is_dangerous_library_basename(b).is_some(), "{b} should be blocked");
+            assert!(
+                is_dangerous_library_basename(b).is_some(),
+                "{b} should be blocked"
+            );
         }
     }
 
@@ -554,7 +612,10 @@ mod tests {
             "README_ld_linux.md",
         ];
         for b in safe {
-            assert!(is_dangerous_library_basename(b).is_none(), "{b} should be allowed");
+            assert!(
+                is_dangerous_library_basename(b).is_none(),
+                "{b} should be allowed"
+            );
         }
     }
 
@@ -562,12 +623,18 @@ mod tests {
 
     #[test]
     fn artifact_uri_path_file_triple_slash() {
-        assert_eq!(artifact_uri_path("file:///lib/libc.so.6"), Some("/lib/libc.so.6"));
+        assert_eq!(
+            artifact_uri_path("file:///lib/libc.so.6"),
+            Some("/lib/libc.so.6")
+        );
     }
 
     #[test]
     fn artifact_uri_path_file_with_host() {
-        assert_eq!(artifact_uri_path("file://host.example.com/etc/passwd"), Some("/etc/passwd"));
+        assert_eq!(
+            artifact_uri_path("file://host.example.com/etc/passwd"),
+            Some("/etc/passwd")
+        );
     }
 
     #[test]
@@ -586,13 +653,15 @@ mod tests {
 
     #[test]
     fn check_dangerous_artifact_binding_rejects_system_path_uri() {
-        let err = check_dangerous_artifact_binding("file:///lib/libc.so.6", "libc.so.6").unwrap_err();
+        let err =
+            check_dangerous_artifact_binding("file:///lib/libc.so.6", "libc.so.6").unwrap_err();
         assert!(err.contains("system path /lib*"), "{err}");
     }
 
     #[test]
     fn check_dangerous_artifact_binding_rejects_library_basename() {
-        let err = check_dangerous_artifact_binding("s3://bucket/obj", "staged/libc.so.6").unwrap_err();
+        let err =
+            check_dangerous_artifact_binding("s3://bucket/obj", "staged/libc.so.6").unwrap_err();
         assert!(err.contains("loader-critical shared library"), "{err}");
     }
 

@@ -58,22 +58,37 @@ impl ServiceRegistry {
     /// returned — callers needing the "is currently ready" signal should
     /// check `endpoint.ready`.
     pub fn get(&self, job_id: &str) -> Option<ServiceEndpoint> {
-        self.endpoints.read().expect("endpoints lock poisoned").get(job_id).cloned()
+        self.endpoints
+            .read()
+            .expect("endpoints lock poisoned")
+            .get(job_id)
+            .cloned()
     }
 
     /// Removes the entry for `job_id`. Call when the underlying service
     /// job reaches a terminal state so stale entries don't linger.
     pub fn delete(&self, job_id: &str) {
-        self.endpoints.write().expect("endpoints lock poisoned").remove(job_id);
+        self.endpoints
+            .write()
+            .expect("endpoints lock poisoned")
+            .remove(job_id);
     }
 
     pub fn count(&self) -> usize {
-        self.endpoints.read().expect("endpoints lock poisoned").len()
+        self.endpoints
+            .read()
+            .expect("endpoints lock poisoned")
+            .len()
     }
 
     /// A defensive copy of every currently tracked endpoint.
     pub fn snapshot(&self) -> Vec<ServiceEndpoint> {
-        self.endpoints.read().expect("endpoints lock poisoned").values().cloned().collect()
+        self.endpoints
+            .read()
+            .expect("endpoints lock poisoned")
+            .values()
+            .cloned()
+            .collect()
     }
 }
 

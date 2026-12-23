@@ -37,8 +37,7 @@ impl CgroupHandle {
             anyhow::bail!("/sys/fs/cgroup is not a cgroup v2 mount");
         }
         let path = PathBuf::from(format!("/sys/fs/cgroup/helion/{}", job_id));
-        fs::create_dir_all(&path)
-            .with_context(|| format!("create cgroup dir {:?}", path))?;
+        fs::create_dir_all(&path).with_context(|| format!("create cgroup dir {:?}", path))?;
 
         // Ensure the subtree controller delegation for memory and cpu is
         // enabled on the parent cgroup (/sys/fs/cgroup/helion/).
@@ -57,7 +56,11 @@ impl CgroupHandle {
         }
 
         if cpu_quota_us > 0 {
-            let period = if cpu_period_us > 0 { cpu_period_us } else { 100_000 };
+            let period = if cpu_period_us > 0 {
+                cpu_period_us
+            } else {
+                100_000
+            };
             // cpu.max format: "quota period" (both in microseconds)
             fs::write(
                 path.join("cpu.max"),

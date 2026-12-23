@@ -48,7 +48,10 @@ impl Executor {
     pub fn cancel(&self, job_id: &str) -> CancelResponse {
         if let Some(tx) = self.cancels.lock().unwrap().remove(job_id) {
             let _ = tx.send(());
-            CancelResponse { ok: true, error: String::new() }
+            CancelResponse {
+                ok: true,
+                error: String::new(),
+            }
         } else {
             CancelResponse {
                 ok: false,
@@ -105,7 +108,9 @@ impl Executor {
         #[cfg(target_os = "linux")]
         let seccomp_prog = {
             let disabled = std::env::var("HELION_RUNTIME_SECCOMP")
-                .map(|v| v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("disabled"))
+                .map(|v| {
+                    v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("disabled")
+                })
                 .unwrap_or(false);
             match seccomp_program(disabled, crate::seccomp_filter::build_allowlist) {
                 Ok(p) => p,
@@ -141,9 +146,7 @@ impl Executor {
                     return RunResponse {
                         job_id: req.job_id.clone(),
                         exit_code: -1,
-                        error: format!(
-                            "job sandbox could not be set up, job not started: {e}"
-                        ),
+                        error: format!("job sandbox could not be set up, job not started: {e}"),
                         ..Default::default()
                     };
                 }
@@ -237,7 +240,9 @@ impl Executor {
         let killer = std::thread::spawn(move || -> bool {
             let recv = match timeout_secs {
                 Some(secs) => done_rx.recv_timeout(Duration::from_secs(secs)),
-                None => done_rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+                None => done_rx
+                    .recv()
+                    .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
             };
             match recv {
                 Ok(_) => false, // process finished normally
@@ -277,7 +282,10 @@ impl Executor {
         let exit_code = output.status.code().unwrap_or(-1);
 
         #[cfg(target_os = "linux")]
-        let oom_killed = cgroup.as_ref().map(|cg| cg.was_oom_killed()).unwrap_or(false);
+        let oom_killed = cgroup
+            .as_ref()
+            .map(|cg| cg.was_oom_killed())
+            .unwrap_or(false);
         #[cfg(not(target_os = "linux"))]
         let oom_killed = false;
 
@@ -286,7 +294,10 @@ impl Executor {
         // non-Linux) or a process never placed in it means usage stays
         // unreported.
         #[cfg(target_os = "linux")]
-        let usage = cgroup.as_ref().filter(|_| in_cgroup).map(|cg| cg.read_usage());
+        let usage = cgroup
+            .as_ref()
+            .filter(|_| in_cgroup)
+            .map(|cg| cg.read_usage());
         #[cfg(not(target_os = "linux"))]
         let usage: Option<CgroupUsage> = None;
 
@@ -416,7 +427,12 @@ mod tests {
             is_service: false,
         };
         let resp = exec.run(req);
-        assert_eq!(resp.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&resp.stderr));
+        assert_eq!(
+            resp.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&resp.stderr)
+        );
         assert!(resp.kill_reason.is_empty());
     }
 
@@ -498,8 +514,14 @@ mod tests {
             is_service: true,
         };
         let resp = exec.run(req);
-        assert_eq!(resp.exit_code, 0, "service job should complete, not be killed");
-        assert_ne!(resp.kill_reason, "Timeout", "service job must not be killed by timeout_seconds");
+        assert_eq!(
+            resp.exit_code, 0,
+            "service job should complete, not be killed"
+        );
+        assert_ne!(
+            resp.kill_reason, "Timeout",
+            "service job must not be killed by timeout_seconds"
+        );
     }
 
     #[test]
@@ -525,7 +547,10 @@ mod tests {
         };
         let resp = exec.run(req);
         assert_ne!(resp.exit_code, 0);
-        assert!(!resp.error.is_empty(), "expected error message for missing binary");
+        assert!(
+            !resp.error.is_empty(),
+            "expected error message for missing binary"
+        );
     }
 
     #[test]
@@ -565,7 +590,11 @@ mod tests {
         let resp = exec.run(req);
         assert_eq!(resp.exit_code, 0);
         let stdout = String::from_utf8_lossy(&resp.stdout);
-        assert!(stdout.contains("MY_VAR=hello_from_test"), "env not passed: {}", stdout);
+        assert!(
+            stdout.contains("MY_VAR=hello_from_test"),
+            "env not passed: {}",
+            stdout
+        );
     }
 
     #[test]
@@ -585,15 +614,25 @@ mod tests {
         let resp = exec.run(req);
         assert_eq!(resp.exit_code, 0);
         let stderr = String::from_utf8_lossy(&resp.stderr);
-        assert!(stderr.contains("err_msg"), "stderr not captured: {}", stderr);
+        assert!(
+            stderr.contains("err_msg"),
+            "stderr not captured: {}",
+            stderr
+        );
     }
 
     #[test]
     fn seccomp_kill_reason_non_linux_returns_empty() {
         let output = std::process::Output {
-            status: std::process::Command::new("/bin/true").status().unwrap_or_else(|_| {
-                std::process::Command::new("cmd").arg("/C").arg("exit 0").status().unwrap()
-            }),
+            status: std::process::Command::new("/bin/true")
+                .status()
+                .unwrap_or_else(|_| {
+                    std::process::Command::new("cmd")
+                        .arg("/C")
+                        .arg("exit 0")
+                        .status()
+                        .unwrap()
+                }),
             stdout: vec![],
             stderr: vec![],
         };
@@ -637,7 +676,12 @@ mod tests {
         let resp = exec.run(req);
         let _ = std::fs::remove_dir_all(&tmp);
 
-        assert_eq!(resp.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&resp.stderr));
+        assert_eq!(
+            resp.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&resp.stderr)
+        );
         let got = String::from_utf8_lossy(&resp.stdout).trim().to_owned();
         let leaf = tmp.file_name().unwrap().to_string_lossy().into_owned();
         assert!(

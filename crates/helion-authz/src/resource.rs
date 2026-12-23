@@ -73,7 +73,11 @@ impl Resource {
         }
     }
 
-    pub fn job(id: impl Into<String>, owner: impl Into<String>, workflow_id: impl Into<String>) -> Self {
+    pub fn job(
+        id: impl Into<String>,
+        owner: impl Into<String>,
+        workflow_id: impl Into<String>,
+    ) -> Self {
         Self {
             kind: ResourceKind::Job,
             id: id.into(),

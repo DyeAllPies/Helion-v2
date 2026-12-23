@@ -57,9 +57,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
 use crate::job_handlers::{
-    backend_stages, check_secret_set_policy, convert_bindings, parse_dry_run, record_submission, redact_secret_env,
-    validate_artifact_bindings, validate_backend, validate_backend_job_fields, validate_backend_working_dir, validate_node_selector,
-    validate_secret_keys,
+    backend_stages, check_secret_set_policy, convert_bindings, parse_dry_run, record_submission,
+    redact_secret_env, validate_artifact_bindings, validate_backend, validate_backend_job_fields,
+    validate_backend_working_dir, validate_node_selector, validate_secret_keys,
     validate_service_spec, ArtifactBindingRequest, ServiceSpecRequest, SubmitQuery,
     FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS, MAX_WORKING_DIR_LEN,
 };
@@ -936,8 +936,7 @@ async fn cancel_workflow(
         .filter_map(|j| j.job_id.clone())
         .filter(|job_id| {
             state.jobs.get(job_id).is_ok_and(|r| {
-                !r.status().is_terminal()
-                    && r.spec.as_ref().is_some_and(|s| !s.backend.is_empty())
+                !r.status().is_terminal() && r.spec.as_ref().is_some_and(|s| !s.backend.is_empty())
             })
         })
         .collect();
@@ -946,13 +945,19 @@ async fn cancel_workflow(
         Ok(()) => {
             let mut backend_errors: Vec<String> = Vec::new();
             for job_id in &backend_job_ids {
-                let Ok(rec) = state.jobs.get(job_id) else { continue };
+                let Ok(rec) = state.jobs.get(job_id) else {
+                    continue;
+                };
                 let backend = rec.spec.as_ref().map(|s| s.backend.as_str()).unwrap_or("");
                 if backend.is_empty() || rec.backend_handle.is_empty() {
                     continue;
                 }
-                if let Err(e) =
-                    crate::job_handlers::cancel_on_backend(&state.backends, backend, &rec.backend_handle).await
+                if let Err(e) = crate::job_handlers::cancel_on_backend(
+                    &state.backends,
+                    backend,
+                    &rec.backend_handle,
+                )
+                .await
                 {
                     tracing::error!(job_id = %job_id, handle = %rec.backend_handle, %e, "backend cancel failed; the run may still be live");
                     backend_errors.push(format!("{job_id}: {e}"));

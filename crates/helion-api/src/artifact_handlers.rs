@@ -58,7 +58,9 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::{post, put};
 use axum::Router;
 use futures_util::TryStreamExt;
-use helion_artifacts::{ArtifactError, CompletedPart, KeyUrier, LocalStore, Multiparter, PartPutter, Presigner, S3Store};
+use helion_artifacts::{
+    ArtifactError, CompletedPart, KeyUrier, LocalStore, Multiparter, PartPutter, Presigner, S3Store,
+};
 use helion_audit::{EventType, Logger as AuditLogger};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -208,7 +210,13 @@ struct ErrorResponse {
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
-    (status, Json(ErrorResponse { error: message.into() })).into_response()
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 /// Mirrors `datasetUploadKey`.
@@ -268,12 +276,28 @@ fn issue_upload_token(
     key: &str,
 ) -> Result<String, axum::response::Response> {
     let token = random_token();
-    let rec = UploadTokenRecord { subject: subject.to_string(), key: key.to_string() };
-    let data = serde_json::to_vec(&rec)
-        .map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "issue upload token failed"))?;
+    let rec = UploadTokenRecord {
+        subject: subject.to_string(),
+        key: key.to_string(),
+    };
+    let data = serde_json::to_vec(&rec).map_err(|_| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "issue upload token failed",
+        )
+    })?;
     tokens
-        .put_raw_with_ttl(format!("{UPLOAD_TOKEN_PREFIX}{token}").as_bytes(), &data, UPLOAD_URL_TTL)
-        .map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "issue upload token failed"))?;
+        .put_raw_with_ttl(
+            format!("{UPLOAD_TOKEN_PREFIX}{token}").as_bytes(),
+            &data,
+            UPLOAD_URL_TTL,
+        )
+        .map_err(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "issue upload token failed",
+            )
+        })?;
     Ok(token)
 }
 
@@ -286,13 +310,29 @@ fn issue_multipart_token(
     upload_id: &str,
 ) -> Result<String, axum::response::Response> {
     let token = random_token();
-    let rec =
-        MultipartTokenRecord { subject: subject.to_string(), key: key.to_string(), upload_id: upload_id.to_string() };
-    let data = serde_json::to_vec(&rec)
-        .map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "issue multipart token failed"))?;
+    let rec = MultipartTokenRecord {
+        subject: subject.to_string(),
+        key: key.to_string(),
+        upload_id: upload_id.to_string(),
+    };
+    let data = serde_json::to_vec(&rec).map_err(|_| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "issue multipart token failed",
+        )
+    })?;
     tokens
-        .put_raw_with_ttl(format!("{MULTIPART_TOKEN_PREFIX}{token}").as_bytes(), &data, MULTIPART_UPLOAD_TTL)
-        .map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "issue multipart token failed"))?;
+        .put_raw_with_ttl(
+            format!("{MULTIPART_TOKEN_PREFIX}{token}").as_bytes(),
+            &data,
+            MULTIPART_UPLOAD_TTL,
+        )
+        .map_err(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "issue multipart token failed",
+            )
+        })?;
     Ok(token)
 }
 
@@ -307,16 +347,27 @@ fn resolve_multipart_token(
     }
     let data = tokens
         .get_raw(format!("{MULTIPART_TOKEN_PREFIX}{token}").as_bytes())
-        .map_err(|_| error_response(StatusCode::UNAUTHORIZED, "invalid or expired multipart token"))?;
-    serde_json::from_slice(&data)
-        .map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "corrupt multipart token record"))
+        .map_err(|_| {
+            error_response(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired multipart token",
+            )
+        })?;
+    serde_json::from_slice(&data).map_err(|_| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "corrupt multipart token record",
+        )
+    })
 }
 
 /// Adapts an axum request `Body` into an `AsyncRead`, so it can be handed
 /// straight to `Store::put`/`PartPutter::put_part` without buffering the
 /// whole upload in memory first.
 fn body_reader(body: Body) -> impl tokio::io::AsyncRead + Send + Unpin {
-    let stream = body.into_data_stream().map_err(|e| io::Error::other(e.to_string()));
+    let stream = body
+        .into_data_stream()
+        .map_err(|e| io::Error::other(e.to_string()));
     StreamReader::new(stream)
 }
 
@@ -344,11 +395,20 @@ async fn upload_url(
                 Ok(u) => u.to_string(),
                 Err(err) => return artifact_error_response(err),
             };
-            Json(UploadUrlResponse { method: "PUT", url, uri, expires_at_nanos }).into_response()
+            Json(UploadUrlResponse {
+                method: "PUT",
+                url,
+                uri,
+                expires_at_nanos,
+            })
+            .into_response()
         }
         ArtifactBackend::Local(_) => {
             let Some(tokens) = &state.upload_tokens else {
-                return error_response(StatusCode::NOT_FOUND, "upload proxy is not configured on this coordinator");
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "upload proxy is not configured on this coordinator",
+                );
             };
             let token = match issue_upload_token(tokens, &actor, &key) {
                 Ok(t) => t,
@@ -366,7 +426,12 @@ async fn upload_url(
 
     if let Some(audit) = &state.audit {
         let details = serde_json::json!({ "name": req.name, "version": req.version });
-        if let Err(err) = audit.log(EventType::DatasetUploadUrlIssued, &actor, details, Some(&principal)) {
+        if let Err(err) = audit.log(
+            EventType::DatasetUploadUrlIssued,
+            &actor,
+            details,
+            Some(&principal),
+        ) {
             tracing::warn!(error = %err, "audit log datasets.upload_url_issued failed");
         }
     }
@@ -382,10 +447,16 @@ async fn upload_proxy(
     body: Body,
 ) -> axum::response::Response {
     let ArtifactBackend::Local(store) = &state.backend else {
-        return error_response(StatusCode::NOT_FOUND, "upload proxy is not supported by this coordinator's artifact backend");
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "upload proxy is not supported by this coordinator's artifact backend",
+        );
     };
     let Some(tokens) = &state.upload_tokens else {
-        return error_response(StatusCode::NOT_FOUND, "upload proxy is not configured on this coordinator");
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "upload proxy is not configured on this coordinator",
+        );
     };
     let Some(token) = q.token.filter(|t| !t.is_empty()) else {
         return error_response(StatusCode::BAD_REQUEST, "missing token");
@@ -394,7 +465,9 @@ async fn upload_proxy(
     let store_key = format!("{UPLOAD_TOKEN_PREFIX}{token}");
     let data = match tokens.get_raw(store_key.as_bytes()) {
         Ok(d) => d,
-        Err(_) => return error_response(StatusCode::UNAUTHORIZED, "invalid or expired upload token"),
+        Err(_) => {
+            return error_response(StatusCode::UNAUTHORIZED, "invalid or expired upload token")
+        }
     };
     // Single-use: redeem before doing the (potentially slow) put so a
     // racing second PUT with the same token cannot also succeed.
@@ -402,18 +475,29 @@ async fn upload_proxy(
 
     let rec: UploadTokenRecord = match serde_json::from_slice(&data) {
         Ok(r) => r,
-        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "corrupt upload token record"),
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "corrupt upload token record",
+            )
+        }
     };
 
     let mut reader = body_reader(body);
-    let uri = match helion_artifacts::Store::put(store.as_ref(), &rec.key, &mut reader, None).await {
+    let uri = match helion_artifacts::Store::put(store.as_ref(), &rec.key, &mut reader, None).await
+    {
         Ok(u) => u,
         Err(err) => return artifact_error_response(err),
     };
 
     if let Some(audit) = &state.audit {
         let details = serde_json::json!({ "key": rec.key, "uri": uri.to_string() });
-        if let Err(err) = audit.log(EventType::DatasetUploadProxyPut, &rec.subject, details, None) {
+        if let Err(err) = audit.log(
+            EventType::DatasetUploadProxyPut,
+            &rec.subject,
+            details,
+            None,
+        ) {
             tracing::warn!(error = %err, "audit log datasets.upload_proxy_put failed");
         }
     }
@@ -436,11 +520,17 @@ async fn multipart_init(
     if !(2..=helion_artifacts::MAX_MULTIPART_PARTS).contains(&req.parts) {
         return error_response(
             StatusCode::BAD_REQUEST,
-            format!("parts: must be between 2 and {}", helion_artifacts::MAX_MULTIPART_PARTS),
+            format!(
+                "parts: must be between 2 and {}",
+                helion_artifacts::MAX_MULTIPART_PARTS
+            ),
         );
     }
     let Some(tokens) = &state.upload_tokens else {
-        return error_response(StatusCode::NOT_FOUND, "upload proxy is not configured on this coordinator");
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "upload proxy is not configured on this coordinator",
+        );
     };
 
     let key = dataset_upload_key(&req.name, &req.version);
@@ -466,11 +556,19 @@ async fn multipart_init(
         ArtifactBackend::S3(s3) => {
             for i in 0..req.parts {
                 let part_number = i + 1;
-                let url = match s3.presign_upload_part(&key, &upload_id, part_number, MULTIPART_UPLOAD_TTL).await {
+                let url = match s3
+                    .presign_upload_part(&key, &upload_id, part_number, MULTIPART_UPLOAD_TTL)
+                    .await
+                {
                     Ok(u) => u,
                     Err(err) => return artifact_error_response(err),
                 };
-                parts.push(MultipartPart { part_number, method: "PUT", url, expires_at_nanos });
+                parts.push(MultipartPart {
+                    part_number,
+                    method: "PUT",
+                    url,
+                    expires_at_nanos,
+                });
             }
         }
         ArtifactBackend::Local(_) => {
@@ -487,8 +585,14 @@ async fn multipart_init(
     }
 
     if let Some(audit) = &state.audit {
-        let details = serde_json::json!({ "name": req.name, "version": req.version, "parts": req.parts });
-        if let Err(err) = audit.log(EventType::DatasetMultipartInit, &actor, details, Some(&principal)) {
+        let details =
+            serde_json::json!({ "name": req.name, "version": req.version, "parts": req.parts });
+        if let Err(err) = audit.log(
+            EventType::DatasetMultipartInit,
+            &actor,
+            details,
+            Some(&principal),
+        ) {
             tracing::warn!(error = %err, "audit log datasets.multipart_init failed");
         }
     }
@@ -510,7 +614,10 @@ async fn multipart_part(
         );
     };
     let Some(tokens) = &state.upload_tokens else {
-        return error_response(StatusCode::NOT_FOUND, "upload proxy is not configured on this coordinator");
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "upload proxy is not configured on this coordinator",
+        );
     };
     let Some(token) = q.token.filter(|t| !t.is_empty()) else {
         return error_response(StatusCode::BAD_REQUEST, "missing token");
@@ -524,7 +631,10 @@ async fn multipart_part(
     };
 
     let mut reader = body_reader(body);
-    let etag = match store.put_part(&rec.key, &rec.upload_id, part_number, &mut reader, None).await {
+    let etag = match store
+        .put_part(&rec.key, &rec.upload_id, part_number, &mut reader, None)
+        .await
+    {
         Ok(e) => e,
         Err(err) => return artifact_error_response(err),
     };
@@ -539,7 +649,10 @@ async fn multipart_complete(
     Json(req): Json<MultipartCompleteRequest>,
 ) -> axum::response::Response {
     let Some(tokens) = &state.upload_tokens else {
-        return error_response(StatusCode::NOT_FOUND, "upload proxy is not configured on this coordinator");
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "upload proxy is not configured on this coordinator",
+        );
     };
     let rec = match resolve_multipart_token(tokens, &req.token) {
         Ok(r) => r,
@@ -550,12 +663,25 @@ async fn multipart_complete(
     }
     let _ = tokens.delete(format!("{MULTIPART_TOKEN_PREFIX}{}", req.token).as_bytes());
 
-    let parts: Vec<CompletedPart> =
-        req.parts.iter().map(|p| CompletedPart { part_number: p.part_number, etag: p.etag.clone() }).collect();
+    let parts: Vec<CompletedPart> = req
+        .parts
+        .iter()
+        .map(|p| CompletedPart {
+            part_number: p.part_number,
+            etag: p.etag.clone(),
+        })
+        .collect();
 
     let uri = match &state.backend {
-        ArtifactBackend::S3(s3) => s3.complete_multipart_upload(&rec.key, &rec.upload_id, &parts).await,
-        ArtifactBackend::Local(local) => local.complete_multipart_upload(&rec.key, &rec.upload_id, &parts).await,
+        ArtifactBackend::S3(s3) => {
+            s3.complete_multipart_upload(&rec.key, &rec.upload_id, &parts)
+                .await
+        }
+        ArtifactBackend::Local(local) => {
+            local
+                .complete_multipart_upload(&rec.key, &rec.upload_id, &parts)
+                .await
+        }
     };
     let uri = match uri {
         Ok(u) => u,
@@ -564,7 +690,12 @@ async fn multipart_complete(
 
     if let Some(audit) = &state.audit {
         let details = serde_json::json!({ "key": rec.key, "uri": uri.to_string() });
-        if let Err(err) = audit.log(EventType::DatasetMultipartComplete, &rec.subject, details, None) {
+        if let Err(err) = audit.log(
+            EventType::DatasetMultipartComplete,
+            &rec.subject,
+            details,
+            None,
+        ) {
             tracing::warn!(error = %err, "audit log datasets.multipart_complete failed");
         }
     }
@@ -579,7 +710,10 @@ async fn multipart_abort(
     Json(req): Json<MultipartAbortRequest>,
 ) -> axum::response::Response {
     let Some(tokens) = &state.upload_tokens else {
-        return error_response(StatusCode::NOT_FOUND, "upload proxy is not configured on this coordinator");
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "upload proxy is not configured on this coordinator",
+        );
     };
     let rec = match resolve_multipart_token(tokens, &req.token) {
         Ok(r) => r,
@@ -589,7 +723,9 @@ async fn multipart_abort(
 
     let result = match &state.backend {
         ArtifactBackend::S3(s3) => s3.abort_multipart_upload(&rec.key, &rec.upload_id).await,
-        ArtifactBackend::Local(local) => local.abort_multipart_upload(&rec.key, &rec.upload_id).await,
+        ArtifactBackend::Local(local) => {
+            local.abort_multipart_upload(&rec.key, &rec.upload_id).await
+        }
     };
     if let Err(err) = result {
         return artifact_error_response(err);
@@ -597,7 +733,12 @@ async fn multipart_abort(
 
     if let Some(audit) = &state.audit {
         let details = serde_json::json!({ "key": rec.key });
-        if let Err(err) = audit.log(EventType::DatasetMultipartAbort, &rec.subject, details, None) {
+        if let Err(err) = audit.log(
+            EventType::DatasetMultipartAbort,
+            &rec.subject,
+            details,
+            None,
+        ) {
             tracing::warn!(error = %err, "audit log datasets.multipart_abort failed");
         }
     }
@@ -611,16 +752,25 @@ mod tests {
     use std::net::SocketAddr;
     use tempfile::tempdir;
 
-    async fn open_state_local() -> (tempfile::TempDir, ArtifactApiState, Arc<helion_auth::TokenManager>) {
+    async fn open_state_local() -> (
+        tempfile::TempDir,
+        ArtifactApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         let dir = tempdir().unwrap();
         let local = LocalStore::new(dir.path().join("artifacts")).await.unwrap();
-        let auth_store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
+        let auth_store =
+            Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(auth_store, None).unwrap());
-        let upload_tokens = Arc::new(helion_persistence::Store::open(dir.path().join("upload-tokens")).unwrap());
+        let upload_tokens =
+            Arc::new(helion_persistence::Store::open(dir.path().join("upload-tokens")).unwrap());
         let state = ArtifactApiState {
             backend: ArtifactBackend::Local(Arc::new(local)),
             upload_tokens: Some(upload_tokens),
-            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            auth: AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
             audit: None,
         };
         (dir, state, tokens)
@@ -639,15 +789,22 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn upload_url_local_backend_issues_proxy_token() {
         let (_dir, state, tokens) = open_state_local().await;
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -660,7 +817,10 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["method"], "PUT");
-        assert!(body["url"].as_str().unwrap().starts_with("/api/datasets/upload-proxy?token="));
+        assert!(body["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("/api/datasets/upload-proxy?token="));
         // `uri` is omitted entirely for the local-backend proxy flow
         // (`skip_serializing_if = "String::is_empty"`), mirroring Go's
         // `omitempty` — the coordinator only learns the real URI once the
@@ -671,7 +831,9 @@ mod tests {
     #[tokio::test]
     async fn upload_proxy_round_trips_bytes_to_local_store() {
         let (_dir, state, tokens) = open_state_local().await;
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -684,15 +846,23 @@ mod tests {
         let body: serde_json::Value = resp.json().await.unwrap();
         let url = body["url"].as_str().unwrap();
 
-        let put_resp =
-            reqwest::Client::new().put(format!("http://{addr}{url}")).body("hello dataset").send().await.unwrap();
+        let put_resp = reqwest::Client::new()
+            .put(format!("http://{addr}{url}"))
+            .body("hello dataset")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(put_resp.status(), 200);
         let put_body: serde_json::Value = put_resp.json().await.unwrap();
         assert!(put_body["uri"].as_str().unwrap().starts_with("file://"));
 
         // Single-use: replaying the same URL fails.
-        let replay =
-            reqwest::Client::new().put(format!("http://{addr}{url}")).body("again").send().await.unwrap();
+        let replay = reqwest::Client::new()
+            .put(format!("http://{addr}{url}"))
+            .body("again")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(replay.status(), 401);
     }
 
@@ -712,7 +882,9 @@ mod tests {
     #[tokio::test]
     async fn upload_url_invalid_name_is_400() {
         let (_dir, state, tokens) = open_state_local().await;
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -741,7 +913,9 @@ mod tests {
     #[tokio::test]
     async fn multipart_full_flow_completes_and_assembles_object() {
         let (_dir, state, tokens) = open_state_local().await;
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -760,9 +934,17 @@ mod tests {
         let mut tags = Vec::new();
         for (i, p) in parts.iter().enumerate() {
             let url = p["url"].as_str().unwrap();
-            let payload = if i == 0 { "a".repeat(5 * 1024 * 1024) } else { "b".repeat(1024) };
-            let put_resp =
-                reqwest::Client::new().put(format!("http://{addr}{url}")).body(payload).send().await.unwrap();
+            let payload = if i == 0 {
+                "a".repeat(5 * 1024 * 1024)
+            } else {
+                "b".repeat(1024)
+            };
+            let put_resp = reqwest::Client::new()
+                .put(format!("http://{addr}{url}"))
+                .body(payload)
+                .send()
+                .await
+                .unwrap();
             assert_eq!(put_resp.status(), 200);
             let put_body: serde_json::Value = put_resp.json().await.unwrap();
             tags.push(serde_json::json!({
@@ -779,7 +961,10 @@ mod tests {
             .unwrap();
         assert_eq!(complete_resp.status(), 200);
         let complete_body: serde_json::Value = complete_resp.json().await.unwrap();
-        assert!(complete_body["uri"].as_str().unwrap().starts_with("file://"));
+        assert!(complete_body["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("file://"));
 
         // Session token is single-use: completing twice fails.
         let replay = client
@@ -794,7 +979,9 @@ mod tests {
     #[tokio::test]
     async fn multipart_init_rejects_single_part() {
         let (_dir, state, tokens) = open_state_local().await;
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -810,7 +997,9 @@ mod tests {
     #[tokio::test]
     async fn multipart_abort_discards_session() {
         let (_dir, state, tokens) = open_state_local().await;
-        let token = tokens.generate_token("alice", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 

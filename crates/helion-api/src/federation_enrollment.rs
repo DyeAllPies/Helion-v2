@@ -456,7 +456,9 @@ impl FederationClusterStore {
         let mut scanned = 0usize;
         for mut record in records {
             // No envelope: nothing to rewrap; `reload` already logs it.
-            let Some(env) = record.token.as_ref() else { continue };
+            let Some(env) = record.token.as_ref() else {
+                continue;
+            };
             let version = env.kek_version;
             if version == active {
                 continue;
@@ -851,8 +853,11 @@ mod tests {
 
     fn new_ring() -> Arc<KeyRing> {
         Arc::new(
-            KeyRing::new(NonZeroU32::new(1).unwrap(), &[7u8; helion_secretstore::KEK_SIZE])
-                .unwrap(),
+            KeyRing::new(
+                NonZeroU32::new(1).unwrap(),
+                &[7u8; helion_secretstore::KEK_SIZE],
+            )
+            .unwrap(),
         )
     }
 
@@ -867,9 +872,8 @@ mod tests {
         let ring = new_ring();
         let live = Arc::new(EnrolledClusters::empty());
         let path = dir.path().join("federation");
-        let store = Arc::new(
-            FederationClusterStore::open(&path, ring.clone(), live.clone()).unwrap(),
-        );
+        let store =
+            Arc::new(FederationClusterStore::open(&path, ring.clone(), live.clone()).unwrap());
         (dir, store, live, ring, path)
     }
 
@@ -880,7 +884,8 @@ mod tests {
         Arc<EnrolledClusters>,
     ) {
         let (dir, store, live, _ring, _path) = open_store();
-        let auth_store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
+        let auth_store =
+            Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(auth_store, None).unwrap());
         let state = FederationEnrollmentApiState {
             store,
@@ -907,9 +912,14 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -925,7 +935,9 @@ mod tests {
     fn store_enroll_list_remove_round_trip() {
         let (_dir, store, live, _ring, _path) = open_store();
         store.enroll("a", URL_A, "tok-a", "alice").unwrap();
-        store.enroll("b", "https://cluster-b.example.com", "tok-b", "alice").unwrap();
+        store
+            .enroll("b", "https://cluster-b.example.com", "tok-b", "alice")
+            .unwrap();
 
         let listed = store.list().unwrap();
         let names: Vec<&str> = listed.iter().map(|c| c.name.as_str()).collect();
@@ -948,7 +960,10 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].name, "b");
 
-        assert!(matches!(store.remove("a"), Err(FederationClusterError::NotFound)));
+        assert!(matches!(
+            store.remove("a"),
+            Err(FederationClusterError::NotFound)
+        ));
     }
 
     #[test]
@@ -956,7 +971,10 @@ mod tests {
         let (_dir, store, live, _ring, _path) = open_store();
         store.enroll("a", URL_A, "first-tok", "alice").unwrap();
         let second = store.enroll("a", URL_A, "second-tok", "bob");
-        assert!(matches!(second, Err(FederationClusterError::AlreadyEnrolled)));
+        assert!(matches!(
+            second,
+            Err(FederationClusterError::AlreadyEnrolled)
+        ));
         let snap = live.snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].bearer_token, "first-tok");
@@ -975,7 +993,9 @@ mod tests {
         assert_eq!(snap[0].base_url, URL_A);
 
         let new_url = "https://cluster-a2.example.com";
-        store.rotate("a", Some(new_url), "new-tok-2", "carol").unwrap();
+        store
+            .rotate("a", Some(new_url), "new-tok-2", "carol")
+            .unwrap();
         let snap = live.snapshot();
         assert_eq!(snap[0].bearer_token, "new-tok-2");
         assert_eq!(snap[0].base_url, new_url);
@@ -1004,7 +1024,10 @@ mod tests {
 
         drop(store);
         let raw = std::fs::read(&path).unwrap();
-        assert!(!contains(&raw, TOK.as_bytes()), "token found in the db file");
+        assert!(
+            !contains(&raw, TOK.as_bytes()),
+            "token found in the db file"
+        );
         assert!(
             contains(&raw, b"federation/clusters/a"),
             "scan is vacuous: record key not found in the db file"
@@ -1026,10 +1049,16 @@ mod tests {
             "https://:pw@cluster-a.example.com",
         ] {
             let err = store.enroll("a", url, TOK, "alice").unwrap_err();
-            assert!(matches!(err, FederationClusterError::Validation(_)), "{url}");
+            assert!(
+                matches!(err, FederationClusterError::Validation(_)),
+                "{url}"
+            );
             let msg = err.to_string();
             for bad in ["@", "pw", "cluster-a"] {
-                assert!(!msg.contains(bad), "{url}: message {msg:?} contains {bad:?}");
+                assert!(
+                    !msg.contains(bad),
+                    "{url}: message {msg:?} contains {bad:?}"
+                );
             }
         }
         assert!(store.list().unwrap().is_empty());
@@ -1037,7 +1066,12 @@ mod tests {
 
         store.enroll("a", URL_A, TOK, "alice").unwrap();
         let err = store
-            .rotate("a", Some("https://user:pw@cluster-b.example.com"), "tok-2", "bob")
+            .rotate(
+                "a",
+                Some("https://user:pw@cluster-b.example.com"),
+                "tok-2",
+                "bob",
+            )
             .unwrap_err();
         assert!(matches!(err, FederationClusterError::Validation(_)));
         assert_eq!(live.snapshot()[0].base_url, URL_A);
@@ -1064,7 +1098,9 @@ mod tests {
     #[tokio::test]
     async fn http_enroll_list_rotate_delete_round_trip() {
         let (_dir, state, tokens, live) = open_state();
-        let admin = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let admin = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let c = auth_client(&admin);
         let base = format!("http://{addr}/admin/federation/clusters");
@@ -1121,7 +1157,9 @@ mod tests {
     #[tokio::test]
     async fn http_responses_never_carry_the_token() {
         let (_dir, state, tokens, _live) = open_state();
-        let admin = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let admin = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let c = auth_client(&admin);
         let base = format!("http://{addr}/admin/federation/clusters");
@@ -1164,7 +1202,10 @@ mod tests {
 
         for (status, text) in [&post, &list, &put, &bad_name, &bad_token] {
             for secret in [TOK, rotated, "leak me"] {
-                assert!(!text.contains(secret), "{status} response leaks {secret:?}: {text}");
+                assert!(
+                    !text.contains(secret),
+                    "{status} response leaks {secret:?}: {text}"
+                );
             }
             let v: serde_json::Value = serde_json::from_str(text).unwrap();
             assert!(v.get("bearer_token").is_none());
@@ -1177,7 +1218,9 @@ mod tests {
     #[tokio::test]
     async fn http_userinfo_base_url_is_400_and_not_echoed() {
         let (_dir, state, tokens, _live) = open_state();
-        let admin = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let admin = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let c = auth_client(&admin);
         let base = format!("http://{addr}/admin/federation/clusters");
@@ -1206,8 +1249,12 @@ mod tests {
     #[tokio::test]
     async fn http_non_admin_is_forbidden_and_anonymous_is_unauthorized() {
         let (_dir, state, tokens, live) = open_state();
-        let user = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
-        let admin = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let user = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let admin = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let c = auth_client(&user);
         let base = format!("http://{addr}/admin/federation/clusters");
@@ -1227,7 +1274,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 403);
-        assert_eq!(c.delete(format!("{base}/a")).send().await.unwrap().status(), 403);
+        assert_eq!(
+            c.delete(format!("{base}/a")).send().await.unwrap().status(),
+            403
+        );
 
         let anon = reqwest::Client::new().get(&base).send().await.unwrap();
         assert_eq!(anon.status(), 401);

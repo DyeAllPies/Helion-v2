@@ -65,7 +65,13 @@ struct ErrorResponse {
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
-    (status, Json(ErrorResponse { error: message.into() })).into_response()
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.into(),
+        }),
+    )
+        .into_response()
 }
 
 #[allow(clippy::result_large_err)] // the Err side is an already-built axum::response::Response; every caller returns it immediately rather than storing it
@@ -85,7 +91,9 @@ fn webhook_error_response(err: WebhookError) -> axum::response::Response {
 }
 
 fn iso8601(t: std::time::SystemTime) -> String {
-    time::OffsetDateTime::from(t).format(&time::format_description::well_known::Rfc3339).expect("valid timestamp")
+    time::OffsetDateTime::from(t)
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("valid timestamp")
 }
 
 /// Mirrors `WebhookResponse` — deliberately omits the signing secret.
@@ -141,18 +149,30 @@ struct WebhookCreateRequest {
 
 async fn create_webhook(
     State(state): State<WebhooksApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Json(req): Json<WebhookCreateRequest>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
         return resp;
     }
-    if let Err(resp) =
-        webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), &principal, &auth_method, "/webhooks").await
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/webhooks",
+    )
+    .await
     {
         return resp;
     }
-    match state.webhooks.create(&req.url, &req.topics, &req.secret, &principal.id()) {
+    match state
+        .webhooks
+        .create(&req.url, &req.topics, &req.secret, &principal.id())
+    {
         Ok(w) => (StatusCode::CREATED, Json(webhook_to_response(&w))).into_response(),
         Err(err) => webhook_error_response(err),
     }
@@ -160,20 +180,33 @@ async fn create_webhook(
 
 async fn list_webhooks(
     State(state): State<WebhooksApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
         return resp;
     }
-    if let Err(resp) =
-        webauthn_tier_check(state.webauthn_tier, state.audit.as_ref(), &principal, &auth_method, "/webhooks").await
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/webhooks",
+    )
+    .await
     {
         return resp;
     }
     match state.webhooks.list() {
         Ok(all) => {
             let webhooks: Vec<WebhookResponse> = all.iter().map(webhook_to_response).collect();
-            Json(WebhookListResponse { total: webhooks.len(), webhooks }).into_response()
+            Json(WebhookListResponse {
+                total: webhooks.len(),
+                webhooks,
+            })
+            .into_response()
         }
         Err(err) => webhook_error_response(err),
     }
@@ -181,7 +214,10 @@ async fn list_webhooks(
 
 async fn delete_webhook(
     State(state): State<WebhooksApiState>,
-    AuthenticatedClaims { principal, auth_method }: AuthenticatedClaims,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Path(id): Path<String>,
 ) -> axum::response::Response {
     if let Err(resp) = require_admin(&principal) {
@@ -212,14 +248,21 @@ mod tests {
 
     const TEST_SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-    fn open_state() -> (tempfile::TempDir, WebhooksApiState, Arc<helion_auth::TokenManager>) {
+    fn open_state() -> (
+        tempfile::TempDir,
+        WebhooksApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
         let dir = tempdir().unwrap();
         let webhooks = Arc::new(WebhookStore::open(dir.path().join("webhooks")).unwrap());
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let state = WebhooksApiState {
             webhooks,
-            auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
+            auth: AuthState {
+                tokens: Arc::clone(&tokens),
+                groups: None,
+            },
             audit: None,
             webauthn_tier: helion_webauthn::Tier::Off,
         };
@@ -239,15 +282,22 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("valid header value"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid header value"),
         );
-        reqwest::Client::builder().default_headers(headers).build().unwrap()
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn create_then_list_round_trips_without_secret() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -262,7 +312,11 @@ mod tests {
         assert_eq!(body["url"], "https://example.com/hook");
         assert!(body.get("secret").is_none());
 
-        let resp = client.get(format!("http://{addr}/webhooks")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/webhooks"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 1);
     }
@@ -270,7 +324,9 @@ mod tests {
     #[tokio::test]
     async fn create_rejects_31_byte_secret_and_accepts_32() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
         let post = |secret: String| {
@@ -282,7 +338,10 @@ mod tests {
         let resp = post("a".repeat(31)).await.unwrap();
         assert_eq!(resp.status(), 400);
         let body: serde_json::Value = resp.json().await.unwrap();
-        assert!(body["error"].as_str().unwrap().contains("at least 32 bytes"));
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("at least 32 bytes"));
         let resp = post("a".repeat(32)).await.unwrap();
         assert_eq!(resp.status(), 201);
         let body: serde_json::Value = resp.json().await.unwrap();
@@ -310,14 +369,17 @@ mod tests {
         let weak = serde_json::to_value(webhook_to_response(&webhook_with_secret("shh"))).unwrap();
         assert_eq!(weak["weak_secret"], true);
         assert!(weak.get("secret").is_none());
-        let strong = serde_json::to_value(webhook_to_response(&webhook_with_secret(TEST_SECRET))).unwrap();
+        let strong =
+            serde_json::to_value(webhook_to_response(&webhook_with_secret(TEST_SECRET))).unwrap();
         assert!(strong.get("weak_secret").is_none());
     }
 
     #[tokio::test]
     async fn non_admin_is_forbidden() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("bob", "user", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/webhooks"))
@@ -331,7 +393,9 @@ mod tests {
     #[tokio::test]
     async fn create_rejects_invalid_url() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let resp = auth_client(&token)
             .post(format!("http://{addr}/webhooks"))
@@ -345,7 +409,9 @@ mod tests {
     #[tokio::test]
     async fn delete_webhook_then_list_is_empty() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
         let client = auth_client(&token);
 
@@ -358,10 +424,18 @@ mod tests {
         let created: serde_json::Value = resp.json().await.unwrap();
         let id = created["id"].as_str().unwrap();
 
-        let resp = client.delete(format!("http://{addr}/webhooks/{id}")).send().await.unwrap();
+        let resp = client
+            .delete(format!("http://{addr}/webhooks/{id}"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 204);
 
-        let resp = client.get(format!("http://{addr}/webhooks")).send().await.unwrap();
+        let resp = client
+            .get(format!("http://{addr}/webhooks"))
+            .send()
+            .await
+            .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["total"], 0);
     }
@@ -369,9 +443,15 @@ mod tests {
     #[tokio::test]
     async fn delete_unknown_is_404() {
         let (_dir, state, tokens) = open_state();
-        let token = tokens.generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY).unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
         let addr = spawn(state).await;
-        let resp = auth_client(&token).delete(format!("http://{addr}/webhooks/nope")).send().await.unwrap();
+        let resp = auth_client(&token)
+            .delete(format!("http://{addr}/webhooks/nope"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 404);
     }
 }

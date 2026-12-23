@@ -153,7 +153,11 @@ impl Logger {
         )
     }
 
-    pub fn log_coordinator_start(&self, version: &str, principal: Option<&Principal>) -> Result<Event> {
+    pub fn log_coordinator_start(
+        &self,
+        version: &str,
+        principal: Option<&Principal>,
+    ) -> Result<Event> {
         let fallback = helion_authz::service::coordinator();
         let principal = principal.unwrap_or(&fallback);
         self.log(
@@ -164,7 +168,11 @@ impl Logger {
         )
     }
 
-    pub fn log_coordinator_stop(&self, reason: &str, principal: Option<&Principal>) -> Result<Event> {
+    pub fn log_coordinator_stop(
+        &self,
+        reason: &str,
+        principal: Option<&Principal>,
+    ) -> Result<Event> {
         let fallback = helion_authz::service::coordinator();
         let principal = principal.unwrap_or(&fallback);
         self.log(
@@ -200,7 +208,12 @@ impl Logger {
         self.log(EventType::SecretstoreRotate, actor, details, None)
     }
 
-    pub fn log_security_violation(&self, node_id: &str, job_id: &str, violation: &str) -> Result<Event> {
+    pub fn log_security_violation(
+        &self,
+        node_id: &str,
+        job_id: &str,
+        violation: &str,
+    ) -> Result<Event> {
         self.log(
             EventType::SecurityViolation,
             node_id,
@@ -241,7 +254,9 @@ impl Logger {
 
     /// Retrieves audit events matching `query`, newest first.
     pub fn query_events(&self, query: Query) -> Result<Vec<Event>> {
-        let raw = self.store.scan_raw(helion_persistence::PREFIX_AUDIT.as_bytes(), query.limit)?;
+        let raw = self
+            .store
+            .scan_raw(helion_persistence::PREFIX_AUDIT.as_bytes(), query.limit)?;
 
         let mut events: Vec<Event> = raw
             .iter()
@@ -319,7 +334,12 @@ mod tests {
         let p = Principal::user("alice", "admin");
 
         let event = logger
-            .log(EventType::AuthzDeny, "legacy-actor", serde_json::json!({}), Some(&p))
+            .log(
+                EventType::AuthzDeny,
+                "legacy-actor",
+                serde_json::json!({}),
+                Some(&p),
+            )
             .unwrap();
 
         assert_eq!(event.actor, "legacy-actor");
@@ -379,7 +399,12 @@ mod tests {
         for i in 0..5 {
             logger.log_job_submit("a", &format!("j{i}"), "cmd").unwrap();
         }
-        let events = logger.query_events(Query { limit: 2, ..Default::default() }).unwrap();
+        let events = logger
+            .query_events(Query {
+                limit: 2,
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(events.len(), 2);
     }
 

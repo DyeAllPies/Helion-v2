@@ -65,7 +65,9 @@ pub fn validate_version(v: &str) -> Result<(), Reason> {
     for &b in v.as_bytes() {
         let ok = matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'+');
         if !ok {
-            return Err(format!("version must match [A-Za-z0-9._+-] (got byte 0x{b:02x})"));
+            return Err(format!(
+                "version must match [A-Za-z0-9._+-] (got byte 0x{b:02x})"
+            ));
         }
     }
     Ok(())
@@ -96,7 +98,9 @@ pub fn validate_uri(uri: &str) -> Result<(), Reason> {
 /// frameworks don't need a code change. Rejects only control bytes/oversize.
 pub fn validate_framework(f: &str) -> Result<(), Reason> {
     if f.len() > MAX_FRAMEWORK_LEN {
-        return Err(format!("framework must not exceed {MAX_FRAMEWORK_LEN} bytes"));
+        return Err(format!(
+            "framework must not exceed {MAX_FRAMEWORK_LEN} bytes"
+        ));
     }
     for &b in f.as_bytes() {
         if b == 0 || b < 0x20 || b == 0x7f {
@@ -119,7 +123,9 @@ pub fn validate_tags(tags: &HashMap<String, String>) -> Result<(), Reason> {
             return Err("tag keys must not contain '=' or NUL".to_string());
         }
         if v.len() > MAX_TAG_VAL_LEN {
-            return Err(format!("tag values must not exceed {MAX_TAG_VAL_LEN} bytes"));
+            return Err(format!(
+                "tag values must not exceed {MAX_TAG_VAL_LEN} bytes"
+            ));
         }
         if v.contains('\0') {
             return Err("tag values must not contain NUL".to_string());
@@ -132,7 +138,9 @@ pub fn validate_tags(tags: &HashMap<String, String>) -> Result<(), Reason> {
 /// can't round-trip through JSON and would mislead analytics consumers.
 pub fn validate_metrics(metrics: &HashMap<String, f64>) -> Result<(), Reason> {
     if metrics.len() > MAX_METRIC_ENTRIES {
-        return Err(format!("metrics must not exceed {MAX_METRIC_ENTRIES} entries"));
+        return Err(format!(
+            "metrics must not exceed {MAX_METRIC_ENTRIES} entries"
+        ));
     }
     for (k, &v) in metrics {
         if k.is_empty() || k.len() > MAX_METRIC_KEY_LEN {
@@ -245,14 +253,20 @@ mod tests {
     #[test]
     fn model_accepts_full_lineage() {
         let mut m = valid_model();
-        m.source_dataset = Some(DatasetRef { name: "imagenet".into(), version: "v1".into() });
+        m.source_dataset = Some(DatasetRef {
+            name: "imagenet".into(),
+            version: "v1".into(),
+        });
         assert!(validate_model(&m).is_ok());
     }
 
     #[test]
     fn model_rejects_partial_lineage() {
         let mut m = valid_model();
-        m.source_dataset = Some(DatasetRef { name: "imagenet".into(), version: "".into() });
+        m.source_dataset = Some(DatasetRef {
+            name: "imagenet".into(),
+            version: "".into(),
+        });
         assert!(validate_model(&m).is_err());
     }
 

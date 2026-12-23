@@ -167,7 +167,11 @@ pub async fn rollback(pool: &PgPool) -> Result<Option<i32>, MigrationError> {
         .find(|m| m.version == max_version)
         .ok_or(MigrationError::NotFound(max_version))?;
 
-    tracing::info!(version = target.version, name = target.name, "rolling back migration");
+    tracing::info!(
+        version = target.version,
+        name = target.name,
+        "rolling back migration"
+    );
 
     let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
     sqlx::raw_sql(target.down)
@@ -190,7 +194,11 @@ pub async fn rollback(pool: &PgPool) -> Result<Option<i32>, MigrationError> {
         })?;
 
     tx.commit().await?;
-    tracing::info!(version = target.version, name = target.name, "migration rolled back");
+    tracing::info!(
+        version = target.version,
+        name = target.name,
+        "migration rolled back"
+    );
     Ok(Some(target.version))
 }
 
@@ -211,8 +219,18 @@ mod tests {
                 );
             }
             assert!(!m.name.is_empty(), "migration {i}: empty name");
-            assert!(!m.up.is_empty(), "migration {} ({}): empty up SQL", m.version, m.name);
-            assert!(!m.down.is_empty(), "migration {} ({}): empty down SQL", m.version, m.name);
+            assert!(
+                !m.up.is_empty(),
+                "migration {} ({}): empty up SQL",
+                m.version,
+                m.name
+            );
+            assert!(
+                !m.down.is_empty(),
+                "migration {} ({}): empty down SQL",
+                m.version,
+                m.name
+            );
         }
     }
 

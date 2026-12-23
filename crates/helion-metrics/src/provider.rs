@@ -146,7 +146,13 @@ mod tests {
         let provider = Provider::new(&jobs, &nodes);
         let m = provider.cluster_metrics(42);
 
-        assert_eq!(m.nodes, NodeMetrics { total: 5, healthy: 4 });
+        assert_eq!(
+            m.nodes,
+            NodeMetrics {
+                total: 5,
+                healthy: 4
+            }
+        );
         assert_eq!(
             m.jobs,
             JobMetrics {

@@ -73,11 +73,17 @@ pub async fn sweep_once(db: &impl RetentionDb, retention_days: i64) -> Vec<Sweep
         // Table/column names come from the compile-time constant list
         // above, not user input — safe to interpolate. `retention_days`
         // is an i64 interpolated directly into the interval literal.
-        let sql = format!("DELETE FROM {table} WHERE {col} < NOW() - INTERVAL '{retention_days} days'");
+        let sql =
+            format!("DELETE FROM {table} WHERE {col} < NOW() - INTERVAL '{retention_days} days'");
         let outcome = db.exec(&sql).await;
         if let Ok(rows) = &outcome {
             if *rows > 0 {
-                tracing::info!(table, rows_deleted = rows, retention_days, "analytics retention prune");
+                tracing::info!(
+                    table,
+                    rows_deleted = rows,
+                    retention_days,
+                    "analytics retention prune"
+                );
             }
         } else if let Err(err) = &outcome {
             tracing::error!(table, %err, "analytics retention prune failed");
@@ -116,7 +122,11 @@ where
     spawn_with_interval(db, retention_days, Duration::from_secs(24 * 60 * 60))
 }
 
-fn spawn_with_interval<DB>(db: DB, retention_days: i64, interval: Duration) -> Option<RetentionHandle>
+fn spawn_with_interval<DB>(
+    db: DB,
+    retention_days: i64,
+    interval: Duration,
+) -> Option<RetentionHandle>
 where
     DB: RetentionDb + 'static,
 {
@@ -174,7 +184,9 @@ mod tests {
         let execs = db.execs.lock().unwrap();
         for table in RETAINED_TABLES {
             assert!(
-                execs.iter().any(|s| s.contains(&format!("DELETE FROM {table} "))),
+                execs
+                    .iter()
+                    .any(|s| s.contains(&format!("DELETE FROM {table} "))),
                 "no DELETE for table {table}"
             );
         }
@@ -196,7 +208,9 @@ mod tests {
         ];
         for (table, col) in cases {
             assert!(
-                execs.iter().any(|s| s.contains(&format!("DELETE FROM {table} WHERE {col} < "))),
+                execs
+                    .iter()
+                    .any(|s| s.contains(&format!("DELETE FROM {table} WHERE {col} < "))),
                 "table {table}: no DELETE using time column {col}"
             );
         }
@@ -241,6 +255,9 @@ mod tests {
         handle.stop().await;
 
         let execs = db.execs.lock().unwrap();
-        assert!(!execs.is_empty(), "expected the initial sweep to run before the first tick");
+        assert!(
+            !execs.is_empty(),
+            "expected the initial sweep to run before the first tick"
+        );
     }
 }

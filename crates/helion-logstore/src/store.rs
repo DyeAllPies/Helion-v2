@@ -317,10 +317,7 @@ mod tests {
         // version's `confirmedFn == nil` runtime check unrepresentable —
         // callers can't pass "no callback" at all.
         let s = MemLogStore::new();
-        assert_eq!(
-            s.reconcile_confirmed(0, &|_, _| Ok(false)).unwrap(),
-            (0, 0)
-        );
+        assert_eq!(s.reconcile_confirmed(0, &|_, _| Ok(false)).unwrap(), (0, 0));
     }
 
     fn open_temp_persistent() -> (tempfile::TempDir, PersistentLogStore) {
@@ -366,12 +363,10 @@ mod tests {
         let key = helion_persistence::log_key("j1", 1);
         s.db.put_raw(&key, b"not json").unwrap();
 
-        let (deleted, scanned) = s
-            .reconcile_confirmed(0, &|_, _| Ok(true))
-            .unwrap();
+        let (deleted, scanned) = s.reconcile_confirmed(0, &|_, _| Ok(true)).unwrap();
         assert_eq!(deleted, 0);
         assert_eq!(scanned, 1); // counted as scanned even though undecodable, matching the Go original
-        // Still present — corrupt entries are left for the store's own TTL/GC.
+                                // Still present — corrupt entries are left for the store's own TTL/GC.
         assert_eq!(s.db.get_raw(&key).unwrap(), b"not json");
     }
 }

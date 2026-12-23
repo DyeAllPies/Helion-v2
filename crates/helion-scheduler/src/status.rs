@@ -83,7 +83,9 @@ mod tests {
 
     #[test]
     fn is_terminal_terminal_statuses() {
-        for s in [Completed, Failed, Timeout, Lost, Cancelled, Skipped, ServeReady] {
+        for s in [
+            Completed, Failed, Timeout, Lost, Cancelled, Skipped, ServeReady,
+        ] {
             assert!(s.is_terminal(), "{s:?} should be terminal");
         }
     }

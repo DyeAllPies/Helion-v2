@@ -20,7 +20,10 @@ pub struct NodeUsage {
 /// see resources actually free for new work rather than raw heartbeat
 /// totals. Nodes with no usage entry pass through unmodified. Mirrors
 /// `applyUsage`.
-pub fn apply_usage(nodes: &[NodeRecord], usage: Option<&HashMap<String, NodeUsage>>) -> Vec<NodeRecord> {
+pub fn apply_usage(
+    nodes: &[NodeRecord],
+    usage: Option<&HashMap<String, NodeUsage>>,
+) -> Vec<NodeRecord> {
     let Some(usage) = usage else {
         return nodes.to_vec();
     };
@@ -109,7 +112,14 @@ mod tests {
     fn subtracts_claimed_resources() {
         let nodes = vec![node("n1", 4000, 8_000_000_000, 2)];
         let mut usage = HashMap::new();
-        usage.insert("n1".to_string(), NodeUsage { cpu_millicores: 1000, memory_bytes: 2_000_000_000, gpus: 1 });
+        usage.insert(
+            "n1".to_string(),
+            NodeUsage {
+                cpu_millicores: 1000,
+                memory_bytes: 2_000_000_000,
+                gpus: 1,
+            },
+        );
         let out = apply_usage(&nodes, Some(&usage));
         assert_eq!(out[0].cpu_millicores, 3000);
         assert_eq!(out[0].total_mem_bytes, 6_000_000_000);
@@ -120,7 +130,14 @@ mod tests {
     fn saturates_at_zero_when_usage_exceeds_total() {
         let nodes = vec![node("n1", 1000, 1_000, 1)];
         let mut usage = HashMap::new();
-        usage.insert("n1".to_string(), NodeUsage { cpu_millicores: 5000, memory_bytes: 5_000, gpus: 9 });
+        usage.insert(
+            "n1".to_string(),
+            NodeUsage {
+                cpu_millicores: 5000,
+                memory_bytes: 5_000,
+                gpus: 9,
+            },
+        );
         let out = apply_usage(&nodes, Some(&usage));
         assert_eq!(out[0].cpu_millicores, 0);
         assert_eq!(out[0].total_mem_bytes, 0);
@@ -134,14 +151,24 @@ mod tests {
         let mut j1 = JobRecord::new("j1");
         j1.node_id = Some("n1".to_string());
         j1.spec = Some(JobSpec {
-            resources: Some(ResourceRequestRecord { cpu_millicores: 500, memory_bytes: 1_000, gpus: 1, ..Default::default() }),
+            resources: Some(ResourceRequestRecord {
+                cpu_millicores: 500,
+                memory_bytes: 1_000,
+                gpus: 1,
+                ..Default::default()
+            }),
             ..Default::default()
         });
 
         let mut j2 = JobRecord::new("j2");
         j2.node_id = Some("n1".to_string());
         j2.spec = Some(JobSpec {
-            resources: Some(ResourceRequestRecord { cpu_millicores: 250, memory_bytes: 2_000, gpus: 0, ..Default::default() }),
+            resources: Some(ResourceRequestRecord {
+                cpu_millicores: 250,
+                memory_bytes: 2_000,
+                gpus: 0,
+                ..Default::default()
+            }),
             ..Default::default()
         });
 
@@ -168,7 +195,13 @@ mod tests {
     fn node_without_usage_entry_passes_through() {
         let nodes = vec![node("n1", 4000, 0, 0), node("n2", 2000, 0, 0)];
         let mut usage = HashMap::new();
-        usage.insert("n1".to_string(), NodeUsage { cpu_millicores: 1000, ..Default::default() });
+        usage.insert(
+            "n1".to_string(),
+            NodeUsage {
+                cpu_millicores: 1000,
+                ..Default::default()
+            },
+        );
         let out = apply_usage(&nodes, Some(&usage));
         assert_eq!(out[1].cpu_millicores, 2000);
     }

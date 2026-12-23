@@ -197,7 +197,9 @@ pub fn judge(
     match anchor {
         Some(a) => match cosign::verify_leaf(cert_der, a) {
             Ok(LeafCosign::Verified) => Ok(()),
-            Ok(LeafCosign::Absent) => classical(at, cert_der, ClassicalReason::NoCoSignature, policy),
+            Ok(LeafCosign::Absent) => {
+                classical(at, cert_der, ClassicalReason::NoCoSignature, policy)
+            }
             Err(e) => {
                 policy.emit(&CosignEvent::Rejected {
                     at,

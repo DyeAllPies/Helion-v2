@@ -40,7 +40,9 @@ pub struct RegistryStore {
 
 impl RegistryStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self { persistence: PersistenceStore::open(path)? })
+        Ok(Self {
+            persistence: PersistenceStore::open(path)?,
+        })
     }
 
     pub fn with_persistence(persistence: PersistenceStore) -> Self {
@@ -67,14 +69,19 @@ impl RegistryStore {
     /// Mirrors `GetDataset`.
     pub fn get_dataset(&self, name: &str, version: &str) -> Result<Dataset> {
         let key = helion_persistence::dataset_key(name, version);
-        let mut d = self.persistence.get::<Dataset>(&key).map_err(map_not_found)?;
+        let mut d = self
+            .persistence
+            .get::<Dataset>(&key)
+            .map_err(map_not_found)?;
         backfill_owner(&mut d.owner_principal, &d.created_by);
         Ok(d)
     }
 
     /// Mirrors `ListDatasets`: newest-first, 1-indexed pagination.
     pub fn list_datasets(&self, page: usize, size: usize) -> Result<(Vec<Dataset>, usize)> {
-        let mut all = self.persistence.list::<Dataset>(helion_persistence::PREFIX_DATASETS.as_bytes())?;
+        let mut all = self
+            .persistence
+            .list::<Dataset>(helion_persistence::PREFIX_DATASETS.as_bytes())?;
         for d in &mut all {
             backfill_owner(&mut d.owner_principal, &d.created_by);
         }
@@ -85,21 +92,29 @@ impl RegistryStore {
     /// Mirrors `DeleteDataset`.
     pub fn delete_dataset(&self, name: &str, version: &str) -> Result<()> {
         let key = helion_persistence::dataset_key(name, version);
-        self.persistence.get::<Dataset>(&key).map_err(map_not_found)?;
+        self.persistence
+            .get::<Dataset>(&key)
+            .map_err(map_not_found)?;
         self.persistence.delete(&key)?;
         Ok(())
     }
 
     /// Mirrors `CountDatasets`.
     pub fn count_datasets(&self) -> Result<usize> {
-        Ok(self.persistence.list::<Dataset>(helion_persistence::PREFIX_DATASETS.as_bytes())?.len())
+        Ok(self
+            .persistence
+            .list::<Dataset>(helion_persistence::PREFIX_DATASETS.as_bytes())?
+            .len())
     }
 
     /// Mirrors `UpdateDatasetShares`: read-modify-write, replacing only
     /// `shares` — every other field is untouched.
     pub fn update_dataset_shares(&self, name: &str, version: &str, shares: &[Share]) -> Result<()> {
         let key = helion_persistence::dataset_key(name, version);
-        let mut d = self.persistence.get::<Dataset>(&key).map_err(map_not_found)?;
+        let mut d = self
+            .persistence
+            .get::<Dataset>(&key)
+            .map_err(map_not_found)?;
         d.set_shares(shares);
         self.persistence.put(&key, &d)?;
         Ok(())
@@ -142,7 +157,9 @@ impl RegistryStore {
 
     /// Mirrors `ListModels`: newest-first, 1-indexed pagination.
     pub fn list_models(&self, page: usize, size: usize) -> Result<(Vec<Model>, usize)> {
-        let mut all = self.persistence.list::<Model>(helion_persistence::PREFIX_MODELS.as_bytes())?;
+        let mut all = self
+            .persistence
+            .list::<Model>(helion_persistence::PREFIX_MODELS.as_bytes())?;
         for m in &mut all {
             backfill_owner(&mut m.owner_principal, &m.created_by);
         }
@@ -160,7 +177,10 @@ impl RegistryStore {
 
     /// Mirrors `CountModels`.
     pub fn count_models(&self) -> Result<usize> {
-        Ok(self.persistence.list::<Model>(helion_persistence::PREFIX_MODELS.as_bytes())?.len())
+        Ok(self
+            .persistence
+            .list::<Model>(helion_persistence::PREFIX_MODELS.as_bytes())?
+            .len())
     }
 
     /// Mirrors `UpdateModelShares`.
@@ -180,8 +200,13 @@ impl RegistryStore {
         if source_job_id.is_empty() {
             return Ok(Vec::new());
         }
-        let all = self.persistence.list::<Model>(helion_persistence::PREFIX_MODELS.as_bytes())?;
-        Ok(all.into_iter().filter(|m| m.source_job_id == source_job_id).collect())
+        let all = self
+            .persistence
+            .list::<Model>(helion_persistence::PREFIX_MODELS.as_bytes())?;
+        Ok(all
+            .into_iter()
+            .filter(|m| m.source_job_id == source_job_id)
+            .collect())
     }
 }
 
@@ -218,7 +243,10 @@ fn paginate<T>(all: Vec<T>, page: usize, size: usize) -> (Vec<T>, usize) {
         return (Vec::new(), total);
     }
     let end = (start + size).min(total);
-    (all.into_iter().skip(start).take(end - start).collect(), total)
+    (
+        all.into_iter().skip(start).take(end - start).collect(),
+        total,
+    )
 }
 
 #[cfg(test)]
@@ -263,7 +291,9 @@ mod tests {
     fn register_duplicate_dataset_rejected() {
         let (_dir, store) = open_temp();
         store.register_dataset(dataset("imagenet", "v1")).unwrap();
-        let err = store.register_dataset(dataset("imagenet", "v1")).unwrap_err();
+        let err = store
+            .register_dataset(dataset("imagenet", "v1"))
+            .unwrap_err();
         assert!(matches!(err, RegistryError::AlreadyExists));
     }
 
@@ -288,13 +318,19 @@ mod tests {
         let (_dir, store) = open_temp();
         store.register_dataset(dataset("imagenet", "v1")).unwrap();
         store.delete_dataset("imagenet", "v1").unwrap();
-        assert!(matches!(store.get_dataset("imagenet", "v1").unwrap_err(), RegistryError::NotFound));
+        assert!(matches!(
+            store.get_dataset("imagenet", "v1").unwrap_err(),
+            RegistryError::NotFound
+        ));
     }
 
     #[test]
     fn delete_missing_dataset_not_found() {
         let (_dir, store) = open_temp();
-        assert!(matches!(store.delete_dataset("nope", "v1").unwrap_err(), RegistryError::NotFound));
+        assert!(matches!(
+            store.delete_dataset("nope", "v1").unwrap_err(),
+            RegistryError::NotFound
+        ));
     }
 
     #[test]
@@ -337,7 +373,9 @@ mod tests {
             granted_by: "user:owner".into(),
             granted_at: std::time::SystemTime::now(),
         }];
-        store.update_dataset_shares("imagenet", "v1", &shares).unwrap();
+        store
+            .update_dataset_shares("imagenet", "v1", &shares)
+            .unwrap();
         let got = store.get_dataset("imagenet", "v1").unwrap();
         assert_eq!(got.shares().len(), 1);
         assert_eq!(got.uri, "s3://bucket/x");
@@ -346,7 +384,10 @@ mod tests {
     #[test]
     fn update_shares_unknown_dataset_not_found() {
         let (_dir, store) = open_temp();
-        assert!(matches!(store.update_dataset_shares("nope", "v1", &[]).unwrap_err(), RegistryError::NotFound));
+        assert!(matches!(
+            store.update_dataset_shares("nope", "v1", &[]).unwrap_err(),
+            RegistryError::NotFound
+        ));
     }
 
     #[test]
@@ -379,7 +420,10 @@ mod tests {
     fn register_duplicate_model_rejected() {
         let (_dir, store) = open_temp();
         store.register_model(model("resnet", "v1")).unwrap();
-        assert!(matches!(store.register_model(model("resnet", "v1")).unwrap_err(), RegistryError::AlreadyExists));
+        assert!(matches!(
+            store.register_model(model("resnet", "v1")).unwrap_err(),
+            RegistryError::AlreadyExists
+        ));
     }
 
     #[test]
@@ -396,7 +440,10 @@ mod tests {
     #[test]
     fn latest_model_missing_name_not_found() {
         let (_dir, store) = open_temp();
-        assert!(matches!(store.latest_model("nope").unwrap_err(), RegistryError::NotFound));
+        assert!(matches!(
+            store.latest_model("nope").unwrap_err(),
+            RegistryError::NotFound
+        ));
     }
 
     #[test]
@@ -415,7 +462,10 @@ mod tests {
         let (_dir, store) = open_temp();
         store.register_model(model("resnet", "v1")).unwrap();
         store.delete_model("resnet", "v1").unwrap();
-        assert!(matches!(store.get_model("resnet", "v1").unwrap_err(), RegistryError::NotFound));
+        assert!(matches!(
+            store.get_model("resnet", "v1").unwrap_err(),
+            RegistryError::NotFound
+        ));
     }
 
     #[test]
@@ -471,14 +521,19 @@ mod tests {
     fn list_by_source_job_no_match_returns_empty_not_error() {
         let (_dir, store) = open_temp();
         store.register_model(model("resnet", "v1")).unwrap();
-        assert!(store.list_by_source_job("nonexistent-job").unwrap().is_empty());
+        assert!(store
+            .list_by_source_job("nonexistent-job")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn dataset_and_model_share_a_name_without_key_collision() {
         // datasets/x/v1 vs models/x/v1 are disjoint prefixes.
         let (_dir, store) = open_temp();
-        store.register_dataset(dataset("shared-name", "v1")).unwrap();
+        store
+            .register_dataset(dataset("shared-name", "v1"))
+            .unwrap();
         store.register_model(model("shared-name", "v1")).unwrap();
         assert!(store.get_dataset("shared-name", "v1").is_ok());
         assert!(store.get_model("shared-name", "v1").is_ok());

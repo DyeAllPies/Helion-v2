@@ -349,9 +349,13 @@ mod tests {
         helion_pqcrypto::ca::ensure_crypto_provider();
         let dir = tempfile::tempdir().expect("tempdir");
         let store = helion_persistence::Store::open(dir.path().join("db")).expect("open");
-        let first =
-            Bundle::load_or_create_coordinator_bundle(&store, None, DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65)
-                .unwrap();
+        let first = Bundle::load_or_create_coordinator_bundle(
+            &store,
+            None,
+            DEFAULT_COORDINATOR_IDENTITY,
+            PqcDsa::MlDsa65,
+        )
+        .unwrap();
         for key in [
             helion_persistence::ca_cert_key(),
             helion_persistence::ca_key_key(),
@@ -362,9 +366,13 @@ mod tests {
                 Err(helion_persistence::Error::NotFound)
             ));
         }
-        let second =
-            Bundle::load_or_create_coordinator_bundle(&store, None, DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65)
-                .unwrap();
+        let second = Bundle::load_or_create_coordinator_bundle(
+            &store,
+            None,
+            DEFAULT_COORDINATOR_IDENTITY,
+            PqcDsa::MlDsa65,
+        )
+        .unwrap();
         assert_ne!(first.ca.cert_pem(), second.ca.cert_pem());
     }
 
@@ -424,7 +432,8 @@ mod tests {
         let first = Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(7)),
-            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
+            DEFAULT_COORDINATOR_IDENTITY,
+            PqcDsa::MlDsa65,
         )
         .unwrap();
         assert_eq!(
@@ -435,14 +444,17 @@ mod tests {
             store.get_raw(&helion_persistence::ca_key_key()),
             Err(helion_persistence::Error::NotFound)
         ));
-        let enc = store.get_raw(&helion_persistence::ca_key_enc_key()).unwrap();
+        let enc = store
+            .get_raw(&helion_persistence::ca_key_enc_key())
+            .unwrap();
         assert!(!enc.windows(11).any(|w| w == b"PRIVATE KEY"));
 
         let node = Bundle::new_node_bundle(first.ca.clone(), "node-1").unwrap();
         let second = Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(7)),
-            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
+            DEFAULT_COORDINATOR_IDENTITY,
+            PqcDsa::MlDsa65,
         )
         .unwrap();
         assert_eq!(second.ca.cert_pem(), first.ca.cert_pem());
@@ -473,16 +485,20 @@ mod tests {
         let first = Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(7)),
-            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
+            DEFAULT_COORDINATOR_IDENTITY,
+            PqcDsa::MlDsa65,
         )
         .unwrap();
         let cert_before = store.get_raw(&helion_persistence::ca_cert_key()).unwrap();
-        let enc_before = store.get_raw(&helion_persistence::ca_key_enc_key()).unwrap();
+        let enc_before = store
+            .get_raw(&helion_persistence::ca_key_enc_key())
+            .unwrap();
 
         let second = Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(9)),
-            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
+            DEFAULT_COORDINATOR_IDENTITY,
+            PqcDsa::MlDsa65,
         );
         assert!(matches!(&second, Err(e) if !matches!(e, Error::SecretLocked)));
         assert_eq!(
@@ -490,14 +506,17 @@ mod tests {
             cert_before
         );
         assert_eq!(
-            store.get_raw(&helion_persistence::ca_key_enc_key()).unwrap(),
+            store
+                .get_raw(&helion_persistence::ca_key_enc_key())
+                .unwrap(),
             enc_before
         );
 
         let third = Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(7)),
-            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
+            DEFAULT_COORDINATOR_IDENTITY,
+            PqcDsa::MlDsa65,
         )
         .unwrap();
         assert_eq!(third.ca.cert_pem(), first.ca.cert_pem());
@@ -511,14 +530,16 @@ mod tests {
         Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(7)),
-            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
+            DEFAULT_COORDINATOR_IDENTITY,
+            PqcDsa::MlDsa65,
         )
         .unwrap();
         let cert_before = store.get_raw(&helion_persistence::ca_cert_key()).unwrap();
         let second = Bundle::load_or_create_coordinator_bundle(
             &store,
             None,
-            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
+            DEFAULT_COORDINATOR_IDENTITY,
+            PqcDsa::MlDsa65,
         );
         assert!(matches!(second, Err(Error::SecretLocked)));
         assert_eq!(

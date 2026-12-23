@@ -28,7 +28,11 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     pub fn new(rate: f64, burst: f64) -> Self {
-        Self { rate, burst, buckets: Mutex::new(HashMap::new()) }
+        Self {
+            rate,
+            burst,
+            buckets: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Returns true if `subject` has a token available, consuming one if so.
@@ -37,9 +41,16 @@ impl RateLimiter {
     pub fn allow(&self, subject: &str) -> bool {
         let now = Instant::now();
         let mut buckets = self.buckets.lock().unwrap();
-        let bucket = buckets.entry(subject.to_string()).or_insert_with(|| Bucket { tokens: self.burst, last_refill: now });
+        let bucket = buckets
+            .entry(subject.to_string())
+            .or_insert_with(|| Bucket {
+                tokens: self.burst,
+                last_refill: now,
+            });
 
-        let elapsed = now.saturating_duration_since(bucket.last_refill).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * self.rate).min(self.burst);
         bucket.last_refill = now;
 

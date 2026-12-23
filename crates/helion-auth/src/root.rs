@@ -44,6 +44,9 @@ pub fn write_root_token(token: &str, path: impl AsRef<Path>) -> Result<()> {
         }
     }
     fs::write(path, token.as_bytes()).map_err(|e| Error::Other(e.to_string()))?;
-    println!("root token written to {} (mode 0600 unavailable on this platform)", path.display());
+    println!(
+        "root token written to {} (mode 0600 unavailable on this platform)",
+        path.display()
+    );
     Ok(())
 }

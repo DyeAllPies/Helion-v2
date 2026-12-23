@@ -76,9 +76,13 @@ mod tests {
     }
 
     fn app_with_limiter(limiter: &'static RateLimiter) -> Router {
-        Router::new().route("/", get(handler)).layer(axum::middleware::from_fn(
-            move |req: Request, next: Next| async move { global_rate_limit(limiter, req, next).await },
-        ))
+        Router::new()
+            .route("/", get(handler))
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| async move {
+                    global_rate_limit(limiter, req, next).await
+                },
+            ))
     }
 
     fn request_from(ip: &str) -> Request<Body> {
@@ -140,13 +144,22 @@ mod tests {
     #[tokio::test]
     async fn real_listener_propagates_connect_info() {
         let limiter: &'static RateLimiter = Box::leak(Box::new(RateLimiter::new(0.001, 1.0)));
-        let app = Router::new().route("/", get(handler)).layer(axum::middleware::from_fn(
-            move |req: Request, next: Next| async move { global_rate_limit(limiter, req, next).await },
-        ));
+        let app = Router::new()
+            .route("/", get(handler))
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| async move {
+                    global_rate_limit(limiter, req, next).await
+                },
+            ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
         });
 
         let client = reqwest::Client::new();

@@ -60,7 +60,10 @@ pub fn provider_posture(p: &CryptoProvider) -> KxPosture {
     let offers_hybrid = p.kx_groups.iter().any(|g| {
         g.name() == NamedGroup::X25519MLKEM768 || g.name() == crate::tls_kx::named_group()
     });
-    KxPosture { first_group, offers_hybrid }
+    KxPosture {
+        first_group,
+        offers_hybrid,
+    }
 }
 
 fn refusal(label: &str, first_group: &str) -> Error {
@@ -82,12 +85,20 @@ pub fn enforce_provider(label: &str, required: bool, p: &CryptoProvider) -> Resu
 }
 
 /// [`enforce_provider`] on the provider a `ServerConfig` carries.
-pub fn enforce_server_config(label: &str, required: bool, cfg: &rustls::ServerConfig) -> Result<KxPosture> {
+pub fn enforce_server_config(
+    label: &str,
+    required: bool,
+    cfg: &rustls::ServerConfig,
+) -> Result<KxPosture> {
     enforce_provider(label, required, cfg.crypto_provider())
 }
 
 /// [`enforce_provider`] on the provider a `ClientConfig` carries.
-pub fn enforce_client_config(label: &str, required: bool, cfg: &rustls::ClientConfig) -> Result<KxPosture> {
+pub fn enforce_client_config(
+    label: &str,
+    required: bool,
+    cfg: &rustls::ClientConfig,
+) -> Result<KxPosture> {
     enforce_provider(label, required, cfg.crypto_provider())
 }
 
@@ -98,6 +109,9 @@ pub fn enforce_process_default(label: &str, required: bool) -> Result<KxPosture>
     match CryptoProvider::get_default() {
         Some(p) => enforce_provider(label, required, p),
         None if required => Err(refusal(label, "none")),
-        None => Ok(KxPosture { first_group: "none".to_string(), offers_hybrid: false }),
+        None => Ok(KxPosture {
+            first_group: "none".to_string(),
+            offers_hybrid: false,
+        }),
     }
 }

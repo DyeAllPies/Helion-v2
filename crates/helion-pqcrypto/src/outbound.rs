@@ -68,11 +68,15 @@ pub fn outbound_provider(pqc_required: bool) -> rustls::crypto::CryptoProvider {
 
 /// A client config over [`outbound_provider`] trusting `roots`, with ALPN
 /// `http/1.1`. TLS 1.2 and 1.3 stay enabled for third-party servers.
-pub fn client_config_with_roots(pqc_required: bool, roots: rustls::RootCertStore) -> Result<rustls::ClientConfig> {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(outbound_provider(pqc_required)))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+pub fn client_config_with_roots(
+    pqc_required: bool,
+    roots: rustls::RootCertStore,
+) -> Result<rustls::ClientConfig> {
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(outbound_provider(pqc_required)))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -82,6 +86,8 @@ pub fn client_config_with_roots(pqc_required: bool, roots: rustls::RootCertStore
 /// fallback; strict offers only the hybrid groups of the level (see
 /// [`outbound_provider_for`]).
 pub fn client_config(pqc_required: bool) -> Result<rustls::ClientConfig> {
-    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
     client_config_with_roots(pqc_required, roots)
 }

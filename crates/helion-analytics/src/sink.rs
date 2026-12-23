@@ -122,7 +122,10 @@ impl<D: SinkDb + 'static> Sink<D> {
     pub fn new(db: D, cfg: SinkConfig) -> Self {
         Self {
             db: Arc::new(db),
-            state: Arc::new(State { cfg, buf: StdMutex::new(Vec::with_capacity(cfg.batch_size)) }),
+            state: Arc::new(State {
+                cfg,
+                buf: StdMutex::new(Vec::with_capacity(cfg.batch_size)),
+            }),
             cancel: None,
             task: None,
         }
@@ -232,7 +235,11 @@ mod tests {
         let bus = EventBus::default();
         let mut sink = Sink::new(
             MockDb::default(),
-            SinkConfig { batch_size: 3, flush_interval: Duration::from_secs(3600), buffer_limit: 100 },
+            SinkConfig {
+                batch_size: 3,
+                flush_interval: Duration::from_secs(3600),
+                buffer_limit: 100,
+            },
         );
         sink.start(&bus);
 
@@ -250,7 +257,11 @@ mod tests {
         let bus = EventBus::default();
         let mut sink = Sink::new(
             MockDb::default(),
-            SinkConfig { batch_size: 100, flush_interval: Duration::from_secs(3600), buffer_limit: 100 },
+            SinkConfig {
+                batch_size: 100,
+                flush_interval: Duration::from_secs(3600),
+                buffer_limit: 100,
+            },
         );
         sink.start(&bus);
 
@@ -265,10 +276,17 @@ mod tests {
     #[tokio::test]
     async fn failed_flush_rebuffers_for_retry() {
         let bus = EventBus::default();
-        let db = MockDb { fail_first_n: AtomicUsize::new(1), ..Default::default() };
+        let db = MockDb {
+            fail_first_n: AtomicUsize::new(1),
+            ..Default::default()
+        };
         let mut sink = Sink::new(
             db,
-            SinkConfig { batch_size: 1, flush_interval: Duration::from_secs(3600), buffer_limit: 100 },
+            SinkConfig {
+                batch_size: 1,
+                flush_interval: Duration::from_secs(3600),
+                buffer_limit: 100,
+            },
         );
         sink.start(&bus);
 
@@ -283,7 +301,14 @@ mod tests {
 
     #[test]
     fn buffer_full_drops_oldest() {
-        let state = State { cfg: SinkConfig { batch_size: 100, flush_interval: Duration::from_secs(1), buffer_limit: 2 }, buf: StdMutex::new(vec![]) };
+        let state = State {
+            cfg: SinkConfig {
+                batch_size: 100,
+                flush_interval: Duration::from_secs(1),
+                buffer_limit: 2,
+            },
+            buf: StdMutex::new(vec![]),
+        };
         assert!(state.append_and_maybe_take(evt("a")).is_none());
         assert!(state.append_and_maybe_take(evt("b")).is_none());
         assert!(state.append_and_maybe_take(evt("c")).is_none());

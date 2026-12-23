@@ -70,7 +70,11 @@ fn parse_cn_and_serial(der: &[u8]) -> Option<VerifiedPeerCert> {
         .and_then(|attr| attr.as_str().ok())
         .filter(|s| !s.is_empty())?
         .to_string();
-    let serial_hex = cert.raw_serial().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let serial_hex = cert
+        .raw_serial()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     Some(VerifiedPeerCert { cn, serial_hex })
 }
 

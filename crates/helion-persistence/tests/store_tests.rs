@@ -152,34 +152,51 @@ fn list_prefix_isolation() {
 #[test]
 fn scan_raw_returns_raw_bytes_under_prefix_in_key_order() {
     let (_dir, s) = open_fresh();
-    s.put_raw(&helion_persistence::node_key("n1"), b"first").unwrap();
-    s.put_raw(&helion_persistence::node_key("n2"), b"second").unwrap();
-    s.put_raw(&helion_persistence::job_key("j1"), b"noise").unwrap();
+    s.put_raw(&helion_persistence::node_key("n1"), b"first")
+        .unwrap();
+    s.put_raw(&helion_persistence::node_key("n2"), b"second")
+        .unwrap();
+    s.put_raw(&helion_persistence::job_key("j1"), b"noise")
+        .unwrap();
 
-    let values = s.scan_raw(helion_persistence::PREFIX_NODES.as_bytes(), 0).unwrap();
+    let values = s
+        .scan_raw(helion_persistence::PREFIX_NODES.as_bytes(), 0)
+        .unwrap();
     assert_eq!(values, vec![b"first".to_vec(), b"second".to_vec()]);
 }
 
 #[test]
 fn scan_raw_respects_limit() {
     let (_dir, s) = open_fresh();
-    s.put_raw(&helion_persistence::node_key("n1"), b"a").unwrap();
-    s.put_raw(&helion_persistence::node_key("n2"), b"b").unwrap();
-    s.put_raw(&helion_persistence::node_key("n3"), b"c").unwrap();
+    s.put_raw(&helion_persistence::node_key("n1"), b"a")
+        .unwrap();
+    s.put_raw(&helion_persistence::node_key("n2"), b"b")
+        .unwrap();
+    s.put_raw(&helion_persistence::node_key("n3"), b"c")
+        .unwrap();
 
-    let values = s.scan_raw(helion_persistence::PREFIX_NODES.as_bytes(), 2).unwrap();
+    let values = s
+        .scan_raw(helion_persistence::PREFIX_NODES.as_bytes(), 2)
+        .unwrap();
     assert_eq!(values.len(), 2);
 }
 
 #[test]
 fn scan_raw_skips_expired_entries() {
     let (_dir, s) = open_fresh();
-    s.put_raw_with_ttl(&helion_persistence::node_key("n1"), b"expired", Duration::from_nanos(1))
-        .unwrap();
+    s.put_raw_with_ttl(
+        &helion_persistence::node_key("n1"),
+        b"expired",
+        Duration::from_nanos(1),
+    )
+    .unwrap();
     std::thread::sleep(Duration::from_millis(5));
-    s.put_raw(&helion_persistence::node_key("n2"), b"alive").unwrap();
+    s.put_raw(&helion_persistence::node_key("n2"), b"alive")
+        .unwrap();
 
-    let values = s.scan_raw(helion_persistence::PREFIX_NODES.as_bytes(), 0).unwrap();
+    let values = s
+        .scan_raw(helion_persistence::PREFIX_NODES.as_bytes(), 0)
+        .unwrap();
     assert_eq!(values, vec![b"alive".to_vec()]);
 }
 

@@ -72,7 +72,10 @@ mod tests {
         counters.inc_auth_fail("invalid_signature");
 
         assert_eq!(
-            counters.auth_fail_total.with_label_values(&["expired"]).get(),
+            counters
+                .auth_fail_total
+                .with_label_values(&["expired"])
+                .get(),
             2.0
         );
         assert_eq!(

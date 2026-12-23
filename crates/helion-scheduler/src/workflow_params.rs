@@ -48,7 +48,9 @@ pub fn substitute_params_map(
     if params.is_empty() || m.is_empty() {
         return m.clone();
     }
-    m.iter().map(|(k, v)| (k.clone(), substitute_params(v, params))).collect()
+    m.iter()
+        .map(|(k, v)| (k.clone(), substitute_params(v, params)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -56,7 +58,10 @@ mod tests {
     use super::*;
 
     fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     // ── substitute_params ────────────────────────────────────────────
@@ -94,7 +99,10 @@ mod tests {
     #[test]
     fn mixed_known_and_unknown_placeholders() {
         let p = params(&[("known", "yes")]);
-        assert_eq!(substitute_params("{{known}} {{unknown}}", &p), "yes {{unknown}}");
+        assert_eq!(
+            substitute_params("{{known}} {{unknown}}", &p),
+            "yes {{unknown}}"
+        );
     }
 
     // ── substitute_params_slice ──────────────────────────────────────
@@ -150,7 +158,10 @@ mod tests {
         let mut m = HashMap::new();
         m.insert("DATASET_PATH".to_string(), "{{dataset}}".to_string());
         let out = substitute_params_map(&m, &p);
-        assert_eq!(out.get("DATASET_PATH"), Some(&"s3://bucket/data".to_string()));
+        assert_eq!(
+            out.get("DATASET_PATH"),
+            Some(&"s3://bucket/data".to_string())
+        );
     }
 
     #[test]

@@ -51,7 +51,10 @@ pub struct RevocationRecord {
 /// `0x` prefix. Rejects empty, non-hex, or (>64 char) overlong input.
 pub fn normalize_serial_hex(s: &str) -> Result<String> {
     let s = s.trim();
-    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     if s.is_empty() {
         return Err(Error::InvalidSerial("empty".to_string()));
     }
@@ -136,7 +139,10 @@ impl RevocationStore {
         let Ok(norm) = normalize_serial_hex(serial_hex) else {
             return false;
         };
-        self.cache.read().expect("revocation cache lock").contains_key(&norm)
+        self.cache
+            .read()
+            .expect("revocation cache lock")
+            .contains_key(&norm)
     }
 
     pub fn get(&self, serial_hex: &str) -> Result<RevocationRecord> {

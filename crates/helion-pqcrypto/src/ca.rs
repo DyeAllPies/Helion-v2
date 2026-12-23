@@ -3,8 +3,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
-    Issuer, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::{Duration as TimeDuration, OffsetDateTime};
@@ -274,13 +274,17 @@ impl CA {
         let (_, probe_cert) = x509_parser::certificate::X509Certificate::from_der(probe.der())
             .map_err(|e| Error::InvalidInput(format!("parse CA probe DER: {e}")))?;
         if probe_cert.public_key().raw != cert.public_key().raw {
-            return Err(Error::InvalidInput("persisted CA key does not match CA cert".into()));
+            return Err(Error::InvalidInput(
+                "persisted CA key does not match CA cert".into(),
+            ));
         }
         // The probe's subject is the DN `root_params` rebuilds, which `Issuer`
         // uses as the issuer of every cert this CA signs; if it drifted from
         // the persisted cert's, issued certs would not chain to it.
         if probe_cert.subject().as_raw() != cert.subject().as_raw() {
-            return Err(Error::InvalidInput("persisted CA cert subject does not match the CA's root DN".into()));
+            return Err(Error::InvalidInput(
+                "persisted CA cert subject does not match the CA's root DN".into(),
+            ));
         }
 
         let anchor = cosign::parse_anchor_public_key(pem_obj.contents())?;
@@ -336,8 +340,7 @@ impl CA {
         let serial = fresh_serial();
         params.serial_number = Some(serial.into());
         params.not_before = OffsetDateTime::now_utc();
-        params.not_after =
-            params.not_before + TimeDuration::hours(DEFAULT_NODE_TTL_HOURS);
+        params.not_after = params.not_before + TimeDuration::hours(DEFAULT_NODE_TTL_HOURS);
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -546,8 +549,11 @@ impl CA {
         let verifier = builder.build()?;
         // The ECDSA chain stays rustls's; the wrapper adds the ML-DSA
         // co-signature check under this CA's own key.
-        let verifier =
-            cosign_tls::wrap_client_verifier(verifier, self.mldsa_public_key(), self.cosign_policy())?;
+        let verifier = cosign_tls::wrap_client_verifier(
+            verifier,
+            self.mldsa_public_key(),
+            self.cosign_policy(),
+        )?;
 
         let cfg = rustls::ServerConfig::builder_with_protocol_versions(TLS13_ONLY)
             .with_client_cert_verifier(verifier)
@@ -619,10 +625,7 @@ impl CA {
 /// rcgen's `Issuer::new(params, key)` takes the issuer DN from these params,
 /// so a restored CA must rebuild the same DN or the certs it issues will not
 /// chain to the persisted cert.
-fn root_params(
-    not_before: OffsetDateTime,
-    not_after: OffsetDateTime,
-) -> Result<CertificateParams> {
+fn root_params(not_before: OffsetDateTime, not_after: OffsetDateTime) -> Result<CertificateParams> {
     let mut params = CertificateParams::new(vec!["helion-ca".to_string()])?;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::OrganizationName, "Helion Cluster");
@@ -669,9 +672,8 @@ pub fn tls13_client_config(
         .dangerous()
         .with_custom_certificate_verifier(verifier);
     let cfg = match identity {
-        Some((cert_pem, key_pem)) => {
-            builder.with_client_auth_cert(parse_cert_chain(cert_pem)?, parse_private_key(key_pem)?)?
-        }
+        Some((cert_pem, key_pem)) => builder
+            .with_client_auth_cert(parse_cert_chain(cert_pem)?, parse_private_key(key_pem)?)?,
         None => builder.with_no_client_auth(),
     };
     Ok(cfg)
@@ -896,7 +898,9 @@ mod tests {
         let cli = a.issue_node_cert("node-x", &[]).unwrap();
         assert!(handshake(
             a.node_tls_config(&cli.cert_pem, &cli.key_pem).unwrap(),
-            other.server_tls_config(&srv.cert_pem, &srv.key_pem).unwrap(),
+            other
+                .server_tls_config(&srv.cert_pem, &srv.key_pem)
+                .unwrap(),
             "coordinator-test",
         )
         .is_err());

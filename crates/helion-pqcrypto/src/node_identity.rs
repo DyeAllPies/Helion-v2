@@ -34,7 +34,9 @@ pub fn node_cn_from_der(der: &[u8]) -> Result<String> {
     }
     let cn = cns.remove(0);
     if cn.is_empty() {
-        return Err(Error::InvalidInput("certificate Subject CN is empty".to_string()));
+        return Err(Error::InvalidInput(
+            "certificate Subject CN is empty".to_string(),
+        ));
     }
     let eku = cert
         .extended_key_usage()
@@ -65,7 +67,9 @@ pub fn check_saved_identity(node_id: &str, cert_pem: &str, ca_pem: &str) -> Resu
         ));
     }
     if crate::renewal::is_expired(cert_pem)? {
-        return Err(Error::InvalidInput("saved certificate has expired".to_string()));
+        return Err(Error::InvalidInput(
+            "saved certificate has expired".to_string(),
+        ));
     }
 
     crate::ca::ensure_crypto_provider();

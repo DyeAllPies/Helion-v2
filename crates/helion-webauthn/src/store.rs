@@ -11,7 +11,9 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use crate::credential::{encode_credential_id, sort_by_registered, verify_not_replay, CredentialRecord};
+use crate::credential::{
+    encode_credential_id, sort_by_registered, verify_not_replay, CredentialRecord,
+};
 use crate::error::{Error, Result};
 
 pub trait CredentialStore {
@@ -49,7 +51,12 @@ pub trait CredentialStore {
     /// `public_key`) is the new source of truth, including for
     /// authenticators whose internal bookkeeping doesn't map cleanly onto
     /// a monotonic counter (e.g. backup-eligible passkeys).
-    fn update_credential_data(&self, credential_id: &[u8], public_key: Vec<u8>, sign_count: u32) -> Result<()>;
+    fn update_credential_data(
+        &self,
+        credential_id: &[u8],
+        public_key: Vec<u8>,
+        sign_count: u32,
+    ) -> Result<()>;
 
     /// Records a successful use: bumps `last_used_at` to now. Separate
     /// from [`CredentialStore::update_credential_data`] since the latter
@@ -121,7 +128,10 @@ impl CredentialStore for MemStore {
 
     fn delete(&self, credential_id: &[u8]) -> Result<()> {
         let key = encode_credential_id(credential_id);
-        self.data.write().expect("MemStore lock poisoned").remove(&key);
+        self.data
+            .write()
+            .expect("MemStore lock poisoned")
+            .remove(&key);
         Ok(())
     }
 
@@ -134,7 +144,12 @@ impl CredentialStore for MemStore {
         Ok(())
     }
 
-    fn update_credential_data(&self, credential_id: &[u8], public_key: Vec<u8>, sign_count: u32) -> Result<()> {
+    fn update_credential_data(
+        &self,
+        credential_id: &[u8],
+        public_key: Vec<u8>,
+        sign_count: u32,
+    ) -> Result<()> {
         let key = encode_credential_id(credential_id);
         let mut data = self.data.write().expect("MemStore lock poisoned");
         let rec = data.get_mut(&key).ok_or(Error::CredentialNotFound)?;
@@ -270,7 +285,10 @@ mod tests {
             s.create(make_record(&[0x01], "alice", 10)).unwrap();
             assert!(matches!(
                 s.update_sign_count(&[0x01], 9),
-                Err(Error::Replay { stored: 10, observed: 9 })
+                Err(Error::Replay {
+                    stored: 10,
+                    observed: 9
+                })
             ));
         });
     }
@@ -320,7 +338,8 @@ mod tests {
             // No replay check: a lower count than currently stored is
             // accepted, unlike `update_sign_count` — the ceremony library
             // that calls this has already verified the assertion.
-            s.update_credential_data(&[0x01], vec![0xAB, 0xCD], 3).unwrap();
+            s.update_credential_data(&[0x01], vec![0xAB, 0xCD], 3)
+                .unwrap();
             let got = s.get(&[0x01]).unwrap();
             assert_eq!(got.credential.public_key, vec![0xAB, 0xCD]);
             assert_eq!(got.credential.sign_count, 3);
@@ -350,7 +369,10 @@ mod tests {
     #[test]
     fn touch_last_used_missing_credential_errors() {
         for_each_store(|s| {
-            assert!(matches!(s.touch_last_used(&[0xff]), Err(Error::CredentialNotFound)));
+            assert!(matches!(
+                s.touch_last_used(&[0xff]),
+                Err(Error::CredentialNotFound)
+            ));
         });
     }
 }

@@ -21,12 +21,20 @@ use sqlx::PgPool;
 pub trait ConfirmDb: Send + Sync {
     /// Returns the `(job_id, seq)` pairs out of the positionally-paired
     /// `job_ids`/`seqs` arrays that exist in `job_log_entries`.
-    async fn confirm(&self, job_ids: &[String], seqs: &[i64]) -> Result<Vec<(String, i64)>, sqlx::Error>;
+    async fn confirm(
+        &self,
+        job_ids: &[String],
+        seqs: &[i64],
+    ) -> Result<Vec<(String, i64)>, sqlx::Error>;
 }
 
 #[async_trait::async_trait]
 impl ConfirmDb for PgPool {
-    async fn confirm(&self, job_ids: &[String], seqs: &[i64]) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    async fn confirm(
+        &self,
+        job_ids: &[String],
+        seqs: &[i64],
+    ) -> Result<Vec<(String, i64)>, sqlx::Error> {
         sqlx::query_as(
             r#"
             SELECT input.job_id, input.seq
@@ -81,7 +89,15 @@ impl<DB: ConfirmDb> PgLogConfirmer for LogConfirmer<DB> {
 
         Ok(rows
             .into_iter()
-            .map(|(job_id, seq)| (LogEntryKey { job_id, seq: seq as u64 }, true))
+            .map(|(job_id, seq)| {
+                (
+                    LogEntryKey {
+                        job_id,
+                        seq: seq as u64,
+                    },
+                    true,
+                )
+            })
             .collect())
     }
 }
@@ -100,7 +116,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ConfirmDb for MockDb {
-        async fn confirm(&self, job_ids: &[String], seqs: &[i64]) -> Result<Vec<(String, i64)>, sqlx::Error> {
+        async fn confirm(
+            &self,
+            job_ids: &[String],
+            seqs: &[i64],
+        ) -> Result<Vec<(String, i64)>, sqlx::Error> {
             *self.captured.lock().unwrap() = Some((job_ids.to_vec(), seqs.to_vec()));
             if self.fail {
                 return Err(sqlx::Error::RowNotFound);
@@ -118,9 +138,15 @@ mod tests {
 
     #[tokio::test]
     async fn query_error_propagates() {
-        let confirmer = LogConfirmer::new(MockDb { fail: true, ..Default::default() });
+        let confirmer = LogConfirmer::new(MockDb {
+            fail: true,
+            ..Default::default()
+        });
         let err = confirmer
-            .confirm_log_batch(&[LogEntryKey { job_id: "j1".into(), seq: 1 }])
+            .confirm_log_batch(&[LogEntryKey {
+                job_id: "j1".into(),
+                seq: 1,
+            }])
             .await
             .unwrap_err();
         assert!(err.0.contains("ConfirmLogBatch query"));
@@ -131,8 +157,14 @@ mod tests {
         let db = MockDb::default();
         let confirmer = LogConfirmer::new(db);
         let candidates = vec![
-            LogEntryKey { job_id: "j-1".into(), seq: 1 },
-            LogEntryKey { job_id: "j-2".into(), seq: 42 },
+            LogEntryKey {
+                job_id: "j-1".into(),
+                seq: 1,
+            },
+            LogEntryKey {
+                job_id: "j-2".into(),
+                seq: 42,
+            },
         ];
         confirmer.confirm_log_batch(&candidates).await.unwrap();
 
@@ -148,12 +180,27 @@ mod tests {
             ..Default::default()
         });
         let candidates = vec![
-            LogEntryKey { job_id: "j-1".into(), seq: 1 },
-            LogEntryKey { job_id: "j-2".into(), seq: 2 },
+            LogEntryKey {
+                job_id: "j-1".into(),
+                seq: 1,
+            },
+            LogEntryKey {
+                job_id: "j-2".into(),
+                seq: 2,
+            },
         ];
         let got = confirmer.confirm_log_batch(&candidates).await.unwrap();
         assert_eq!(got.len(), 1);
-        assert_eq!(got.get(&LogEntryKey { job_id: "j-1".into(), seq: 1 }), Some(&true));
-        assert!(!got.contains_key(&LogEntryKey { job_id: "j-2".into(), seq: 2 }));
+        assert_eq!(
+            got.get(&LogEntryKey {
+                job_id: "j-1".into(),
+                seq: 1
+            }),
+            Some(&true)
+        );
+        assert!(!got.contains_key(&LogEntryKey {
+            job_id: "j-2".into(),
+            seq: 2
+        }));
     }
 }

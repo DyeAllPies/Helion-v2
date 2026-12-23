@@ -26,7 +26,9 @@ pub fn validate_node_id(id: &str) -> Result<(), String> {
     let valid = !bytes.is_empty()
         && bytes.len() <= 63
         && bytes[0].is_ascii_alphanumeric()
-        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
         && bytes[bytes.len() - 1] != b'-'
         && !bytes.iter().all(|b| b.is_ascii_digit());
     if valid {

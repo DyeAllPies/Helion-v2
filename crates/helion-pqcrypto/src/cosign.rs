@@ -144,14 +144,17 @@ fn read_tlv(buf: &[u8]) -> Result<(u8, &[u8], &[u8])> {
         (len, 2 + n)
     };
     let end = hdr.checked_add(len).ok_or_else(|| bad("length overflow"))?;
-    let content = buf.get(hdr..end).ok_or_else(|| bad("length exceeds buffer"))?;
+    let content = buf
+        .get(hdr..end)
+        .ok_or_else(|| bad("length exceeds buffer"))?;
     let rest = buf.get(end..).ok_or_else(|| bad("length exceeds buffer"))?;
     Ok((tag, content, rest))
 }
 
 /// The prefix of `buf` that was consumed to leave `rest` (its suffix).
 fn consumed<'a>(buf: &'a [u8], rest: &[u8]) -> &'a [u8] {
-    buf.get(..buf.len().saturating_sub(rest.len())).unwrap_or(&[])
+    buf.get(..buf.len().saturating_sub(rest.len()))
+        .unwrap_or(&[])
 }
 
 /// Reads exactly one TLV with `tag` and nothing after it; returns its content.
@@ -235,7 +238,9 @@ pub fn tbs_without_alt_signature(cert_der: &[u8]) -> Result<Vec<u8>> {
         cur = r;
     }
     if exts.iter().filter(|e| e.1).count() != 1 {
-        return Err(bad("certificate must carry exactly one 2.5.29.74 extension"));
+        return Err(bad(
+            "certificate must carry exactly one 2.5.29.74 extension",
+        ));
     }
 
     let build = |drop_alt_sig: bool| -> Vec<u8> {
@@ -281,7 +286,11 @@ pub fn parse_anchor_public_key(cert_der: &[u8]) -> Result<Option<MlDsaPublicKey>
     if alg_tag != TAG_SEQUENCE {
         return Err(bad("2.5.29.72 algorithm is not a SEQUENCE"));
     }
-    let oid_bytes = read_exact(alg, TAG_OID, "2.5.29.72 algorithm has parameters or is not an OID")?;
+    let oid_bytes = read_exact(
+        alg,
+        TAG_OID,
+        "2.5.29.72 algorithm has parameters or is not an OID",
+    )?;
     let dsa = dsa_from_oid_content(&oid_bytes)?;
     let bits = read_exact(bits, TAG_BIT_STRING, "2.5.29.72 key is not one BIT STRING")?;
     match bits.split_first() {
@@ -322,15 +331,17 @@ pub fn verify_leaf(cert_der: &[u8], anchor: &MlDsaPublicKey) -> Result<LeafCosig
     if dsa != anchor.dsa() {
         return Err(bad("co-signature level differs from the anchor's"));
     }
-    let bits = read_exact(sig_ext.value, TAG_BIT_STRING, "2.5.29.74 is not one BIT STRING")?;
+    let bits = read_exact(
+        sig_ext.value,
+        TAG_BIT_STRING,
+        "2.5.29.74 is not one BIT STRING",
+    )?;
     let sig = match bits.split_first() {
         Some((0, sig)) => sig,
         _ => return Err(bad("2.5.29.74 BIT STRING has unused bits or is empty")),
     };
 
     let tbs = tbs_without_alt_signature(cert_der)?;
-    anchor
-        .verify(&tbs, sig)
-        .map_err(|_| Error::MlDsaVerify)?;
+    anchor.verify(&tbs, sig).map_err(|_| Error::MlDsaVerify)?;
     Ok(LeafCosign::Verified)
 }

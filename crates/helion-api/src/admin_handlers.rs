@@ -192,7 +192,9 @@ async fn forget_node(
 
     match state.registry.forget_node(&node_id) {
         Ok(()) => {}
-        Err(ForgetError::Unknown) => return error_response(StatusCode::NOT_FOUND, "unknown node id"),
+        Err(ForgetError::Unknown) => {
+            return error_response(StatusCode::NOT_FOUND, "unknown node id")
+        }
         Err(ForgetError::Revoked) => {
             return error_response(
                 StatusCode::CONFLICT,

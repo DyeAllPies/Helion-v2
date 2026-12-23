@@ -249,7 +249,9 @@ pub fn verify_root_signature(root: &DailyRoot, keys: &AuditPublicKeys) -> Result
     let dsa = dsa_from_level(keys.mldsa_level)
         .ok_or_else(|| Error::Signing(format!("unknown ML-DSA level {}", keys.mldsa_level)))?;
     if compute_key_id(&ed_pk, keys.mldsa_level, &ml_pk) != keys.key_id {
-        return Err(Error::Signing("public keys do not match their key id".into()));
+        return Err(Error::Signing(
+            "public keys do not match their key id".into(),
+        ));
     }
     let bytes = root_signing_bytes(root, &keys.key_id)?;
     let ed_sig = hex::decode(&sig.ed25519)?;
