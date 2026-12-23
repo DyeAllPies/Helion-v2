@@ -111,6 +111,9 @@ func (ca *CA) EnhanceWithMLDSA() error {
 // which looks up the signature by serial and verifies it against the TBS.
 // This is the "out-of-band" approach: the signature lives in the CA's memory
 // rather than embedded in the cert, which avoids having to re-encode the DER.
+//
+// Because it calls IssueNodeCert, it refuses any nodeID that is a name the
+// coordinator's certificate carries.
 func (ca *CA) IssueNodeCertWithMLDSA(nodeID string) (certPEM, keyPEM []byte, err error) {
 	// Pass 1: issue a standard ECDSA cert.
 	certPEM, keyPEM, err = ca.IssueNodeCert(nodeID)

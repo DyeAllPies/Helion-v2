@@ -118,8 +118,27 @@ func NewCAFromPEM(certPEM []byte) (*CA, error) {
 // IssueNodeCert signs a new ECDSA P-256 certificate for a node.
 // The nodeID is used as both the CommonName and a DNS SAN.
 // 127.0.0.1 and ::1 are added as IP SANs for local development.
-// Additional DNS SANs can be injected via HELION_EXTRA_SANS (comma-separated).
+//
+// It refuses any nodeID that is a name the coordinator's certificate carries
+// (see IsCoordinatorName), and never adds HELION_EXTRA_SANS names: those go
+// only into IssueCoordinatorCert, so a node certificate cannot pass for the
+// coordinator.
 func (ca *CA) IssueNodeCert(nodeID string) (certPEM, keyPEM []byte, err error) {
+	if IsCoordinatorName(nodeID) {
+		return nil, nil, fmt.Errorf("IssueNodeCert: node id %q is a name the coordinator's certificate carries", nodeID)
+	}
+	return ca.issueCert(nodeID, []string{nodeID, "localhost"})
+}
+
+// IssueCoordinatorCert signs the coordinator's own certificate: CommonName
+// CoordinatorCertName and every name in CoordinatorNames (including the
+// HELION_EXTRA_SANS entries, which no node certificate carries).
+func (ca *CA) IssueCoordinatorCert() (certPEM, keyPEM []byte, err error) {
+	return ca.issueCert(CoordinatorCertName, CoordinatorNames())
+}
+
+// issueCert signs a certificate with the given CommonName and DNS SANs.
+func (ca *CA) issueCert(cn string, dnsNames []string) (certPEM, keyPEM []byte, err error) {
 	nodeKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, err
@@ -129,9 +148,9 @@ func (ca *CA) IssueNodeCert(nodeID string) (certPEM, keyPEM []byte, err error) {
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
 		Subject: pkix.Name{
 			Organization: []string{"Helion Cluster"},
-			CommonName:   nodeID,
+			CommonName:   cn,
 		},
-		DNSNames: appendExtraSANs([]string{nodeID, "localhost"}),
+		DNSNames: dnsNames,
 		IPAddresses: []net.IP{
 			net.ParseIP("127.0.0.1"),
 			net.ParseIP("::1"),
@@ -208,8 +227,9 @@ func (ca *CA) NodeServerTLSConfig(certPEM, keyPEM []byte) (*tls.Config, error) {
 // has been verified by the time it runs (RequireAndVerifyClientCert).
 //
 // Both checks are needed. An operator certificate may carry any CommonName but
-// has no SANs. A node certificate carries every HELION_EXTRA_SANS name, but its
-// CommonName is its node ID, which registration refuses when it is this name.
+// has no SANs. A node certificate carries no HELION_EXTRA_SANS name, and its
+// CommonName is its node ID, which issuance and registration refuse when it is
+// a name the coordinator's certificate carries.
 func verifyCoordinatorPeer(cs tls.ConnectionState) error {
 	if len(cs.VerifiedChains) == 0 || len(cs.PeerCertificates) == 0 {
 		return errors.New("node listener: client certificate not verified")
@@ -341,20 +361,30 @@ func (ca *CA) NodeTLSConfig(certPEM, keyPEM []byte, serverName string) (*tls.Con
 	}, nil
 }
 
-// appendExtraSANs appends any DNS names from the HELION_EXTRA_SANS env var
-// (comma-separated) to the base list.  This allows Docker Compose service
-// names like "coordinator" to be included in the certificate without
-// hardcoding them.
-func appendExtraSANs(base []string) []string {
-	v := os.Getenv("HELION_EXTRA_SANS")
-	if v == "" {
-		return base
-	}
-	for _, s := range strings.Split(v, ",") {
+// CoordinatorNames returns every DNS name the coordinator's certificate
+// carries: CoordinatorCertName, "localhost", and each entry of the
+// HELION_EXTRA_SANS env var (comma-separated; Docker Compose service names
+// like "coordinator"). The env var is read at call time.
+func CoordinatorNames() []string {
+	names := []string{CoordinatorCertName, "localhost"}
+	for _, s := range strings.Split(os.Getenv("HELION_EXTRA_SANS"), ",") {
 		s = strings.TrimSpace(s)
 		if s != "" {
-			base = append(base, s)
+			names = append(names, s)
 		}
 	}
-	return base
+	return names
+}
+
+// IsCoordinatorName reports whether id equals, case-insensitively and ignoring
+// one trailing dot, any name in CoordinatorNames. No node may hold such an ID:
+// its certificate would pass for the coordinator's.
+func IsCoordinatorName(id string) bool {
+	id = strings.TrimSuffix(id, ".")
+	for _, n := range CoordinatorNames() {
+		if strings.EqualFold(id, strings.TrimSuffix(n, ".")) {
+			return true
+		}
+	}
+	return false
 }

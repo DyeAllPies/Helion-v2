@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/DyeAllPies/Helion-v2/internal/pqcrypto"
 	cpb "github.com/DyeAllPies/Helion-v2/internal/proto/coordinatorpb"
 )
 
@@ -84,8 +85,18 @@ func (r *Registry) Restore(ctx context.Context) error {
 		return fmt.Errorf("registry.Restore: %w", err)
 	}
 
+	restored := 0
 	r.mu.Lock()
 	for _, n := range nodes {
+		// A persisted node whose ID is a name the coordinator's certificate
+		// carries must not come back. The persister has no delete, so the
+		// record stays on disk and is skipped on every start.
+		if pqcrypto.IsCoordinatorName(n.NodeID) {
+			r.log.Warn("registry: dropping persisted node whose ID is a coordinator name",
+				slog.String("node_id", n.NodeID))
+			continue
+		}
+		restored++
 		entry := &nodeEntry{
 			nodeID:       n.NodeID,
 			registeredAt: n.RegisteredAt,
@@ -96,6 +107,6 @@ func (r *Registry) Restore(ctx context.Context) error {
 	}
 	r.mu.Unlock()
 
-	r.log.Info("registry: restored from persistence", slog.Int("count", len(nodes)))
+	r.log.Info("registry: restored from persistence", slog.Int("count", restored))
 	return nil
 }

@@ -72,7 +72,7 @@ func TestNodeServerTLS_AcceptsCoordinator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCA: %v", err)
 	}
-	certPEM, keyPEM, err := ca.IssueNodeCert(pqcrypto.CoordinatorCertName)
+	certPEM, keyPEM, err := ca.IssueCoordinatorCert()
 	if err != nil {
 		t.Fatalf("IssueNodeCert: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestNodeServerTLS_RefusesEveryoneElse(t *testing.T) {
 		{
 			name: "coordinator name signed by another CA",
 			issue: func(*testing.T) ([]byte, []byte, error) {
-				return foreignCA.IssueNodeCert(pqcrypto.CoordinatorCertName)
+				return foreignCA.IssueCoordinatorCert()
 			},
 			wantErr: "failed to verify certificate",
 		},
@@ -114,9 +114,9 @@ func TestNodeServerTLS_RefusesEveryoneElse(t *testing.T) {
 			wantErr: "not the coordinator",
 		},
 		{
-			name: "another node carrying the coordinator's DNS name",
+			name: "another node while HELION_EXTRA_SANS names the coordinator",
 			issue: func(t *testing.T) ([]byte, []byte, error) {
-				t.Setenv("HELION_EXTRA_SANS", pqcrypto.CoordinatorCertName)
+				t.Setenv("HELION_EXTRA_SANS", "coordinator")
 				return ca.IssueNodeCert("node-2")
 			},
 			wantErr: "not the coordinator",

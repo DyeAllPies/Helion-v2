@@ -88,7 +88,7 @@ func buildHybridTLSConfig(t *testing.T) *tls.Config {
 	if err != nil {
 		t.Fatalf("NewCA: %v", err)
 	}
-	certPEM, keyPEM, err := ca.IssueNodeCert("helion-coordinator")
+	certPEM, keyPEM, err := ca.IssueCoordinatorCert()
 	if err != nil {
 		t.Fatalf("IssueNodeCert: %v", err)
 	}

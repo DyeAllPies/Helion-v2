@@ -29,13 +29,15 @@ import (
 var nodeIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9\-]{0,62}$`)
 
 // validateNodeID returns an error if id does not match nodeIDPattern, or if it
-// is the coordinator's own certificate name. Register signs a certificate for
-// the ID it is given, and nodes accept dispatch from whoever holds that name.
+// is any name the coordinator's certificate carries (its cert name, localhost,
+// or a HELION_EXTRA_SANS entry; case-insensitive). Register signs a
+// certificate for the ID it is given, and nodes accept dispatch from whoever
+// holds the coordinator's name.
 func validateNodeID(id string) error {
 	if !nodeIDPattern.MatchString(id) {
 		return fmt.Errorf("node id %q is invalid: must match ^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$", id)
 	}
-	if strings.EqualFold(id, pqcrypto.CoordinatorCertName) {
+	if pqcrypto.IsCoordinatorName(id) {
 		return fmt.Errorf("node id %q is reserved for the coordinator", id)
 	}
 	return nil

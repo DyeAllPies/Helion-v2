@@ -25,7 +25,7 @@ func NewCoordinatorBundle() (*Bundle, error) {
 		return nil, fmt.Errorf("create CA: %w", err)
 	}
 
-	certPEM, keyPEM, err := ca.IssueNodeCert(pqcrypto.CoordinatorCertName)
+	certPEM, keyPEM, err := ca.IssueCoordinatorCert()
 	if err != nil {
 		return nil, fmt.Errorf("issue coordinator cert: %w", err)
 	}
@@ -36,6 +36,8 @@ func NewCoordinatorBundle() (*Bundle, error) {
 // NewNodeBundle issues a node certificate from an existing CA.
 // If the CA has ML-DSA enabled, IssueNodeCertWithMLDSA is used so that the
 // coordinator can verify the out-of-band ML-DSA signature at Register time.
+// Both issuers refuse a nodeID that is a name the coordinator's certificate
+// carries, so NewNodeBundle returns an error for it.
 func NewNodeBundle(ca *pqcrypto.CA, nodeID string) (*Bundle, error) {
 	var certPEM, keyPEM []byte
 	var err error
