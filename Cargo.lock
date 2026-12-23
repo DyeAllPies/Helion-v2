@@ -1856,6 +1856,7 @@ dependencies = [
  "helion-registry",
  "helion-scheduler",
  "helion-secretstore",
+ "helion-slurm",
  "helion-webauthn",
  "helion-webhooks",
  "hex",
@@ -2059,6 +2060,26 @@ dependencies = [
  "rand 0.8.8",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "helion-slurm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum 0.8.9",
+ "helion-pqcrypto",
+ "helion-scheduler",
+ "pem 3.0.6",
+ "reqwest",
+ "rustls 0.23.45",
+ "rustls-pki-types",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]

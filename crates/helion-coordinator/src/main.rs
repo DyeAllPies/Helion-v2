@@ -578,8 +578,17 @@ async fn main() -> Result<()> {
     // this issue doesn't widen into).
     let event_counters = Arc::new(EventCounters::new().expect("static counter definitions are well-formed"));
     // #61 — one registry shared by the submit handlers and the dispatch
-    // loop. No config source registers a backend yet, so it stays empty.
-    let backend_registry = Arc::new(helion_scheduler::backend::BackendRegistry::new());
+    // loop. It holds the Slurm backend only when HELION_SLURM_URL is set; a
+    // bad Slurm setting stops startup here.
+    let mut backends = helion_scheduler::backend::BackendRegistry::new();
+    if let Some(slurm_cfg) = helion_slurm::SlurmConfig::from_env()? {
+        let name = slurm_cfg.backend_name.clone();
+        let max_in_flight = slurm_cfg.max_in_flight;
+        let b = helion_slurm::SlurmBackend::new(slurm_cfg, tokio::runtime::Handle::current(), pqc_required)?;
+        backends.register_with_cap(name.clone(), std::sync::Arc::new(b), max_in_flight);
+        tracing::info!(backend = %name, "slurm compute backend registered");
+    }
+    let backend_registry = Arc::new(backends);
     let job_state = JobApiState {
         jobs: jobs.clone(),
         auth: auth_state.clone(),

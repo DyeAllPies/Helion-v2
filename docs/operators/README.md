@@ -18,6 +18,7 @@ operators. For design rationale behind the mitigations, see
 | [webauthn.md](webauthn.md) | Registering hardware authenticators and the step-up login flow (feature 34). |
 | [jwt.md](jwt.md) | JWT token lifecycle — issuance, usage, revocation. |
 | [docker-compose.md](docker-compose.md) | Local-dev compose workflow notes. |
+| [slurm.md](slurm.md) | Slurm compute backend: endpoint, token, API version, limits (#61). |
 
 ## Environment variable reference
 
@@ -108,6 +109,23 @@ To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order i
 | `HELION_ARTIFACTS_S3_ACCESS_KEY` | Coordinator, Node | _(unset)_ | Access key. |
 | `HELION_ARTIFACTS_S3_SECRET_KEY` | Coordinator, Node | _(unset)_ | Secret key. |
 | `HELION_ARTIFACTS_S3_USE_SSL` | Coordinator, Node | `1` | `0` disables TLS for the S3 endpoint (MinIO dev). |
+
+### Slurm compute backend (#61)
+
+| Variable | Component | Default | Description |
+|---|---|---|---|
+| `HELION_SLURM_URL` | Coordinator | _(unset)_ | slurmrestd origin; setting it enables the backend. See [slurm.md](slurm.md). |
+| `HELION_SLURM_API_VERSION` | Coordinator | required | Pinned API version, `v0.0.40` or later. See [slurm.md](slurm.md). |
+| `HELION_SLURM_USER` | Coordinator | required | Slurm user the jobs run as. See [slurm.md](slurm.md). |
+| `HELION_SLURM_TOKEN_FILE` | Coordinator | _(unset)_ | File holding the JWT, re-read on every request. See [slurm.md](slurm.md). |
+| `HELION_SLURM_TOKEN` | Coordinator | _(unset)_ | The JWT itself; set exactly one of this and the file. See [slurm.md](slurm.md). |
+| `HELION_SLURM_WORK_DIR` | Coordinator | required | Absolute working directory for a job with none. See [slurm.md](slurm.md). |
+| `HELION_SLURM_BACKEND_NAME` | Coordinator | `slurm` | Name a job's `backend` field uses. See [slurm.md](slurm.md). |
+| `HELION_SLURM_PARTITION` | Coordinator | _(unset)_ | Partition for every job. See [slurm.md](slurm.md). |
+| `HELION_SLURM_ACCOUNTING` | Coordinator | `0` | `1` asks `slurmdbd` about jobs `slurmctld` forgot. See [slurm.md](slurm.md). |
+| `HELION_SLURM_MAX_IN_FLIGHT` | Coordinator | `0` | In-flight cap; `0` is none. See [slurm.md](slurm.md). |
+| `HELION_SLURM_CA_FILE` | Coordinator | _(unset)_ | Extra PEM trust anchors for https. See [slurm.md](slurm.md). |
+| `HELION_SLURM_ALLOW_HTTP` | Coordinator | `0` | `1` accepts plain `http://` to a non-loopback host. See [slurm.md](slurm.md). |
 
 ### Runtime hardening (feature 25)
 

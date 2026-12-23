@@ -21,6 +21,7 @@ members = [
     "crates/helion-events",
     "crates/helion-logstore",
     "crates/helion-webhooks",
+    "crates/helion-slurm",
     "crates/helion-coordinator",
 ]
 resolver = "2"

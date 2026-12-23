@@ -27,6 +27,7 @@ helion-webauthn     = { path = "../helion-webauthn" }
 helion-artifacts    = { path = "../helion-artifacts" }
 helion-webhooks     = { path = "../helion-webhooks" }
 helion-logstore     = { path = "../helion-logstore" }
+helion-slurm        = { path = "../helion-slurm" }
 
 tokio    = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
 tonic    = { version = "0.12", features = ["tls"] }
