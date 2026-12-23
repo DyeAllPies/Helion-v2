@@ -33,5 +33,5 @@ pub use local::LocalStore;
 pub use s3::{S3Config, S3Store};
 pub use store::{
     get_and_verify, get_and_verify_to, ArtifactError, CompletedPart, KeyUrier, Metadata,
-    Multiparter, PartPutter, Presigner, Result, Store, Uri, MAX_MULTIPART_PARTS,
+    Multiparter, PartPutter, Presigner, Result, Store, uri_has_key, Uri, MAX_MULTIPART_PARTS,
 };

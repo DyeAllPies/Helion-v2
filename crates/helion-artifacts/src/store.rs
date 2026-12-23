@@ -255,3 +255,26 @@ pub(crate) fn sanitize_key(key: &str) -> Result<String> {
     }
     Ok(segs.join("/"))
 }
+
+/// Reports whether `uri` ends with the location a store returns for `key`.
+/// `LocalStore` percent-encodes the path of its `file://` uris and `S3Store`
+/// writes the key raw into `s3://bucket/key`, so a raw string comparison
+/// would drop a legitimate output (a key with a space, `%` or a non-ASCII
+/// letter) and report it as an attack. The expected key is encoded here; the
+/// reported uri is never decoded. This is a suffix match, so it cannot tell
+/// which store or bucket the uri points into. Any other scheme, or a key that
+/// fails `sanitize_key`, is `false`.
+pub fn uri_has_key(uri: &str, key: &str) -> bool {
+    let Ok(clean) = sanitize_key(key) else {
+        return false;
+    };
+    let tail = if uri.starts_with("file://") {
+        crate::local::percent_encode(&clean)
+    } else if uri.starts_with("s3://") {
+        clean
+    } else {
+        return false;
+    };
+    uri.strip_suffix(tail.as_str())
+        .is_some_and(|rest| rest.ends_with('/'))
+}

@@ -10,9 +10,14 @@
 //! ported from `registry_register.go`/`registry_heartbeat.go` — this
 //! module only adapts the gRPC wire types to that registry's API.
 //!
+//! `report_result` stores the artifact outputs a node reports, attested,
+//! as the job's resolved outputs before it reads Completed: the four checks
+//! of Go's `attestOutputs`/`validateReportedOutput` (shape, declared name,
+//! the job's own key, first-of-duplicate) are ported in `attest_outputs`.
+//! The per-output `artifact.uploaded` event is not ported.
+//!
 //! Also deferred, tracked by the Phase-4/Phase-6 follow-ups already filed:
-//! artifact-output attestation and `Runtime` stamping on `TransitionOptions`
-//! (#84 — staging isn't ported, so nodes can't report outputs yet), and
+//! `Runtime` stamping on `TransitionOptions` (#84), and
 //! durable log storage / dashboard websocket fan-out for `StreamLogs` (#86 —
 //! no `internal/api` REST/WebSocket surface exists in Rust yet to fan out
 //! to). `StreamLogs` here drains and acks the stream so a node's call
@@ -47,6 +52,7 @@ use helion_proto::{
 };
 use helion_pqcrypto::join_token;
 use helion_scheduler::join_policy::JoinPolicy;
+use helion_scheduler::record::{ArtifactBindingRecord, ArtifactOutputRecord};
 use helion_scheduler::registry::{HeartbeatCapacity, NodeRegistry, RegisterAuth, RegistryError};
 use helion_scheduler::service_registry::{ServiceEndpoint, ServiceRegistry};
 use helion_scheduler::status::JobStatus;
@@ -301,6 +307,90 @@ fn registry_err_to_status(err: RegistryError) -> Status {
         RegistryError::JoinRefused => Status::permission_denied(err.to_string()),
         RegistryError::IssueFailed(_) => Status::internal(err.to_string()),
     }
+}
+
+/// Most reported outputs read per result; later entries are never looked at.
+const MAX_REPORTED_OUTPUTS: usize = 64;
+const MAX_REPORTED_URI_LEN: usize = 2048;
+const MAX_REPORTED_NAME_LEN: usize = 64;
+const MAX_REPORTED_LOCAL_PATH: usize = 512;
+
+/// Outcome of [`attest_outputs`]: the outputs to store and the audit strings
+/// for entries that looked like an attack rather than a malformed report.
+struct Attested {
+    kept: Vec<ArtifactOutputRecord>,
+    violations: Vec<&'static str>,
+}
+
+/// Shape check ported from Go's `validateReportedOutput`.
+fn reported_output_is_well_formed(o: &helion_proto::ArtifactOutput) -> bool {
+    let name = o.name.as_bytes();
+    if name.is_empty() || name.len() > MAX_REPORTED_NAME_LEN {
+        return false;
+    }
+    let name_ok = name.iter().enumerate().all(|(i, b)| {
+        b.is_ascii_uppercase() || *b == b'_' || (i > 0 && b.is_ascii_digit())
+    });
+    if !name_ok {
+        return false;
+    }
+    if o.uri.is_empty()
+        || o.uri.len() > MAX_REPORTED_URI_LEN
+        || !(o.uri.starts_with("file://") || o.uri.starts_with("s3://"))
+        || o.uri.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    o.local_path.len() <= MAX_REPORTED_LOCAL_PATH && o.size >= 0
+}
+
+/// Keeps only the reported outputs that name an output the job declared and
+/// whose uri ends with that output's key under this job
+/// (`/jobs/{job_id}/{declared local_path}`, the key a node uploads to). The
+/// declared path is used, not the reported one, so a node cannot point an
+/// output at another file under its own prefix. The reported report is
+/// untrusted: declared outputs come from the stored record. A suffix match
+/// cannot tell which store the uri points at (`uri_has_key` is a suffix match); that limit is shared with Go.
+fn attest_outputs(
+    job_id: &str,
+    declared: &[ArtifactBindingRecord],
+    reported: &[helion_proto::ArtifactOutput],
+) -> Attested {
+    let mut out = Attested { kept: Vec::new(), violations: Vec::new() };
+    for o in reported.iter().take(MAX_REPORTED_OUTPUTS) {
+        if !reported_output_is_well_formed(o) {
+            tracing::warn!(job_id, name = %o.name, reason = "malformed", "dropping reported output");
+            continue;
+        }
+        let Some(decl) = declared.iter().find(|d| d.name == o.name) else {
+            tracing::warn!(job_id, name = %o.name, reason = "undeclared", "dropping reported output");
+            out.violations.push("output_name_undeclared");
+            continue;
+        };
+        if out.kept.iter().any(|k| k.name == o.name) {
+            tracing::warn!(job_id, name = %o.name, reason = "duplicate", "dropping reported output");
+            continue;
+        }
+        let key_ok = match decl.local_path.as_deref() {
+            Some(lp) if !lp.is_empty() => {
+                let key = format!("jobs/{job_id}/{}", lp.replace('\\', "/"));
+                helion_artifacts::uri_has_key(&o.uri, &key)
+            }
+            _ => false,
+        };
+        if !key_ok {
+            tracing::warn!(job_id, name = %o.name, reason = "key mismatch", "dropping reported output");
+            out.violations.push("output_prefix_mismatch");
+            continue;
+        }
+        out.kept.push(ArtifactOutputRecord {
+            name: o.name.clone(),
+            uri: o.uri.clone(),
+            size: o.size,
+            sha256: if o.sha256.is_empty() { None } else { Some(o.sha256.clone()) },
+        });
+    }
+    out
 }
 
 fn store_err_to_status(err: JobStoreError) -> Status {
@@ -583,6 +673,41 @@ impl CoordinatorService for CoordinatorServer {
             self.jobs
                 .transition(&result.job_id, JobStatus::Running, opts.clone())
                 .map_err(store_err_to_status)?;
+        }
+
+        // Store the outputs the node reports (untrusted) before the job
+        // reads Completed. A store error fails the report so a job never
+        // completes without its outputs; `Ok(false)` (already finished or
+        // cancelled) is left to the final transition to reject.
+        if result.success {
+            let declared = job
+                .spec
+                .as_ref()
+                .map(|s| s.outputs.as_slice())
+                .unwrap_or(&[]);
+            let attested = attest_outputs(&result.job_id, declared, &result.outputs);
+            if !declared.is_empty() && attested.kept.len() < declared.len() {
+                tracing::warn!(
+                    job_id = %result.job_id,
+                    declared = declared.len(),
+                    kept = attested.kept.len(),
+                    "fewer outputs kept than declared"
+                );
+            }
+            if let Some(audit) = &self.audit {
+                for violation in &attested.violations {
+                    if let Err(err) =
+                        audit.log_security_violation(&cn, &result.job_id, violation)
+                    {
+                        tracing::warn!(error = %err, "audit output violation failed");
+                    }
+                }
+            }
+            if !attested.kept.is_empty() {
+                self.jobs
+                    .set_resolved_outputs(&result.job_id, attested.kept)
+                    .map_err(store_err_to_status)?;
+            }
         }
 
         let target = if result.success {
