@@ -81,6 +81,17 @@ pub enum RegistryError {
     IssueFailed(String),
 }
 
+/// Why [`NodeRegistry::forget_node`] did not forget an id.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ForgetError {
+    /// The id is neither in the nodes map nor enrolled.
+    Unknown,
+    /// The id is revoked; revoked ids cannot be forgotten.
+    Revoked,
+    /// A store delete failed; the id is still known.
+    Store(String),
+}
+
 /// What the transport proved about a `register` caller (#218). `cert_cn` is the
 /// CN of the TLS client certificate, never a value from the request message.
 /// `admitted` is "the join policy accepted this request" and matters only for
@@ -317,10 +328,12 @@ impl NodeRegistry {
         entry.labels = labels.clone();
         entry.last_seen_nanos = Some(crate::node_record::now_nanos());
         let snapshot = entry.clone();
+        // Written while the `nodes` lock is held, so a forget, undo or revoke
+        // (which hold it) is ordered with this write and cannot be undone by it.
+        self.persist_node(&snapshot);
         drop(enrolled);
         drop(nodes);
 
-        self.persist_node(&snapshot);
         self.append_audit(
             "node.registered",
             node_id,
@@ -355,7 +368,62 @@ impl NodeRegistry {
             if let Err(err) = self.persistence.delete(&helion_persistence::enrolled_key(node_id)) {
                 tracing::error!(node_id, %err, "registry: delete enrolment record failed");
             }
+            let ids: HashSet<String> = std::iter::once(node_id.to_string()).collect();
+            if let Err(err) = self.delete_node_records(&ids) {
+                tracing::error!(node_id, %err, "registry: delete node record failed");
+            }
         }
+    }
+
+    /// Deletes every `nodes/` record whose node id is in `ids`. Records are
+    /// keyed by address, and a node that moved leaves one under its old
+    /// address, so this scans rather than deriving the key. Returns the first
+    /// store error (later records are still attempted).
+    fn delete_node_records(&self, ids: &HashSet<String>) -> Result<()> {
+        let records: Vec<NodeRecord> = self.persistence.list(helion_persistence::PREFIX_NODES.as_bytes())?;
+        let mut first_err: Option<RegistryError> = None;
+        for rec in records.iter().filter(|r| ids.contains(&r.node_id)) {
+            if let Err(err) = self.persistence.delete(&helion_persistence::node_key(&rec.address)) {
+                if first_err.is_none() {
+                    first_err = Some(err.into());
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Makes the coordinator forget a known, non-revoked node id, so the node
+    /// can enrol again with the join token and no certificate (it lost its
+    /// key). The store deletes run first; if one fails the maps are left
+    /// untouched, so the id stays known and a retry works.
+    pub fn forget_node(&self, node_id: &str) -> std::result::Result<(), ForgetError> {
+        let mut nodes = self.nodes.write().expect("nodes lock poisoned");
+        let mut enrolled = self.enrolled.write().expect("enrolled lock poisoned");
+        if self.is_revoked(node_id) {
+            return Err(ForgetError::Revoked);
+        }
+        if !nodes.contains_key(node_id) && !enrolled.contains(node_id) {
+            return Err(ForgetError::Unknown);
+        }
+        let ids: HashSet<String> = std::iter::once(node_id.to_string()).collect();
+        self.delete_node_records(&ids)
+            .map_err(|err| ForgetError::Store(err.to_string()))?;
+        self.persistence
+            .delete(&helion_persistence::enrolled_key(node_id))
+            .map_err(|err| ForgetError::Store(err.to_string()))?;
+        nodes.remove(node_id);
+        enrolled.remove(node_id);
+        drop(enrolled);
+        drop(nodes);
+
+        if let Some(pinner) = self.cert_pinner.read().expect("cert_pinner lock poisoned").as_ref() {
+            pinner.delete_pin(node_id);
+        }
+        self.append_audit("node.forgotten", node_id, "");
+        Ok(())
     }
 
     /// Whether `node_id` has been enrolled (in the nodes map or the enrolled set).
@@ -406,9 +474,10 @@ impl NodeRegistry {
             entry.gpus_in_use = capacity.gpus_in_use;
         }
         let snapshot = entry.clone();
-        drop(nodes);
-
+        // Written under the `nodes` lock so a forget/undo/revoke cannot be
+        // followed by this write putting the record back.
         self.persist_node(&snapshot);
+        drop(nodes);
         Ok(())
     }
 
@@ -425,7 +494,15 @@ impl NodeRegistry {
                 continue;
             }
             stale.push(record.node_id.clone());
-            self.persist_node(&record);
+            // Persist only while the node is still known, holding the read
+            // guard across the write so a forget/undo/revoke (write lock)
+            // cannot interleave and have its delete undone.
+            {
+                let nodes = self.nodes.read().expect("nodes lock poisoned");
+                if nodes.contains_key(&record.node_id) {
+                    self.persist_node(&record);
+                }
+            }
             self.append_audit(
                 "node.stale",
                 &record.node_id,
@@ -493,6 +570,22 @@ impl NodeRegistry {
         let records: Vec<NodeRecord> = self.persistence.list(helion_persistence::PREFIX_NODES.as_bytes())?;
         let markers = self.persistence.scan_raw(helion_persistence::PREFIX_ENROLLED.as_bytes(), 0)?;
 
+        // The coordinator's own identity is never enrolled, exactly as `register`
+        // compares it. Unset: nothing is skipped.
+        let identity: Option<String> = self
+            .coordinator_identity
+            .read()
+            .expect("coordinator_identity lock poisoned")
+            .clone();
+        let mut warned: HashSet<String> = HashSet::new();
+        let mut reserved = |id: &str| -> bool {
+            let hit = identity.as_deref().is_some_and(|i| id.eq_ignore_ascii_case(i));
+            if hit && warned.insert(id.to_string()) {
+                tracing::warn!(node_id = %id, "registry: restore skipped a record under the coordinator's identity");
+            }
+            hit
+        };
+
         let mut enrolled_ids: Vec<String> = Vec::new();
         let mut revoked_ids: Vec<String> = Vec::new();
         for raw in markers {
@@ -516,12 +609,15 @@ impl NodeRegistry {
         let mut nodes = self.nodes.write().expect("nodes lock poisoned");
         let mut enrolled = self.enrolled.write().expect("enrolled lock poisoned");
         for id in enrolled_ids {
+            if reserved(&id) {
+                continue;
+            }
             if !revoked_now.contains(&id) {
                 enrolled.insert(id);
             }
         }
         for mut record in records {
-            if revoked_now.contains(&record.node_id) {
+            if revoked_now.contains(&record.node_id) || reserved(&record.node_id) {
                 continue;
             }
             record.last_seen_nanos = None;
@@ -558,16 +654,27 @@ impl NodeRegistry {
     pub fn clear_enrolled_after_new_ca(&self) {
         let mut nodes = self.nodes.write().expect("nodes lock poisoned");
         let mut enrolled = self.enrolled.write().expect("enrolled lock poisoned");
-        let ids: Vec<String> = enrolled.drain().collect();
+        let mut ids: Vec<String> = enrolled.drain().collect();
+        for id in nodes.keys() {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
         nodes.clear();
         // Deleted under both locks, and never over a revocation record a revoke wrote.
+        let mut to_delete: HashSet<String> = HashSet::new();
         for id in &ids {
             if self.is_revoked(id) {
                 continue;
             }
+            to_delete.insert(id.clone());
             if let Err(err) = self.persistence.delete(&helion_persistence::enrolled_key(id)) {
                 tracing::error!(node_id = %id, %err, "registry: delete enrolment record failed");
             }
+        }
+        // So a KEK added later does not have restore() back-fill them.
+        if let Err(err) = self.delete_node_records(&to_delete) {
+            tracing::error!(%err, "registry: delete node records failed");
         }
         drop(enrolled);
         drop(nodes);
@@ -582,7 +689,12 @@ impl NodeRegistry {
     /// Mirrors `RevokeNode`: removes the node from the active map so it
     /// won't be scheduled, clears its cert pin, and audits. Does not
     /// forcibly close an active stream — see module doc comment.
-    pub fn revoke_node(&self, node_id: &str, reason: &str) {
+    ///
+    /// The revocation is in force in memory whether or not the durable write
+    /// worked (fail closed); a failed write is returned after everything else
+    /// has been done, so the caller can tell the operator it will be lost at
+    /// the next restart.
+    pub fn revoke_node(&self, node_id: &str, reason: &str) -> Result<()> {
         self.revoked.write().expect("revoked lock poisoned").insert(node_id.to_string());
 
         // Both locks are held across the durable write, so a register that took
@@ -593,7 +705,8 @@ impl NodeRegistry {
         enrolled.remove(node_id);
         let record = format!("revoked:{node_id}");
         let key = helion_persistence::enrolled_key(node_id);
-        if let Err(err) = self.persistence.put_raw(&key, record.as_bytes()) {
+        let saved = self.persistence.put_raw(&key, record.as_bytes());
+        if let Err(err) = &saved {
             tracing::error!(node_id, %err, "registry: persist revocation failed");
         }
         drop(enrolled);
@@ -604,6 +717,7 @@ impl NodeRegistry {
         }
 
         self.append_audit("node.revoked", node_id, &format!("reason={reason}"));
+        saved.map_err(RegistryError::Persistence)
     }
 
     /// Mirrors `IsRevoked`.
@@ -681,7 +795,7 @@ mod tests {
     fn register_rejects_revoked_node() {
         let (_dir, reg) = open_temp();
         reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
-        reg.revoke_node("node-1", "compromised");
+        reg.revoke_node("node-1", "compromised").expect("revoke");
         let err = reg
             .register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
             .unwrap_err();
@@ -928,7 +1042,7 @@ mod tests {
     fn revoke_node_removes_from_active_map() {
         let (_dir, reg) = open_temp();
         reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm()).unwrap();
-        reg.revoke_node("node-1", "compromised");
+        reg.revoke_node("node-1", "compromised").expect("revoke");
         assert!(reg.lookup("node-1").is_none());
         assert!(reg.is_revoked("node-1"));
     }
@@ -939,7 +1053,7 @@ mod tests {
         reg.set_cert_pinner(CertPinner::new());
         reg.register("node-1", "10.0.0.1:9090", HashMap::new(), Some(b"cert-v1"), &adm())
             .unwrap();
-        reg.revoke_node("node-1", "compromised");
+        reg.revoke_node("node-1", "compromised").expect("revoke");
 
         // Pin cleared: a different node ID may re-use the same cert
         // without tripping the mismatch check (the node ID itself is

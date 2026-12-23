@@ -31,7 +31,7 @@ use axum::routing::{delete, post};
 use axum::Router;
 use helion_audit::{EventType, Logger as AuditLogger};
 use helion_authz::{Action, Resource};
-use helion_scheduler::registry::NodeRegistry;
+use helion_scheduler::registry::{ForgetError, NodeRegistry};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedClaims};
@@ -73,6 +73,7 @@ impl FromRef<AdminApiState> for AuthState {
 pub fn router(state: AdminApiState) -> Router {
     Router::new()
         .route("/admin/nodes/{id}/revoke", post(revoke_node))
+        .route("/admin/nodes/{id}/forget", post(forget_node))
         .route("/admin/tokens", post(issue_token))
         .route("/admin/tokens/{jti}", delete(revoke_token))
         .with_state(state)
@@ -132,14 +133,22 @@ async fn revoke_node(
         }
     };
 
-    state.registry.revoke_node(&node_id, &reason);
+    // The revocation is in force in memory even when the save failed, so the
+    // stream is cancelled and the audit written either way.
+    let saved = state.registry.revoke_node(&node_id, &reason);
+    if let Err(err) = &saved {
+        tracing::error!(error = %err, node_id = %node_id, "node revocation could not be saved");
+    }
     if let Some(streams) = &state.streams {
         streams.cancel(&node_id);
     }
 
     let actor = principal.id();
     if let Some(audit) = &state.audit {
-        let details = serde_json::json!({ "node_id": node_id, "reason": reason });
+        let mut details = serde_json::json!({ "node_id": node_id, "reason": reason });
+        if saved.is_err() {
+            details["saved"] = serde_json::Value::Bool(false);
+        }
         if let Err(err) = audit.log(EventType::NodeRevoke, &actor, details, Some(&principal)) {
             tracing::error!(error = %err, "node revocation audit write failed");
             return error_response(
@@ -149,9 +158,75 @@ async fn revoke_node(
         }
     }
 
+    if saved.is_err() {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "node {node_id} is revoked now, but the revocation could not be saved and will be lost at the next coordinator restart: retry the revoke once the store works"
+            ),
+        );
+    }
+
     Json(RevokeNodeResponse {
         success: true,
         message: format!("node {node_id} revoked"),
+    })
+    .into_response()
+}
+
+/// `POST /admin/nodes/{id}/forget`: makes the coordinator forget a known,
+/// non-revoked node id so a node that lost its key can enrol again with the
+/// join token. No request body is read.
+async fn forget_node(
+    State(state): State<AdminApiState>,
+    AuthenticatedClaims { principal, .. }: AuthenticatedClaims,
+    Path(node_id): Path<String>,
+) -> axum::response::Response {
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+
+    if node_id.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "node id required");
+    }
+
+    match state.registry.forget_node(&node_id) {
+        Ok(()) => {}
+        Err(ForgetError::Unknown) => return error_response(StatusCode::NOT_FOUND, "unknown node id"),
+        Err(ForgetError::Revoked) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "revoked ids cannot be forgotten: enrol the node under a new id",
+            )
+        }
+        Err(ForgetError::Store(err)) => {
+            tracing::error!(error = %err, node_id = %node_id, "node forget failed in the store");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the id was not forgotten (the store failed); it is still known, retry",
+            );
+        }
+    }
+
+    if let Some(streams) = &state.streams {
+        streams.cancel(&node_id);
+    }
+
+    let actor = principal.id();
+    if let Some(audit) = &state.audit {
+        let details = serde_json::json!({ "node_id": node_id });
+        if let Err(err) = audit.log(EventType::NodeForget, &actor, details, Some(&principal)) {
+            tracing::error!(error = %err, "node forget audit write failed");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "audit persist failed; forget not surfaced",
+            );
+        }
+    }
+
+    Json(RevokeNodeResponse {
+        success: true,
+        message: format!("node {node_id} forgotten"),
     })
     .into_response()
 }

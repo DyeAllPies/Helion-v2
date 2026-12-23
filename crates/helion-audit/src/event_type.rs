@@ -15,6 +15,7 @@ use std::fmt;
 pub enum EventType {
     NodeRegister,
     NodeRevoke,
+    NodeForget,
     JobSubmit,
     JobStateTransition,
     AuthFailure,
@@ -105,6 +106,7 @@ impl EventType {
         match self {
             Self::NodeRegister => "node_register",
             Self::NodeRevoke => "node_revoke",
+            Self::NodeForget => "node_forget",
             Self::JobSubmit => "job_submit",
             Self::JobStateTransition => "job_state_transition",
             Self::AuthFailure => "auth_failure",

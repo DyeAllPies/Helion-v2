@@ -274,6 +274,9 @@ async fn main() -> Result<()> {
     }
     registry.set_cert_pinner(CertPinner::with_pins(cfg.node_pins.iter().cloned().collect()));
 
+    // Registration and restore refuse the coordinator's own configured identity.
+    registry.set_coordinator_identity(&cfg.coordinator_identity);
+
     // Restore persisted state before serving any traffic.
     jobs.restore().context("restore job store")?;
     registry.restore().context("restore node registry")?;
@@ -322,8 +325,6 @@ async fn main() -> Result<()> {
     } else {
         tracing::warn!("HELION_PQC_REQUIRED off: certificates without an ML-DSA co-signature are still accepted (logged once per serial); a forger of the ECDSA signature can omit it");
     }
-    // Registration refuses the coordinator's own configured identity.
-    registry.set_coordinator_identity(&cfg.coordinator_identity);
     // Export the CA cert so out-of-cluster node agents (HELION_CA_CERT on
     // the node side) can trust it. With a keyring configured the CA is
     // persisted in the auth store, so the exported file stays the same across
