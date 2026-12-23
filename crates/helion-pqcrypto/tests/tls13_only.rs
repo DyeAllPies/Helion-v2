@@ -309,6 +309,78 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The 1-based numbers of the lines in `text` that name a plain TLS form,
+/// outside comments and test modules. Test modules are skipped because their
+/// fake peers need groups and versions the production configs refuse.
+///
+/// A test module is a column-0 `#[cfg(test)]` directly above a column-0
+/// `mod ... {`. It is skipped only when the first non-empty, unindented line
+/// after that is exactly `}`, up to and including it; otherwise nothing is
+/// skipped. The opener is matched as text, so the same two lines inside a raw
+/// string or block comment also open a skip.
+fn plain_tls_lines(text: &str) -> Vec<usize> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let opens_test_module = lines[i] == "#[cfg(test)]"
+            && lines
+                .get(i + 1)
+                .is_some_and(|l| l.starts_with("mod ") && l.ends_with('{'));
+        if opens_test_module {
+            let close = lines[i + 2..]
+                .iter()
+                .position(|l| !l.is_empty() && !l.starts_with(char::is_whitespace));
+            if let Some(end) = close.filter(|&end| lines[i + 2 + end] == "}") {
+                i += end + 3;
+                continue;
+            }
+        }
+        if !lines[i].trim_start().starts_with("//")
+            && PLAIN_TLS_FORMS.iter().any(|form| lines[i].contains(form))
+        {
+            found.push(i + 1);
+        }
+        i += 1;
+    }
+    found
+}
+
+#[test]
+fn the_scan_skips_test_modules_only() {
+    let inside = "#[cfg(test)]\nmod tests {\n    ServerConfig::builder();\n}\n";
+    assert_eq!(plain_tls_lines(inside), Vec::<usize>::new());
+
+    let around = "ServerConfig::builder();\n\
+                  #[cfg(test)]\n\
+                  mod tests {\n    \
+                  ServerConfig::builder();\n\
+                  }\n\
+                  ClientConfig::builder();\n";
+    assert_eq!(plain_tls_lines(around), [1, 6]);
+
+    let function = "#[cfg(test)]\nfn fake() {\n    ServerConfig::builder();\n}\n";
+    assert_eq!(plain_tls_lines(function), [3]);
+
+    let unclosed = "#[cfg(test)]\nmod tests {\n    ServerConfig::builder();\n    }\n";
+    assert_eq!(plain_tls_lines(unclosed), [3]);
+
+    let commented_close = "#[cfg(test)]\n\
+                           mod tests {\n    \
+                           ServerConfig::builder();\n\
+                           } // mod tests\n\
+                           fn production() {\n    \
+                           ClientConfig::builder();\n\
+                           }\n";
+    assert_eq!(plain_tls_lines(commented_close), [3, 6]);
+
+    let column_0_text = "#[cfg(test)]\nmod tests {\n    ServerConfig::builder();\nraw\n}\n";
+    assert_eq!(plain_tls_lines(column_0_text), [3]);
+
+    let indented = "    #[cfg(test)]\nmod tests {\n    ServerConfig::builder();\n}\n";
+    assert_eq!(plain_tls_lines(indented), [3]);
+}
+
 #[test]
 fn no_plain_tls_builder_returns() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -335,13 +407,8 @@ fn no_plain_tls_builder_returns() {
     let mut offenders = Vec::new();
     for file in files.iter().filter(|f| !f.ends_with(ALLOWED)) {
         let text = std::fs::read_to_string(file).unwrap();
-        for (i, line) in text.lines().enumerate() {
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
-            if PLAIN_TLS_FORMS.iter().any(|form| line.contains(form)) {
-                offenders.push(format!("{}:{}", file.display(), i + 1));
-            }
+        for line in plain_tls_lines(&text) {
+            offenders.push(format!("{}:{line}", file.display()));
         }
     }
     assert!(offenders.is_empty(), "plain TLS builders: {offenders:?}");
