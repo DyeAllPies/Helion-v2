@@ -70,6 +70,16 @@ pub fn ca_key_enc_key() -> Vec<u8> {
     format!("{PREFIX_AUTH}ca_key:enc").into_bytes()
 }
 
+/// Key for the sealed audit signing seeds (envelope-encrypted blob).
+pub fn audit_sign_seed_enc_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}audit_sign_key:enc").into_bytes()
+}
+
+/// Key for the published audit public keys (JSON, public).
+pub fn audit_sign_pub_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}audit_sign_pub").into_bytes()
+}
+
 /// Key for a node record. `addr` is the node's address, e.g. `"10.0.0.1:8080"`.
 pub fn node_key(addr: &str) -> Vec<u8> {
     format!("{PREFIX_NODES}{addr}").into_bytes()

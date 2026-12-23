@@ -19,12 +19,27 @@ use crate::event_type::EventType;
 pub struct Logger {
     store: Arc<Store>,
     ttl: Option<Duration>,
+    signer: Option<Arc<crate::signing::AuditSigner>>,
 }
 
 impl Logger {
     /// `ttl` of `None` means audit events never expire.
     pub fn new(store: Arc<Store>, ttl: Option<Duration>) -> Self {
-        Self { store, ttl }
+        Self {
+            store,
+            ttl,
+            signer: None,
+        }
+    }
+
+    /// Sets the signer that signs each daily root (`None`: roots stay unsigned).
+    pub fn with_signer(mut self, signer: Option<Arc<crate::signing::AuditSigner>>) -> Self {
+        self.signer = signer;
+        self
+    }
+
+    pub(crate) fn signer(&self) -> Option<&Arc<crate::signing::AuditSigner>> {
+        self.signer.as_ref()
     }
 
     pub(crate) fn store(&self) -> &Arc<Store> {

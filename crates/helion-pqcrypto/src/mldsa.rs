@@ -155,6 +155,17 @@ impl MlDsaKeyPair {
         Ok(())
     }
 
+    /// Signs `message` (empty context) and returns the signature; stores nothing.
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        let mut sig = vec![0u8; signing_alg(self.dsa).signature_len()];
+        let n = self
+            .key
+            .sign(message, &mut sig)
+            .map_err(|_| Error::MlDsa("signing failed".into()))?;
+        sig.truncate(n);
+        Ok(sig)
+    }
+
     /// Verifies the stored signature for a node cert presented as DER bytes,
     /// keyed by the serial it was issued under. Returns
     /// [`Error::MlDsaSignatureMissing`] if no signature was recorded for `serial`.

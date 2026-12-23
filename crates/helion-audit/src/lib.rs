@@ -12,6 +12,7 @@ mod event;
 mod event_type;
 mod logger;
 mod merkle;
+mod signing;
 
 pub mod daily_root;
 
@@ -20,3 +21,7 @@ pub use error::{Error, Result};
 pub use event::Event;
 pub use event_type::EventType;
 pub use logger::{Logger, Query};
+pub use signing::{
+    root_signing_bytes, verify_root_signature, AuditPublicKeys, AuditSigner, RootSignature,
+    ROOT_SIGN_DOMAIN,
+};

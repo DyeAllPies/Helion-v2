@@ -18,6 +18,7 @@ use time::{Date, Duration as TimeDuration, OffsetDateTime};
 use crate::error::{Error, Result};
 use crate::logger::{Logger, Query};
 use crate::merkle::{merkle_proof, merkle_root, sha256, verify_merkle_proof};
+use crate::signing::{verify_root_signature, AuditPublicKeys};
 
 const DAILY_ROOT_PREFIX: &str = "audit_root:";
 const DAY_FORMAT: &[time::format_description::FormatItem<'static>] =
@@ -58,6 +59,9 @@ pub struct DailyRoot {
     /// 0-based position in the chain.
     pub chain_index: usize,
     pub event_count: usize,
+    /// Hybrid signature over the root; absent for unsigned roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<crate::signing::RootSignature>,
 }
 
 /// An inclusion proof that a specific event was part of the day's Merkle
@@ -85,6 +89,9 @@ pub struct ChainVerifyResult {
     pub broken_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Roots accepted without a signature (stored before signing began).
+    #[serde(default)]
+    pub unsigned_days: usize,
 }
 
 fn leaves_for_day(logger: &Logger, date: Date) -> Result<(Vec<Vec<u8>>, Vec<crate::event::Event>)> {
@@ -126,13 +133,17 @@ impl Logger {
         let root = merkle_root(&leaves)?;
         let (prev_hash, chain_index) = self.latest_root_before(&format_day(day))?;
 
-        let dr = DailyRoot {
+        let mut dr = DailyRoot {
             date: format_day(day),
             root: hex::encode(root),
             previous_root_hash: prev_hash,
             chain_index,
             event_count: events.len(),
+            signature: None,
         };
+        if let Some(s) = self.signer() {
+            dr.signature = Some(s.sign_root(&dr)?);
+        }
         let data = serde_json::to_vec(&dr).map_err(Error::Encode)?;
         self.store().put_raw(&daily_root_key(&dr.date), &data)?;
         Ok(dr)
@@ -197,6 +208,47 @@ impl Logger {
             }
             res.days_checked += 1;
             prev_root = dr.root.clone();
+        }
+        Ok(res)
+    }
+
+    /// Verifies the hash chain, then every root's hybrid signature against
+    /// `keys`. An unsigned root is accepted only before the first signed root
+    /// and only when `require_signed` is false. Persists nothing.
+    pub fn verify_signed_roots(
+        &self,
+        keys: &AuditPublicKeys,
+        require_signed: bool,
+    ) -> Result<ChainVerifyResult> {
+        let mut res = self.verify_root_chain(false)?;
+        if !res.valid {
+            return Ok(res);
+        }
+        res.days_checked = 0;
+        let mut signed_seen = false;
+        for dr in &self.all_daily_roots()? {
+            if dr.signature.is_some() {
+                if let Err(e) = verify_root_signature(dr, keys) {
+                    res.valid = false;
+                    res.broken_at = Some(dr.date.clone());
+                    res.reason = Some(format!("signature does not verify: {e}"));
+                    return Ok(res);
+                }
+                signed_seen = true;
+            } else {
+                if require_signed || signed_seen {
+                    res.valid = false;
+                    res.broken_at = Some(dr.date.clone());
+                    res.reason = Some(if require_signed {
+                        "unsigned root, signatures required".to_string()
+                    } else {
+                        "unsigned root after signing began".to_string()
+                    });
+                    return Ok(res);
+                }
+                res.unsigned_days += 1;
+            }
+            res.days_checked += 1;
         }
         Ok(res)
     }

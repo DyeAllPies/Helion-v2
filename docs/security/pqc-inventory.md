@@ -33,7 +33,7 @@ are for the legacy tree and share a row with the Rust ones.
 | `WebAuthn` | hardware-authenticator login | ES256 and RS256 only (webauthn-rs-proto 0.5.5 `cose.rs` `secure_algs`, as read in #210) | `crates/helion-api/src/webauthn_handlers.rs` | Quantum-vulnerable | See [operator-auth.md](operator-auth.md) section 4 (#210, landed). Owner: none open. Web facts, each with its grade: Mozilla bug 2064183 reports no certified ML-DSA authenticator in the FIDO Metadata Service at filing and is still open (search excerpt); COSE ML-DSA values -49 (ML-DSA-65) and -50 (ML-DSA-87) come from a W3C list post (search excerpt); RFC 9964 is reported by a secondary source only; nothing was found on browser ML-DSA client certificates (absence of a result, not proof). |
 | `Secret envelope` | secrets at rest | AES-256-GCM; 32-byte KEK, per-encrypt 32-byte DEK, random 12-byte nonces | `crates/helion-secretstore/src/keyring.rs` (`KEK_SIZE = 32`); Go `internal/secretstore/secretstore.go:433-460` (`cipher.NewGCM`) | Quantum-safe | None needed. |
 | `Content hashes` | artifact digests, cert pins, WebAuthn user handle, analytics actor | SHA-256 | `crates/helion-artifacts/src/store.rs`, `local.rs`, `s3.rs`; `crates/helion-scheduler/src/certpin.rs` (`cert_fingerprint`); `crates/helion-webauthn/src/credential.rs`; `crates/helion-analytics/src/pg_sink.rs`; Go `internal/artifacts/*.go` | Quantum-safe | None needed. |
-| `Audit tamper evidence` | daily audit log | SHA-256 Merkle root per day, unsigned, so a writer of the store recomputes it | `crates/helion-audit/src/merkle.rs` | Quantum-safe hash, no authenticity | #207: hybrid signature on the root (ML-DSA at `HELION_PQC_DSA`). |
+| `Audit tamper evidence` | daily audit log | SHA-256 Merkle root per day, signed with Ed25519 (a dedicated audit key) and ML-DSA at `HELION_PQC_DSA`; both must verify. Roots stored before signing, and every root when no `HELION_SECRETSTORE_KEK` is set, are unsigned. | `crates/helion-audit/src/merkle.rs`, `signing.rs`, `daily_root.rs` | Hybrid signature (Ed25519 + ML-DSA); the Merkle hash is quantum-safe | Landed (#207). Open: nothing spawns the daily-root loop yet; key rotation is not built. |
 | `Webhook signatures` | outbound webhooks | HMAC-SHA256 | `crates/helion-webhooks/src/dispatch.rs` (`sign`); Go `internal/webhooks/delivery.go:164` | Quantum-safe for new webhooks. Caveat: `validate_secret` rejects secrets under `MIN_SECRET_BYTES = 32` (`validate.rs`), but `sign()` accepts any length and stored short secrets keep signing; the store only lists them (`weak_secret_ids` in `store.rs`). | Owner: none open (#208, landed). |
 | `Outbound TLS clients` | reqwest in `helion-api` (federation) and `helion-webhooks` | At the default level X25519MLKEM768 first, classical groups as fallback, since a receiver may lack the hybrid one; with `HELION_PQC_REQUIRED` only X25519MLKEM768 is offered and a classical-only receiver fails. At `HELION_PQC_KEM=1024` SecP384r1MLKEM1024 first, then X25519MLKEM768, then the classical groups; with `HELION_PQC_REQUIRED` the two hybrid groups only, so a 768-only receiver still connects and a classical-only one fails. | `client_config` in `crates/helion-pqcrypto/src/outbound.rs` (#206) | Hybrid where the peer supports it | No handshake has been run with the 1024 group, neither between two Helion ends nor against a second implementation (#205). The service probe in `helion-node` uses plain HTTP to 127.0.0.1. |
 | `Postgres` | sqlx in `helion-analytics`, `helion-api`, `helion-coordinator` | sqlx's `tls-rustls-aws-lc-rs` provider, X25519MLKEM768 first, classical groups as fallback | the `sqlx` lines in those crates' `Cargo.toml`; `prefer-post-quantum` in `crates/helion-pqcrypto/Cargo.toml` (#206) | Hybrid where the server supports it | `HELION_PQC_REQUIRED` cannot be enforced here: sqlx has no provider hook. sqlx's default `sslmode=prefer` falls back to plaintext, so set `sslmode=verify-full`. The `HELION_PQC_KEM=1024` level does not reach sqlx; it keeps X25519MLKEM768 first. |
@@ -80,6 +80,20 @@ never persisted (in-memory map), so no stored signature has to interoperate.
 A sign-and-size test at both levels and `cargo tree -d` are the checks that
 confirm this on a machine that builds.
 
+Audit root signing (#207): the classical half is Ed25519 (aws-lc-rs), chosen
+seed-only and deterministic like the ML-DSA key, not the TLS CA key. The
+ML-DSA half runs at `HELION_PQC_DSA`. Both sign the same bytes: domain
+`helion-audit-daily-root-v1`, then date, root, previous root hash and key id,
+each length-prefixed, then chain index and event count. Custody: both seeds
+are sealed as one blob under the secretstore KEK in the auth store, never in
+the audit store; no `HELION_SECRETSTORE_KEK` means no key and unsigned roots,
+as for the CA. Public keys: the `AuditPublicKeys` JSON is stored in the auth
+store and logged at coordinator start, and a verifier is handed them and
+never reads them from the audit store. Old unsigned roots verify only before
+the first signed root, and `require_signed` rejects them all. A persisted key
+keeps its level until rotated. Sizes (Ed25519 public key 32 bytes, signature
+64, sealed blob 67) and API facts: read from source, not run.
+
 ## 4. Deprecation policy
 
 Inference from the repo's fail-closed startup knobs, not an enforced rule.
@@ -109,7 +123,7 @@ Inference from the repo's fail-closed startup knobs, not an enforced rule.
 - #204 (landed): TLS 1.3 only on Helion's own mTLS; `Protocol versions` is written as landed.
 - #205: SecP384r1MLKEM1024 group; edits `TLS key exchange` and section 3.
 - #206 (landed): `Outbound TLS clients`, `Postgres` and `S3` are written as landed.
-- #207: sign the audit Merkle root; edits `Audit tamper evidence`.
+- #207 (landed): signed the audit Merkle root; edited row `Audit tamper evidence` and section 3.
 - #208 (landed): webhook minimum secret; `Webhook signatures` is written as landed.
 - #209 (landed): moved ML-DSA to aws-lc-rs; the out-of-band KEM was deleted earlier; edited row `ML-DSA co-signature` and section 3.
 - #210 (landed): per-layer operator text in [operator-auth.md](operator-auth.md) section 4.
