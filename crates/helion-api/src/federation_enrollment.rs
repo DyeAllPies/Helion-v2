@@ -208,9 +208,9 @@ fn validate_name(name: &str) -> Result<()> {
 fn validate_base_url(base_url: &str) -> Result<()> {
     let url = url::Url::parse(base_url)
         .map_err(|_| FederationClusterError::Validation("base_url is not a valid URL".into()))?;
-    if !matches!(url.scheme(), "http" | "https") {
+    if url.scheme() != "https" {
         return Err(FederationClusterError::Validation(
-            "base_url scheme must be http or https".into(),
+            "base_url scheme must be https".into(),
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {

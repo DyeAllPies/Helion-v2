@@ -258,7 +258,7 @@ stays empty. Operators manage entries over admin REST (`Action::Admin` on
 - `DELETE /admin/federation/clusters/{name}` — remove.
 
 Inputs are validated before anything is sealed: names are 1-64 characters
-of `[A-Za-z0-9._-]`, `base_url` must be `http`/`https` with a host and an
+of `[A-Za-z0-9._-]`, `base_url` must be `https` with a host and an
 IP-literal host must pass the same blocked-target check as the outbound
 fetch, and the token must be 1-4096 bytes of visible ASCII. Every mutation
 re-reads the store and swaps the unsealed list the federation routes read,
@@ -275,6 +275,49 @@ reloads the live list, and counts each in `rewrapped_envelopes` and
 error log naming the cluster and KEK version. A record that cannot be unsealed at load is
 skipped with an error log naming the cluster and KEK version, left on
 disk, and the coordinator still boots.
+
+### Cluster enrollment review (#176)
+
+Scope: the #196/#197 enrollment wiring (store, admin routes, outbound
+fetch). Result: five passes, three findings fixed, three recorded as
+follow-ups.
+
+Passes:
+
+- P1 sealed at rest: `federation_enrollment.rs` stores the token only as an
+  `EncryptedEnvValue`; no plaintext fallback, and the store and routes mount
+  only behind the keyring.
+- P2 live changes: every mutation ends in a reload that swaps the shared
+  list, and `analytics_handlers.rs` snapshots it per request.
+- P3 no token leak: responses, request structs, audit details, error text and
+  log lines carry no token; `fetch_cluster_json` puts it in a header only.
+- P4 admin routes: every handler runs the `Action::Admin` check and the
+  WebAuthn tier check, as do the federation read routes.
+- P5 KEK rotation: `rewrap_all` runs under the write lock, stops the sweep on
+  failure and is wired into `/admin/secretstore/rotate`.
+
+Fixed:
+
+- F1 (MEDIUM) redirects were followed, so a cluster could bounce the fetch to
+  an internal address the SSRF guard never saw. `federation_http_client`
+  now uses `redirect::Policy::none()`; a 3xx returns as an HTTP error.
+- F2 (LOW) no request timeout. The client now has a 10 s timeout, matching
+  the webhook delivery timeout.
+- F3 (LOW-MEDIUM) `http` base URLs were accepted, sending the bearer in
+  cleartext. `validate_base_url` now requires `https`, and `fetch_cluster_json`
+  refuses a stored `http` row ("cluster base_url must use https") after the
+  blocked-address check.
+
+Open follow-ups:
+
+- F4 (MEDIUM) hostnames are never resolved, so an internal DNS name,
+  `localhost` or a rebinding name passes both guards; tracked in the #176
+  follow-up.
+- F5 (LOW) refused enrollments are not audited, only committed changes;
+  `is_blocked_target` lacks 100.64.0.0/10 (CGNAT) and is shared with webhook
+  delivery, so changing it needs its own issue.
+- F6 (INFO) the plaintext token in memory is not zeroized; the KEK is an env
+  var by the secretstore's design.
 
 ## 4. Principal model (feature 35)
 

@@ -72,11 +72,20 @@ pub struct AnalyticsApiState {
     pub http: reqwest::Client,
 }
 
+/// Per-request timeout for the federation fan-out; matches the webhook
+/// `DELIVERY_TIMEOUT` (`helion-webhooks/src/dispatch.rs`) so a stalled
+/// cluster cannot hold an admin request open.
+const FEDERATION_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Federation fan-out client with an explicit rustls config, so the result
 /// does not depend on whether a process default provider is installed yet.
+/// Redirects are never followed: the SSRF guard in `fetch_cluster_json`
+/// checks only the first URL, so a 3xx must surface as an HTTP error.
 fn federation_http_client(pqc_required: bool) -> reqwest::Client {
     reqwest::Client::builder()
         .use_preconfigured_tls(helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(FEDERATION_REQUEST_TIMEOUT)
         .build()
         .expect("build federation http client")
 }
@@ -1235,6 +1244,11 @@ async fn fetch_cluster_json<T: serde::de::DeserializeOwned>(
         };
         if blocked {
             return Err("cluster base_url resolves to a blocked network target".to_string());
+        }
+        // Rows enrolled before https-only enrollment may hold http; they
+        // fail closed rather than send the bearer in cleartext.
+        if url.scheme() != "https" {
+            return Err("cluster base_url must use https".to_string());
         }
     }
     let resp = http
