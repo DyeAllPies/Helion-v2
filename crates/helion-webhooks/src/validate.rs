@@ -221,4 +221,16 @@ mod tests {
             assert!(!is_blocked_target(ip), "{addr} should not be blocked");
         }
     }
+
+    #[test]
+    fn blocks_shared_address_space_edges() {
+        for addr in ["100.64.0.1", "100.127.255.254", "::ffff:100.64.0.1"] {
+            let ip: std::net::IpAddr = addr.parse().unwrap();
+            assert!(is_blocked_target(ip), "{addr} should be blocked");
+        }
+        for addr in ["100.63.255.255", "100.128.0.1"] {
+            let ip: std::net::IpAddr = addr.parse().unwrap();
+            assert!(!is_blocked_target(ip), "{addr} should not be blocked");
+        }
+    }
 }

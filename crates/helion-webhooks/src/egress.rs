@@ -59,3 +59,22 @@ pub fn literal_host_blocked(raw: &str) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_host_blocked_reads_ip_literals_only() {
+        for url in [
+            "http://169.254.169.254/",
+            "http://[::1]/",
+            "http://100.64.0.1/",
+        ] {
+            assert!(literal_host_blocked(url), "{url} should be blocked");
+        }
+        for url in ["http://example.com/", "http://8.8.8.8/"] {
+            assert!(!literal_host_blocked(url), "{url} should not be blocked");
+        }
+    }
+}

@@ -439,4 +439,63 @@ mod tests {
             "{err}"
         );
     }
+
+    #[tokio::test]
+    async fn redirect_is_not_followed() {
+        // Counts any method: a followed 302 turns the POST into a GET.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::any(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(axum::http::StatusCode::OK)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let app = axum::Router::new().route(
+            "/hook",
+            post(move || {
+                std::future::ready((
+                    axum::http::StatusCode::FOUND,
+                    [(
+                        axum::http::header::LOCATION,
+                        format!("http://{target}/hook"),
+                    )],
+                ))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (_dir, store) = store();
+        let err = Dispatcher::new(store)
+            .deliver_once(&format!("http://{first}/hook"), "x", vec![])
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, "receiver returned status 302 Found");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn localhost_is_refused_at_delivery() {
+        let (addr, received) = spawn_receiver(axum::http::StatusCode::OK).await;
+        let (_dir, store) = store();
+        let err = Dispatcher::new(store)
+            .deliver_once(
+                &format!("http://localhost:{}/hook", addr.port()),
+                "x",
+                vec![],
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, "do request: host resolves to a blocked network target");
+        assert_eq!(received.0.load(Ordering::SeqCst), 0);
+    }
 }
