@@ -140,6 +140,30 @@ export function validateWorkflowShape(parsed: unknown): WorkflowValidationOutput
         errors.push(`${where}: timeout_seconds must be a number in [0, ${MAX_TIMEOUT_SEC}]`);
       }
     }
+    // Compute backend (#61). Regression guard only: the name is not
+    // checked against the registry (the server does that).
+    if (j['backend'] !== undefined) {
+      const b = j['backend'];
+      if (typeof b !== 'string') {
+        errors.push(`${where}: backend must be a string`);
+      } else if (b !== '') {
+        if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(b)) {
+          errors.push(`${where}: backend must be 1-64 characters of [a-z0-9_-], starting with a letter or digit`);
+        }
+        const nonEmptyArray = (v: unknown): boolean => Array.isArray(v) && v.length > 0;
+        const refused: Array<[string, boolean]> = [
+          ['secret_keys', nonEmptyArray(j['secret_keys'])],
+          ['inputs', nonEmptyArray(j['inputs'])],
+          ['outputs', nonEmptyArray(j['outputs'])],
+          ['service', j['service'] !== undefined && j['service'] !== null],
+          ['node_selector', isRecord(j['node_selector']) && Object.keys(j['node_selector'] as object).length > 0],
+          ['timeout_seconds', typeof j['timeout_seconds'] === 'number' && j['timeout_seconds'] > 0],
+        ];
+        for (const [field, set] of refused) {
+          if (set) errors.push(`${where}: ${field} is not supported for a job that names a backend`);
+        }
+      }
+    }
     checkEnv(j['env'], where, errors);
   });
 

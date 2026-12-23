@@ -29,7 +29,8 @@ describe('SubmitJobComponent', () => {
   let routerSpy: jasmine.SpyObj<Router>;
 
   beforeEach(async () => {
-    apiSpy = jasmine.createSpyObj<ApiService>('ApiService', ['submitJob']);
+    apiSpy = jasmine.createSpyObj<ApiService>('ApiService', ['submitJob', 'getBackends']);
+    apiSpy.getBackends.and.returnValue(of([]));
     apiSpy.submitJob.and.returnValue(of(stubJob()));
     routerSpy = jasmine.createSpyObj<Router>('Router', ['navigate']);
 

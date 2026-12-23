@@ -35,6 +35,7 @@ import {
   WebAuthnLoginBeginResponse, WebAuthnLoginFinishResponse,
   WebAuthnCredentialsListResponse, WebAuthnRevokeRequest,
   SecretPolicyCreateRequest, SecretPolicyRule, SecretPolicyListResponse,
+  BackendListResponse,
 } from '../../shared/models';
 
 // Raw API response shapes (may differ from dashboard models)
@@ -99,6 +100,14 @@ export class ApiService {
 
   submitJob(req: SubmitJobRequest): Observable<Job> {
     return this.http.post<Job>(`${this.base}/jobs`, req);
+  }
+
+  // Registered compute backend names only; connection details are never
+  // served or edited here.
+  getBackends(): Observable<string[]> {
+    return this.http.get<BackendListResponse>(`${this.base}/backends`).pipe(
+      map(r => r.backends ?? [])
+    );
   }
 
   getJobLogs(id: string, tail?: number): Observable<JobLogsResponse> {

@@ -77,6 +77,7 @@
 mod admin_handlers;
 mod analytics_handlers;
 mod artifact_handlers;
+mod backend_handlers;
 mod auth;
 mod cluster_handlers;
 mod coordinator_server;

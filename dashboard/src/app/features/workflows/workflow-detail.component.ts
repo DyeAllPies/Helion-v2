@@ -81,6 +81,10 @@ import { Workflow } from '../../shared/models';
         <div class="job-card__condition" *ngIf="job.condition && job.condition !== 'on_success'">
           <span class="condition-badge">{{ job.condition }}</span>
         </div>
+        <div class="job-card__backend" *ngIf="job.backend">
+          <span class="dep-label">BACKEND:</span>
+          <span class="dep-name">{{ job.backend }}</span>
+        </div>
       </div>
       <div class="job-card__footer" *ngIf="job.job_id">
         <a class="job-link" [routerLink]="['/jobs', job.job_id]">View job details</a>
@@ -258,6 +262,7 @@ import { Workflow } from '../../shared/models';
     }
 
     .job-card__condition { margin-top: 4px; }
+    .job-card__backend { margin-top: 4px; }
 
     .condition-badge {
       font-size: 9px;

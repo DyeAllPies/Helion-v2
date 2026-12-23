@@ -147,6 +147,17 @@ function commaListToArray(raw: string): string[] {
     </label>
   </div>
 
+  <div class="row" *ngIf="backends.length > 0">
+    <label>
+      <span class="label">COMPUTE BACKEND</span>
+      <select class="input mono" formControlName="backend">
+        <option value="">Helion node</option>
+        <option *ngFor="let b of backends" [value]="b">{{ b }}</option>
+      </select>
+      <span class="hint">A backend job runs outside Helion's nodes. Not supported with it: secret env vars, timeout, node selector (inputs, outputs, service and limits have no field here).</span>
+    </label>
+  </div>
+
   <!-- ── Env vars ─────────────────────────────────────────── -->
   <div class="row">
     <div class="label-row">
@@ -383,6 +394,7 @@ export class SubmitJobComponent implements OnInit {
   submitError: string | null = null;
   previewOpen = false;
   previewBody: unknown = {};
+  backends: string[] = [];
 
   constructor(private fb: FormBuilder, private api: ApiService, private router: Router) {}
 
@@ -396,6 +408,13 @@ export class SubmitJobComponent implements OnInit {
       priority:         [50, [Validators.min(0), Validators.max(100)]],
       gpus:             [0, [Validators.min(0), Validators.max(16)]],
       nodeSelectorRaw:  [''],
+      backend:          [''],
+    });
+
+    // A failed or older coordinator leaves the form node-only.
+    this.api.getBackends().subscribe({
+      next: names => (this.backends = names),
+      error: () => (this.backends = []),
     });
 
     // Clear the "client checks passed" indicator the moment the
@@ -468,6 +487,19 @@ export class SubmitJobComponent implements OnInit {
     // Args count cap.
     const args = commaListToArray(this.form.value.argsRaw || '');
     if (args.length > 512) errs.push('ARGS: more than 512 entries (max 512)');
+
+    // Compute backend (#61): same order and wording as the API's
+    // validate_backend_job_fields. Controls are never disabled here, so
+    // the `.valid` checks above stay accurate.
+    const backend = (this.form.value.backend as string) ?? '';
+    if (backend) {
+      const suffix = 'is not supported for a job that names a backend';
+      const hasSecret = this.envControls.some(c =>
+        ((c.get('key')!.value as string) ?? '') !== '' && c.get('secret')!.value === true);
+      if (hasSecret) errs.push(`secret_keys ${suffix}`);
+      if (ns !== null && Object.keys(ns).length > 0) errs.push(`node_selector ${suffix}`);
+      if (Number(this.form.value.timeout_seconds) > 0) errs.push(`timeout_seconds ${suffix}`);
+    }
 
     this.validationErrors = errs;
     this.validationOk = errs.length === 0;
@@ -567,6 +599,7 @@ export class SubmitJobComponent implements OnInit {
     if (v.gpus && Number(v.gpus) > 0) {
       body.resources = { gpus: Number(v.gpus) };
     }
+    if (v.backend) body.backend = v.backend;
     return body;
   }
 }

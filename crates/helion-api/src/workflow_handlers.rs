@@ -199,6 +199,8 @@ struct WorkflowJobResponse {
     job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     job_status: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    backend: String,
 }
 
 #[derive(Serialize)]
@@ -309,6 +311,7 @@ fn workflow_to_response(wf: &Workflow, jobs: &JobStore) -> WorkflowResponse {
                 priority: wj.priority,
                 job_id: wj.job_id.clone(),
                 job_status,
+                backend: spec.backend,
             }
         })
         .collect();

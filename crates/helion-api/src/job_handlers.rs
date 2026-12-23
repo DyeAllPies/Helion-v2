@@ -140,6 +140,7 @@ pub fn router(state: JobApiState) -> Router {
         .route("/jobs/{id}", get(get_job).patch(patch_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/admin/jobs/{id}/reveal-secret", post(reveal_secret))
+        .merge(crate::backend_handlers::routes())
         .with_state(state)
 }
 
@@ -407,6 +408,8 @@ struct JobResponse {
     working_dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     limits: Option<ResourceLimitsResponse>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    backend: String,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -1258,6 +1261,7 @@ fn job_to_response(job: &JobRecord) -> JobResponse {
         timeout_seconds: spec.timeout_seconds,
         working_dir: spec.working_dir,
         limits: spec.limits.map(limits_to_response),
+        backend: spec.backend,
     }
 }
 

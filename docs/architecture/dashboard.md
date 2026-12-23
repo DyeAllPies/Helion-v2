@@ -200,6 +200,7 @@ In `environment.ts` (local dev):
 | DELETE | `/api/models/{name}/{version}` | MlModelsComponent   |
 | GET    | `/api/services`            | MlServicesComponent (5 s poll) |
 | GET    | `/workflows/{id}/lineage`  | MlPipelineDetailComponent (DAG) |
+| GET    | `/backends`                | SubmitJobComponent, SubmitDagBuilderComponent (names only) |
 
 ## Analytics module
 
@@ -296,6 +297,7 @@ Every submit tab enforces the same client-side posture:
   swaps to `POST /jobs?dry_run=true` /
   `POST /workflows?dry_run=true` — the shape validator
   becomes a fallback for offline typing.
+- **Compute backend select** appears only when `GET /backends` lists a name. A backend job refuses secret env vars, inputs, outputs, service, limits, node selector and timeout (the server's 400; the forms and the workflow validator say so before submit). Backend connection details and credentials are not shown or editable in the dashboard; that needs its own design. Not run: none of this behaviour has been built or tested.
 
 ### E2E
 

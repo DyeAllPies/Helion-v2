@@ -130,6 +130,14 @@ import { validateWorkflowShape } from './workflow-shape-validator';
                      placeholder="runtime=rust" />
             </label>
           </div>
+          <label *ngIf="backends.length > 0">
+            <span class="label">BACKEND</span>
+            <select class="input mono" formControlName="backend">
+              <option value="">Helion node</option>
+              <option *ngFor="let b of backends" [value]="b">{{ b }}</option>
+            </select>
+            <span class="hint">Timeout and node selector are refused for a backend job.</span>
+          </label>
         </div>
       </ng-container>
       <ng-template #selectHint>
@@ -393,6 +401,7 @@ export class SubmitDagBuilderComponent implements OnInit, OnDestroy {
   previewBody: unknown = {};
 
   generatedJSON = '{}';
+  backends: string[] = [];
 
   private readonly destroy$ = new Subject<void>();
 
@@ -409,6 +418,12 @@ export class SubmitDagBuilderComponent implements OnInit, OnDestroy {
       name: [''],
     });
     this.jobsArray = this.fb.array([]);
+
+    // A failed or older coordinator leaves the builder node-only.
+    this.api.getBackends().subscribe({
+      next: names => (this.backends = names),
+      error: () => (this.backends = []),
+    });
 
     // Feature 41 — hydrate from sessionStorage so returning to the
     // builder after navigating away (e.g. via the Submit landing
@@ -461,6 +476,7 @@ export class SubmitDagBuilderComponent implements OnInit, OnDestroy {
         depends_on:      this.fb.control<string[]>([...(j.depends_on ?? [])]),
         timeout_seconds: [j.timeout_seconds ?? 0],
         selectorRaw:     [selectorToRaw(j.node_selector)],
+        backend:         [j.backend ?? ''],
       });
       this.jobsArray.push(group);
     }
@@ -486,6 +502,7 @@ export class SubmitDagBuilderComponent implements OnInit, OnDestroy {
       depends_on:      this.fb.control<string[]>([]),
       timeout_seconds: [0],
       selectorRaw:     [''],
+      backend:         [''],
     });
     this.jobsArray.push(g);
     this.activeIdx = this.jobControls.length - 1;
@@ -562,6 +579,7 @@ export class SubmitDagBuilderComponent implements OnInit, OnDestroy {
       if ((v.depends_on as string[])?.length) job.depends_on = v.depends_on as string[];
       if (v.timeout_seconds) job.timeout_seconds = Number(v.timeout_seconds);
       if (sel) job.node_selector = sel;
+      if (v.backend) job.backend = v.backend as string;
       return job;
     });
     const meta = this.metaForm.value;

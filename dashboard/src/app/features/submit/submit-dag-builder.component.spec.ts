@@ -26,7 +26,8 @@ describe('SubmitDagBuilderComponent', () => {
     // own fixture explicitly.
     sessionStorage.clear();
 
-    apiSpy = jasmine.createSpyObj<ApiService>('ApiService', ['submitWorkflow']);
+    apiSpy = jasmine.createSpyObj<ApiService>('ApiService', ['submitWorkflow', 'getBackends']);
+    apiSpy.getBackends.and.returnValue(of([]));
     apiSpy.submitWorkflow.and.returnValue(of({
       id: 'wf-1', name: 't', status: 'pending', jobs: [], created_at: '',
     } as Workflow));
@@ -293,7 +294,8 @@ describe('SubmitDagBuilderComponent — hydrate from saved draft', () => {
       },
     }));
 
-    const apiSpy = jasmine.createSpyObj<ApiService>('ApiService', ['submitWorkflow']);
+    const apiSpy = jasmine.createSpyObj<ApiService>('ApiService', ['submitWorkflow', 'getBackends']);
+    apiSpy.getBackends.and.returnValue(of([]));
     const routerSpy = jasmine.createSpyObj<Router>('Router', ['navigate']);
 
     await TestBed.configureTestingModule({

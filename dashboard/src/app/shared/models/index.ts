@@ -39,6 +39,14 @@ export interface Job {
    */
   env?:          Record<string, string>;
   secret_keys?:  string[];
+  /** Registered compute backend name (#61); absent for a node job. */
+  backend?:      string;
+}
+
+/** `GET /backends`: registered backend names only, never connection details. */
+export interface BackendListResponse {
+  backends: string[];
+  total:    number;
 }
 
 export interface JobLogEntry {
@@ -99,6 +107,8 @@ export interface SubmitJobRequest {
     health_path:      string;
     health_initial_ms?: number;
   };
+  /** Registered compute backend name (#61); omit for a Helion node. */
+  backend?: string;
 }
 
 export interface SubmitArtifactBinding {
@@ -436,6 +446,7 @@ export interface WorkflowJob {
   condition:       DependencyCondition;
   job_id?:         string;
   job_status?:     string;
+  backend?:        string;
 }
 
 export interface Workflow {
@@ -464,6 +475,8 @@ export interface SubmitWorkflowJobRequest {
   timeout_seconds?: number;
   depends_on?:     string[];
   condition?:      string;
+  /** Registered compute backend name (#61); omit for a Helion node. */
+  backend?:        string;
   /**
    * Label selector the scheduler matches against node-reported
    * labels. Mirrors the server-side WorkflowJobRequest field.
