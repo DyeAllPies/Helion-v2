@@ -301,7 +301,7 @@ impl Executor {
         #[cfg(not(target_os = "linux"))]
         let usage: Option<CgroupUsage> = None;
 
-        // Drop cgroup now (removes /sys/fs/cgroup/helion/{job_id}/).
+        // Drop cgroup now (removes /sys/fs/cgroup/helion/<escaped job id>/).
         #[cfg(target_os = "linux")]
         drop(cgroup);
 

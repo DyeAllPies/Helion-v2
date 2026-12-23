@@ -102,9 +102,11 @@ Free-form string, one of:
 
 ### 4.1 cgroup v2 (`cgroups.rs`)
 
-Per-job scope at `/sys/fs/cgroup/helion/<job_id>/`. Sets `memory.max` and
-`cpu.max` before adding the child PID. Scope directory is removed when the
-`CgroupHandle` is dropped after the child exits.
+Per-job scope at `/sys/fs/cgroup/helion/<escaped job id>/`, one flat
+directory per job: every byte of the id outside `[A-Za-z0-9_-]` is written
+`%XX` (`/` is `%2F`), and an id too long for one name is cut and given a hash.
+Sets `memory.max` and `cpu.max` before adding the child PID. Scope directory is
+removed when the `CgroupHandle` is dropped after the child exits.
 
 Requires a host on cgroup v2 unified hierarchy. Scope creation is
 best-effort: failures are logged, and the job still runs (without limits)
