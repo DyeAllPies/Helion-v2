@@ -279,7 +279,7 @@ disk, and the coordinator still boots.
 ### Cluster enrollment review (#176)
 
 Scope: the #196/#197 enrollment wiring (store, admin routes, outbound
-fetch). Result: five passes, three findings fixed, three recorded as
+fetch). Result: five passes, four findings fixed, two recorded as
 follow-ups.
 
 Passes:
@@ -307,12 +307,20 @@ Fixed:
   cleartext. `validate_base_url` now requires `https`, and `fetch_cluster_json`
   refuses a stored `http` row ("cluster base_url must use https") after the
   blocked-address check.
+- F4 (MEDIUM) hostnames were never resolved, so an internal DNS name,
+  `localhost` or a rebinding name reached loopback, private or link-local
+  space (the metadata address included) with the admin bearer.
+  `federation_http_client` now installs `BlockedTargetFilterResolver`, which
+  resolves at connect time, drops every address `is_blocked_target` blocks and
+  fails the fetch ("cluster host resolves to a blocked network target", no
+  URL, no token) when none remain; checking the dialled address also closes
+  the resolve-then-rebind gap. The webhook dispatcher still has the same
+  hostname gap (#150), a follow-up for its owner outside this change. The
+  guard assumes no egress proxy: reqwest honours `HTTP(S)_PROXY` and a
+  proxied request resolves at the proxy, so the filter does not run there.
 
 Open follow-ups:
 
-- F4 (MEDIUM) hostnames are never resolved, so an internal DNS name,
-  `localhost` or a rebinding name passes both guards; tracked in the #176
-  follow-up.
 - F5 (LOW) refused enrollments are not audited, only committed changes;
   `is_blocked_target` lacks 100.64.0.0/10 (CGNAT) and is shared with webhook
   delivery, so changing it needs its own issue.

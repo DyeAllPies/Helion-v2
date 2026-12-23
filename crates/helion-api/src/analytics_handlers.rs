@@ -77,6 +77,32 @@ pub struct AnalyticsApiState {
 /// cluster cannot hold an admin request open.
 const FEDERATION_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Resolver for the federation client that drops every address
+/// `helion_webhooks::is_blocked_target` blocks (#176 F4). reqwest resolves at
+/// connect time, so this checks the address actually dialled, which also
+/// closes the resolve-then-rebind gap. IP-literal hosts never reach a
+/// resolver and keep their check in `fetch_cluster_json`.
+struct BlockedTargetFilterResolver;
+
+const BLOCKED_TARGET_MSG: &str = "cluster host resolves to a blocked network target";
+
+impl reqwest::dns::Resolve for BlockedTargetFilterResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let allowed: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|addr| !helion_webhooks::is_blocked_target(addr.ip()))
+                .collect();
+            if allowed.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = BLOCKED_TARGET_MSG.into();
+                return Err(err);
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 /// Federation fan-out client with an explicit rustls config, so the result
 /// does not depend on whether a process default provider is installed yet.
 /// Redirects are never followed: the SSRF guard in `fetch_cluster_json`
@@ -85,6 +111,7 @@ fn federation_http_client(pqc_required: bool) -> reqwest::Client {
     reqwest::Client::builder()
         .use_preconfigured_tls(helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(BlockedTargetFilterResolver))
         .timeout(FEDERATION_REQUEST_TIMEOUT)
         .build()
         .expect("build federation http client")
@@ -1257,11 +1284,31 @@ async fn fetch_cluster_json<T: serde::de::DeserializeOwned>(
         .query(query)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(send_error_text)?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<T>().await.map_err(|e| e.to_string())
+    resp.json::<T>().await.map_err(|e| e.without_url().to_string())
+}
+
+/// Text for a failed send. reqwest's `Display` for a send error is
+/// `error sending request for url (<URL>)` and omits the source chain that
+/// carries the resolver message, so the URL would reach the caller and the
+/// fixed blocked-target message would not (#176 F4). Strip the URL and, when
+/// the chain holds the resolver's fixed message, return exactly that.
+fn send_error_text(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut parts = vec![e.to_string()];
+    let mut src = std::error::Error::source(&e);
+    while let Some(s) = src {
+        let text = s.to_string();
+        if text.contains(BLOCKED_TARGET_MSG) {
+            return BLOCKED_TARGET_MSG.to_string();
+        }
+        parts.push(text);
+        src = s.source();
+    }
+    parts.join(": ")
 }
 
 /// Fetches one cluster's `federation-export` page. Networking is isolated
@@ -1799,6 +1846,19 @@ mod tests {
 
     fn params(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[tokio::test]
+    async fn fetch_to_localhost_fails_with_fixed_message_and_no_url_or_token() {
+        let http = federation_http_client(false);
+        let cluster = ClusterConfig {
+            name: "c".into(),
+            base_url: "https://localhost:1".into(),
+            bearer_token: "tok-secret-176".into(),
+        };
+        let err = fetch_cluster_json::<serde_json::Value>(&http, &cluster, "/x", &[]).await.unwrap_err();
+        assert_eq!(err, BLOCKED_TARGET_MSG);
+        assert!(!err.contains("localhost") && !err.contains("tok-secret-176"));
     }
 
     #[test]

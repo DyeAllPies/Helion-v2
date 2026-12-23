@@ -32,7 +32,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 tokio-rustls = "0.26"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", features = ["util"] }
-tokio   = { version = "1", features = ["rt-multi-thread"] }
+tokio   = { version = "1", features = ["rt-multi-thread", "net"] }
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
