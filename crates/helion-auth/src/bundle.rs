@@ -283,9 +283,9 @@ impl Bundle {
         })
     }
 
-    /// Issues a node certificate from an existing CA. If the CA has ML-DSA
-    /// enabled, the resulting cert is dual-signed (its out-of-band signature
-    /// is queryable via [`helion_pqcrypto::CA::verify_node_cert_mldsa`]).
+    /// Issues a node certificate from an existing CA. If the CA holds an ML-DSA
+    /// key, the resulting cert is dual-signed (the signature is embedded in the
+    /// cert and checked via [`helion_pqcrypto::CA::verify_cosign`]).
     pub fn new_node_bundle(ca: Arc<CA>, node_id: &str) -> Result<Self> {
         let issued = ca.issue_node_cert(node_id, &[])?;
         Ok(Bundle {

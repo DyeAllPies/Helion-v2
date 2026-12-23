@@ -165,6 +165,8 @@ fn tls_incoming(
 
 /// The gRPC listener's TLS config (TLS 1.3, ALPN h2, verify-if-given client
 /// auth) for a certificate/key pair issued by `ca`. Used at startup and on renewal.
+/// A client certificate is also checked for its ML-DSA co-signature, under
+/// `ca`'s key and policy.
 fn grpc_server_config(
     ca: &helion_pqcrypto::CA,
     cert_pem: &str,
@@ -181,7 +183,8 @@ fn grpc_server_config(
 }
 
 /// The REST listener's TLS config (verify-if-given client auth) and its
-/// key-exchange posture. Used at startup and on renewal.
+/// key-exchange posture. Used at startup and on renewal. A client certificate
+/// is also checked for its ML-DSA co-signature, under `ca`'s key and policy.
 fn rest_server_config(
     ca: &helion_pqcrypto::CA,
     cert_pem: &str,
@@ -209,6 +212,8 @@ fn renew_coordinator_identity(
     rest_tls: Option<&axum_server::tls_rustls::RustlsConfig>,
 ) -> Result<String> {
     let issued = ca.issue_node_cert(identity, &[]).context("issue coordinator certificate")?;
+    ca.check_issued_pem(&issued.cert_pem)
+        .context("renewed coordinator certificate fails its ML-DSA co-signature check")?;
     let grpc_cfg = grpc_server_config(ca, &issued.cert_pem, &issued.key_pem, pqc_required)?;
     let rest_cfg = match rest_tls {
         Some(_) => Some(rest_server_config(ca, &issued.cert_pem, &issued.key_pem, pqc_required)?.0),
@@ -347,6 +352,18 @@ async fn main() -> Result<()> {
     // Wires ML-DSA out-of-band verification + coordinator-signed cert
     // issuance into Register — see `NodeRegistry::set_ca`'s doc comment.
     registry.set_ca(bundle.ca.clone());
+    // One co-signature policy for the whole process, set on the CA before the
+    // first TLS config is built so the gRPC and REST listeners, the node
+    // dialler and Register all read the same one (#221).
+    let cosign = helion_pqcrypto::cosign_tls::CosignPolicy::deduplicating(pqc_required, |event| {
+        tracing::warn!("{event}")
+    });
+    bundle.ca.set_cosign_policy(cosign.clone());
+    if pqc_required {
+        tracing::info!("ML-DSA co-signature checked in every TLS handshake and at Register (HELION_PQC_REQUIRED=1)");
+    } else {
+        tracing::warn!("HELION_PQC_REQUIRED off: certificates without an ML-DSA co-signature are still accepted (logged once per serial); a forger of the ECDSA signature can omit it");
+    }
     // Registration refuses the coordinator's own configured identity.
     registry.set_coordinator_identity(&cfg.coordinator_identity);
     // Export the CA cert so out-of-cluster node agents (HELION_CA_CERT on
@@ -495,6 +512,7 @@ async fn main() -> Result<()> {
         &bundle.key_pem,
         pqc_required,
         allow_plaintext_dispatch,
+        cosign.clone(),
     )
     .context("configure node dispatch TLS")?;
 

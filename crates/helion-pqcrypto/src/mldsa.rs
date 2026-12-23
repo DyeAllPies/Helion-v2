@@ -1,14 +1,9 @@
 //! ML-DSA (NIST FIPS 204) certificate signing at level 65 (default) or 87.
 //!
-//! Mirrors the Go package's out-of-band approach (`IssueNodeCertWithMLDSA`/
-//! `VerifyNodeCertMLDSA`): rather than embedding the PQC signature in an X.509
-//! extension (a path the Go code defines but never actually wires up), the
-//! signature is computed over the finished cert's DER and kept in an
-//! in-memory map keyed by serial number. The coordinator verifies it
-//! out-of-band at Register-RPC time.
-
-use std::collections::HashMap;
-use std::sync::RwLock;
+//! The signature a leaf carries is embedded in the certificate itself, as the
+//! co-signature extensions of [`crate::cosign`] (`2.5.29.73` / `.74`), so a
+//! verifier needs only the certificate and the CA's public key: nothing is
+//! stored out of band. This module holds the keys and the raw sign / verify.
 
 use aws_lc_rs::signature::{
     KeyPair, PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm, UnparsedPublicKey,
@@ -78,16 +73,11 @@ impl MlDsaPublicKey {
     }
 }
 
-/// An ML-DSA keypair plus the out-of-band signature map, owned by the CA.
-/// The key is held as its 32-byte seed.
+/// An ML-DSA keypair, owned by the CA. The key is held as its 32-byte seed.
 pub struct MlDsaKeyPair {
     dsa: PqcDsa,
     key: PqdsaKeyPair,
     seed: Zeroizing<[u8; SEED_LEN]>,
-    /// Pre-computed signatures, keyed by certificate serial number — the
-    /// same "two-pass" workaround the Go `CA.mldsaSigs` map uses, since the
-    /// signature can only be computed after the cert DER exists.
-    sigs: RwLock<HashMap<u64, Vec<u8>>>,
 }
 
 impl MlDsaKeyPair {
@@ -119,7 +109,6 @@ impl MlDsaKeyPair {
             dsa,
             key,
             seed: held,
-            sigs: RwLock::new(HashMap::new()),
         })
     }
 
@@ -139,23 +128,7 @@ impl MlDsaKeyPair {
         }
     }
 
-    /// Signs `cert_der` and stores the signature under `serial`, called right
-    /// after a node cert is issued.
-    pub fn store_signature(&self, serial: u64, cert_der: &[u8]) -> Result<()> {
-        let mut sig = vec![0u8; signing_alg(self.dsa).signature_len()];
-        let n = self
-            .key
-            .sign(cert_der, &mut sig)
-            .map_err(|_| Error::MlDsa("signing failed".into()))?;
-        sig.truncate(n);
-        self.sigs
-            .write()
-            .expect("mldsa sigs lock")
-            .insert(serial, sig);
-        Ok(())
-    }
-
-    /// Signs `message` (empty context) and returns the signature; stores nothing.
+    /// Signs `message` (empty context) and returns the signature.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
         let mut sig = vec![0u8; signing_alg(self.dsa).signature_len()];
         let n = self
@@ -164,16 +137,5 @@ impl MlDsaKeyPair {
             .map_err(|_| Error::MlDsa("signing failed".into()))?;
         sig.truncate(n);
         Ok(sig)
-    }
-
-    /// Verifies the stored signature for a node cert presented as DER bytes,
-    /// keyed by the serial it was issued under. Returns
-    /// [`Error::MlDsaSignatureMissing`] if no signature was recorded for `serial`.
-    pub fn verify_stored(&self, serial: u64, cert_der: &[u8]) -> Result<()> {
-        let sigs = self.sigs.read().expect("mldsa sigs lock");
-        let sig = sigs
-            .get(&serial)
-            .ok_or_else(|| Error::MlDsaSignatureMissing(serial.to_string()))?;
-        self.public_key().verify(cert_der, sig)
     }
 }

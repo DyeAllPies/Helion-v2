@@ -10,6 +10,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
 use crate::cosign;
+use crate::cosign_tls::{self, CosignPolicy};
 use crate::error::{Error, Result};
 use crate::mldsa::{MlDsaKeyPair, MlDsaPublicKey};
 use crate::paramset::PqcDsa;
@@ -79,6 +80,10 @@ pub struct CA {
     mldsa: RwLock<Option<Arc<MlDsaKeyPair>>>,
     /// The ML-DSA key the CA cert itself declares in `2.5.29.72`, if any.
     anchor_mldsa: Option<MlDsaPublicKey>,
+    /// Whether a certificate without a verified co-signature is refused, set
+    /// once by the binary from `HELION_PQC_REQUIRED`; every TLS config this CA
+    /// builds and Register read it.
+    cosign_policy: RwLock<CosignPolicy>,
 }
 
 /// What [`CA::from_pem`]'s checks recover from a persisted CA cert and key.
@@ -109,6 +114,7 @@ impl CA {
             key: Some(key),
             mldsa: RwLock::new(None),
             anchor_mldsa: None,
+            cosign_policy: RwLock::new(CosignPolicy::default()),
         })
     }
 
@@ -137,6 +143,7 @@ impl CA {
             key: Some(key),
             mldsa: RwLock::new(Some(Arc::new(kp))),
             anchor_mldsa: Some(public),
+            cosign_policy: RwLock::new(CosignPolicy::default()),
         })
     }
 
@@ -154,6 +161,7 @@ impl CA {
             key: None,
             mldsa: RwLock::new(None),
             anchor_mldsa,
+            cosign_policy: RwLock::new(CosignPolicy::default()),
         })
     }
 
@@ -172,6 +180,7 @@ impl CA {
             key: Some(r.key),
             mldsa: RwLock::new(None),
             anchor_mldsa: r.anchor,
+            cosign_policy: RwLock::new(CosignPolicy::default()),
         })
     }
 
@@ -209,6 +218,7 @@ impl CA {
             key: Some(r.key),
             mldsa: RwLock::new(Some(mldsa)),
             anchor_mldsa: Some(public),
+            cosign_policy: RwLock::new(CosignPolicy::default()),
         })
     }
 
@@ -237,6 +247,7 @@ impl CA {
             key: Some(r.key),
             mldsa: RwLock::new(Some(mldsa)),
             anchor_mldsa: Some(public),
+            cosign_policy: RwLock::new(CosignPolicy::default()),
         })
     }
 
@@ -334,10 +345,6 @@ impl CA {
         ];
 
         let cert = self.sign_with_cosign(params, &node_key, &issuer)?;
-
-        if let Some(mldsa) = self.mldsa.read().expect("mldsa lock").as_ref() {
-            mldsa.store_signature(serial, cert.der())?;
-        }
 
         Ok(IssuedCert {
             cert_pem: cert.pem(),
@@ -454,16 +461,18 @@ impl CA {
         self.mldsa.read().expect("mldsa lock").as_ref().cloned()
     }
 
-    /// Enables ML-DSA-65 dual-signing of subsequently issued node certs.
-    pub fn enable_mldsa(&self) -> Result<()> {
-        self.enable_mldsa_for(crate::paramset::PqcDsa::MlDsa65)
+    /// Sets the co-signature policy every TLS config this CA builds afterwards,
+    /// and Register, read. Call it before the first config is built.
+    pub fn set_cosign_policy(&self, policy: CosignPolicy) {
+        *self.cosign_policy.write().expect("cosign policy lock") = policy;
     }
 
-    /// Enables ML-DSA dual-signing at the given level.
-    pub fn enable_mldsa_for(&self, dsa: crate::paramset::PqcDsa) -> Result<()> {
-        let kp = MlDsaKeyPair::generate_for(dsa)?;
-        *self.mldsa.write().expect("mldsa lock") = Some(Arc::new(kp));
-        Ok(())
+    /// The current co-signature policy (a clone sharing its once-per-serial memory).
+    pub fn cosign_policy(&self) -> CosignPolicy {
+        self.cosign_policy
+            .read()
+            .expect("cosign policy lock")
+            .clone()
     }
 
     /// The CA's ML-DSA public key: the held pair's, else the one the CA cert
@@ -477,27 +486,29 @@ impl CA {
             .or_else(|| self.anchor_mldsa.clone())
     }
 
-    /// Verifies a node cert's out-of-band ML-DSA signature. No-op (returns `Ok`)
-    /// if ML-DSA is not enabled on this CA.
-    pub fn verify_node_cert_mldsa(&self, serial: u64, cert_der: &[u8]) -> Result<()> {
-        match self.mldsa.read().expect("mldsa lock").as_ref() {
-            Some(kp) => kp.verify_stored(serial, cert_der),
-            None => Ok(()),
-        }
+    /// Checks the ML-DSA co-signature embedded in a presented node cert
+    /// (`2.5.29.73` / `.74`) under this CA's own key, at Register-RPC time. A
+    /// co-signature that is present and wrong is refused; one that is absent
+    /// is refused only when the policy is `required`
+    /// (see [`cosign_tls::judge`]).
+    pub fn verify_node_cert_mldsa_der(&self, cert_der: &[u8]) -> Result<()> {
+        cosign_tls::judge(
+            "register",
+            self.mldsa_public_key().as_ref(),
+            cert_der,
+            &self.cosign_policy(),
+        )
     }
 
-    /// Verifies a node cert's out-of-band ML-DSA signature, extracting the
-    /// serial from `cert_der` itself — mirrors the Go `VerifyNodeCertMLDSA`
-    /// signature (`derBytes []byte`), used at Register-RPC time when the
-    /// caller only has the presented DER bytes, not the serial that was
-    /// returned from [`Self::issue_node_cert`]. No-op if ML-DSA is not
-    /// enabled on this CA.
-    pub fn verify_node_cert_mldsa_der(&self, cert_der: &[u8]) -> Result<()> {
-        if self.mldsa.read().expect("mldsa lock").is_none() {
-            return Ok(());
-        }
-        let serial = parse_cert_serial(cert_der)?;
-        self.verify_node_cert_mldsa(serial, cert_der)
+    /// Checks a certificate this CA just issued, read from its PEM, before it
+    /// replaces a working one (renewal): the same decision as at Register.
+    pub fn check_issued_pem(&self, cert_pem: &str) -> Result<()> {
+        cosign_tls::judge_pem(
+            "renewal",
+            self.mldsa_public_key().as_ref(),
+            cert_pem,
+            &self.cosign_policy(),
+        )
     }
 
     /// Returns a rustls `ServerConfig` for the coordinator, presenting `cert_pem`/`key_pem`
@@ -533,6 +544,10 @@ impl CA {
             builder = builder.allow_unauthenticated();
         }
         let verifier = builder.build()?;
+        // The ECDSA chain stays rustls's; the wrapper adds the ML-DSA
+        // co-signature check under this CA's own key.
+        let verifier =
+            cosign_tls::wrap_client_verifier(verifier, self.mldsa_public_key(), self.cosign_policy())?;
 
         let cfg = rustls::ServerConfig::builder_with_protocol_versions(TLS13_ONLY)
             .with_client_cert_verifier(verifier)
@@ -549,9 +564,14 @@ impl CA {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.cert_der.clone())?;
+        let inner: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+            rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build()?;
+        let verifier =
+            cosign_tls::wrap_server_verifier(inner, self.mldsa_public_key(), self.cosign_policy())?;
 
         let cfg = rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY)
-            .with_root_certificates(roots)
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(cert_chain, key)?;
         Ok(cfg)
     }
@@ -622,44 +642,32 @@ fn fresh_serial() -> u64 {
         .as_nanos() as u64
 }
 
-/// Extracts the certificate serial as a `u64`, matching the encoding
-/// [`fresh_serial`] produces. DER INTEGERs are minimal big-endian and may
-/// carry a leading `0x00` pad byte to keep the sign bit clear; strip it
-/// before reconstructing the `u64`.
-fn parse_cert_serial(cert_der: &[u8]) -> Result<u64> {
-    use x509_parser::prelude::FromDer;
-    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
-        .map_err(|e| Error::InvalidInput(format!("parse node cert DER: {e}")))?;
-    let raw = cert.raw_serial();
-    let raw = if raw.len() > 8 && raw[0] == 0 { &raw[1..] } else { raw };
-    if raw.len() > 8 {
-        return Err(Error::InvalidInput(
-            "node cert serial does not fit in u64".into(),
-        ));
-    }
-    let mut buf = [0u8; 8];
-    buf[8 - raw.len()..].copy_from_slice(raw);
-    Ok(u64::from_be_bytes(buf))
-}
-
 /// Protocol versions every Helion rustls config offers: TLS 1.3 only, because
 /// hybrid ML-KEM exists only in TLS 1.3 and tonic cannot restrict versions (#204).
 pub static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 /// A TLS 1.3-only client config trusting `ca_pem`, presenting `identity`
 /// (`(cert_pem, key_pem)`) when given and no client certificate otherwise.
-/// ALPN is left to the caller.
+/// ALPN is left to the caller. The server certificate must also carry a
+/// co-signature that verifies under the ML-DSA key `ca_pem` declares, or
+/// satisfy `policy` where it has none (see [`cosign_tls::judge`]).
 pub fn tls13_client_config(
     ca_pem: &str,
     identity: Option<(&str, &str)>,
+    policy: &CosignPolicy,
 ) -> Result<rustls::ClientConfig> {
     ensure_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     for cert in parse_cert_chain(ca_pem)? {
         roots.add(cert)?;
     }
-    let builder =
-        rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY).with_root_certificates(roots);
+    let anchor = cosign_tls::anchor_from_ca_pem(ca_pem)?;
+    let inner: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+        rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build()?;
+    let verifier = cosign_tls::wrap_server_verifier(inner, anchor, policy.clone())?;
+    let builder = rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY)
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
     let cfg = match identity {
         Some((cert_pem, key_pem)) => {
             builder.with_client_auth_cert(parse_cert_chain(cert_pem)?, parse_private_key(key_pem)?)?
@@ -764,60 +772,25 @@ mod tests {
 
     #[test]
     fn mldsa_dual_signing_round_trips() {
-        let ca = CA::new(None).unwrap();
-        ca.enable_mldsa().unwrap();
+        let ca = CA::new_with_mldsa(None, PqcDsa::MlDsa65).unwrap();
         assert!(ca.mldsa_public_key().is_some());
 
-        let issued = ca.issue_node_cert("node-mldsa", &[]).unwrap();
-        let pem_obj = pem::parse(&issued.cert_pem).unwrap();
-        ca.verify_node_cert_mldsa(issued.serial, pem_obj.contents())
-            .unwrap();
-    }
-
-    #[test]
-    fn mldsa_verify_fails_for_tampered_cert() {
-        let ca = CA::new(None).unwrap();
-        ca.enable_mldsa().unwrap();
-        let issued = ca.issue_node_cert("node-mldsa", &[]).unwrap();
-        let mut tampered = pem::parse(&issued.cert_pem).unwrap().contents().to_vec();
-        tampered[0] ^= 0xFF;
-        assert!(ca.verify_node_cert_mldsa(issued.serial, &tampered).is_err());
-    }
-
-    #[test]
-    fn mldsa_verify_is_noop_when_disabled() {
-        let ca = CA::new(None).unwrap();
-        let issued = ca.issue_node_cert("node-1", &[]).unwrap();
-        let pem_obj = pem::parse(&issued.cert_pem).unwrap();
-        ca.verify_node_cert_mldsa(issued.serial, pem_obj.contents())
-            .unwrap();
-    }
-
-    #[test]
-    fn mldsa_verify_der_extracts_serial_from_cert_bytes() {
-        // Unlike `verify_node_cert_mldsa`, callers at Register-RPC time only
-        // have the presented DER bytes, not the serial `issue_node_cert`
-        // returned — `verify_node_cert_mldsa_der` must recover it itself.
-        let ca = CA::new(None).unwrap();
-        ca.enable_mldsa().unwrap();
         let issued = ca.issue_node_cert("node-mldsa", &[]).unwrap();
         let pem_obj = pem::parse(&issued.cert_pem).unwrap();
         ca.verify_node_cert_mldsa_der(pem_obj.contents()).unwrap();
     }
 
     #[test]
-    fn mldsa_verify_der_rejects_tampered_cert() {
-        let ca = CA::new(None).unwrap();
-        ca.enable_mldsa().unwrap();
+    fn mldsa_verify_fails_for_tampered_cert() {
+        let ca = CA::new_with_mldsa(None, PqcDsa::MlDsa65).unwrap();
         let issued = ca.issue_node_cert("node-mldsa", &[]).unwrap();
         let mut tampered = pem::parse(&issued.cert_pem).unwrap().contents().to_vec();
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0xFF;
+        tampered[0] ^= 0xFF;
         assert!(ca.verify_node_cert_mldsa_der(&tampered).is_err());
     }
 
     #[test]
-    fn mldsa_verify_der_is_noop_when_disabled() {
+    fn mldsa_verify_is_noop_when_disabled() {
         let ca = CA::new(None).unwrap();
         let issued = ca.issue_node_cert("node-1", &[]).unwrap();
         let pem_obj = pem::parse(&issued.cert_pem).unwrap();
@@ -826,8 +799,7 @@ mod tests {
 
     #[test]
     fn mldsa_verify_der_rejects_malformed_der() {
-        let ca = CA::new(None).unwrap();
-        ca.enable_mldsa().unwrap();
+        let ca = CA::new_with_mldsa(None, PqcDsa::MlDsa65).unwrap();
         assert!(ca.verify_node_cert_mldsa_der(b"not a certificate").is_err());
     }
 

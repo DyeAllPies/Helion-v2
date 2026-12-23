@@ -146,12 +146,13 @@ fn coordinator_client_config(
     ca_pem: &str,
     identity: Option<(&str, &str)>,
     pqc_required: bool,
+    cosign: &helion_pqcrypto::cosign_tls::CosignPolicy,
 ) -> Result<std::sync::Arc<rustls::ClientConfig>> {
     // TLS 1.3 only (#204): tonic's `ClientTlsConfig` cannot restrict protocol
     // versions, so the rustls config is built by hand and a custom connector
     // performs the handshake. `tls13_client_config` installs the process-default
     // hybrid CryptoProvider before the builder reads it.
-    let mut cfg = helion_pqcrypto::ca::tls13_client_config(ca_pem, identity)?;
+    let mut cfg = helion_pqcrypto::ca::tls13_client_config(ca_pem, identity, cosign)?;
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     helion_pqcrypto::strict::enforce_client_config("node coordinator client", pqc_required, &cfg)?;
     Ok(std::sync::Arc::new(cfg))
@@ -212,8 +213,15 @@ fn node_listener_server_config(
     key_pem: &str,
     coordinator_identity: &str,
     pqc_required: bool,
+    cosign: &helion_pqcrypto::cosign_tls::CosignPolicy,
 ) -> Result<(std::sync::Arc<rustls::ServerConfig>, helion_pqcrypto::strict::KxPosture)> {
-    let mut cfg = helion_pqcrypto::node_tls::node_listener_config(ca_pem, cert_pem, key_pem, coordinator_identity)?;
+    let mut cfg = helion_pqcrypto::node_tls::node_listener_config(
+        ca_pem,
+        cert_pem,
+        key_pem,
+        coordinator_identity,
+        cosign,
+    )?;
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     let posture = helion_pqcrypto::strict::enforce_server_config("node listener", pqc_required, &cfg)?;
     Ok((std::sync::Arc::new(cfg), posture))
@@ -254,6 +262,18 @@ struct ReconnectCtx {
     ca_cert_pem: String,
     coordinator_identity: String,
     pqc_required: bool,
+    /// The co-signature policy of this process, shared by every rebuilt config.
+    cosign: helion_pqcrypto::cosign_tls::CosignPolicy,
+}
+
+/// Checks the certificate the coordinator issued to this node against the
+/// pinned CA's ML-DSA key before it is used, at first registration and on
+/// renewal.
+fn check_issued_certificate(ctx: &ReconnectCtx, cert_pem: &str) -> Result<()> {
+    let anchor = helion_pqcrypto::cosign_tls::anchor_from_ca_pem(&ctx.ca_cert_pem)?;
+    helion_pqcrypto::cosign_tls::judge_pem("node identity", anchor.as_ref(), cert_pem, &ctx.cosign)
+        .context("issued certificate fails its ML-DSA co-signature check")?;
+    Ok(())
 }
 
 /// Registers with the coordinator, then spawns a background heartbeat
@@ -308,7 +328,8 @@ async fn register_and_start_heartbeat(
     if let Some(ctx) = reconnect {
         if !register_resp.signed_certificate.is_empty() {
             let (cert_pem, key_pem) = split_signed_certificate(&register_resp.signed_certificate)?;
-            let cfg = coordinator_client_config(&ctx.ca_cert_pem, Some((&cert_pem, &key_pem)), ctx.pqc_required)?;
+            check_issued_certificate(&ctx, &cert_pem)?;
+            let cfg = coordinator_client_config(&ctx.ca_cert_pem, Some((&cert_pem, &key_pem)), ctx.pqc_required, &ctx.cosign)?;
             let (tx, rx) = tokio::sync::watch::channel(cfg);
             let channel = mtls_channel(&ctx.endpoint, rx, &ctx.coordinator_identity)?;
             client_cfg_tx = Some(tx);
@@ -409,7 +430,7 @@ async fn register_for_renewal(
         labels: labels::gather_node_labels().into_iter().collect(),
     };
     let resp = if helion_pqcrypto::renewal::is_expired(cert_pem)? {
-        let cfg = coordinator_client_config(&ctx.ca_cert_pem, None, ctx.pqc_required)?;
+        let cfg = coordinator_client_config(&ctx.ca_cert_pem, None, ctx.pqc_required, &ctx.cosign)?;
         let (_tx, rx) = tokio::sync::watch::channel(cfg);
         let channel = mtls_channel(&ctx.endpoint, rx, &ctx.coordinator_identity)?;
         CoordinatorServiceClient::new(channel).register(req).await
@@ -467,14 +488,23 @@ async fn renew_node_certificate_loop(
         let renewed = async {
             let (new_cert, new_key) =
                 register_for_renewal(&ctx, &node_id, &advertise_address, &cert_pem, &mut client).await?;
+            // Checked before any config is built or swapped: a renewal whose
+            // certificate fails stays on the old configs and retries.
+            check_issued_certificate(&ctx, &new_cert)?;
             let (listener_cfg, _) = node_listener_server_config(
                 &ctx.ca_cert_pem,
                 &new_cert,
                 &new_key,
                 &ctx.coordinator_identity,
                 ctx.pqc_required,
+                &ctx.cosign,
             )?;
-            let client_cfg = coordinator_client_config(&ctx.ca_cert_pem, Some((&new_cert, &new_key)), ctx.pqc_required)?;
+            let client_cfg = coordinator_client_config(
+                &ctx.ca_cert_pem,
+                Some((&new_cert, &new_key)),
+                ctx.pqc_required,
+                &ctx.cosign,
+            )?;
             Ok::<_, anyhow::Error>((new_cert, listener_cfg, client_cfg))
         }
         .await;
@@ -553,8 +583,18 @@ async fn main() -> Result<()> {
     );
     // HELION_PQC_REQUIRED (#199): the coordinator channel must offer the hybrid group.
     let pqc_required = helion_pqcrypto::strict::pqc_required_from_env()?;
+    // One co-signature policy for the process (#221): every config builder and
+    // the issued-certificate checks share it, and so its once-per-serial memory.
+    let cosign = helion_pqcrypto::cosign_tls::CosignPolicy::deduplicating(pqc_required, |event| {
+        tracing::warn!("{event}")
+    });
     if args.coordinator_addr.is_some() {
         if args.ca_cert.is_some() {
+            if pqc_required {
+                tracing::info!("ML-DSA co-signature checked in every TLS handshake and at Register (HELION_PQC_REQUIRED=1)");
+            } else {
+                tracing::warn!("HELION_PQC_REQUIRED off: certificates without an ML-DSA co-signature are still accepted (logged once per serial); a forger of the ECDSA signature can omit it");
+            }
             let posture = helion_pqcrypto::strict::enforce_process_default("node coordinator client", pqc_required)?;
             tracing::info!(
                 listener = "node-client",
@@ -599,6 +639,7 @@ async fn main() -> Result<()> {
                     ca_cert_pem.as_str(),
                     None,
                     pqc_required,
+                    &cosign,
                 )?);
                 let channel = mtls_channel(&endpoint, bootstrap_rx, &args.coordinator_identity)?;
                 (
@@ -608,6 +649,7 @@ async fn main() -> Result<()> {
                         ca_cert_pem,
                         coordinator_identity: args.coordinator_identity.clone(),
                         pqc_required,
+                        cosign: cosign.clone(),
                     }),
                 )
             }
@@ -655,7 +697,7 @@ async fn main() -> Result<()> {
         // restarted with a fresh CA is refused by this listener until the node
         // restarts and reads the new CA file; no hot reload yet.
         let (cfg, posture) =
-            node_listener_server_config(&ca_pem, &cert_pem, &key_pem, &listener_coordinator_identity, pqc_required)?;
+            node_listener_server_config(&ca_pem, &cert_pem, &key_pem, &listener_coordinator_identity, pqc_required, &cosign)?;
         tracing::info!(
             listener = "node-grpc",
             first_kx_group = %posture.first_group,

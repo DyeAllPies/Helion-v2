@@ -7,6 +7,9 @@
 //! enough to call a node. The coordinator side ([`coordinator_dial_config`])
 //! checks that the certificate it is shown was issued to the node it dialled,
 //! so a certificate issued to another node fails even where its SANs match.
+//!
+//! Both sides check both signatures: the WebPki ECDSA chain and the ML-DSA
+//! co-signature under the key the CA PEM declares (see [`crate::cosign_tls`]).
 
 use std::sync::Arc;
 
@@ -16,6 +19,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use x509_parser::extensions::GeneralName;
 
+use crate::cosign_tls::{self, CosignPolicy};
 use crate::error::{Error, Result};
 
 /// Environment variable that lets dispatch fall back to plaintext.
@@ -168,16 +172,20 @@ impl ClientCertVerifier for CoordinatorOnlyVerifier {
 /// A TLS 1.3-only server config for a node's dispatch listener. A client
 /// certificate is mandatory; it must chain to `ca_pem`, carry the client-auth
 /// usage, and name `coordinator_identity` as its single Subject CN and as a DNS
-/// SAN. `cert_pem`/`key_pem` are the node's own identity. ALPN is left to the
-/// caller.
+/// SAN, and its ML-DSA co-signature must satisfy `policy` under the key `ca_pem`
+/// declares. `cert_pem`/`key_pem` are the node's own identity. ALPN is left to
+/// the caller.
 pub fn node_listener_config(
     ca_pem: &str,
     cert_pem: &str,
     key_pem: &str,
     coordinator_identity: &str,
+    policy: &CosignPolicy,
 ) -> Result<rustls::ServerConfig> {
     crate::ca::ensure_crypto_provider();
+    let anchor = cosign_tls::anchor_from_ca_pem(ca_pem)?;
     let inner = rustls::server::WebPkiClientVerifier::builder(roots_from(ca_pem)?).build()?;
+    let inner = cosign_tls::wrap_client_verifier(inner, anchor, policy.clone())?;
     let verifier = Arc::new(CoordinatorOnlyVerifier {
         inner,
         identity: coordinator_identity.to_string(),
@@ -190,7 +198,7 @@ pub fn node_listener_config(
 
 #[derive(Debug)]
 struct NodeServerVerifier {
-    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    inner: Arc<dyn ServerCertVerifier>,
 }
 
 impl ServerCertVerifier for NodeServerVerifier {
@@ -246,15 +254,20 @@ impl ServerCertVerifier for NodeServerVerifier {
 /// A TLS 1.3-only client config for the coordinator dialling a node. The
 /// server certificate must chain to `ca_pem`, match the dialled name, and have
 /// that name as its single Subject CN; the caller passes the node's id as the
-/// server name. `cert_pem`/`key_pem` are the coordinator's own identity. ALPN
-/// is left to the caller.
+/// server name. Its ML-DSA co-signature must satisfy `policy` under the key
+/// `ca_pem` declares. `cert_pem`/`key_pem` are the coordinator's own identity.
+/// ALPN is left to the caller.
 pub fn coordinator_dial_config(
     ca_pem: &str,
     cert_pem: &str,
     key_pem: &str,
+    policy: &CosignPolicy,
 ) -> Result<rustls::ClientConfig> {
     crate::ca::ensure_crypto_provider();
-    let inner = rustls::client::WebPkiServerVerifier::builder(roots_from(ca_pem)?).build()?;
+    let anchor = cosign_tls::anchor_from_ca_pem(ca_pem)?;
+    let inner: Arc<dyn ServerCertVerifier> =
+        rustls::client::WebPkiServerVerifier::builder(roots_from(ca_pem)?).build()?;
+    let inner = cosign_tls::wrap_server_verifier(inner, anchor, policy.clone())?;
     let cfg = rustls::ClientConfig::builder_with_protocol_versions(crate::ca::TLS13_ONLY)
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NodeServerVerifier { inner }))

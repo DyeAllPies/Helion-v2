@@ -191,24 +191,30 @@ pub struct NodeDialConfig {
     tls: Option<std::sync::Arc<std::sync::RwLock<std::sync::Arc<rustls::ClientConfig>>>>,
     allow_plaintext: bool,
     pqc_required: bool,
+    /// The ML-DSA co-signature policy of this binary, kept so a reload rebuilds
+    /// the config under the same policy (and its once-per-serial memory).
+    cosign: helion_pqcrypto::cosign_tls::CosignPolicy,
 }
 
 impl NodeDialConfig {
     /// Builds the dial config from the cluster CA and the coordinator's own
     /// certificate and key. `pqc_required` is `HELION_PQC_REQUIRED`;
-    /// `allow_plaintext` is `HELION_ALLOW_PLAINTEXT_DISPATCH`.
+    /// `allow_plaintext` is `HELION_ALLOW_PLAINTEXT_DISPATCH`; `cosign` is the
+    /// co-signature policy built from `pqc_required`.
     pub fn from_bundle(
         ca_pem: &str,
         cert_pem: &str,
         key_pem: &str,
         pqc_required: bool,
         allow_plaintext: bool,
+        cosign: helion_pqcrypto::cosign_tls::CosignPolicy,
     ) -> anyhow::Result<Self> {
-        let cfg = Self::build_config(ca_pem, cert_pem, key_pem, pqc_required)?;
+        let cfg = Self::build_config(ca_pem, cert_pem, key_pem, pqc_required, &cosign)?;
         Ok(Self {
             tls: Some(std::sync::Arc::new(std::sync::RwLock::new(cfg))),
             allow_plaintext,
             pqc_required,
+            cosign,
         })
     }
 
@@ -217,8 +223,10 @@ impl NodeDialConfig {
         cert_pem: &str,
         key_pem: &str,
         pqc_required: bool,
+        cosign: &helion_pqcrypto::cosign_tls::CosignPolicy,
     ) -> anyhow::Result<std::sync::Arc<rustls::ClientConfig>> {
-        let mut cfg = helion_pqcrypto::node_tls::coordinator_dial_config(ca_pem, cert_pem, key_pem)?;
+        let mut cfg =
+            helion_pqcrypto::node_tls::coordinator_dial_config(ca_pem, cert_pem, key_pem, cosign)?;
         cfg.alpn_protocols = vec![b"h2".to_vec()];
         helion_pqcrypto::strict::enforce_client_config("coordinator node dialer", pqc_required, &cfg)?;
         Ok(std::sync::Arc::new(cfg))
@@ -232,7 +240,7 @@ impl NodeDialConfig {
         let Some(slot) = &self.tls else {
             anyhow::bail!("node dial config has no TLS half to replace");
         };
-        let cfg = Self::build_config(ca_pem, cert_pem, key_pem, self.pqc_required)?;
+        let cfg = Self::build_config(ca_pem, cert_pem, key_pem, self.pqc_required, &self.cosign)?;
         match slot.write() {
             Ok(mut guard) => *guard = cfg,
             Err(poisoned) => *poisoned.into_inner() = cfg,
@@ -251,7 +259,12 @@ impl NodeDialConfig {
 
     /// No TLS config, plaintext allowed. Development and tests only.
     pub fn plaintext_dev() -> Self {
-        Self { tls: None, allow_plaintext: true, pqc_required: false }
+        Self {
+            tls: None,
+            allow_plaintext: true,
+            pqc_required: false,
+            cosign: helion_pqcrypto::cosign_tls::CosignPolicy::default(),
+        }
     }
 }
 

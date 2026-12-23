@@ -544,10 +544,11 @@ mod tests {
     #[test]
     fn register_with_ca_mldsa_enabled_accepts_ca_issued_cert() {
         let (_dir, reg) = open_temp();
-        let ca = Arc::new(CA::new(None).unwrap());
-        ca.enable_mldsa().unwrap();
+        let ca = Arc::new(
+            CA::new_with_mldsa(None, helion_pqcrypto::paramset::PqcDsa::MlDsa65).unwrap(),
+        );
         // First register (no certificate presented) issues a coordinator
-        // cert whose ML-DSA signature is now stored — present that cert's
+        // cert carrying its ML-DSA co-signature — present that cert's
         // DER back on a re-register to exercise the verification path.
         reg.set_ca(ca.clone());
         reg.set_coordinator_identity("helion-coordinator");
@@ -563,14 +564,16 @@ mod tests {
     #[test]
     fn register_with_ca_mldsa_enabled_rejects_foreign_cert() {
         let (_dir, reg) = open_temp();
-        let ca = Arc::new(CA::new(None).unwrap());
-        ca.enable_mldsa().unwrap();
+        let ca = Arc::new(
+            CA::new_with_mldsa(None, helion_pqcrypto::paramset::PqcDsa::MlDsa65).unwrap(),
+        );
         reg.set_ca(ca);
         reg.set_coordinator_identity("helion-coordinator");
 
-        // A cert never signed by this CA's ML-DSA key has no stored
-        // signature — verification must reject it, not silently pass.
-        let foreign = CA::new(None).unwrap();
+        // A cert co-signed by another CA's ML-DSA key does not verify under
+        // this CA's key — verification must reject it, not silently pass.
+        let foreign =
+            CA::new_with_mldsa(None, helion_pqcrypto::paramset::PqcDsa::MlDsa65).unwrap();
         let issued = foreign.issue_node_cert("node-1", &[]).unwrap();
         let block = pem::parse(&issued.cert_pem).unwrap();
 

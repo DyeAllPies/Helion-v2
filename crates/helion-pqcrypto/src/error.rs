@@ -14,8 +14,6 @@ pub enum Error {
     InvalidInput(String),
     #[error("ML-DSA signature verification failed")]
     MlDsaVerify,
-    #[error("ML-DSA: no stored signature for cert serial {0}")]
-    MlDsaSignatureMissing(String),
     #[error("ML-DSA: {0}")]
     MlDsa(String),
     #[error("invalid serial hex: {0}")]
