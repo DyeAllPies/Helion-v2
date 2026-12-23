@@ -297,6 +297,20 @@ folder is refused too. At most the size checked on the opened file is uploaded.
 These refusals and the size limit are tested on Linux. The Go node checks only
 the last part of the path, so it still follows a symlinked folder.
 
+**Work folder handling (#242).** On Linux the Rust node holds its work root and
+each job's working directory open, and its sweep, working-directory removal and
+input staging act on those directories, so a job that swaps one for a link does
+not send them elsewhere. A default work root that is a symlink is refused. If
+the root is moved or removed, the next job makes it again at the same resolved
+path, with any missing parent: a real folder already there is used, a link
+there is refused. A parent that is now a link refuses new jobs until it is put
+back. A `--stage-work-root` that is a symlink is followed when first opened, so
+a configured root inside a folder jobs can write could have been replaced by a
+job before a node restart; keep it outside those folders. The swaps, the removed
+root and parent, the refused default link and the followed configured link are
+tested on Linux. Elsewhere the node works by path, and the Go node has none of
+this.
+
 **Not covered.**
 
 - Signals and abstract unix sockets on kernels below Linux 6.12 (Landlock

@@ -22,10 +22,17 @@
 //! half-built `Prepared` and the directory goes with it, and a
 //! successful `Finalize` consumes `Prepared` by value so the same Drop
 //! fires exactly once after upload. No manual rollback closure needed.
+//!
+//! Jobs can write to the folders around the work root, and could swap the
+//! root or a job folder for a link. The `Stager` therefore holds the root
+//! open, and each `Prepared` its own workdir, and the sweep, the removal and
+//! input staging work relative to those handles (Linux; elsewhere by path).
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use helion_artifacts::{ArtifactError, Store, Uri};
@@ -71,6 +78,133 @@ fn other(msg: impl Into<String>) -> StagingError {
     StagingError::Other(msg.into())
 }
 
+/// A directory the node holds open. [`HeldDir::path`] leads to that very
+/// directory whatever its own path has become, and only while this value
+/// lives, so keep it alive across every use of the path.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct HeldDir(std::fs::File);
+
+#[cfg(target_os = "linux")]
+impl HeldDir {
+    /// The number can be reused once this value is dropped. A caller dropped
+    /// in mid-operation may leave a queued file call using it after the handle
+    /// closed, so a cancelled `prepare` is the one case the handle does not
+    /// cover.
+    fn path(&self) -> PathBuf {
+        use std::os::unix::io::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    }
+
+    /// Opens the directory `parts` below this one, making what is missing.
+    /// A symlink at any part fails.
+    fn below(&self, parts: &[&OsStr]) -> io::Result<HeldDir> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut dir = self.0.try_clone()?;
+        let below_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        for part in parts {
+            let name = CString::new(part.as_bytes())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            // SAFETY: `dir` is a live descriptor, `name` a valid C string.
+            if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(e);
+                }
+            }
+            // SAFETY: as above; the result is checked.
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), below_flags) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fd` is a freshly opened descriptor we own.
+            dir = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        Ok(HeldDir(dir))
+    }
+}
+
+/// Non-Linux fallback: only the path is kept, so a swapped folder is followed.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct HeldDir(PathBuf);
+
+#[cfg(not(target_os = "linux"))]
+impl HeldDir {
+    fn path(&self) -> PathBuf {
+        self.0.clone()
+    }
+
+    fn below(&self, parts: &[&OsStr]) -> io::Result<HeldDir> {
+        let mut dir = self.0.clone();
+        dir.extend(parts);
+        std::fs::create_dir_all(&dir)?;
+        Ok(HeldDir(dir))
+    }
+}
+
+/// Opens the directory at `path`. Without `follow_link` a symlink in its last
+/// component fails.
+#[cfg(target_os = "linux")]
+fn open_dir(path: &Path, follow_link: bool) -> io::Result<HeldDir> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut flags = libc::O_DIRECTORY;
+    if !follow_link {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).custom_flags(flags);
+    options.open(path).map(HeldDir)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_dir(path: &Path, follow_link: bool) -> io::Result<HeldDir> {
+    if !follow_link && std::fs::symlink_metadata(path)?.is_symlink() {
+        return Err(io::Error::other("is a symbolic link"));
+    }
+    if !std::fs::metadata(path)?.is_dir() {
+        return Err(io::Error::other("is not a directory"));
+    }
+    Ok(HeldDir(path.to_path_buf()))
+}
+
+/// Opens the work root again at `resolved` after the held one was moved or
+/// removed, making it and any missing parent. Never follows a link to get
+/// there: the deepest folder still present must be where its path says, and
+/// each part below it is opened without following links.
+#[cfg(target_os = "linux")]
+fn reopen_root(resolved: &Path) -> io::Result<HeldDir> {
+    for ancestor in resolved.ancestors().skip(1) {
+        let held = match open_dir(ancestor, true) {
+            Ok(held) => held,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if std::fs::read_link(held.path())? != ancestor {
+            return Err(io::Error::other(format!(
+                "{} is no longer a real folder",
+                ancestor.display()
+            )));
+        }
+        let below = resolved.strip_prefix(ancestor).map_err(io::Error::other)?;
+        let parts: Vec<&OsStr> = below.components().map(|c| c.as_os_str()).collect();
+        return held.below(&parts);
+    }
+    Err(io::Error::other("it has no parent folder"))
+}
+
+/// The work root as first opened.
+#[derive(Debug, Clone)]
+struct Root {
+    /// Where the held directory was when opened, with links resolved.
+    resolved: PathBuf,
+    dir: Arc<HeldDir>,
+}
+
 /// Resolved upload, returned per successful output by [`Stager::finalize`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedOutput {
@@ -87,23 +221,108 @@ pub struct Stager {
     store: Arc<dyn Store>,
     work_root: PathBuf,
     keep: bool,
+    /// Held from the first successful open on.
+    root: Mutex<Option<Root>>,
+    /// Whether a `work_root` that is a symlink may be followed when opened.
+    follow_link: bool,
 }
 
 impl Stager {
     /// Places per-job working directories under `work_root`. If
     /// `work_root` is empty, falls back to the OS temp directory with a
-    /// `helion-jobs` suffix.
+    /// `helion-jobs` suffix. A given `work_root` may be a symlink; the
+    /// default one may not, since jobs can write to the temp directory.
     pub fn new(store: Arc<dyn Store>, work_root: impl Into<PathBuf>, keep_workdir: bool) -> Self {
         let work_root = work_root.into();
-        let work_root = if work_root.as_os_str().is_empty() {
-            std::env::temp_dir().join("helion-jobs")
-        } else {
+        let follow_link = !work_root.as_os_str().is_empty();
+        let work_root = if follow_link {
             work_root
+        } else {
+            std::env::temp_dir().join("helion-jobs")
         };
-        Self {
+        Self::with_root(store, work_root, follow_link, keep_workdir)
+    }
+
+    /// Opens the root at once, so it is held before any job runs. A failure
+    /// is only logged here; each later use tries again and reports it.
+    fn with_root(store: Arc<dyn Store>, work_root: PathBuf, follow_link: bool, keep: bool) -> Self {
+        let stager = Self {
             store,
             work_root,
-            keep: keep_workdir,
+            keep,
+            root: Mutex::new(None),
+            follow_link,
+        };
+        if let Err(e) = stager.current_root() {
+            tracing::warn!(error = %e, "staging: open work root");
+        }
+        stager
+    }
+
+    /// The stored root, or else the result of opening it for the first time.
+    fn stored_or_open(&self, slot: &mut Option<Root>) -> io::Result<Root> {
+        if let Some(root) = slot {
+            return Ok(root.clone());
+        }
+        let path = &self.work_root;
+        let refused_link =
+            || !self.follow_link && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+        let link_error = || {
+            io::Error::other(format!(
+                "work root {} is a symbolic link; check who made the link and remove it unless \
+                 you made it; set --stage-work-root only for a link you made",
+                path.display()
+            ))
+        };
+        let dir = std::fs::create_dir_all(path)
+            .map_err(|e| io::Error::new(e.kind(), format!("create work root: {e}")))
+            .and_then(|()| open_dir(path, self.follow_link))
+            .map_err(|e| if refused_link() { link_error() } else { e })?;
+        #[cfg(target_os = "linux")]
+        let resolved = std::fs::read_link(dir.path())?;
+        #[cfg(not(target_os = "linux"))]
+        let resolved = path.clone();
+        let root = Root {
+            resolved,
+            dir: Arc::new(dir),
+        };
+        *slot = Some(root.clone());
+        Ok(root)
+    }
+
+    /// The held root, wherever it has been moved to. What the sweep lists.
+    fn held_root(&self) -> io::Result<Arc<HeldDir>> {
+        let mut slot = self.root.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(self.stored_or_open(&mut slot)?.dir)
+    }
+
+    /// The root to make a new workdir in: the held one while it is still at
+    /// its resolved path, otherwise a freshly opened one at that path.
+    fn current_root(&self) -> io::Result<Root> {
+        let mut slot = self.root.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = self.stored_or_open(&mut slot)?;
+        #[cfg(target_os = "linux")]
+        {
+            if std::fs::read_link(root.dir.path()).is_ok_and(|now| now == root.resolved) {
+                return Ok(root);
+            }
+            let dir = reopen_root(&root.resolved).map_err(|e| {
+                io::Error::other(format!(
+                    "work root {} was moved or replaced: {e}",
+                    root.resolved.display()
+                ))
+            })?;
+            let root = Root {
+                resolved: root.resolved,
+                dir: Arc::new(dir),
+            };
+            *slot = Some(root.clone());
+            Ok(root)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::create_dir_all(&root.resolved)?;
+            Ok(root)
         }
     }
 
@@ -121,10 +340,13 @@ impl Stager {
         inputs: &[ArtifactBinding],
         outputs: &[ArtifactBinding],
     ) -> Result<Prepared> {
-        let (workdir, workdir_id) = self.mint_workdir(job_id, working_dir)?;
+        let (root, dir, workdir_id, name, workdir) = self.mint_workdir(job_id, working_dir)?;
 
         let mut prepared = Prepared {
             working_dir: workdir,
+            root,
+            dir,
+            name,
             workdir_id,
             env_additions: HashMap::with_capacity(inputs.len() + outputs.len()),
             job_id: job_id.to_string(),
@@ -137,7 +359,13 @@ impl Stager {
                 Ok(d) => d,
                 Err(e) => return Err(other(format!("input {}: {e}", input.name))),
             };
-            if let Err(e) = self.download(input, &dest).await {
+            let (parents, last) = split_below(&prepared.working_dir, &dest)
+                .ok_or_else(|| other(format!("input {}: local_path names no file", input.name)))?;
+            let parent = prepared
+                .dir
+                .below(&parents)
+                .map_err(|e| other(format!("input {}: mkdir: {e}", input.name)))?;
+            if let Err(e) = self.download(input, &parent.path().join(last)).await {
                 return Err(other(format!("input {}: {e}", input.name)));
             }
             prepared.env_additions.insert(
@@ -151,9 +379,10 @@ impl Stager {
                 Ok(d) => d,
                 Err(e) => return Err(other(format!("output {}: {e}", output.name))),
             };
-            if let Some(parent) = dest.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
+            if let Some((parents, _)) = split_below(&prepared.working_dir, &dest) {
+                prepared
+                    .dir
+                    .below(&parents)
                     .map_err(|e| other(format!("output {}: mkdir: {e}", output.name)))?;
             }
             prepared.env_additions.insert(
@@ -205,9 +434,15 @@ impl Stager {
         } else {
             max_age
         };
-        let entries = match std::fs::read_dir(&self.work_root) {
+        // `root` stays alive to the end: the entry paths go through it.
+        let root = match self.held_root() {
+            Ok(r) => r,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let entries = match std::fs::read_dir(root.path()) {
             Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e.into()),
         };
 
@@ -230,14 +465,19 @@ impl Stager {
         Ok(removed)
     }
 
-    fn mint_workdir(&self, job_id: &str, suffix: &str) -> Result<(PathBuf, DirId)> {
-        std::fs::create_dir_all(&self.work_root)
-            .map_err(|e| other(format!("create work root: {e}")))?;
+    /// Makes the job's workdir in the current root. The returned path is the
+    /// resolved root joined with the name: the runtime refuses a link in it.
+    fn mint_workdir(
+        &self,
+        job_id: &str,
+        suffix: &str,
+    ) -> Result<(Arc<HeldDir>, HeldDir, DirId, String, PathBuf)> {
+        let root = self.current_root().map_err(|e| other(e.to_string()))?;
         let name = sanitise_job_dir_name(job_id, suffix);
-        let base = self.work_root.join(&name);
-        match create_workdir(&self.work_root, &name) {
-            Ok(id) => Ok((base, id)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        let base = root.resolved.join(&name);
+        match create_workdir(&root.dir, &name) {
+            Ok((dir, id)) => Ok((root.dir, dir, id, name, base)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 Err(other(format!("workdir {} already exists", base.display())))
             }
             Err(e) => Err(other(format!("create workdir: {e}"))),
@@ -251,15 +491,16 @@ impl Stager {
     /// landing under `dest` — a mismatch never leaves partial bytes
     /// visible. Memory use is O(64 KiB) regardless of artifact size.
     async fn download(&self, binding: &ArtifactBinding, dest: &Path) -> Result<()> {
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
         let uri = Uri(binding.uri.clone());
 
         if !binding.sha256.is_empty() {
             let parent = dest.parent().ok_or_else(|| other("dest has no parent"))?;
             let tmp_path = parent.join(format!(".helion-stage-{}.tmp", uuid_like()));
-            let mut tmp = File::create(&tmp_path).await?;
+            let mut tmp = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .await?;
             let verify_result = helion_artifacts::get_and_verify_to(
                 self.store.as_ref(),
                 &uri,
@@ -282,6 +523,12 @@ impl Stager {
 
         // Unverified path: no digest committed, stream straight to dest.
         let mut src = self.store.get(&uri).await?;
+        // An earlier input with the same path is replaced; unlinking follows no
+        // link, and `create_new` refuses one planted afterwards.
+        match tokio::fs::remove_file(dest).await {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         let mut out = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -387,19 +634,25 @@ pub struct Prepared {
     /// `HELION_INPUT_<NAME>` / `HELION_OUTPUT_<NAME>` entries to merge
     /// into the job's env.
     pub env_additions: HashMap<String, String>,
+    /// The work root the workdir was made in.
+    root: Arc<HeldDir>,
+    /// The workdir itself; holding it open keeps its inode from being reused.
+    dir: HeldDir,
+    name: String,
     workdir_id: DirId,
     job_id: String,
     outputs: Vec<ArtifactBinding>,
     keep: bool,
 }
 
-// `remove_dir_all` does not follow symlinks (a symlink is unlinked, not entered).
+// The removal goes through the held root, so no parent can redirect it, and
+// `remove_dir_all` unlinks a symlinked last component without entering it.
 impl Drop for Prepared {
     fn drop(&mut self) {
         if self.keep {
             return;
         }
-        if let Err(e) = std::fs::remove_dir_all(&self.working_dir) {
+        if let Err(e) = std::fs::remove_dir_all(self.root.path().join(&self.name)) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(path = %self.working_dir.display(), error = %e, "staging: remove workdir");
             }
@@ -407,39 +660,45 @@ impl Drop for Prepared {
     }
 }
 
-/// Creates `<root>/<name>` and returns its identity. Both steps go through
-/// one handle on `root`, so swapping the work root between them does not
-/// change which directory is identified. `root` itself may be a symlink.
+/// Creates `<root>/<name>`, and returns it held open with its identity. Both
+/// steps go through one handle on `root`, so swapping the work root between
+/// them does not change which directory is identified.
 #[cfg(unix)]
-fn create_workdir(root: &Path, name: &str) -> std::io::Result<DirId> {
+fn create_workdir(root: &HeldDir, name: &str) -> io::Result<(HeldDir, DirId)> {
     use std::ffi::CString;
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
-    let root = std::fs::File::open(root)?;
-    let name = CString::new(name).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
-    // SAFETY: `root` is a live descriptor, `name` a valid C string.
-    if unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o777) } < 0 {
+    let root_file = std::fs::File::open(root.path())?;
+    let c_name = CString::new(name).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+    // SAFETY: `root_file` is a live descriptor, `c_name` a valid C string.
+    if unsafe { libc::mkdirat(root_file.as_raw_fd(), c_name.as_ptr(), 0o777) } < 0 {
         return Err(Error::last_os_error());
     }
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: as above; the result is checked.
-    let fd = unsafe { libc::openat(root.as_raw_fd(), name.as_ptr(), flags) };
+    let fd = unsafe { libc::openat(root_file.as_raw_fd(), c_name.as_ptr(), flags) };
     if fd < 0 {
         return Err(Error::last_os_error());
     }
     // SAFETY: `fd` is a freshly opened descriptor we own.
     let dir = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
     let metadata = dir.metadata()?;
-    Ok((metadata.dev(), metadata.ino()))
+    let id = (metadata.dev(), metadata.ino());
+    #[cfg(target_os = "linux")]
+    let child = HeldDir(dir);
+    #[cfg(not(target_os = "linux"))]
+    let child = HeldDir(root.path().join(name));
+    Ok((child, id))
 }
 
 /// Non-Unix fallback: no identity is recorded.
 #[cfg(not(unix))]
-fn create_workdir(root: &Path, name: &str) -> std::io::Result<DirId> {
-    std::fs::create_dir(root.join(name))?;
-    Ok((0, 0))
+fn create_workdir(root: &HeldDir, name: &str) -> io::Result<(HeldDir, DirId)> {
+    let child = root.path().join(name);
+    std::fs::create_dir(&child)?;
+    Ok((HeldDir(child), (0, 0)))
 }
 
 /// Opens `<workdir>/<parts...>` read-only, walking with `openat` and
@@ -608,6 +867,15 @@ fn safe_join(root: &Path, rel: &str) -> std::result::Result<PathBuf, &'static st
         }
     }
     Ok(full)
+}
+
+/// Splits `dest`, a path below `working_dir`, into the folders between them
+/// and the last name. `None` if `dest` names nothing below `working_dir`.
+fn split_below<'a>(working_dir: &Path, dest: &'a Path) -> Option<(Vec<&'a OsStr>, &'a OsStr)> {
+    let below = dest.strip_prefix(working_dir).ok()?;
+    let mut parts: Vec<&OsStr> = below.components().map(|c| c.as_os_str()).collect();
+    let last = parts.pop()?;
+    Some((parts, last))
 }
 
 /// Cheap collision-resistant suffix for stage tempfiles — doesn't need
@@ -1039,11 +1307,7 @@ mod tests {
         let old_time = std::time::SystemTime::now() - Duration::from_secs(7200);
         filetime::set_file_mtime(&stale, filetime::FileTime::from_system_time(old_time)).unwrap();
 
-        let stager = Stager {
-            store: Arc::new(NoopStore),
-            work_root: work_dir.path().to_path_buf(),
-            keep: false,
-        };
+        let stager = Stager::new(Arc::new(NoopStore), work_dir.path().to_path_buf(), false);
         let removed = stager
             .sweep_stale_workdirs(Duration::from_secs(3600))
             .unwrap();
@@ -1054,11 +1318,10 @@ mod tests {
 
     #[test]
     fn sweep_is_noop_on_missing_root() {
-        let stager = Stager {
-            store: Arc::new(NoopStore),
-            work_root: PathBuf::from("/does/not/exist/helion-jobs-test"),
-            keep: false,
-        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let stager = Stager::new(Arc::new(NoopStore), root.clone(), false);
+        std::fs::remove_dir(&root).unwrap();
         assert_eq!(
             stager
                 .sweep_stale_workdirs(Duration::from_secs(3600))
@@ -1092,5 +1355,343 @@ mod tests {
         async fn delete(&self, _uri: &Uri) -> helion_artifacts::Result<()> {
             unimplemented!()
         }
+    }
+
+    // --- work folders stay put when swapped for links (#242) ---------------
+
+    /// Renames `from` to `aside` and links its old path to `target`.
+    #[cfg(target_os = "linux")]
+    fn swap(from: &Path, aside: &Path, target: &Path) {
+        std::fs::rename(from, aside).unwrap();
+        std::os::unix::fs::symlink(target, from).unwrap();
+    }
+
+    /// Runs `on_first_get` once, on the first `get`, then delegates.
+    #[cfg(target_os = "linux")]
+    struct SwappingStore {
+        inner: LocalStore,
+        on_first_get: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_trait::async_trait]
+    impl Store for SwappingStore {
+        async fn put(
+            &self,
+            key: &str,
+            reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            size: Option<u64>,
+        ) -> helion_artifacts::Result<Uri> {
+            self.inner.put(key, reader, size).await
+        }
+        async fn get(
+            &self,
+            uri: &Uri,
+        ) -> helion_artifacts::Result<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>> {
+            let action = self.on_first_get.lock().unwrap().take();
+            if let Some(action) = action {
+                action();
+            }
+            self.inner.get(uri).await
+        }
+        async fn stat(&self, uri: &Uri) -> helion_artifacts::Result<helion_artifacts::Metadata> {
+            self.inner.stat(uri).await
+        }
+        async fn delete(&self, uri: &Uri) -> helion_artifacts::Result<()> {
+            self.inner.delete(uri).await
+        }
+    }
+
+    /// A temp directory by its resolved path, so paths below it compare.
+    #[cfg(target_os = "linux")]
+    fn resolved_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        (dir, path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn make_stale(path: &Path) {
+        std::fs::create_dir(path).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(7200);
+        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(old)).unwrap();
+    }
+
+    /// A store holding one object, which runs `action` on the first `get`.
+    #[cfg(target_os = "linux")]
+    async fn swapping_store(
+        artifacts_dir: &Path,
+        action: impl FnOnce() + Send + 'static,
+    ) -> (Arc<SwappingStore>, Uri, String) {
+        let inner = LocalStore::new(artifacts_dir.to_str().unwrap())
+            .await
+            .unwrap();
+        let mut payload = Cursor::new(b"data".to_vec());
+        let uri = inner.put("seed/data", &mut payload, Some(4)).await.unwrap();
+        let sha256 = inner.stat(&uri).await.unwrap().sha256;
+        let store = SwappingStore {
+            inner,
+            on_first_get: Mutex::new(Some(Box::new(action))),
+        };
+        (Arc::new(store), uri, sha256)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sweep_after_root_swap_keeps_outside_folders() {
+        let (_tmp, tmp) = resolved_tempdir();
+        let (_outside, outside) = resolved_tempdir();
+        let root = tmp.join("root");
+        let stager = Stager::new(Arc::new(NoopStore), root.clone(), false);
+        make_stale(&root.join("stale-job"));
+        make_stale(&outside.join("stale-other"));
+        swap(&root, &tmp.join("moved"), &outside);
+
+        stager
+            .sweep_stale_workdirs(Duration::from_secs(3600))
+            .unwrap();
+        assert!(outside.join("stale-other").is_dir());
+        assert!(!tmp.join("moved/stale-job").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn drop_after_root_swap_keeps_outside_folders() {
+        let (_artifacts_dir, _work_dir, fixture_stager) = fixture().await;
+        let (_tmp, tmp) = resolved_tempdir();
+        let (_outside, outside) = resolved_tempdir();
+        let root = tmp.join("root");
+        let stager = Stager::new(fixture_stager.store.clone(), root.clone(), false);
+        let prepared = stager.prepare("job-drop", "", &[], &[]).await.unwrap();
+        swap(&root, &tmp.join("moved"), &outside);
+        let keep = outside.join("job-drop").join("keep");
+        put_file(&keep, b"keep");
+
+        drop(prepared);
+        assert!(keep.is_file());
+        assert!(!tmp.join("moved/job-drop").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn inputs_staged_during_root_swap_stay_in_held_folder() {
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let (_tmp, tmp) = resolved_tempdir();
+        let (_outside, outside) = resolved_tempdir();
+        let root = tmp.join("root");
+        let decoy = outside.join("job-in");
+        std::fs::create_dir(&decoy).unwrap();
+        let (from, aside, target) = (root.clone(), tmp.join("moved"), outside.clone());
+        let (store, uri, sha256) =
+            swapping_store(artifacts_dir.path(), move || swap(&from, &aside, &target)).await;
+        let stager = Stager::new(store, root.clone(), false);
+
+        let inputs = vec![
+            binding("A", &uri.0, "a/x", ""),
+            binding("B", &uri.0, "b/y", &sha256),
+        ];
+        let outputs = vec![binding("M", "", "out/z/m", "")];
+        let prepared = stager.prepare("job-in", "", &inputs, &outputs).await;
+        let prepared = prepared.unwrap();
+
+        assert!(std::fs::read_dir(&decoy).unwrap().next().is_none());
+        let job = tmp.join("moved/job-in");
+        assert_eq!(std::fs::read(job.join("a/x")).unwrap(), b"data");
+        assert_eq!(std::fs::read(job.join("b/y")).unwrap(), b"data");
+        assert!(job.join("out/z").is_dir());
+        drop(prepared);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linked_input_folder_is_refused() {
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let (_tmp, tmp) = resolved_tempdir();
+        let (_outside, outside) = resolved_tempdir();
+        let root = tmp.join("root");
+        let folder = root.join("job-link").join("in");
+        let (aside, target) = (tmp.join("moved-in"), outside.clone());
+        let (store, uri, _sha256) =
+            swapping_store(artifacts_dir.path(), move || swap(&folder, &aside, &target)).await;
+        let stager = Stager::new(store, root.clone(), false);
+
+        let inputs = vec![
+            binding("X", &uri.0, "in/x", ""),
+            binding("Y", &uri.0, "in/y", ""),
+        ];
+        let result = stager.prepare("job-link", "", &inputs, &[]).await;
+        assert!(result.is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn prepare_after_root_swap_is_refused() {
+        let (_artifacts_dir, _work_dir, fixture_stager) = fixture().await;
+        let (_tmp, tmp) = resolved_tempdir();
+        let (_outside, outside) = resolved_tempdir();
+        let root = tmp.join("root");
+        let stager = Stager::new(fixture_stager.store.clone(), root.clone(), false);
+        swap(&root, &tmp.join("moved"), &outside);
+
+        let err = stager.prepare("job-s", "", &[], &[]).await.unwrap_err();
+        assert!(err.to_string().contains("moved or replaced"), "{err}");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn prepare_after_parent_of_root_swap_is_refused() {
+        let (_artifacts_dir, _work_dir, fixture_stager) = fixture().await;
+        let (_tmp, tmp) = resolved_tempdir();
+        let (_outside, outside) = resolved_tempdir();
+        let parent = tmp.join("p");
+        let stager = Stager::new(fixture_stager.store.clone(), parent.join("root"), false);
+        swap(&parent, &tmp.join("moved"), &outside);
+
+        let err = stager.prepare("job-p", "", &[], &[]).await.unwrap_err();
+        assert!(err.to_string().contains("moved or replaced"), "{err}");
+        assert!(!outside.join("root").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn removed_work_root_is_made_again() {
+        let (_artifacts_dir, _work_dir, fixture_stager) = fixture().await;
+        let (_tmp, tmp) = resolved_tempdir();
+        let root = tmp.join("root");
+        let stager = Stager::new(fixture_stager.store.clone(), root.clone(), false);
+        std::fs::remove_dir(&root).unwrap();
+
+        let prepared = stager.prepare("job-r", "", &[], &[]).await.unwrap();
+        assert!(prepared.working_dir.is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linked_work_root_works() {
+        let (_artifacts_dir, _work_dir, fixture_stager) = fixture().await;
+        let (_tmp, tmp) = resolved_tempdir();
+        let real = tmp.join("real");
+        let link = tmp.join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let stager = Stager::new(fixture_stager.store.clone(), link, false);
+        let mut payload = Cursor::new(b"data".to_vec());
+        let uri = stager
+            .store
+            .put("seed/data", &mut payload, Some(4))
+            .await
+            .unwrap();
+
+        let inputs = vec![binding("A", &uri.0, "in/a", "")];
+        let outputs = vec![binding("MODEL", "", MODEL, "")];
+        let prepared = stager
+            .prepare("job-l", "", &inputs, &outputs)
+            .await
+            .unwrap();
+        std::fs::write(prepared.working_dir.join(MODEL), b"weights").unwrap();
+        assert_eq!(
+            prepared.working_dir.canonicalize().unwrap(),
+            prepared.working_dir
+        );
+        stager.finalize(prepared, true).await.unwrap();
+
+        make_stale(&real.join("stale-job"));
+        stager
+            .sweep_stale_workdirs(Duration::from_secs(3600))
+            .unwrap();
+        assert!(!real.join("stale-job").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linked_default_root_is_refused() {
+        let (_artifacts_dir, _work_dir, fixture_stager) = fixture().await;
+        let (_tmp, tmp) = resolved_tempdir();
+        let real = tmp.join("real");
+        let link = tmp.join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let stager = Stager::with_root(fixture_stager.store.clone(), link, false, false);
+
+        let err = stager.prepare("job-d", "", &[], &[]).await.unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(std::fs::read_dir(&real).unwrap().next().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn removed_parent_of_work_root_is_made_again() {
+        let (_artifacts_dir, _work_dir, fixture_stager) = fixture().await;
+        let (_tmp, tmp) = resolved_tempdir();
+        let parent = tmp.join("p");
+        let stager = Stager::new(fixture_stager.store.clone(), parent.join("root"), false);
+        std::fs::remove_dir_all(&parent).unwrap();
+
+        let prepared = stager.prepare("job-rp", "", &[], &[]).await.unwrap();
+        assert!(prepared.working_dir.is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn planted_link_at_input_name_is_not_followed() {
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let (_tmp, tmp) = resolved_tempdir();
+        let (_outside, outside) = resolved_tempdir();
+        let root = tmp.join("root");
+        let target = outside.join("target");
+        std::fs::write(&target, b"untouched").unwrap();
+        let (link, linked_to) = (root.join("job-plant/in/x"), target.clone());
+        let (store, uri, _sha256) = swapping_store(artifacts_dir.path(), move || {
+            std::os::unix::fs::symlink(linked_to, link).unwrap()
+        })
+        .await;
+        let stager = Stager::new(store, root.clone(), false);
+
+        let inputs = vec![binding("X", &uri.0, "in/x", "")];
+        let prepared = stager.prepare("job-plant", "", &inputs, &[]).await;
+        let prepared = prepared.unwrap();
+
+        let staged = prepared.working_dir.join("in/x");
+        assert!(std::fs::symlink_metadata(&staged).unwrap().is_file());
+        assert_eq!(std::fs::read(&staged).unwrap(), b"data");
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn second_input_with_the_same_path_replaces_the_first() {
+        let (_artifacts_dir, _work_dir, stager) = fixture().await;
+        let mut uris = Vec::new();
+        for (key, body) in [("seed/one", b"one"), ("seed/two", b"two")] {
+            let mut payload = Cursor::new(body.to_vec());
+            uris.push(stager.store.put(key, &mut payload, Some(3)).await.unwrap());
+        }
+
+        let inputs = vec![
+            binding("ONE", &uris[0].0, "in/x", ""),
+            binding("TWO", &uris[1].0, "in/x", ""),
+        ];
+        let prepared = stager.prepare("job-same", "", &inputs, &[]).await.unwrap();
+        let staged = prepared.working_dir.join("in/x");
+        assert_eq!(std::fs::read(staged).unwrap(), b"two");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_default_root_refuses_a_link() {
+        let default = std::env::temp_dir().join("helion-jobs");
+        let existed = std::fs::symlink_metadata(&default).is_ok();
+        let follows_default = Stager::new(Arc::new(NoopStore), "", false).follow_link;
+        if !existed {
+            // Only removes the folder `new` just made, and only while empty.
+            let _ = std::fs::remove_dir(&default);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let given = Stager::new(Arc::new(NoopStore), tmp.path(), false);
+
+        assert!(!follows_default);
+        assert!(given.follow_link);
     }
 }
