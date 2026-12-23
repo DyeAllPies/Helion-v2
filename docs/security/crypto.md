@@ -64,11 +64,13 @@ same outcome as its heartbeat channel; #193 is deferred). Coordinator and
 node certificates live 24 h; each side replaces its own at half of the
 remaining life, for new connections in both directions, with no restart and
 no open connection dropped. A node renews by registering again, so a revoked
-node cannot. A failed renewal retries every 60 s on the old certificate. The
-renewal code is not compiled or run yet.
+node cannot. A failed renewal retries every 60 s on the old certificate. No
+test covers the renewal loops, and they have not been run live.
 
-Status: this path is uncompiled and unrun. No handshake over it has been
-executed until a sitting that builds runs the owed tests.
+Status: `crates/helion-pqcrypto/tests/tls13_only.rs` handshakes the two
+dispatch configs in memory, and `strict_mode.rs` checks that strict mode
+refuses them on a classical provider. A dispatch between a running coordinator
+and node is still owed.
 
 Node enrolment and identity is in [node-enrolment.md](node-enrolment.md).
 

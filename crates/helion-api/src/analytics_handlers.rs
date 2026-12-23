@@ -2591,7 +2591,8 @@ mod tests {
 
     /// Sends one request from the federation client to a peer limited to
     /// `kx_groups`. The client refuses the peer's certificate (it trusts webpki
-    /// roots only), after the server has chosen the group.
+    /// roots only), after the server has chosen the group. With no group in
+    /// common, the server refuses first.
     async fn federation_handshake(
         strict: bool,
         kx_groups: Vec<&'static dyn SupportedKxGroup>,

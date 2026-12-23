@@ -9,8 +9,9 @@
 //! P-384 point (97) then ML-KEM-1024 ciphertext (1568) = 1665 bytes. Shared
 //! secret: ECDH secret (48) then ML-KEM secret (32) = 80 bytes.
 //!
-//! No handshake has been run with this group yet, neither between two Helion
-//! ends nor against a second implementation (#205). The wire layout (ECDH share
+//! This group completes a mutual-TLS handshake between two Helion ends in
+//! memory (tests/tls_kx_group_1024.rs); a second implementation and a live
+//! coordinator and node are still owed (#205). The wire layout (ECDH share
 //! first; 97 + 1568 byte client share; 97 + 1568 byte server share; ECDH
 //! secret then ML-KEM secret; code point 0x11ED) was read from Go 1.27.5
 //! crypto/tls (key_schedule.go:185-262, common.go:157) and
