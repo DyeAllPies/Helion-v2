@@ -30,11 +30,14 @@ pub const MIN_SECRET_BYTES: usize = 32;
 /// schemes (`file://`, etc.) keeps the delivery dispatcher from being used
 /// as an arbitrary-protocol proxy.
 ///
-/// Hostnames (not IP literals) are not resolved here — DNS can change
-/// between validation and delivery (rebinding), so this is a
-/// registration-time guard against the obvious IP-literal case, not a
-/// complete SSRF defense. `cfg(test)` builds skip the IP check so unit
-/// tests can point webhooks at a loopback test receiver.
+/// Registration checks only IP-literal hosts. Hostnames are not resolved
+/// here — DNS can change between validation and delivery (rebinding). The
+/// address actually dialled is checked at connection time by
+/// `BlockedTargetFilterResolver` on the delivery client, IP-literal hosts are
+/// re-checked at delivery in `Dispatcher::deliver_once`, and redirects are
+/// not followed. `cfg(test)` builds of this crate skip the registration IP
+/// check and the delivery literal check so unit tests can use a loopback
+/// receiver.
 pub fn validate_url(raw: &str) -> Result<(), ValidationError> {
     if raw.is_empty() {
         return Err(ValidationError::InvalidUrl("empty".to_string()));
@@ -65,7 +68,8 @@ pub fn validate_url(raw: &str) -> Result<(), ValidationError> {
 /// (webhook delivery here, cluster-fetch in `helion-api::analytics_handlers`
 /// for #42). Blocks loopback, link-local (including the
 /// `169.254.169.254` cloud-metadata address), RFC1918/ULA private ranges,
-/// multicast, and unspecified addresses. IPv4-mapped IPv6 addresses are
+/// 100.64.0.0/10 shared address space (CGNAT), multicast, and unspecified
+/// addresses. IPv4-mapped IPv6 addresses are
 /// unwrapped first so `::ffff:127.0.0.1` doesn't bypass the IPv4 checks.
 pub fn is_blocked_target(ip: IpAddr) -> bool {
     let ip = match ip {
@@ -88,6 +92,7 @@ pub fn is_blocked_target(ip: IpAddr) -> bool {
         || ip.is_multicast()
         || ip.is_broadcast()
         || ip.is_documentation()
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64) // 100.64.0.0/10 shared address space (CGNAT)
 }
 
 /// Requires at least one non-empty topic pattern. Patterns follow the same

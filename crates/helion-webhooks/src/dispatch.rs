@@ -36,8 +36,12 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// `MAX_DELIVERY_ATTEMPTS = 5` total).
 const DELIVERY_BASE_BACKOFF: Duration = Duration::from_secs(1);
 
+/// Twin of `federation_http_client` in `helion-api`: redirects are never
+/// followed and the dialled address is filtered by the shared resolver.
 fn delivery_client(pqc_required: bool) -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(crate::egress::BlockedTargetFilterResolver))
         .timeout(DELIVERY_TIMEOUT)
         .use_preconfigured_tls(helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"))
         .build()
@@ -137,8 +141,19 @@ impl Dispatcher {
 
     /// Performs a single HTTP POST attempt. A non-2xx response is treated
     /// as a delivery failure so retry/backoff kicks in the same way a
-    /// transport error would.
+    /// transport error would. Redirects are not followed: a 3xx comes back as
+    /// `receiver returned status 3xx` through the non-success branch, so it is
+    /// a failed attempt, retried with the same backoff up to
+    /// `MAX_DELIVERY_ATTEMPTS` and counted by `record_delivery` toward
+    /// `MAX_CONSECUTIVE_FAILURES` like any other failure.
     async fn deliver_once(&self, url: &str, signature: &str, body: Vec<u8>) -> Result<(), String> {
+        // An IP-literal host never reaches the resolver, so a webhook stored
+        // before registration checked IP literals is re-checked here. Off in
+        // this crate's tests, which deliver to loopback receivers (mirrors
+        // `validate_url`).
+        if !cfg!(test) && crate::egress::literal_host_blocked(url) {
+            return Err(format!("do request: {}", crate::egress::BLOCKED_TARGET_MSG));
+        }
         let resp = self
             .client
             .post(url)
@@ -147,7 +162,7 @@ impl Dispatcher {
             .body(body)
             .send()
             .await
-            .map_err(|e| format!("do request: {e}"))?;
+            .map_err(|e| format!("do request: {}", crate::egress::send_error_text(e)))?;
         if !resp.status().is_success() {
             return Err(format!("receiver returned status {}", resp.status()));
         }

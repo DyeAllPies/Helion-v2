@@ -279,8 +279,8 @@ disk, and the coordinator still boots.
 ### Cluster enrollment review (#176)
 
 Scope: the #196/#197 enrollment wiring (store, admin routes, outbound
-fetch). Result: five passes, four findings fixed, two recorded as
-follow-ups.
+fetch). Result: five passes, five findings fixed, one recorded as
+a follow-up.
 
 Passes:
 
@@ -312,20 +312,20 @@ Fixed:
   space (the metadata address included) with the admin bearer.
   `federation_http_client` now installs `BlockedTargetFilterResolver`, which
   resolves at connect time, drops every address `is_blocked_target` blocks and
-  fails the fetch ("cluster host resolves to a blocked network target", no
+  fails the fetch ("host resolves to a blocked network target", no
   URL, no token) when none remain; checking the dialled address also closes
-  the resolve-then-rebind gap. The webhook dispatcher still has the same
-  hostname gap (#150), a follow-up for its owner outside this change. The
-  guard assumes no egress proxy: reqwest honours `HTTP(S)_PROXY` and a
+  the resolve-then-rebind gap. The resolver now lives in `helion-webhooks`
+  and the webhook delivery client installs it too, with redirects off (#222).
+  The guard assumes no egress proxy: reqwest honours `HTTP(S)_PROXY` and a
   proxied request resolves at the proxy, so the filter does not run there.
-
-Open follow-ups:
-
 - F5 (LOW) a refused enroll or rotate (validation) now emits
   `federation.cluster_rejected` with `operation`, `name` (truncated to 64
   characters) and `reason`, never the token or URL; authorization refusals
-  are `authz_deny`. `is_blocked_target` lacks 100.64.0.0/10 (CGNAT) and is
-  shared with webhook delivery, so changing it needs its own issue.
+  are `authz_deny`. `is_blocked_target` now blocks 100.64.0.0/10 (CGNAT) for
+  webhook delivery and the cluster fetch alike (#222).
+
+Open follow-ups:
+
 - F6 (INFO) the plaintext token in memory is not zeroized; the KEK is an env
   var by the secretstore's design.
 
