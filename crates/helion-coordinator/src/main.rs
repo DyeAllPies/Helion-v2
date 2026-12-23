@@ -263,6 +263,15 @@ async fn main() -> Result<()> {
     // surfacing as an opaque TLS handshake failure on the node's first RPC.
     tracing::info!(identity = %cfg.coordinator_identity, "mTLS coordinator identity");
     let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);
+    if let Some(ring) = secret_ring.as_deref() {
+        // A start with a new KEK active moves the coordinator's own sealed
+        // records onto it, so the old KEK can be dropped after a rotation.
+        let (rewrapped, scanned) = helion_auth::rewrap_auth_secrets(&auth_store, ring)
+            .context("re-wrap auth secrets under the active KEK")?;
+        if rewrapped > 0 {
+            tracing::info!(rewrapped, scanned, "re-wrapped auth secrets under the active KEK");
+        }
+    }
     let bundle = Bundle::load_or_create_coordinator_bundle(&auth_store, secret_ring.as_deref(), &cfg.coordinator_identity, pqc_params.dsa)
         .context("load or create mTLS bundle")?;
     match bundle.ca_migration {
@@ -291,6 +300,7 @@ async fn main() -> Result<()> {
         .map(Arc::new);
 
     // ── Auth: token manager + root-token rotation ───────────────────────
+    let auth_store_for_admin = auth_store.clone();
     let token_manager =
         Arc::new(TokenManager::new(auth_store, secret_ring.clone()).context("create token manager")?);
 
@@ -708,6 +718,7 @@ async fn main() -> Result<()> {
             workflows: workflows.clone(),
             federation: federation_store.clone(),
             keyring,
+            auth_store: auth_store_for_admin,
             audit: Some(audit.clone()),
             auth: auth_state.clone(),
             webauthn_tier: cfg.webauthn_tier,

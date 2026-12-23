@@ -18,6 +18,9 @@ pub enum Error {
     #[error("auth: secretstore error: {0}")]
     Secretstore(#[from] helion_secretstore::Error),
 
+    #[error("auth: re-wrap of sealed record {0} failed: {1}")]
+    Rewrap(String, String),
+
     #[error("auth: token error: {0}")]
     Token(#[from] jsonwebtoken::errors::Error),
 

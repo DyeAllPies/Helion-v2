@@ -14,4 +14,5 @@ pub use bundle::{Bundle, CaMigration, DEFAULT_COORDINATOR_IDENTITY};
 pub use claims::{Claims, TokenClaims};
 pub use error::{Error, Result};
 pub use root::write_root_token;
+pub use sealed::rewrap_auth_secrets;
 pub use token::{TokenManager, ROOT_TOKEN_EXPIRY, TOKEN_EXPIRY};

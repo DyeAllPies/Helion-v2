@@ -9,8 +9,10 @@
 //! ## Route map
 //!
 //!   POST /admin/secretstore/rotate  -> runs a rewrap sweep over every
-//!                                      persisted job + workflow and every
-//!                                      enrolled federation cluster token,
+//!                                      persisted job + workflow, every
+//!                                      enrolled federation cluster token
+//!                                      and the coordinator's sealed auth
+//!                                      records,
 //!                                      blocking until it completes.
 //!   GET  /admin/secretstore/status  -> read-only keyring diagnostics.
 //!
@@ -50,6 +52,10 @@ pub struct SecretStoreAdminApiState {
     /// when the store is not opened.
     pub federation: Option<Arc<crate::federation_enrollment::FederationClusterStore>>,
     pub keyring: Arc<KeyRing>,
+    /// The auth store: the coordinator's own sealed records (CA key, CA
+    /// ML-DSA seed, JWT secret, root token, audit signing key) are rewrapped
+    /// by the sweep too.
+    pub auth_store: Arc<helion_persistence::Store>,
     /// `None` mirrors the Go original's `s.audit != nil` guard.
     pub audit: Option<Arc<AuditLogger>>,
     pub auth: AuthState,
@@ -93,8 +99,11 @@ struct StatusResponse {
     loaded_versions: Vec<u32>,
 }
 
-/// Runs a rewrap sweep across jobs, workflows and federation cluster
-/// tokens, then audits the outcome — mirroring `handleSecretStoreRotate` auditing *before* returning so a
+/// Runs a rewrap sweep across jobs, workflows, federation cluster tokens
+/// and the coordinator's own sealed auth records (CA key, CA ML-DSA seed,
+/// JWT secret, root token, audit signing key), then audits the outcome. Any
+/// failure returns 500, so a 200 means no record is left under an older KEK
+/// and that KEK may be dropped. Mirrors `handleSecretStoreRotate` auditing *before* returning so a
 /// mid-sweep coordinator restart still leaves evidence rotation was
 /// triggered.
 async fn rotate(
@@ -123,7 +132,12 @@ async fn rotate(
             Some(store) => store.rewrap_all().map_err(|e| e.to_string())?,
             None => (0, 0),
         };
-        Ok((jobs_rewrapped + wf_rewrapped + fed_rewrapped, jobs_scanned + wf_scanned + fed_scanned))
+        let (auth_rewrapped, auth_scanned) =
+            helion_auth::rewrap_auth_secrets(&state.auth_store, &state.keyring).map_err(|e| e.to_string())?;
+        Ok((
+            jobs_rewrapped + wf_rewrapped + fed_rewrapped + auth_rewrapped,
+            jobs_scanned + wf_scanned + fed_scanned + auth_scanned,
+        ))
     })();
 
     let active_version = state.keyring.active_version().get();
@@ -216,12 +230,14 @@ mod tests {
                 .with_keyring(Some(keyring.clone())),
         );
         let store = Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
+        let auth_store = Arc::new(helion_persistence::Store::open(dir.path().join("auth-sealed")).unwrap());
         let tokens = Arc::new(helion_auth::TokenManager::new(store, None).unwrap());
         let state = SecretStoreAdminApiState {
             jobs,
             workflows,
             federation: None,
             keyring,
+            auth_store,
             audit: None,
             auth: AuthState { tokens: Arc::clone(&tokens), groups: None },
             webauthn_tier: helion_webauthn::Tier::Off,

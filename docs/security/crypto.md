@@ -375,10 +375,16 @@ keys and keys of wrong length are rejected.
 3. Restart. New encrypts use N+1; existing records still decrypt under
    their recorded version.
 4. `curl -X POST /admin/secretstore/rotate` (admin-auth). Sweeps every
-   persisted Job + WorkflowJob and every enrolled federation cluster
-   token, rewrapping every non-active envelope under N+1. Idempotent — safe to retry.
-5. Once the sweep reports zero scanned records, drop
-   `HELION_SECRETSTORE_KEK_V<old>` and restart.
+   persisted Job + WorkflowJob, every enrolled federation cluster token
+   and the coordinator's own sealed records (CA key, CA ML-DSA seed, JWT
+   secret, root token and audit signing key), rewrapping every non-active
+   envelope under N+1. Idempotent — safe to retry. Any failure returns 500.
+5. Drop `HELION_SECRETSTORE_KEK_V<old>` and restart only after a sweep
+   that returned 200; until then the old KEK is still in use.
+
+A start with the new KEK active also re-wraps the coordinator's own
+records by itself, before they are read; a record sealed under a KEK that
+is not loaded stops the start.
 
 `secretstore_rotate` audit event records every sweep (success AND
 failure) with active + loaded versions and rewrap counts.

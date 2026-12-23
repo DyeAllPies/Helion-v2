@@ -84,3 +84,44 @@ pub(crate) fn put_sealed_secret(
         }
     }
 }
+
+/// Store keys of every sealed record the auth store holds, each an
+/// [`EncryptedEnvValue`]. A new sealed auth record must be added here, or a
+/// KEK rotation leaves it under the old KEK.
+fn sealed_auth_keys() -> [Vec<u8>; 5] {
+    [
+        helion_persistence::ca_key_enc_key(),
+        helion_persistence::ca_mldsa_seed_enc_key(),
+        helion_persistence::jwt_secret_enc_key(),
+        helion_persistence::root_token_enc_key(),
+        helion_persistence::audit_sign_seed_enc_key(),
+    ]
+}
+
+/// Re-wraps every sealed record of the auth store under `ring`'s active KEK.
+///
+/// Returns `(rewrapped, scanned)`: records re-written, and records present.
+/// An absent record is skipped. Any other read error (a decode failure
+/// included) and any KEK that is not loaded is an error naming the record's
+/// store key. When this returns `Ok`, no sealed auth record is left under an
+/// older KEK version, so that version may be dropped. It is idempotent and
+/// safe to retry after an error.
+pub fn rewrap_auth_secrets(store: &Store, ring: &KeyRing) -> Result<(usize, usize)> {
+    let (mut rewrapped, mut scanned) = (0, 0);
+    for key in sealed_auth_keys() {
+        let name = String::from_utf8_lossy(&key).into_owned();
+        let env = match store.get::<EncryptedEnvValue>(&key) {
+            Ok(env) => env,
+            Err(StoreError::NotFound) => continue,
+            Err(e) => return Err(Error::Rewrap(name, e.to_string())),
+        };
+        scanned += 1;
+        let new = ring.rewrap(&env).map_err(|e| Error::Rewrap(name.clone(), e.to_string()))?;
+        if new.kek_version == env.kek_version {
+            continue;
+        }
+        store.put(&key, &new).map_err(|e| Error::Rewrap(name, e.to_string()))?;
+        rewrapped += 1;
+    }
+    Ok((rewrapped, scanned))
+}
