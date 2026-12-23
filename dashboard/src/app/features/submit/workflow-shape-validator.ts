@@ -151,10 +151,9 @@ export function validateWorkflowShape(parsed: unknown): WorkflowValidationOutput
           errors.push(`${where}: backend must be 1-64 characters of [a-z0-9_-], starting with a letter or digit`);
         }
         const nonEmptyArray = (v: unknown): boolean => Array.isArray(v) && v.length > 0;
+        // inputs and outputs are not listed: only the server knows whether the backend stages them.
         const refused: Array<[string, boolean]> = [
           ['secret_keys', nonEmptyArray(j['secret_keys'])],
-          ['inputs', nonEmptyArray(j['inputs'])],
-          ['outputs', nonEmptyArray(j['outputs'])],
           ['service', j['service'] !== undefined && j['service'] !== null],
           ['node_selector', isRecord(j['node_selector']) && Object.keys(j['node_selector'] as object).length > 0],
           ['timeout_seconds', typeof j['timeout_seconds'] === 'number' && j['timeout_seconds'] > 0],

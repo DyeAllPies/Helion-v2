@@ -120,6 +120,8 @@ To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order i
 | `HELION_SLURM_TOKEN_FILE` | Coordinator | _(unset)_ | File holding the JWT, re-read on every request. See [slurm.md](slurm.md). |
 | `HELION_SLURM_TOKEN` | Coordinator | _(unset)_ | The JWT itself; set exactly one of this and the file. See [slurm.md](slurm.md). |
 | `HELION_SLURM_WORK_DIR` | Coordinator | required | Absolute working directory for a job with none. See [slurm.md](slurm.md). |
+| `HELION_SLURM_STAGE_DIR` | Coordinator | _(unset)_ | Directory shared with the compute nodes; set, jobs with inputs or outputs are accepted. See [slurm.md](slurm.md). |
+| `HELION_SLURM_STAGE_DIR_REMOTE` | Coordinator | stage dir | The stage directory's path on the compute nodes, when it differs. See [slurm.md](slurm.md). |
 | `HELION_SLURM_BACKEND_NAME` | Coordinator | `slurm` | Name a job's `backend` field uses. See [slurm.md](slurm.md). |
 | `HELION_SLURM_PARTITION` | Coordinator | _(unset)_ | Partition for every job. See [slurm.md](slurm.md). |
 | `HELION_SLURM_ACCOUNTING` | Coordinator | `0` | `1` asks `slurmdbd` about jobs `slurmctld` forgot. See [slurm.md](slurm.md). |

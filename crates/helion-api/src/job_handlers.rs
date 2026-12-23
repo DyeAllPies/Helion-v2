@@ -797,6 +797,32 @@ pub(crate) fn validate_backend_job_fields(
     Err(format!("{field} is not supported for a job that names a backend"))
 }
 
+/// True only when `name` is a registered backend that stages job inputs and
+/// outputs through a shared directory (`stage_dirs()` is `Some`). A backend
+/// that does not stage keeps the refusal of `inputs` and `outputs`.
+pub(crate) fn backend_stages(
+    name: &str,
+    registry: &helion_scheduler::backend::BackendRegistry,
+) -> bool {
+    !name.is_empty() && registry.get(name).is_some_and(|b| b.stage_dirs().is_some())
+}
+
+/// A job that names a backend and carries bindings runs in the stage
+/// directory, so it cannot also choose a `working_dir`.
+pub(crate) fn validate_backend_working_dir(
+    backend: &str,
+    has_bindings: bool,
+    working_dir: &str,
+) -> Result<(), String> {
+    if !backend.is_empty() && has_bindings && !working_dir.is_empty() {
+        return Err(
+            "working_dir is not supported for a job that names a backend and carries inputs or outputs"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Asks backend `name` to cancel the run `handle` (#61), on a blocking
 /// thread and under a 60 s limit. The caller has already cancelled the job in
 /// the store, so a failure here is reported, not fatal.
@@ -1436,18 +1462,28 @@ async fn submit_job(
         );
         return error_response(StatusCode::BAD_REQUEST, msg);
     }
-    if let Err(msg) = validate_backend(&req.backend, &state.backends).and_then(|()| {
-        validate_backend_job_fields(
-            &req.backend,
-            &req.secret_keys,
-            !req.inputs.is_empty(),
-            !req.outputs.is_empty(),
-            req.service.is_some(),
-            req.limits.is_some(),
-            !req.node_selector.is_empty(),
-            req.timeout_seconds,
-        )
-    }) {
+    let stages = backend_stages(&req.backend, &state.backends);
+    if let Err(msg) = validate_backend(&req.backend, &state.backends)
+        .and_then(|()| {
+            validate_backend_job_fields(
+                &req.backend,
+                &req.secret_keys,
+                !req.inputs.is_empty() && !stages,
+                !req.outputs.is_empty() && !stages,
+                req.service.is_some(),
+                req.limits.is_some(),
+                !req.node_selector.is_empty(),
+                req.timeout_seconds,
+            )
+        })
+        .and_then(|()| {
+            validate_backend_working_dir(
+                &req.backend,
+                !req.inputs.is_empty() || !req.outputs.is_empty(),
+                &req.working_dir,
+            )
+        })
+    {
         record_submission(
             state.events.as_ref(),
             state.event_counters.as_ref(),

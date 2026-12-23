@@ -297,7 +297,7 @@ Every submit tab enforces the same client-side posture:
   swaps to `POST /jobs?dry_run=true` /
   `POST /workflows?dry_run=true` — the shape validator
   becomes a fallback for offline typing.
-- **Compute backend select** appears only when `GET /backends` lists a name. A backend job refuses secret env vars, inputs, outputs, service, limits, node selector and timeout (the server's 400; the forms and the workflow validator say so before submit). Backend connection details and credentials are not shown or editable in the dashboard; that needs its own design. Not run: none of this behaviour has been built or tested.
+- **Compute backend select** appears only when `GET /backends` lists a name. A backend job refuses secret env vars, service, limits, node selector and timeout (the server's 400; the forms and the workflow validator say so before submit). The server refuses inputs and outputs only for a backend without a stage dir, so the workflow validator does not pre-empt it. Backend connection details and credentials are not shown or editable in the dashboard; that needs its own design. Not run: none of this behaviour has been built or tested.
 
 ### E2E
 

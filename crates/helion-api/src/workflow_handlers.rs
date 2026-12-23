@@ -57,8 +57,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
 use crate::job_handlers::{
-    check_secret_set_policy, convert_bindings, parse_dry_run, record_submission, redact_secret_env,
-    validate_artifact_bindings, validate_backend, validate_backend_job_fields, validate_node_selector,
+    backend_stages, check_secret_set_policy, convert_bindings, parse_dry_run, record_submission, redact_secret_env,
+    validate_artifact_bindings, validate_backend, validate_backend_job_fields, validate_backend_working_dir, validate_node_selector,
     validate_secret_keys,
     validate_service_spec, ArtifactBindingRequest, ServiceSpecRequest, SubmitQuery,
     FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS, MAX_WORKING_DIR_LEN,
@@ -575,18 +575,28 @@ async fn submit_workflow(
         if let Err(msg) = validate_node_selector(&j.node_selector) {
             return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
         }
-        if let Err(msg) = validate_backend(&j.backend, &state.backends).and_then(|()| {
-            validate_backend_job_fields(
-                &j.backend,
-                &j.secret_keys,
-                !j.inputs.is_empty(),
-                !j.outputs.is_empty(),
-                j.service.is_some(),
-                false,
-                !j.node_selector.is_empty(),
-                j.timeout_seconds,
-            )
-        }) {
+        let stages = backend_stages(&j.backend, &state.backends);
+        if let Err(msg) = validate_backend(&j.backend, &state.backends)
+            .and_then(|()| {
+                validate_backend_job_fields(
+                    &j.backend,
+                    &j.secret_keys,
+                    !j.inputs.is_empty() && !stages,
+                    !j.outputs.is_empty() && !stages,
+                    j.service.is_some(),
+                    false,
+                    !j.node_selector.is_empty(),
+                    j.timeout_seconds,
+                )
+            })
+            .and_then(|()| {
+                validate_backend_working_dir(
+                    &j.backend,
+                    !j.inputs.is_empty() || !j.outputs.is_empty(),
+                    &j.working_dir,
+                )
+            })
+        {
             return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
         }
         // Issue 38 — a service job is only safe as a DAG leaf: anything

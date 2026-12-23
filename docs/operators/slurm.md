@@ -35,6 +35,8 @@ value stops the coordinator at startup.
 | `HELION_SLURM_TOKEN_FILE` | one of the two | File holding the JWT, re-read on every request. Preferred. |
 | `HELION_SLURM_TOKEN` | one of the two | The JWT itself. Set exactly one of the two. |
 | `HELION_SLURM_WORK_DIR` | required | Absolute directory for a job that sets no `working_dir`. |
+| `HELION_SLURM_STAGE_DIR` | _(unset)_ | Absolute directory both the coordinator and the compute nodes mount. Unset: jobs with inputs or outputs are refused. |
+| `HELION_SLURM_STAGE_DIR_REMOTE` | stage dir | The same directory's path on the compute nodes, when it differs. Needs the stage dir. |
 | `HELION_SLURM_BACKEND_NAME` | `slurm` | Name a job's `backend` field uses. |
 | `HELION_SLURM_PARTITION` | _(unset)_ | Partition for every job; `[A-Za-z0-9._-]`, 1 to 64 bytes. |
 | `HELION_SLURM_ACCOUNTING` | `0` | `1` lets a poll ask `slurmdbd` about a job `slurmctld` no longer lists. |
@@ -77,7 +79,7 @@ marked sensitive, and never written to an error, a log line or a debug print.
 |---|---|
 | `command`, `args` | One `exec` line in the batch script, each word in single quotes. |
 | `env` | `job.environment` only, never the script. A key must be `[A-Za-z_][A-Za-z0-9_]*`; a value must not hold NUL. `PATH=/usr/local/bin:/usr/bin:/bin` is added when none is set, because slurmctld refuses an empty environment. |
-| `working_dir` | `current_working_directory`; else `HELION_SLURM_WORK_DIR`. Slurm writes `slurm-<jobid>.out` there. |
+| `working_dir` | `current_working_directory`; else `HELION_SLURM_WORK_DIR`. Slurm writes `slurm-<jobid>.out` there. A job with inputs or outputs gets its stage directory instead (see below) and cannot set `working_dir`. |
 | `resources.cpu_millicores` | `cpus_per_task` and `minimum_cpus`, rounded up to whole CPUs (at most 65535). |
 | `resources.memory_bytes` | `memory_per_node` in MB, rounded up. |
 | `resources.gpus` | `tres_per_node` = `gres/gpu:<n>`. |
@@ -93,10 +95,52 @@ nodes.
 
 ## What is refused
 
-The API already refuses these on a job with a backend: `secret_keys`, `inputs`,
-`outputs`, `service`, `limits`, `node_selector` and `timeout_seconds`. The
+The API refuses `inputs` and `outputs` on a job with a backend only when the
+backend has no stage dir configured. It always refuses `secret_keys`,
+`service`, `limits`, `node_selector` and `timeout_seconds`. The
 backend refuses `secret_keys` as well, so a secret value never leaves the
 coordinator. A job id outside `[A-Za-z0-9._-]` (1 to 64 bytes) is refused.
+
+## Staging inputs and outputs
+
+With `HELION_SLURM_STAGE_DIR` set, a job that names the backend may carry
+`inputs` and `outputs`. Inputs may come from an artifact URI. Not run against
+a real shared filesystem or cluster.
+
+- The coordinator makes `<stage dir>/<job id>-<dispatch time in
+  nanoseconds>` (mode 0o770), so a retry gets a new one. The
+  operator arranges that the Slurm job's Unix user can write it, for example a
+  shared group with setgid on the stage dir; this is not established against a
+  real cluster.
+- Before submit it copies each input in. The checksum is checked when the
+  binding has a `sha256`; each input is capped at 2 GiB.
+- The job runs with that directory as its working directory, and
+  `HELION_INPUT_<NAME>` / `HELION_OUTPUT_<NAME>` hold the paths (environment
+  only, never the script).
+- After Slurm reports Succeeded the coordinator uploads each declared output
+  from the directory to the artifact store under `jobs/<job id>/<local_path>`,
+  the key a node uses, and records it on the job as `resolved_outputs`. Only
+  then is the job Completed.
+- A restart in between retries the upload and does not ask Slurm again. A
+  missing or unsafe output (symlink, link count over one, not a regular file,
+  over 2 GiB) fails the job at once. A store error is retried on
+  every poll (10 s) until errors have gone on for ten minutes, then the job
+  fails. A job whose upload cannot start because
+  the stage directory is gone after a restart retries in the same window, then
+  fails.
+- No credential, URL or presigned value is put in the script, the job comment
+  or the environment; every check runs in the coordinator.
+- Every `local_path` must stay inside the job directory (no `..`, no absolute
+  path), and a symlink the job leaves behind is never followed.
+- `working_dir` cannot be combined with bindings.
+- A directory is removed at once after its outputs are uploaded or its submit
+  fails. A sweep takes the rest, such as those of failed jobs and of jobs with
+  inputs only: it touches only directories that carry the coordinator's marker
+  file and are older than an hour. The stage dir should hold nothing else.
+
+Why a shared directory and not presigned URLs: the store offers `presign_put`
+only, a URL in a script shows to other cluster users, and the checks would
+run inside the job.
 
 ## Status mapping
 
