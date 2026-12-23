@@ -270,7 +270,7 @@ func main() {
 	// ── Phase 4: Enhance CA with Post-Quantum Cryptography ───────────────
 	log.Info("enhancing CA with post-quantum cryptography")
 
-	// Add ML-DSA (Dilithium-3) signing capability to CA
+	// Add ML-DSA (ML-DSA-65) signing capability to CA
 	if err := bundle.CA.EnhanceWithMLDSA(); err != nil {
 		log.Error("enhance CA with ML-DSA", slog.Any("err", err))
 		os.Exit(1)

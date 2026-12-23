@@ -37,7 +37,6 @@ package pqcrypto
 
 import (
 	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"os"
@@ -219,22 +218,4 @@ func (ca *CA) EnhancedNodeTLSConfig(certPEM, keyPEM []byte, serverName string) (
 	}
 
 	return cfg, nil
-}
-
-// VerifyCertificateWithKEM verifies a certificate's ML-DSA (Dilithium) signature
-// stored in a custom X.509 extension alongside the standard ECDSA signature.
-//
-// AUDIT 2026-04-12-01/M3 (fixed): previously returned nil unconditionally. Now
-// delegates to VerifyMLDSASignature in mldsa.go which extracts the ML-DSA
-// signature from the certificate's PQC extension and verifies it against the
-// CA's ML-DSA public key.
-//
-// The caPub parameter carries the CA's ML-DSA public key (not the KEM key).
-// When caPub is nil, verification is skipped — this preserves backwards
-// compatibility for deployments that have not enabled ML-DSA on the CA.
-func VerifyCertificateWithKEM(cert *x509.Certificate, caPub *MLDSAPublicKey) error {
-	if caPub == nil {
-		return nil // ML-DSA not enabled; skip verification.
-	}
-	return VerifyMLDSASignature(cert, caPub)
 }

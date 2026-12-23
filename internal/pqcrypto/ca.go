@@ -61,7 +61,7 @@ type CA struct {
 }
 
 // NewCA generates a self-signed ECDSA P-256 root CA.
-// PQC (ML-DSA/Dilithium) signing is added in Phase 4.
+// ML-DSA-65 signing is opt-in via EnhanceWithMLDSA.
 func NewCA() (*CA, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

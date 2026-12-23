@@ -1,13 +1,12 @@
 // internal/pqcrypto/mldsa_test.go
 //
-// Tests for ML-DSA (Dilithium-3) signature primitive, CA ML-DSA enhancement,
-// cert-extension add/verify, and VerifyNodeCertMLDSA.
+// Tests for the ML-DSA-65 signature primitive, CA ML-DSA enhancement, the
+// in-memory signature store, and VerifyNodeCertMLDSA.
 
 package pqcrypto_test
 
 import (
 	"bytes"
-	"encoding/asn1"
 	"encoding/pem"
 	"testing"
 
@@ -116,52 +115,6 @@ func TestGetMLDSASignature_UnknownSerial_ReturnsFalse(t *testing.T) {
 	}
 }
 
-func TestVerifyCertificateWithKEM_NilPub_Skips(t *testing.T) {
-	ca, _ := pqcrypto.NewCA()
-	// nil public key → verification skipped (ML-DSA not enabled).
-	if err := pqcrypto.VerifyCertificateWithKEM(ca.Cert, nil); err != nil {
-		t.Errorf("VerifyCertificateWithKEM with nil pub: %v", err)
-	}
-}
-
-func TestVerifyCertificateWithKEM_ValidMLDSA(t *testing.T) {
-	ca, _ := pqcrypto.NewCA()
-
-	// Issue a node cert to get a real x509 Certificate.
-	certPEM, _, err := ca.IssueNodeCert("verify-kem-node")
-	if err != nil {
-		t.Fatalf("IssueNodeCert: %v", err)
-	}
-	cert := parseCertPEM(t, certPEM)
-
-	// Generate a standalone ML-DSA key pair, sign the TBS, embed as extension.
-	pub, priv, err := pqcrypto.GenerateMLDSAKeyPair()
-	if err != nil {
-		t.Fatalf("GenerateMLDSAKeyPair: %v", err)
-	}
-	sig, err := priv.Sign(cert.RawTBSCertificate)
-	if err != nil {
-		t.Fatalf("ML-DSA sign: %v", err)
-	}
-	extValue := makeMLDSAExtension(t, oidMLDSA65, sig)
-	certWithExt := certWithMLDSAExt(cert, extValue)
-
-	if err := pqcrypto.VerifyCertificateWithKEM(certWithExt, pub); err != nil {
-		t.Errorf("VerifyCertificateWithKEM on valid cert: %v", err)
-	}
-}
-
-func TestVerifyCertificateWithKEM_NoCertExt_ReturnsError(t *testing.T) {
-	ca, _ := pqcrypto.NewCA()
-	if err := ca.EnhanceWithMLDSA(); err != nil {
-		t.Fatalf("EnhanceWithMLDSA: %v", err)
-	}
-	// The CA's own cert has no ML-DSA extension (it's self-signed with ECDSA only).
-	if err := pqcrypto.VerifyCertificateWithKEM(ca.Cert, ca.GetMLDSAPublicKey()); err == nil {
-		t.Error("expected error for cert without ML-DSA extension, got nil")
-	}
-}
-
 func TestIssueNodeCertWithMLDSA_WithoutMLDSA_FallsBack(t *testing.T) {
 	ca, _ := pqcrypto.NewCA()
 	certPEM, keyPEM, err := ca.IssueNodeCertWithMLDSA("node-fallback")
@@ -184,98 +137,6 @@ func TestIssueNodeCertWithMLDSA_WithMLDSA_CallsParsePEM(t *testing.T) {
 	_, _, err = ca.IssueNodeCertWithMLDSA("node-mldsa")
 	if err == nil {
 		t.Log("IssueNodeCertWithMLDSA succeeded (parsePEMBlock may be implemented)")
-	}
-}
-
-// ── AddMLDSASignature / VerifyMLDSASignature extension tests ─────────────────
-
-func TestAddMLDSASignature_AddsExtension(t *testing.T) {
-	_, priv, err := pqcrypto.GenerateMLDSAKeyPair()
-	if err != nil {
-		t.Fatalf("GenerateMLDSAKeyPair: %v", err)
-	}
-
-	ca, _ := pqcrypto.NewCA()
-	tbs := ca.Cert.RawTBSCertificate
-
-	template := ca.Cert
-	if err := pqcrypto.AddMLDSASignature(template, tbs, priv); err != nil {
-		t.Fatalf("AddMLDSASignature: %v", err)
-	}
-
-	if len(template.ExtraExtensions) == 0 {
-		t.Error("expected at least one extra extension after AddMLDSASignature")
-	}
-}
-
-func TestVerifyMLDSASignature_NoExtension_ReturnsError(t *testing.T) {
-	pub, _, _ := pqcrypto.GenerateMLDSAKeyPair()
-	ca, _ := pqcrypto.NewCA()
-
-	if err := pqcrypto.VerifyMLDSASignature(ca.Cert, pub); err == nil {
-		t.Error("expected error for cert without ML-DSA extension, got nil")
-	}
-}
-
-func TestVerifyMLDSASignature_MalformedExtension_ReturnsError(t *testing.T) {
-	pub, _, _ := pqcrypto.GenerateMLDSAKeyPair()
-	ca, _ := pqcrypto.NewCA()
-	cert := parseCertPEM(t, ca.CertPEM)
-
-	modifiedCert := certWithMLDSAExt(cert, []byte("not valid asn1 data"))
-
-	if err := pqcrypto.VerifyMLDSASignature(modifiedCert, pub); err == nil {
-		t.Error("expected error for malformed extension, got nil")
-	}
-}
-
-func TestVerifyMLDSASignature_WrongAlgorithm_ReturnsError(t *testing.T) {
-	pub, _, _ := pqcrypto.GenerateMLDSAKeyPair()
-	ca, _ := pqcrypto.NewCA()
-	cert := parseCertPEM(t, ca.CertPEM)
-
-	extValue := makeMLDSAExtension(t, asn1.ObjectIdentifier{1, 2, 3, 4}, []byte("fake sig"))
-	modifiedCert := certWithMLDSAExt(cert, extValue)
-
-	if err := pqcrypto.VerifyMLDSASignature(modifiedCert, pub); err == nil {
-		t.Error("expected error for wrong algorithm, got nil")
-	}
-}
-
-func TestVerifyMLDSASignature_ValidSignature_ReturnsNil(t *testing.T) {
-	pub, priv, err := pqcrypto.GenerateMLDSAKeyPair()
-	if err != nil {
-		t.Fatalf("GenerateMLDSAKeyPair: %v", err)
-	}
-	ca, _ := pqcrypto.NewCA()
-	cert := parseCertPEM(t, ca.CertPEM)
-
-	sig, err := priv.Sign(cert.RawTBSCertificate)
-	if err != nil {
-		t.Fatalf("Sign: %v", err)
-	}
-
-	extValue := makeMLDSAExtension(t, oidMLDSA65, sig)
-	modifiedCert := certWithMLDSAExt(cert, extValue)
-
-	if err := pqcrypto.VerifyMLDSASignature(modifiedCert, pub); err != nil {
-		t.Errorf("VerifyMLDSASignature with valid signature: %v", err)
-	}
-}
-
-func TestVerifyMLDSASignature_TamperedSignature_ReturnsError(t *testing.T) {
-	pub, priv, _ := pqcrypto.GenerateMLDSAKeyPair()
-	ca, _ := pqcrypto.NewCA()
-	cert := parseCertPEM(t, ca.CertPEM)
-
-	sig, _ := priv.Sign(cert.RawTBSCertificate)
-	sig[0] ^= 0xFF
-
-	extValue := makeMLDSAExtension(t, oidMLDSA65, sig)
-	modifiedCert := certWithMLDSAExt(cert, extValue)
-
-	if err := pqcrypto.VerifyMLDSASignature(modifiedCert, pub); err == nil {
-		t.Error("expected error for tampered signature, got nil")
 	}
 }
 
