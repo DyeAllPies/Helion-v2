@@ -212,7 +212,7 @@ fn build_submit_body(
 
     if let Some(r) = spec.resources.as_ref() {
         if r.cpu_millicores > 0 {
-            let cpus = (u64::from(r.cpu_millicores) + 999) / 1000;
+            let cpus = u64::from(r.cpu_millicores).div_ceil(1000);
             if cpus > 65535 {
                 return Err("cpu request is over 65535 CPUs".to_string());
             }

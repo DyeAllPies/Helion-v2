@@ -533,7 +533,7 @@ async fn main() -> Result<()> {
     // but never holds `&CoordinatorServer` itself.
     let stream_registry = coordinator_server.stream_registry();
 
-    let grpc_addr = cfg.grpc_addr.parse().context("parse HELION_GRPC_ADDR")?;
+    let grpc_addr: std::net::SocketAddr = cfg.grpc_addr.parse().context("parse HELION_GRPC_ADDR")?;
     let grpc_task = tokio::spawn(async move {
         let listener = tokio::net::TcpListener::bind(grpc_addr).await.context("bind gRPC listener")?;
         tracing::info!(addr = %grpc_addr, "gRPC server listening (mTLS)");

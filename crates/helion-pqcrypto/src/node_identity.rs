@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use rustls::server::danger::ClientCertVerifier;
 use rustls_pki_types::{CertificateDer, UnixTime};
 
 use crate::error::{Error, Result};

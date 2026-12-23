@@ -935,9 +935,9 @@ async fn cancel_workflow(
         .iter()
         .filter_map(|j| j.job_id.clone())
         .filter(|job_id| {
-            state.jobs.get(job_id).map_or(false, |r| {
+            state.jobs.get(job_id).is_ok_and(|r| {
                 !r.status().is_terminal()
-                    && r.spec.as_ref().map_or(false, |s| !s.backend.is_empty())
+                    && r.spec.as_ref().is_some_and(|s| !s.backend.is_empty())
             })
         })
         .collect();

@@ -481,7 +481,7 @@ impl DispatchLoop {
                 _ = ticker.tick() => {
                     self.poll_backends(&mut errors).await;
                     ticks += 1;
-                    if ticks % SWEEP_EVERY_TICKS == 0 {
+                    if ticks.is_multiple_of(SWEEP_EVERY_TICKS) {
                         self.sweep_stage_dirs();
                     }
                 }

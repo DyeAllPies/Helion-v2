@@ -154,6 +154,7 @@ impl CoordinatorServer {
 
     /// The node id the caller's certificate was issued to. Absence of the
     /// transport's [`PeerAuth`] is a refusal, never a pass.
+    #[allow(clippy::result_large_err)] // tonic::Status is the error type gRPC code returns
     fn require_certificate<T>(&self, req: &Request<T>) -> Result<String, Status> {
         let auth = peer_auth(req)?;
         auth.node_cn
@@ -162,6 +163,7 @@ impl CoordinatorServer {
 
     /// `require_certificate`, then the certificate must name `claimed`, the node
     /// id in the message, and the node must not be revoked.
+    #[allow(clippy::result_large_err)] // tonic::Status is the error type gRPC code returns
     fn require_node<T>(&self, req: &Request<T>, claimed: &str) -> Result<String, Status> {
         let cn = self.require_certificate(req)?;
         if claimed.is_empty() {
@@ -184,6 +186,7 @@ impl CoordinatorServer {
     }
 
     /// With a registry wired, the node must be enrolled (a forgotten id is refused).
+    #[allow(clippy::result_large_err)] // tonic::Status is the error type gRPC code returns
     fn require_enrolled(&self, cn: &str) -> Result<(), Status> {
         if let Some(registry) = &self.registry {
             if !registry.is_enrolled(cn) {
@@ -286,6 +289,7 @@ fn unregister_stream_in(streams: &Mutex<HashMap<String, StreamHandle>>, node_id:
 
 /// The transport-derived identity of the caller. No extension means the
 /// interceptor did not run: refuse.
+#[allow(clippy::result_large_err)] // tonic::Status is the error type gRPC code returns
 fn peer_auth<T>(req: &Request<T>) -> Result<PeerAuth, Status> {
     req.extensions()
         .get::<PeerAuth>()
@@ -1099,6 +1103,7 @@ mod tests {
     /// `Request<Streaming<T>>` can't be constructed directly outside the
     /// tonic codegen path — same loopback-gRPC pattern `stream_logs_drains_
     /// and_acks` uses.
+    #[allow(clippy::result_large_err)] // tonic::Status is the error type gRPC code returns
     async fn serve_heartbeat(
         server: CoordinatorServer,
     ) -> helion_proto::coordinator_service_client::CoordinatorServiceClient<tonic::transport::Channel>
@@ -1597,6 +1602,7 @@ mod tests {
     /// a real loopback gRPC connection, same pattern as this crate's
     /// `GrpcNodeDispatcher` tests use for `NodeService`.
     #[tokio::test]
+    #[allow(clippy::result_large_err)] // tonic::Status is the error type gRPC code returns
     async fn stream_logs_drains_and_acks() {
         use helion_proto::coordinator_service_client::CoordinatorServiceClient;
         use helion_proto::coordinator_service_server::CoordinatorServiceServer;

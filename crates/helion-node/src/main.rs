@@ -374,6 +374,7 @@ fn check_issued_certificate(ctx: &ReconnectCtx, cert_pem: &str) -> Result<()> {
 /// callbacks authenticate as a real cluster member instead of reusing the
 /// unauthenticated bootstrap channel. Returns the client subsequent
 /// callers (e.g. `Server::with_coordinator_client`) should use.
+#[allow(clippy::too_many_arguments)]
 async fn register_and_start_heartbeat(
     mut client: CoordinatorServiceClient<Channel>,
     node_id: String,

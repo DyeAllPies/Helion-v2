@@ -112,7 +112,7 @@ fn recover_one(
     lost_reason_prefix: &str,
     outcome: &mut RecoveryOutcome,
 ) {
-    if job.spec.as_ref().map_or(false, |s| !s.backend.is_empty()) {
+    if job.spec.as_ref().is_some_and(|s| !s.backend.is_empty()) {
         if job.status() != JobStatus::Pending {
             if !job.backend_handle.is_empty() {
                 // A stored handle: the dispatch loop's poll task owns this job.

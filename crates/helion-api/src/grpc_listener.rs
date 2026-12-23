@@ -22,6 +22,7 @@ pub struct PeerAuth {
 
 /// A tonic interceptor that attaches a [`PeerAuth`] to every request. It never
 /// returns an error.
+#[allow(clippy::result_large_err)] // tonic::Status is the error type gRPC code returns
 pub fn peer_interceptor() -> impl tonic::service::Interceptor + Clone {
     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
     |mut req: tonic::Request<()>| -> Result<tonic::Request<()>, tonic::Status> {

@@ -154,6 +154,6 @@ mod tests {
         let got = confirmer.confirm_log_batch(&candidates).await.unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got.get(&LogEntryKey { job_id: "j-1".into(), seq: 1 }), Some(&true));
-        assert!(got.get(&LogEntryKey { job_id: "j-2".into(), seq: 2 }).is_none());
+        assert!(!got.contains_key(&LogEntryKey { job_id: "j-2".into(), seq: 2 }));
     }
 }
