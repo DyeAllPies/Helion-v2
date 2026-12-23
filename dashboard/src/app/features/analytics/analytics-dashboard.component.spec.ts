@@ -335,14 +335,20 @@ describe('AnalyticsDashboardComponent', () => {
     apiSpy.getAnalyticsThroughput.and.returnValue(of({
       from: '', to: '',
       data: [
-        { hour: '2026-04-13T10:00:00Z', final_status: 'failed',    job_count: 3, avg_duration_ms: 0, p95_duration_ms: 0 },
-        { hour: '2026-04-13T11:00:00Z', final_status: 'completed', job_count: 8, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: hoursAgoISO(3), final_status: 'failed',    job_count: 3, avg_duration_ms: 0, p95_duration_ms: 0 },
+        { hour: hoursAgoISO(2), final_status: 'completed', job_count: 8, avg_duration_ms: 0, p95_duration_ms: 0 },
       ],
     }));
     component.reload();
-    // One label has completed=0 (fallback), one label has failed=0 (fallback).
-    expect(component.completedData).toContain(0);
-    expect(component.failedData).toContain(0);
+    const failedAt    = component.failedData.indexOf(3);
+    const completedAt = component.completedData.indexOf(8);
+    // Both rows must land inside the window, in different buckets.
+    expect(failedAt).toBeGreaterThanOrEqual(0);
+    expect(completedAt).toBeGreaterThanOrEqual(0);
+    expect(completedAt).not.toBe(failedAt);
+    // Each bucket's other status falls through to 0.
+    expect(component.completedData[failedAt]).toBe(0);
+    expect(component.failedData[completedAt]).toBe(0);
   });
 
   it('fills missing day buckets with 0 in workflow outcomes', () => {
