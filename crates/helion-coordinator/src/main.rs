@@ -97,7 +97,7 @@ use helion_api::{
     groups_router, job_router, log_router, registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
     service_router, shares_router, webauthn_router, webhook_router, workflow_router, ws_router,
     AdminApiState, AnalyticsApiState, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
-    DispatchLoop, EnrolledClusters, FederationClusterStore, FederationEnrollmentApiState, GroupsApiState, GrpcNodeDispatcher, JobApiState, LogApiState, RegistryApiState,
+    DispatchLoop, EnrolledClusters, FederationClusterStore, FederationEnrollmentApiState, GroupsApiState, GrpcNodeDispatcher, JobApiState, NodeDialConfig, LogApiState, RegistryApiState,
     RevocationApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
     SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState, RateLimiter,
     GLOBAL_BURST, GLOBAL_RATE,
@@ -271,6 +271,8 @@ async fn main() -> Result<()> {
     // Wires ML-DSA out-of-band verification + coordinator-signed cert
     // issuance into Register — see `NodeRegistry::set_ca`'s doc comment.
     registry.set_ca(bundle.ca.clone());
+    // Registration refuses the coordinator's own configured identity.
+    registry.set_coordinator_identity(&cfg.coordinator_identity);
     // Export the CA cert so out-of-cluster node agents (HELION_CA_CERT on
     // the node side) can trust it. With a keyring configured the CA is
     // persisted in the auth store, so the exported file stays the same across
@@ -405,13 +407,27 @@ async fn main() -> Result<()> {
     let upload_tokens_store =
         Arc::new(Store::open(db_root.join("upload-tokens")).context("open upload token store")?);
 
+    // Node dispatch TLS (#213): the coordinator dials with its own certificate.
+    let allow_plaintext_dispatch = helion_pqcrypto::node_tls::allow_plaintext_dispatch_from_env()?;
+    if allow_plaintext_dispatch {
+        tracing::warn!("HELION_ALLOW_PLAINTEXT_DISPATCH is set: http:// node addresses are dialled in plaintext (development only)");
+    }
+    let node_dial = NodeDialConfig::from_bundle(
+        bundle.ca.cert_pem(),
+        &bundle.cert_pem,
+        &bundle.key_pem,
+        pqc_required,
+        allow_plaintext_dispatch,
+    )
+    .context("configure node dispatch TLS")?;
+
     // ── Crash recovery: redispatch or mark-lost every non-terminal job ──
     {
         // Validated in Config::from_env — resource-aware is rejected there.
         let policy = policy_from_env_value(cfg.scheduler_policy.as_deref())
             .expect("HELION_SCHEDULER already validated by Config::from_env");
         let scheduler = Scheduler::new(registry.clone(), policy);
-        let dispatcher = GrpcNodeDispatcher::new(tokio::runtime::Handle::current());
+        let dispatcher = GrpcNodeDispatcher::new(tokio::runtime::Handle::current(), node_dial.clone());
         let outcome = tokio::task::spawn_blocking({
             let jobs = jobs.clone();
             move || recovery::recover_non_terminal_jobs(&jobs, &scheduler, &dispatcher, "coordinator restart")
@@ -832,7 +848,7 @@ async fn main() -> Result<()> {
     let dispatch_policy = policy_from_env_value(cfg.scheduler_policy.as_deref())
         .expect("HELION_SCHEDULER already validated by Config::from_env");
     let dispatch_scheduler = Arc::new(Scheduler::new(registry.clone(), dispatch_policy));
-    let node_dispatcher = Arc::new(GrpcNodeDispatcher::new(tokio::runtime::Handle::current()));
+    let node_dispatcher = Arc::new(GrpcNodeDispatcher::new(tokio::runtime::Handle::current(), node_dial.clone()));
     let dispatch_loop = Arc::new(
         DispatchLoop::new(jobs.clone(), dispatch_scheduler, node_dispatcher, Duration::from_secs(2))
             .with_workflows(workflows.clone())

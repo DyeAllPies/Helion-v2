@@ -20,8 +20,12 @@ All coordinator↔node communication is mutually authenticated via mTLS.
 3. Coordinator's internal CA generates an ECDSA P-256 + ML-DSA-65 key pair,
    signs a certificate for the node, and returns it in `RegisterResponse`.
 4. Node persists the certificate and uses it for all subsequent
-   connections, including as the server cert on its own gRPC listener — the
-   coordinator verifies node certs during job dispatch.
+   connections. In the Rust build the node serves TLS 1.3 on its listener
+   with the certificate issued at Register and accepts no dispatch before it
+   holds one. The coordinator dials with its own certificate, verifies the
+   chain against the cluster CA, and verifies that the certificate's CN is
+   the node it meant to reach (the TLS name is the node's id, not the
+   address host).
 
 ### Storage
 
@@ -41,6 +45,26 @@ The two gRPC listeners treat client certificates differently:
   self-signed certificate, another node's or an operator's fails the handshake,
   so only the coordinator can dispatch jobs. Registration refuses
   `helion-coordinator` as a node ID, in any letter case.
+- **Node agent (Rust):** client certificate required and checked in the
+  handshake against the cluster CA, and the coordinator's CN and SAN
+  (`HELION_COORDINATOR_IDENTITY`) required, so another node's or an
+  operator's certificate fails the handshake. Registration refuses the
+  configured identity in any letter case. `HELION_PQC_REQUIRED` applies to
+  both ends. A plaintext `http://` node address, and a node that never
+  received a certificate, are refused unless `HELION_ALLOW_PLAINTEXT_DISPATCH=1`
+  (development only, logs a warning; strict mode wins over it). The Go node
+  is described by its own bullet above and was not changed here. The Rust
+  registry also refuses a node ID that ends in `-` or is all digits, because
+  the ID is the node's TLS name and neither is a valid DNS name.
+
+Limits of the Rust node path: a coordinator restart without
+`HELION_SECRETSTORE_KEK` mints a new CA, which a running node does not
+trust, so the node refuses dispatch until it is restarted (fail closed, the
+same outcome as its heartbeat channel; #193 is deferred). Node certificates
+live 24 h and the listener does not renew them.
+
+Status: this path is uncompiled and unrun. No handshake over it has been
+executed until a sitting that builds runs the owed tests.
 
 ## 2. Post-quantum cryptography
 

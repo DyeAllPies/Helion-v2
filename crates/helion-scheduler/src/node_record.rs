@@ -17,17 +17,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// alphanumeric character. Mirrors `registry_node.go`'s `nodeIDPattern`,
 /// re-derived here as a manual scan rather than pulling in `regex` for one
 /// fixed pattern.
+///
+/// Also refuses an id ending in `-` and an id made only of ASCII digits: the
+/// id is the node's TLS name (the coordinator dials with it), and neither is a
+/// valid DNS name. The Go registry accepts both.
 pub fn validate_node_id(id: &str) -> Result<(), String> {
     let bytes = id.as_bytes();
     let valid = !bytes.is_empty()
         && bytes.len() <= 63
         && bytes[0].is_ascii_alphanumeric()
-        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        && bytes[bytes.len() - 1] != b'-'
+        && !bytes.iter().all(|b| b.is_ascii_digit());
     if valid {
         Ok(())
     } else {
         Err(format!(
-            "node id {id:?} is invalid: must match ^[a-zA-Z0-9][a-zA-Z0-9-]{{0,62}}$"
+            "node id {id:?} is invalid: must match ^[a-zA-Z0-9][a-zA-Z0-9-]{{0,62}}$, must not end in '-' and must not be all digits (the id is the node's TLS name)"
         ))
     }
 }

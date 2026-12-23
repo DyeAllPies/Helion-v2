@@ -183,33 +183,121 @@ fn to_proto_binding(b: &ArtifactBindingRecord) -> ArtifactBinding {
     }
 }
 
+/// How the coordinator dials nodes (#213): TLS 1.3 with the coordinator's own
+/// certificate, or (development only) plaintext.
+#[derive(Clone)]
+pub struct NodeDialConfig {
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    allow_plaintext: bool,
+    pqc_required: bool,
+}
+
+impl NodeDialConfig {
+    /// Builds the dial config from the cluster CA and the coordinator's own
+    /// certificate and key. `pqc_required` is `HELION_PQC_REQUIRED`;
+    /// `allow_plaintext` is `HELION_ALLOW_PLAINTEXT_DISPATCH`.
+    pub fn from_bundle(
+        ca_pem: &str,
+        cert_pem: &str,
+        key_pem: &str,
+        pqc_required: bool,
+        allow_plaintext: bool,
+    ) -> anyhow::Result<Self> {
+        let mut cfg = helion_pqcrypto::node_tls::coordinator_dial_config(ca_pem, cert_pem, key_pem)?;
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        helion_pqcrypto::strict::enforce_client_config("coordinator node dialer", pqc_required, &cfg)?;
+        Ok(Self { tls: Some(std::sync::Arc::new(cfg)), allow_plaintext, pqc_required })
+    }
+
+    /// No TLS config, plaintext allowed. Development and tests only.
+    pub fn plaintext_dev() -> Self {
+        Self { tls: None, allow_plaintext: true, pqc_required: false }
+    }
+}
+
 /// Dials each node fresh per dispatch call (mirrors `node_dispatcher.go`'s
 /// `GRPCNodeDispatcher`, which also does not pool connections — node
 /// dispatch is infrequent enough per-node that connection reuse isn't
 /// load-bearing here). `NodeDispatcher::dispatch_to_node` is sync because
 /// the trait is shared with the (sync) recovery-loop call site; this
 /// blocks the given Tokio runtime handle for the duration of the RPC.
+///
+/// A bare `host:port` or `https://` address is dialled over TLS 1.3 and the
+/// node's certificate must be issued to the node's id. An `http://` address
+/// is refused unless plaintext dispatch is explicitly allowed.
 pub struct GrpcNodeDispatcher {
     runtime: tokio::runtime::Handle,
+    dial: NodeDialConfig,
 }
 
 impl GrpcNodeDispatcher {
-    pub fn new(runtime: tokio::runtime::Handle) -> Self {
-        Self { runtime }
+    pub fn new(runtime: tokio::runtime::Handle, dial: NodeDialConfig) -> Self {
+        Self { runtime, dial }
     }
 
-    async fn dispatch_async(node: &NodeRecord, job: &JobRecord) -> Result<(), String> {
-        let endpoint = if node.address.starts_with("http://") || node.address.starts_with("https://") {
-            node.address.clone()
-        } else {
-            format!("http://{}", node.address)
-        };
+    async fn connect_channel(node: &NodeRecord, dial: &NodeDialConfig) -> Result<Channel, String> {
+        let id = &node.node_id;
+        if node.address.starts_with("http://") {
+            if !dial.allow_plaintext {
+                return Err(format!(
+                    "node {id}: plaintext http:// address refused; set HELION_ALLOW_PLAINTEXT_DISPATCH=1 (development only) to allow"
+                ));
+            }
+            if dial.pqc_required {
+                return Err(format!(
+                    "node {id}: plaintext dispatch refused: HELION_PQC_REQUIRED applies to node dispatch"
+                ));
+            }
+            tracing::warn!(node = %id, address = %node.address, "dialling node in plaintext (HELION_ALLOW_PLAINTEXT_DISPATCH)");
+            return Channel::from_shared(node.address.clone())
+                .map_err(|e| format!("node {id}: invalid address: {e}"))?
+                .connect()
+                .await
+                .map_err(|e| format!("node {id}: connect failed: {e}"));
+        }
 
-        let channel: Channel = Channel::from_shared(endpoint)
-            .map_err(|e| format!("node {}: invalid address: {e}", node.node_id))?
-            .connect()
+        let Some(cfg) = dial.tls.clone() else {
+            return Err(format!(
+                "node {id}: address {} needs TLS but the coordinator has no node dial TLS config (HELION_ALLOW_PLAINTEXT_DISPATCH is for http:// addresses only)",
+                node.address
+            ));
+        };
+        let hostport = node.address.strip_prefix("https://").unwrap_or(&node.address).trim_end_matches('/').to_string();
+        // The certificate must belong to the node meant to be reached: the TLS
+        // name is the node's id, never the address host.
+        let server_name = rustls::pki_types::ServerName::try_from(id.clone())
+            .map_err(|e| format!("node {id}: node id is not a valid TLS server name: {e}"))?;
+
+        let connector = tower::service_fn(move |uri: tonic::transport::Uri| {
+            let cfg = cfg.clone();
+            let server_name = server_name.clone();
+            async move {
+                let host = uri.host().unwrap_or_default().trim_matches(|c| c == '[' || c == ']').to_string();
+                let port = uri.port_u16().unwrap_or(443);
+                let handshake = async {
+                    let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+                    tcp.set_nodelay(true)?;
+                    let tls = tokio_rustls::TlsConnector::from(cfg).connect(server_name, tcp).await?;
+                    if tls.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+                        return Err(std::io::Error::other("node did not negotiate ALPN h2"));
+                    }
+                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), handshake)
+                    .await
+                    .map_err(|_| std::io::Error::other("node TLS connect timed out"))?
+            }
+        });
+
+        Channel::from_shared(format!("http://{hostport}"))
+            .map_err(|e| format!("node {id}: invalid address: {e}"))?
+            .connect_with_connector(connector)
             .await
-            .map_err(|e| format!("node {}: connect failed: {e}", node.node_id))?;
+            .map_err(|e| format!("node {id}: TLS connect failed: {e}"))
+    }
+
+    async fn dispatch_async(node: &NodeRecord, job: &JobRecord, dial: &NodeDialConfig) -> Result<(), String> {
+        let channel = Self::connect_channel(node, dial).await?;
 
         let mut client = NodeServiceClient::new(channel);
         let ack = client
@@ -227,7 +315,7 @@ impl GrpcNodeDispatcher {
 
 impl NodeDispatcher for GrpcNodeDispatcher {
     fn dispatch_to_node(&self, node: &NodeRecord, job: &JobRecord) -> Result<(), String> {
-        self.runtime.block_on(Self::dispatch_async(node, job))
+        self.runtime.block_on(Self::dispatch_async(node, job, &self.dial))
     }
 }
 
@@ -284,8 +372,8 @@ mod tests {
     async fn dispatch_to_node_succeeds_when_accepted() {
         let addr = spawn_fake_node(true).await;
         let handle = tokio::runtime::Handle::current();
-        let dispatcher = GrpcNodeDispatcher::new(handle);
-        let node = NodeRecord::new("node-1", addr.to_string());
+        let dispatcher = GrpcNodeDispatcher::new(handle, NodeDialConfig::plaintext_dev());
+        let node = NodeRecord::new("node-1", format!("http://{addr}"));
         let job = JobRecord::new("job-1");
 
         let result = tokio::task::spawn_blocking(move || dispatcher.dispatch_to_node(&node, &job))
@@ -298,8 +386,8 @@ mod tests {
     async fn dispatch_to_node_surfaces_rejection() {
         let addr = spawn_fake_node(false).await;
         let handle = tokio::runtime::Handle::current();
-        let dispatcher = GrpcNodeDispatcher::new(handle);
-        let node = NodeRecord::new("node-1", addr.to_string());
+        let dispatcher = GrpcNodeDispatcher::new(handle, NodeDialConfig::plaintext_dev());
+        let node = NodeRecord::new("node-1", format!("http://{addr}"));
         let job = JobRecord::new("job-1");
 
         let result = tokio::task::spawn_blocking(move || dispatcher.dispatch_to_node(&node, &job))
@@ -311,8 +399,8 @@ mod tests {
     #[tokio::test]
     async fn dispatch_to_node_surfaces_connect_failure() {
         let handle = tokio::runtime::Handle::current();
-        let dispatcher = GrpcNodeDispatcher::new(handle);
-        let node = NodeRecord::new("node-1", "127.0.0.1:1");
+        let dispatcher = GrpcNodeDispatcher::new(handle, NodeDialConfig::plaintext_dev());
+        let node = NodeRecord::new("node-1", "http://127.0.0.1:1");
         let job = JobRecord::new("job-1");
 
         let result = tokio::task::spawn_blocking(move || dispatcher.dispatch_to_node(&node, &job))
