@@ -401,6 +401,17 @@ pub struct JobRecord {
     /// Pending.
     #[prost(string, tag = "16")]
     pub backend_handle: String,
+
+    /// Peak memory of the job's cgroup in bytes. `None` means not reported
+    /// (no cgroup v2, older agent, Go node, or a record written before this
+    /// field existed), which is not the same as zero. Set only from a node's
+    /// terminal report; cleared when the job goes back to Pending.
+    #[prost(uint64, optional, tag = "17")]
+    pub peak_memory_bytes: Option<u64>,
+    /// CPU time the job used in microseconds (cgroup `usage_usec`). `None`
+    /// means not reported; same rules as `peak_memory_bytes`.
+    #[prost(uint64, optional, tag = "18")]
+    pub cpu_time_us: Option<u64>,
 }
 
 impl JobRecord {
@@ -435,6 +446,8 @@ impl JobRecord {
             spec: None,
             owner_principal: String::new(),
             backend_handle: String::new(),
+            peak_memory_bytes: None,
+            cpu_time_us: None,
         }
     }
 

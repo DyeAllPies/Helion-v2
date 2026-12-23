@@ -175,6 +175,7 @@ mod tests {
             stderr: b"err".to_vec(),
             error: String::new(),
             kill_reason: "Timeout".into(),
+            usage: None,
         };
 
         let encoded = resp.encode_to_vec();

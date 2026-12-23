@@ -60,6 +60,18 @@ message RunResponse {
   bytes  stderr      = 4;
   string error       = 5; // set on exec failure or internal error
   string kill_reason = 6; // "OOMKilled" | "Timeout" | "Seccomp" | ""
+  // Absent message means usage was not reported (no cgroup v2, older agent).
+  JobUsage usage     = 7;
+}
+
+// JobUsage is the job's peak memory and CPU time read from its cgroup.
+// An absent message and a false *_reported flag both mean "not reported";
+// the paired value is then meaningless (0) and must not be read as zero use.
+message JobUsage {
+  bool   memory_reported   = 1;
+  uint64 peak_memory_bytes = 2; // memory.peak, bytes
+  bool   cpu_reported      = 3;
+  uint64 cpu_time_us       = 4; // cpu.stat usage_usec
 }
 
 // CancelRequest asks the runtime to terminate a running job.

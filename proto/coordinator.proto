@@ -167,6 +167,20 @@ message JobResult {
   // only on successful runs (the stager skips uploads otherwise), one
   // entry per binding declared on the original Job.Outputs.
   repeated ArtifactOutput outputs = 9;
+
+  // Peak memory and CPU time of the job. An absent message (Go node, older
+  // agent) and a false *_reported flag both mean "not reported", never zero.
+  JobUsage usage = 10;
+}
+
+// JobUsage is the job's peak memory and CPU time. Own copy of the message in
+// runtime.proto (a separate compile unit). An absent message and a false
+// *_reported flag both mean "not reported"; the paired value is then 0.
+message JobUsage {
+  bool   memory_reported   = 1;
+  uint64 peak_memory_bytes = 2; // bytes
+  bool   cpu_reported      = 3;
+  uint64 cpu_time_us       = 4; // microseconds
 }
 
 // ServiceEvent is the node's readiness signal for a long-running

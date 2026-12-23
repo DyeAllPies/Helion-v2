@@ -101,6 +101,18 @@ pub struct TransitionOptions {
     pub node_id: Option<String>,
     pub exit_code: i32,
     pub err_msg: Option<String>,
+    /// Peak memory and CPU time from a node's terminal report; only applied
+    /// on Completed, Failed and Timeout. `None` leaves the record's fields
+    /// untouched.
+    pub usage: Option<JobUsageReport>,
+}
+
+/// Usage a node reported for one job. A `None` field was not reported,
+/// which is not the same as zero.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct JobUsageReport {
+    pub peak_memory_bytes: Option<u64>,
+    pub cpu_time_us: Option<u64>,
 }
 
 /// The coordinator's in-memory index of all jobs, durable via
@@ -528,6 +540,8 @@ impl JobStore {
         job.node_id = None;
         job.backend_handle.clear();
         job.dispatched_at_nanos = None;
+        job.peak_memory_bytes = None;
+        job.cpu_time_us = None;
         job.finished_at_nanos = None;
         job.error = None;
         job.exit_code = 0;
@@ -587,6 +601,8 @@ impl JobStore {
         job.node_id = None;
         job.backend_handle.clear();
         job.dispatched_at_nanos = None;
+        job.peak_memory_bytes = None;
+        job.cpu_time_us = None;
         job.finished_at_nanos = None;
         job.error = None;
 
@@ -692,6 +708,8 @@ impl JobStore {
         job.node_id = None;
         job.backend_handle.clear();
         job.dispatched_at_nanos = None;
+        job.peak_memory_bytes = None;
+        job.cpu_time_us = None;
 
         let key = helion_persistence::job_key(id);
         if let Err(err) = self.persist_job(&key, job) {
@@ -812,6 +830,10 @@ fn apply_transition_fields(job: &mut JobRecord, to: JobStatus, opts: &Transition
             job.exit_code = opts.exit_code;
             if let Some(err_msg) = &opts.err_msg {
                 job.error = Some(err_msg.clone());
+            }
+            if let Some(u) = &opts.usage {
+                job.peak_memory_bytes = u.peak_memory_bytes;
+                job.cpu_time_us = u.cpu_time_us;
             }
         }
         JobStatus::Cancelled | JobStatus::Skipped => {

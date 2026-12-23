@@ -13,7 +13,10 @@ pub mod counters;
 pub mod provider;
 pub mod registry;
 
-pub use collector::{ClusterCollector, DurationSource, ExtraJobStatusCounts, RegistryCounter, ServiceCounter};
+pub use collector::{
+    priority_tier, ClusterCollector, DurationSource, ExtraJobStatusCounts, JobUsageSample, RegistryCounter,
+    ServiceCounter, UsageSource, CPU_BUCKETS, MEMORY_BUCKETS,
+};
 pub use counters::EventCounters;
 pub use provider::{
     ClusterMetrics, GpuUsageSource, JobCounter, JobMetrics, JobStatusKind, NodeCounter, NodeMetrics, Provider,

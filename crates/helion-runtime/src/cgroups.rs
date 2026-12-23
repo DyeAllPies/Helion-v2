@@ -7,6 +7,7 @@
 // Only compiled on Linux (guarded by #[cfg(target_os = "linux")] in
 // executor.rs).  On other platforms a no-op stub is used instead.
 
+use crate::executor::CgroupUsage;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,13 @@ impl CgroupHandle {
         cpu_quota_us: u64,
         cpu_period_us: u64,
     ) -> Result<Self> {
+        // On a cgroup v1 host /sys/fs/cgroup is a plain tmpfs: as root the
+        // mkdir would succeed, cgroup.procs would be a plain file and the
+        // directory could never be removed. cgroup.controllers exists at the
+        // root only of a cgroup v2 mount, so refuse before creating anything.
+        if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+            anyhow::bail!("/sys/fs/cgroup is not a cgroup v2 mount");
+        }
         let path = PathBuf::from(format!("/sys/fs/cgroup/helion/{}", job_id));
         fs::create_dir_all(&path)
             .with_context(|| format!("create cgroup dir {:?}", path))?;
@@ -82,10 +90,43 @@ impl CgroupHandle {
         false
     }
 
+    /// Read peak memory and CPU time. Call before the handle is dropped (the
+    /// cgroup directory is removed then); a job killed on timeout, cancel or
+    /// OOM is read the same way.
+    ///
+    /// Memory comes from `memory.peak` (kernel 5.19+). When that file is
+    /// missing the memory is `None`; `memory.current` is never used as a
+    /// fallback because it is about zero once the job has exited. CPU comes
+    /// from `usage_usec` in `cpu.stat`. Any read or parse error is `None`.
+    pub fn read_usage(&self) -> CgroupUsage {
+        let peak_memory_bytes = fs::read_to_string(self.path.join("memory.peak"))
+            .ok()
+            .and_then(|s| parse_single_u64(&s));
+        let cpu_time_us = fs::read_to_string(self.path.join("cpu.stat"))
+            .ok()
+            .and_then(|s| parse_cpu_stat_usage_usec(&s));
+        CgroupUsage {
+            peak_memory_bytes,
+            cpu_time_us,
+        }
+    }
+
     #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Parse a cgroup file holding one unsigned integer (e.g. `memory.peak`).
+pub(crate) fn parse_single_u64(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok()
+}
+
+/// Find the `usage_usec` line of a `cpu.stat` file.
+pub(crate) fn parse_cpu_stat_usage_usec(s: &str) -> Option<u64> {
+    s.lines()
+        .find_map(|l| l.strip_prefix("usage_usec "))
+        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 impl Drop for CgroupHandle {
@@ -94,7 +135,7 @@ impl Drop for CgroupHandle {
         // processes inside it, but by the time we drop the handle the job
         // process should already have exited.
         let _ = fs::remove_dir(&self.path);
-        // Also try to clean up the parent helion/ scope if now empty.
-        let _ = fs::remove_dir("/sys/fs/cgroup/helion");
+        // The parent /sys/fs/cgroup/helion stays: jobs share it, and removing
+        // it could fail a job that is starting at this moment.
     }
 }

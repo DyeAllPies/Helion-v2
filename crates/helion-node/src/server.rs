@@ -39,7 +39,7 @@ use helion_proto::coordinator_service_client::CoordinatorServiceClient;
 use helion_proto::node_service_server::NodeService;
 use helion_proto::{
     Ack, ArtifactOutput, CancelRequest as PbCancelRequest, DispatchAck, DispatchRequest, Empty,
-    JobResult, LogChunk, NodeMetrics,
+    JobResult, JobUsage, LogChunk, NodeMetrics,
 };
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
@@ -199,6 +199,7 @@ async fn report_result_and_logs_with(
                     local_path: o.local_path.clone(),
                 })
                 .collect(),
+            usage: result.usage.as_ref().and_then(to_coordinator_usage),
             ..Default::default()
         })
         .await
@@ -222,6 +223,21 @@ async fn report_result_and_logs_with(
             tracing::warn!(job_id, error = %e, "StreamLogs failed");
         }
     }
+}
+
+/// Copy the runtime's usage into the coordinator message. Only values whose
+/// reported flag is true are copied; an unreported field stays 0 with its
+/// flag false. Neither flag set yields no message, i.e. "not reported".
+fn to_coordinator_usage(u: &crate::runtime_proto::JobUsage) -> Option<JobUsage> {
+    if !u.memory_reported && !u.cpu_reported {
+        return None;
+    }
+    Some(JobUsage {
+        memory_reported: u.memory_reported,
+        peak_memory_bytes: if u.memory_reported { u.peak_memory_bytes } else { 0 },
+        cpu_reported: u.cpu_reported,
+        cpu_time_us: if u.cpu_reported { u.cpu_time_us } else { 0 },
+    })
 }
 
 async fn report_failure_with(
@@ -843,6 +859,7 @@ mod tests {
                     stderr: Vec::new(),
                     error: String::new(),
                     kill_reason: String::new(),
+                    usage: None,
                 },
                 &[],
             )
@@ -876,6 +893,7 @@ mod tests {
                     stderr: Vec::new(),
                     error: "exec failed".into(),
                     kill_reason: "OOMKilled".into(),
+                    usage: None,
                 },
                 &[],
             )

@@ -388,6 +388,11 @@ struct JobResponse {
     exit_code: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Absent means not reported, which is not the same as zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peak_memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_time_us: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     inputs: Vec<ArtifactBindingResponse>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1251,6 +1256,8 @@ fn job_to_response(job: &JobRecord) -> JobResponse {
         finished_at_nanos: job.finished_at_nanos,
         exit_code: job.exit_code,
         error: job.error.clone(),
+        peak_memory_bytes: job.peak_memory_bytes,
+        cpu_time_us: job.cpu_time_us,
         inputs: spec.inputs.into_iter().map(binding_to_response).collect(),
         outputs: spec.outputs.into_iter().map(binding_to_response).collect(),
         node_selector: spec.node_selector,

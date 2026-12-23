@@ -8,8 +8,59 @@
 use crate::provider::{GpuUsageSource, JobCounter, JobStatusKind, NodeCounter};
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
-use prometheus::{CounterVec, GaugeVec, Histogram, HistogramOpts, IntGauge, Opts};
+use prometheus::{CounterVec, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntGauge, Opts};
 use std::sync::Arc;
+
+/// One terminal job's reported usage. A `None` field was not reported (no
+/// cgroup v2, old agent, old record) and adds no observation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JobUsageSample {
+    /// The job's priority as stored (0 means the default, 50).
+    pub priority: u32,
+    pub peak_memory_bytes: Option<u64>,
+    pub cpu_time_seconds: Option<f64>,
+}
+
+/// Usage of all terminal jobs that reported any. A trait for the same
+/// reason as [`DurationSource`].
+pub trait UsageSource: Sync + Send {
+    fn terminal_job_usage(&self) -> Vec<JobUsageSample>;
+}
+
+/// Priority tier label for the usage histograms. Bounded to three values so
+/// the families carry no job or node ID. The split is an inference from the
+/// default priority 50 (`effective_priority`) and the 0-100 range, not an
+/// owner-stated tiering: 0 (default 50) and 50..=79 are "normal", 1..=49
+/// "low", 80 and up "high".
+pub fn priority_tier(priority: u32) -> &'static str {
+    match priority {
+        0 => "normal",
+        1..=49 => "low",
+        50..=79 => "normal",
+        _ => "high",
+    }
+}
+
+/// Upper bounds in bytes for `helion_job_peak_memory_bytes`: 16 MiB doubling
+/// to 64 GiB.
+pub const MEMORY_BUCKETS: &[f64] = &[
+    16_777_216.0,
+    33_554_432.0,
+    67_108_864.0,
+    134_217_728.0,
+    268_435_456.0,
+    536_870_912.0,
+    1_073_741_824.0,
+    2_147_483_648.0,
+    4_294_967_296.0,
+    8_589_934_592.0,
+    17_179_869_184.0,
+    34_359_738_368.0,
+    68_719_476_736.0,
+];
+
+/// Upper bounds in seconds for `helion_job_cpu_seconds`.
+pub const CPU_BUCKETS: &[f64] = &[0.01, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0, 1800.0, 7200.0];
 
 /// Elapsed durations (seconds) of all terminal jobs. See [`JobCounter`]
 /// for why this is a trait rather than a concrete dependency.
@@ -58,6 +109,7 @@ pub struct ClusterCollector {
     registry: Option<Arc<dyn RegistryCounter>>,
     services: Option<Arc<dyn ServiceCounter>>,
     gpu_usage: Option<Arc<dyn GpuUsageSource>>,
+    usage: Option<Arc<dyn UsageSource>>,
     descs: Vec<Desc>,
 }
 
@@ -144,6 +196,18 @@ impl ClusterCollector {
                 vec!["node_id".into()],
                 Default::default(),
             ),
+            Desc::new(
+                "helion_job_peak_memory_bytes".into(),
+                "Histogram of peak memory in bytes of terminal jobs, by priority tier.".into(),
+                vec!["priority_tier".into()],
+                Default::default(),
+            ),
+            Desc::new(
+                "helion_job_cpu_seconds".into(),
+                "Histogram of CPU seconds used by terminal jobs, by priority tier.".into(),
+                vec!["priority_tier".into()],
+                Default::default(),
+            ),
         ]
         .into_iter()
         .map(|d| d.expect("static collector descriptors are well-formed"))
@@ -157,8 +221,14 @@ impl ClusterCollector {
             registry: None,
             services: None,
             gpu_usage: None,
+            usage: None,
             descs,
         }
+    }
+
+    pub fn with_usage_source(mut self, source: Arc<dyn UsageSource>) -> Self {
+        self.usage = Some(source);
+        self
     }
 
     pub fn with_duration_source(mut self, source: Arc<dyn DurationSource>) -> Self {
@@ -303,6 +373,40 @@ impl Collector for ClusterCollector {
                 gpus_in_use.with_label_values(&[&node_id]).set(in_use as f64);
             }
             out.extend(gpus_in_use.collect());
+        }
+
+        if let Some(usage) = &self.usage {
+            // One label only: no job or node ID, so cardinality is bounded
+            // by the three tiers.
+            let memory = HistogramVec::new(
+                HistogramOpts::new(
+                    "helion_job_peak_memory_bytes",
+                    "Histogram of peak memory in bytes of terminal jobs, by priority tier.",
+                )
+                .buckets(MEMORY_BUCKETS.to_vec()),
+                &["priority_tier"],
+            )
+            .expect("static opts are well-formed");
+            let cpu = HistogramVec::new(
+                HistogramOpts::new(
+                    "helion_job_cpu_seconds",
+                    "Histogram of CPU seconds used by terminal jobs, by priority tier.",
+                )
+                .buckets(CPU_BUCKETS.to_vec()),
+                &["priority_tier"],
+            )
+            .expect("static opts are well-formed");
+            for s in usage.terminal_job_usage() {
+                let tier = priority_tier(s.priority);
+                if let Some(bytes) = s.peak_memory_bytes {
+                    memory.with_label_values(&[tier]).observe(bytes as f64);
+                }
+                if let Some(secs) = s.cpu_time_seconds {
+                    cpu.with_label_values(&[tier]).observe(secs);
+                }
+            }
+            out.extend(memory.collect());
+            out.extend(cpu.collect());
         }
 
         out

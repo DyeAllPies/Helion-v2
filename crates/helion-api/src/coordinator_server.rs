@@ -50,7 +50,7 @@ use helion_scheduler::join_policy::JoinPolicy;
 use helion_scheduler::registry::{HeartbeatCapacity, NodeRegistry, RegisterAuth, RegistryError};
 use helion_scheduler::service_registry::{ServiceEndpoint, ServiceRegistry};
 use helion_scheduler::status::JobStatus;
-use helion_scheduler::store::{JobStore, JobStoreError, TransitionOptions};
+use helion_scheduler::store::{JobStore, JobStoreError, JobUsageReport, TransitionOptions};
 use helion_scheduler::workflow_store::WorkflowStore;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -571,6 +571,12 @@ impl CoordinatorService for CoordinatorServer {
             node_id: Some(cn.clone()),
             exit_code: result.exit_code,
             err_msg: None,
+            // An absent message (Go node, older agent) stays None; a field
+            // is taken only when its reported flag is set.
+            usage: result.usage.as_ref().map(|u| JobUsageReport {
+                peak_memory_bytes: u.memory_reported.then_some(u.peak_memory_bytes),
+                cpu_time_us: u.cpu_reported.then_some(u.cpu_time_us),
+            }),
         };
 
         if job.status() == JobStatus::Dispatching {

@@ -71,20 +71,27 @@ impl Executor {
 
         // ── Linux: cgroup v2 setup ────────────────────────────────────────────
         #[cfg(target_os = "linux")]
-        let cgroup = req.limits.as_ref().and_then(|lim| {
-            match crate::cgroups::CgroupHandle::create(
-                &req.job_id,
-                lim.memory_bytes,
-                lim.cpu_quota_us,
-                lim.cpu_period_us,
-            ) {
+        // Every job gets a cgroup, limits or not, so peak memory and CPU
+        // time can be read at the end. Zeros write no limit file.
+        let cgroup = {
+            let (mem, quota, period) = req
+                .limits
+                .as_ref()
+                .map(|l| (l.memory_bytes, l.cpu_quota_us, l.cpu_period_us))
+                .unwrap_or((0, 0, 0));
+            match crate::cgroups::CgroupHandle::create(&req.job_id, mem, quota, period) {
                 Ok(cg) => Some(cg),
                 Err(e) => {
-                    tracing::warn!("cgroup setup failed: {}", e);
+                    if req.limits.is_some() {
+                        tracing::warn!("cgroup setup failed: {}", e);
+                    } else {
+                        // No limits were asked for; accounting is best-effort.
+                        tracing::debug!("cgroup setup failed (no limits requested): {}", e);
+                    }
                     None
                 }
             }
-        });
+        };
 
         // ── Linux: compile seccomp filter ─────────────────────────────────────
         //
@@ -202,10 +209,22 @@ impl Executor {
         let pid = child.id();
 
         // ── Linux: move child into cgroup ─────────────────────────────────────
+        // `in_cgroup` is true only when the process was really placed there;
+        // otherwise the cgroup is empty and its counters would read as zero.
+        #[cfg(target_os = "linux")]
+        let mut in_cgroup = false;
         #[cfg(target_os = "linux")]
         if let Some(ref cg) = cgroup {
-            if let Err(e) = cg.add_pid(pid) {
-                tracing::warn!("add_pid to cgroup: {}", e);
+            match cg.add_pid(pid) {
+                Ok(()) => in_cgroup = true,
+                Err(e) => {
+                    if req.limits.is_some() {
+                        tracing::warn!("add_pid to cgroup: {}", e);
+                    } else {
+                        // No limits were asked for; accounting is best-effort.
+                        tracing::debug!("add_pid to cgroup (no limits requested): {}", e);
+                    }
+                }
             }
         }
 
@@ -262,6 +281,15 @@ impl Executor {
         #[cfg(not(target_os = "linux"))]
         let oom_killed = false;
 
+        // Read usage while the cgroup still exists; a job killed on timeout,
+        // cancel or OOM is read the same way. No cgroup (v1, setup failure,
+        // non-Linux) or a process never placed in it means usage stays
+        // unreported.
+        #[cfg(target_os = "linux")]
+        let usage = cgroup.as_ref().filter(|_| in_cgroup).map(|cg| cg.read_usage());
+        #[cfg(not(target_os = "linux"))]
+        let usage: Option<CgroupUsage> = None;
+
         // Drop cgroup now (removes /sys/fs/cgroup/helion/{job_id}/).
         #[cfg(target_os = "linux")]
         drop(cgroup);
@@ -281,8 +309,35 @@ impl Executor {
             stderr: output.stderr,
             error: String::new(),
             kill_reason,
+            usage: usage_to_proto(usage),
         }
     }
+}
+
+/// Peak memory and CPU time of one job, as read from its cgroup. A field is
+/// `None` when it could not be read. Defined here, not in `cgroups`, because
+/// that module is compiled out off Linux (main.rs) and this type is needed on
+/// every platform.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CgroupUsage {
+    pub peak_memory_bytes: Option<u64>,
+    pub cpu_time_us: Option<u64>,
+}
+
+/// Convert cgroup usage to the wire message. `None` (and a value with both
+/// fields `None`) yields no message at all, which readers take as "not
+/// reported"; a flag is set only for a field that was actually read.
+pub fn usage_to_proto(usage: Option<CgroupUsage>) -> Option<crate::proto::JobUsage> {
+    let u = usage?;
+    if u.peak_memory_bytes.is_none() && u.cpu_time_us.is_none() {
+        return None;
+    }
+    Some(crate::proto::JobUsage {
+        memory_reported: u.peak_memory_bytes.is_some(),
+        peak_memory_bytes: u.peak_memory_bytes.unwrap_or(0),
+        cpu_reported: u.cpu_time_us.is_some(),
+        cpu_time_us: u.cpu_time_us.unwrap_or(0),
+    })
 }
 
 /// Decide the seccomp program for a job. `disabled` (the operator's

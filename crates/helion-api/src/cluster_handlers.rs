@@ -26,7 +26,7 @@ use axum::Router;
 use helion_audit::{Event as AuditEvent, EventType, Logger as AuditLogger, Query as AuditQuery};
 use helion_metrics::{
     build_registry, ClusterCollector, ClusterMetrics, ExtraJobStatusCounts, GpuUsageSource, JobCounter,
-    JobStatusKind, NodeCounter, Provider as MetricsProvider,
+    JobStatusKind, JobUsageSample, NodeCounter, Provider as MetricsProvider, UsageSource,
 };
 use helion_scheduler::registry::NodeRegistry;
 use helion_scheduler::status::JobStatus;
@@ -104,6 +104,28 @@ impl JobCounter for JobStoreCounterOwned {
 
     fn count_total(&self) -> usize {
         self.0.count_total()
+    }
+}
+
+/// Adapts [`JobStore`] to [`UsageSource`], owning variant (see
+/// [`JobStoreCounterOwned`]). Only terminal jobs (Completed, Failed,
+/// Timeout) with at least one reported value feed the histograms; a record
+/// with neither field set (not reported) is skipped.
+struct JobStoreUsage(Arc<JobStore>);
+
+impl UsageSource for JobStoreUsage {
+    fn terminal_job_usage(&self) -> Vec<JobUsageSample> {
+        self.0
+            .list()
+            .into_iter()
+            .filter(|j| matches!(j.status(), JobStatus::Completed | JobStatus::Failed | JobStatus::Timeout))
+            .filter(|j| j.peak_memory_bytes.is_some() || j.cpu_time_us.is_some())
+            .map(|j| JobUsageSample {
+                priority: j.priority,
+                peak_memory_bytes: j.peak_memory_bytes,
+                cpu_time_seconds: j.cpu_time_us.map(|us| us as f64 / 1_000_000.0),
+            })
+            .collect()
     }
 }
 
@@ -425,7 +447,10 @@ async fn get_metrics_prometheus(
     let nodes_counter: Arc<dyn NodeCounter> = Arc::new(NodeRegistryCounterOwned(state.registry.clone()));
     let extra: Arc<dyn ExtraJobStatusCounts> = Arc::new(NoExtraJobStatusCounts);
     let gpu_usage: Arc<dyn GpuUsageSource> = Arc::new(NodeRegistryGpuUsage(state.registry.clone()));
-    let collector = ClusterCollector::new(jobs_counter, extra, nodes_counter).with_gpu_usage_source(gpu_usage);
+    let usage: Arc<dyn UsageSource> = Arc::new(JobStoreUsage(jobs.clone()));
+    let collector = ClusterCollector::new(jobs_counter, extra, nodes_counter)
+        .with_gpu_usage_source(gpu_usage)
+        .with_usage_source(usage);
 
     let registry = match build_registry(collector) {
         Ok(built) => built,
