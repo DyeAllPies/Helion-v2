@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use helion_scheduler::backend::{attempt_key, BackendStatus, ComputeBackend};
+use helion_scheduler::backend::{attempt_key, job_id_digest, BackendStatus, ComputeBackend};
 use helion_scheduler::record::{JobRecord, JobSpec};
 use reqwest::header::HeaderValue;
 use reqwest::Method;
@@ -80,6 +80,16 @@ impl Reply {
                 })
     }
 
+    /// The body reports errors: `errors` is there and is not empty. slurmrestd
+    /// can answer 2xx and still have failed.
+    fn has_errors(&self) -> bool {
+        match self.json.as_ref().and_then(|j| j.get("errors")) {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(_) => true,
+        }
+    }
+
     /// The first `errors[].error` text, else the status.
     fn error_text(&self) -> String {
         let first = self
@@ -129,9 +139,15 @@ fn valid_handle(h: &str) -> bool {
     !h.is_empty() && h.len() <= 12 && h.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `^[A-Za-z0-9._-]{1,64}$`.
-fn valid_job_id(id: &str) -> bool {
-    config::is_plain_name(id)
+/// The Slurm job name of a Helion job. A plain id is kept as it is, so runs
+/// already submitted are still found. Any other id (a workflow job's holds
+/// `/`) is digested; `+` is not a plain byte, so the two forms never collide.
+fn slurm_job_name(job_id: &str) -> String {
+    if config::is_plain_name(job_id) {
+        format!("helion-{job_id}")
+    } else {
+        format!("helion+{}", job_id_digest(job_id))
+    }
 }
 
 fn valid_env_key(k: &str) -> bool {
@@ -199,7 +215,7 @@ fn build_submit_body(
     }
 
     let mut job = serde_json::Map::new();
-    job.insert("name".into(), json!(format!("helion-{job_id}")));
+    job.insert("name".into(), json!(slurm_job_name(job_id)));
     job.insert("comment".into(), json!(format!("helion:{attempt}")));
     if let Some(p) = &cfg.partition {
         job.insert("partition".into(), json!(p));
@@ -276,10 +292,15 @@ impl SlurmBackend {
             }
         }
 
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT)
-            .use_preconfigured_tls(tls)
+            .use_preconfigured_tls(tls);
+        // An environment proxy would get the token of a loopback endpoint.
+        if config::is_loopback_http(&cfg.url) {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|e| anyhow!("slurm HTTP client: {}", net_error(e)))?;
         Ok(Self { cfg, rt, client })
@@ -356,7 +377,7 @@ impl SlurmBackend {
         let Some(jobs) = json.get("jobs").and_then(Value::as_array) else {
             return Err("slurm listing has no jobs list".to_string());
         };
-        let name = format!("helion-{job_id}");
+        let name = slurm_job_name(job_id);
         let comment = format!("helion:{attempt}");
         let mine: Vec<&Value> = jobs
             .iter()
@@ -417,20 +438,22 @@ impl SlurmBackend {
     }
 
     /// `jobs[0]` of an answer; `None` for an absent job; an error for any
-    /// other failure.
+    /// other failure, so that an answer reporting errors or holding no `jobs`
+    /// list is never read as a job that is gone.
     fn first_job(reply: &Reply) -> Result<Option<&Value>, String> {
         if reply.is_unknown_job() {
             return Ok(None);
         }
-        if !reply.ok() {
+        if !reply.ok() || reply.has_errors() {
             return Err(reply.error_text());
         }
-        Ok(reply
+        let jobs = reply
             .json
             .as_ref()
             .and_then(|j| j.get("jobs"))
             .and_then(Value::as_array)
-            .and_then(|a| a.first()))
+            .ok_or_else(|| "slurm answer has no jobs list".to_string())?;
+        Ok(jobs.first())
     }
 }
 
@@ -458,9 +481,6 @@ impl ComputeBackend for SlurmBackend {
         }
         if spec.command.is_empty() {
             return Err("command is empty".to_string());
-        }
-        if !valid_job_id(&job.id) {
-            return Err("job id is not usable as a slurm job name".to_string());
         }
         let attempt = attempt_key(job);
         let script = build_script(spec)?;
@@ -514,7 +534,7 @@ impl ComputeBackend for SlurmBackend {
             &self.path("slurm", &format!("job/{handle}")),
             None,
         ) {
-            Ok(r) if r.ok() || r.is_unknown_job() => return Ok(()),
+            Ok(r) if r.is_unknown_job() || (r.ok() && !r.has_errors()) => return Ok(()),
             Ok(r) => r.error_text(),
             Err(e) => e,
         };

@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
+
 use crate::record::JobRecord;
 use crate::status::JobStatus;
 
@@ -176,6 +178,13 @@ pub fn pending_order(a: &JobRecord, b: &JobRecord) -> std::cmp::Ordering {
 /// can look the run up before submitting.
 pub fn attempt_key(job: &JobRecord) -> String {
     format!("{}-{}", job.id, job.dispatched_at_nanos.unwrap_or(0))
+}
+
+/// SHA-256 of a job id as 64 lowercase hex digits, for an adapter whose
+/// system refuses some bytes of an id (a workflow job's holds `/`) but still
+/// needs a name that is unique per job.
+pub fn job_id_digest(id: &str) -> String {
+    format!("{:x}", Sha256::digest(id.as_bytes()))
 }
 
 /// One directory that both the coordinator and the backend's compute nodes

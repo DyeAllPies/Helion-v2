@@ -96,6 +96,22 @@ fn valid_api_version(v: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// `localhost` or a loopback IP literal.
+fn is_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(a) => IpAddr::V4(*a).is_loopback(),
+        url::Host::Ipv6(a) => IpAddr::V6(*a).is_loopback(),
+    }
+}
+
+/// Whether `origin` is plain http to this machine. A proxy cannot reach that
+/// endpoint as meant, and would be handed the token in the clear.
+pub(crate) fn is_loopback_http(origin: &str) -> bool {
+    url::Url::parse(origin)
+        .is_ok_and(|u| u.scheme() == "http" && u.host().is_some_and(|h| is_loopback_host(&h)))
+}
+
 /// Checks the endpoint is an origin and returns it without a trailing slash.
 /// The error never repeats the value, which may carry a password.
 fn parse_origin(raw: &str, allow_http: bool) -> Result<String> {
@@ -117,15 +133,8 @@ fn parse_origin(raw: &str, allow_http: bool) -> Result<String> {
     let Some(host) = url.host() else {
         bail!("HELION_SLURM_URL has no host");
     };
-    if !https && !allow_http {
-        let loopback = match &host {
-            url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
-            url::Host::Ipv4(a) => IpAddr::V4(*a).is_loopback(),
-            url::Host::Ipv6(a) => IpAddr::V6(*a).is_loopback(),
-        };
-        if !loopback {
-            bail!("HELION_SLURM_URL uses plain http; set HELION_SLURM_ALLOW_HTTP=1 or use https");
-        }
+    if !https && !allow_http && !is_loopback_host(&host) {
+        bail!("HELION_SLURM_URL uses plain http; set HELION_SLURM_ALLOW_HTTP=1 or use https");
     }
     let mut origin = format!("{}://{}", url.scheme(), host);
     if let Some(port) = url.port() {

@@ -10,8 +10,9 @@ It talks to `slurmrestd` over HTTP and JSON. The backend exists only when
 
 **Status: not run against a real Slurm yet.** The JSON key names, state words
 and URL shapes were read in the Slurm source (23.11 and 26.05), never
-exercised against a running `slurmrestd`. Owed: a container test with a real
-`slurmd` and `slurmrestd`. Nothing in this page has been run.
+exercised against a running `slurmrestd`. Tests cover job names, cancel replies
+and the proxy rule against an in-process fake; nothing has run against a real
+`slurmd` or `slurmrestd`. Owed: a container test with both.
 
 ## Selecting it
 
@@ -57,6 +58,9 @@ error, never as "job not found".
   been run against a real `slurmrestd`.
 - Plain `http` is accepted only for `localhost` or a loopback IP literal, or
   with `HELION_SLURM_ALLOW_HTTP=1`. Otherwise the coordinator refuses to start.
+- A loopback `http://` endpoint ignores `HTTP_PROXY` and `ALL_PROXY`. Other
+  endpoints honour the proxy variables, and with `HELION_SLURM_ALLOW_HTTP=1` a
+  proxy sees the token.
 - Redirects are never followed; each request times out after 20 seconds.
 - The endpoint is not run through the webhook egress filter, which blocks
   private ranges: a cluster endpoint is operator-configured and usually private.
@@ -83,7 +87,7 @@ marked sensitive, and never written to an error, a log line or a debug print.
 | `resources.cpu_millicores` | `cpus_per_task` and `minimum_cpus`, rounded up to whole CPUs (at most 65535). |
 | `resources.memory_bytes` | `memory_per_node` in MB, rounded up. |
 | `resources.gpus` | `tres_per_node` = `gres/gpu:<n>`. |
-| job id and attempt | Job name `helion-<id>`, comment `helion:<attempt key>`. |
+| job id and attempt | Job name `helion-<id>`, or `helion+<sha-256 of the id>` for an id outside `[A-Za-z0-9._-]` (1 to 64 bytes), such as a workflow job's. Comment `helion:<attempt key>`. |
 
 The script has no `#SBATCH` line: `slurmrestd` ignores them, so resources go in
 the JSON. `requeue` is off, because Helion owns retries and a run Slurm
@@ -99,7 +103,7 @@ The API refuses `inputs` and `outputs` on a job with a backend only when the
 backend has no stage dir configured. It always refuses `secret_keys`,
 `service`, `limits`, `node_selector` and `timeout_seconds`. The
 backend refuses `secret_keys` as well, so a secret value never leaves the
-coordinator. A job id outside `[A-Za-z0-9._-]` (1 to 64 bytes) is refused.
+coordinator.
 
 ## Staging inputs and outputs
 
@@ -171,7 +175,8 @@ loop's retries.
 ## Idempotent submit
 
 Before each submit the backend lists the queue (`GET /slurm/<version>/jobs/`)
-and looks for a job of the configured user named `helion-<id>`. It reuses that
+and looks for a job of the configured user with this job's name (`helion-<id>`,
+or `helion+<sha-256 of the id>` as above). It reuses that
 job, without submitting, when its comment names this attempt (any state), or
 when it is still pending or running. A finished job of an earlier attempt does
 not block a new one. If the listing fails, nothing is submitted.
@@ -181,9 +186,11 @@ listed on every submit.
 
 ## Cancel
 
-`DELETE /slurm/<version>/job/<id>`. An unknown job counts as cancelled. If the
-delete fails but the job is no longer listed or has finished, the cancel still
-succeeds; otherwise it returns the error.
+`DELETE /slurm/<version>/job/<id>`. An unknown job counts as cancelled. A delete
+answered with `errors` is a failed delete. If the delete fails but the job is no
+longer listed or has finished, the cancel still succeeds; otherwise it returns
+the error. A job lookup with `errors` or without a `jobs` list is a failure, not
+"gone".
 
 ## In-flight cap
 
@@ -193,6 +200,7 @@ running. A job marked lost stops counting while Slurm may still run it.
 
 ## Not run
 
-No test, build or run has covered this backend yet. Owed: unit tests, and a
-container test against a real `slurmd` and `slurmrestd` for the key names and
-state strings.
+Tests cover job names, cancel replies, the proxy rule and the TLS key exchange
+against in-process fakes. Nothing has run against a real `slurmd` or
+`slurmrestd`. Owed: a container test with both, for the key names and state
+strings.
