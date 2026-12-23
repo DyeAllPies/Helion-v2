@@ -202,6 +202,11 @@ mod tests {
     use axum::extract::State;
     use axum::http::HeaderMap;
     use axum::routing::post;
+    use helion_pqcrypto::ca::CA;
+    use rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::{NamedGroup, PeerIncompatible, ServerConfig, ServerConnection};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
@@ -325,5 +330,113 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert_eq!(received.0.load(Ordering::SeqCst), 0);
+    }
+
+    fn hybrid_only() -> Vec<&'static dyn SupportedKxGroup> {
+        vec![aws_lc_rs::kx_group::X25519MLKEM768]
+    }
+
+    fn classical_only() -> Vec<&'static dyn SupportedKxGroup> {
+        use aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
+        vec![X25519, SECP256R1, SECP384R1]
+    }
+
+    /// What the receiver saw of one TLS connection.
+    struct Seen {
+        group: Option<NamedGroup>,
+        error: Option<rustls::Error>,
+    }
+
+    /// A TLS receiver on loopback limited to `kx_groups`. It only handshakes,
+    /// and reports each connection.
+    fn spawn_tls_receiver(
+        kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Seen>) {
+        let ca = CA::new(None).unwrap();
+        let cert = ca.issue_node_cert("localhost-server", &[]).unwrap();
+        let config = ServerConfig::builder_with_provider(Arc::new(CryptoProvider {
+            kx_groups,
+            ..aws_lc_rs::default_provider()
+        }))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(cert.cert_pem.as_bytes()).unwrap()],
+            PrivateKeyDer::from_pem_slice(cert.key_pem.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let mut sock = sock.unwrap();
+                sock.set_read_timeout(Some(DELIVERY_TIMEOUT)).unwrap();
+                let mut conn = ServerConnection::new(config.clone()).unwrap();
+                let mut error = None;
+                while conn.is_handshaking() {
+                    if let Err(e) = conn.complete_io(&mut sock) {
+                        error = e
+                            .get_ref()
+                            .and_then(|e| e.downcast_ref::<rustls::Error>())
+                            .cloned();
+                        break;
+                    }
+                }
+                let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+                let _ = tx.send(Seen { group, error });
+            }
+        });
+        (addr, rx)
+    }
+
+    /// One delivery to a receiver limited to `kx_groups`. The client trusts
+    /// only the webpki roots, so the delivery always fails; the returned text
+    /// is its error.
+    async fn deliver_to_tls_receiver(
+        strict: bool,
+        kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> (String, Seen) {
+        let (_dir, store) = store();
+        let (addr, seen) = spawn_tls_receiver(kx_groups);
+        let err = Dispatcher::with_pqc_required(store, strict)
+            .deliver_once(&format!("https://{addr}/hook"), "x", vec![])
+            .await
+            .unwrap_err();
+        (err, seen.recv_timeout(DELIVERY_TIMEOUT).unwrap())
+    }
+
+    #[tokio::test]
+    async fn both_modes_negotiate_hybrid_with_hybrid_only_receiver() {
+        for strict in [false, true] {
+            let (err, seen) = deliver_to_tls_receiver(strict, hybrid_only()).await;
+            assert_eq!(
+                seen.group,
+                Some(NamedGroup::X25519MLKEM768),
+                "strict={strict}: {err}"
+            );
+            assert!(err.contains("UnknownIssuer"), "strict={strict}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn default_mode_falls_back_to_x25519_with_classical_only_receiver() {
+        let (err, seen) = deliver_to_tls_receiver(false, classical_only()).await;
+        assert_eq!(seen.group, Some(NamedGroup::X25519), "{err}");
+    }
+
+    #[tokio::test]
+    async fn strict_mode_refuses_classical_only_receiver() {
+        let (err, seen) = deliver_to_tls_receiver(true, classical_only()).await;
+        assert_eq!(seen.group, None, "{err}");
+        assert_eq!(
+            seen.error,
+            Some(rustls::Error::PeerIncompatible(
+                PeerIncompatible::NoKxGroupsInCommon
+            )),
+            "{err}"
+        );
     }
 }
