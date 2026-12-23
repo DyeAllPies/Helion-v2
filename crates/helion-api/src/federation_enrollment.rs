@@ -17,7 +17,7 @@
 //!
 //! ## Why the token is sealed and never returned
 //!
-//! `docs/security/auth.md` ("Cluster enrollment credential storage")
+//! `docs/security/federation.md` ("Cluster enrollment credential storage")
 //! requires cluster tokens to be stored encrypted, never in plaintext. Each
 //! record holds the token only as a `KeyRing` envelope
 //! ([`helion_secretstore::EncryptedEnvValue`]); the plaintext exists only in

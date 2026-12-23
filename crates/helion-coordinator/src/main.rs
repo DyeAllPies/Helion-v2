@@ -390,7 +390,7 @@ async fn main() -> Result<()> {
 
     // ── Federation cluster enrollment (#196) ────────────────────────────
     // Cluster bearer tokens are only ever stored sealed under the
-    // secretstore keyring (docs/security/auth.md), so without
+    // secretstore keyring (docs/security/federation.md), so without
     // HELION_SECRETSTORE_KEK the store is not opened and the federation
     // cluster list stays empty. `enrolled_clusters` is shared with the
     // analytics routes, which read a fresh snapshot per request.

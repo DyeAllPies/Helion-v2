@@ -70,66 +70,7 @@ renewal code is not compiled or run yet.
 Status: this path is uncompiled and unrun. No handshake over it has been
 executed until a sitting that builds runs the owed tests.
 
-### Node enrolment and identity
-
-This describes the Rust coordinator. Nothing in it has been built or run.
-
-**Who may join.** A new node id is admitted only with
-`HELION_NODE_JOIN_TOKEN`, or with `HELION_ALLOW_OPEN_REGISTRATION=1`
-(development only). Setting both is a coordinator startup error. Setting
-neither refuses new nodes; nodes already enrolled keep their access. The token
-travels in the gRPC metadata key `helion-join-token`, only over TLS, and is
-compared in constant time. Surrounding whitespace is trimmed, it must be at
-least 32 visible ASCII characters, it is never logged, and an empty value
-counts as not set. Generate one with `openssl rand -hex 32`
-(`crates/helion-pqcrypto/src/join_token.rs`,
-`crates/helion-scheduler/src/join_policy.rs`).
-
-**After the first Register.** Every coordinator RPC needs a client
-certificate whose CN equals the node id in the message. A known id registers
-again only with its own certificate. `HELION_NODE_PINS` still pins a
-certificate that a Register carries.
-
-**Restarts.** Enrolment and revocation are saved and survive a coordinator
-restart. Without `HELION_SECRETSTORE_KEK` the CA is new at every start, so
-enrolment is cleared then, and a holder of the join token can claim an id
-after such a restart.
-
-**Node identity file.** `HELION_NODE_IDENTITY_FILE` names one file (mode
-0600, checked before use) where the node saves its issued key and
-certificate. Without it the identity stays in memory, and a restarted node
-can enrol again only after an operator forgets its id.
-
-**Forgetting a node.** `POST /admin/nodes/{id}/forget` is admin only and is
-audited as `node_forget`. It answers 404 for an unknown id, 409 for a revoked
-id, and 500 if the store failed (the id stays known). It removes the
-enrolment, the node record and the certificate pin, and closes a live
-heartbeat stream; the node then enrols again with the join token. It does
-not invalidate an earlier certificate: that certificate is accepted again
-once the id is enrolled again, until it expires
-(`HELION_NODE_CERT_TTL_HOURS`, 24 by default). A node whose key may be
-stolen is revoked, never forgotten; a revoked id cannot be reused.
-
-**Revocation that cannot be saved.** If the revocation cannot be saved,
-`POST /admin/nodes/{id}/revoke` answers 500, saying the node is revoked now
-but the revocation was not saved and will be lost at the next coordinator
-restart. The revocation stays in force until then, the stream is closed and
-the audit row is written. The admin retries the revoke.
-
-**Upgrade order.** Set `HELION_NODE_IDENTITY_FILE` and restart every node on
-the new build first, so each saves its identity; then upgrade the
-coordinator. A node that restarts without a saved identity after that, or
-whose first Register succeeded but whose reply was lost, needs the forget
-step.
-
-**Limit: the key is only as safe as the jobs.** A job runs with the node
-agent's privileges, so a job can read the node's key. No job isolation or
-file protection is described here.
-
-**Go build.** It has the same gap: `internal/grpcserver/handlers.go` trusts
-`req.NodeId`, and `RequireAnyClientCert` in `internal/pqcrypto/ca.go` verifies
-no chain (#224). A Go node cannot send the join token, so
-`docker-compose.iris.yml` sets `HELION_ALLOW_OPEN_REGISTRATION=1`.
+Node enrolment and identity is in [node-enrolment.md](node-enrolment.md).
 
 ## 2. Post-quantum cryptography
 
@@ -309,7 +250,7 @@ After revocation:
 1. The node ID is added to the coordinator's revocation set, and the
    revocation is also saved. It is lost at a restart only if the save fails,
    and then the admin gets a 500 (see
-   [Node enrolment and identity](#node-enrolment-and-identity)).
+   [Node enrolment and identity](node-enrolment.md)).
 2. Any subsequent gRPC call from that node is rejected with
    `Unauthenticated` by the revocation interceptor (checked before any
    RPC handler runs).

@@ -60,7 +60,7 @@ the exact section that owns the feature.
 | `HELION_REST_TLS` | Coordinator | `on` | `off` disables REST TLS (feature 39 retired the opt-out from default). |
 | `HELION_REST_CLIENT_CERT_REQUIRED` | Coordinator | `off` | `off` / `warn` / `on`. Operator-cert mTLS. See [security/operator-auth.md § 1](../security/operator-auth.md#1-browser-mtls-feature-27). |
 
-To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order in which to upgrade nodes and coordinator, see [security/crypto.md, Node enrolment and identity](../security/crypto.md#node-enrolment-and-identity).
+To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order in which to upgrade nodes and coordinator, see [security/node-enrolment.md, Node enrolment and identity](../security/node-enrolment.md).
 
 ### Tokens and auth
 

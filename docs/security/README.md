@@ -17,7 +17,9 @@ stay one click away.
 | File | What it covers |
 |---|---|
 | [crypto.md](crypto.md) | mTLS + hybrid-PQC key exchange, internal CA, node + operator cert lifecycle and revocation, envelope encryption of secrets at rest. |
+| [node-enrolment.md](node-enrolment.md) | Node admission and identity on the Rust coordinator: join token, certificate CN binding, re-registration, upgrade order. |
 | [auth.md](auth.md) | JWT lifecycle, rate limiting (submit / analytics / registry), REST surface, Principal model, resource ownership, authz policy engine, groups + shares. |
+| [federation.md](federation.md) | Security reviews of federation: per-coordinator mTLS identity (#172), cluster enrollment credential storage (#174), cluster enrollment (#176). |
 | [operator-auth.md](operator-auth.md) | Operator-facing auth layers: browser mTLS, token ↔ cert-CN binding, WebAuthn / FIDO2. |
 | [runtime.md](runtime.md) | Node-side hardening — submit guards, env denylist, service-spec validation, dry-run preflight, ML dashboard module surface. |
 | [data-plane.md](data-plane.md) | Audit log, secret env redaction, stdout scrubbing, PostgreSQL-authoritative log store, analytics PII posture, ML artifact attestation. |
@@ -37,7 +39,7 @@ operator guides:
 
 | Threat | Mitigation |
 |---|---|
-| Rogue node connecting to coordinator | A new node id is admitted only with `HELION_NODE_JOIN_TOKEN` (or `HELION_ALLOW_OPEN_REGISTRATION=1`, development only); after the first Register every coordinator RPC needs a client certificate whose CN equals the node id in the message, and a known id registers again only with its own certificate. Rust coordinator only; the Go build still trusts `req.NodeId` (#224). See [crypto.md](crypto.md#node-enrolment-and-identity). |
+| Rogue node connecting to coordinator | A new node id is admitted only with `HELION_NODE_JOIN_TOKEN` (or `HELION_ALLOW_OPEN_REGISTRATION=1`, development only); after the first Register every coordinator RPC needs a client certificate whose CN equals the node id in the message, and a known id registers again only with its own certificate. Rust coordinator only; the Go build still trusts `req.NodeId` (#224). See [node-enrolment.md](node-enrolment.md). |
 | Rogue client dispatching jobs to a node | The Go node agent's listener accepts only the coordinator's CA-signed certificate. |
 | Intercepted coordinator↔node traffic (today) | TLS 1.3 with X25519 key exchange. |
 | Intercepted traffic decrypted by future quantum computer | Hybrid ML-KEM (Kyber-768) key exchange. |
