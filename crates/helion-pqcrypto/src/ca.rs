@@ -9,8 +9,10 @@ use rcgen::{
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
+use crate::cosign;
 use crate::error::{Error, Result};
-use crate::mldsa::MlDsaKeyPair;
+use crate::mldsa::{MlDsaKeyPair, MlDsaPublicKey};
+use crate::paramset::PqcDsa;
 
 /// The rustls provider this product runs on: aws-lc-rs with the
 /// `X25519MLKEM768` post-quantum hybrid key exchange offered first, then
@@ -75,6 +77,16 @@ pub struct CA {
     cert_pem: String,
     key: Option<KeyPair>,
     mldsa: RwLock<Option<Arc<MlDsaKeyPair>>>,
+    /// The ML-DSA key the CA cert itself declares in `2.5.29.72`, if any.
+    anchor_mldsa: Option<MlDsaPublicKey>,
+}
+
+/// What [`CA::from_pem`]'s checks recover from a persisted CA cert and key.
+struct Restored {
+    params: CertificateParams,
+    key: KeyPair,
+    cert_der: Vec<u8>,
+    anchor: Option<MlDsaPublicKey>,
 }
 
 impl CA {
@@ -96,6 +108,35 @@ impl CA {
             cert_pem,
             key: Some(key),
             mldsa: RwLock::new(None),
+            anchor_mldsa: None,
+        })
+    }
+
+    /// Like [`Self::new`], but the root cert declares a fresh ML-DSA key (at
+    /// level `dsa`) in extension `2.5.29.72` and every cert this CA issues
+    /// carries an ML-DSA co-signature (see [`crate::cosign`]).
+    pub fn new_with_mldsa(ttl: Option<TimeDuration>, dsa: PqcDsa) -> Result<Self> {
+        let kp = MlDsaKeyPair::generate_for(dsa)?;
+        let public = kp.public_key();
+        let key = KeyPair::generate()?;
+        let not_before = OffsetDateTime::now_utc();
+        let mut params = root_params(
+            not_before,
+            not_before + ttl.unwrap_or(TimeDuration::days(DEFAULT_CA_TTL_DAYS)),
+        )?;
+        params
+            .custom_extensions
+            .push(cosign::alt_public_key_extension(&public));
+
+        let cert = params.self_signed(&key)?;
+        let cert_pem = cert.pem();
+        Ok(CA {
+            params,
+            cert_der: cert.der().clone(),
+            cert_pem,
+            key: Some(key),
+            mldsa: RwLock::new(Some(Arc::new(kp))),
+            anchor_mldsa: Some(public),
         })
     }
 
@@ -104,6 +145,7 @@ impl CA {
     /// ([`Self::issue_node_cert`] etc. return [`Error::CaReadOnly`]).
     pub fn from_cert_pem(cert_pem: &str) -> Result<Self> {
         let pem_obj = pem::parse(cert_pem).map_err(|e| Error::Pem(e.to_string()))?;
+        let anchor_mldsa = cosign::parse_anchor_public_key(pem_obj.contents())?;
         let cert_der = CertificateDer::from(pem_obj.contents().to_vec());
         Ok(CA {
             params: CertificateParams::default(),
@@ -111,6 +153,7 @@ impl CA {
             cert_pem: cert_pem.to_string(),
             key: None,
             mldsa: RwLock::new(None),
+            anchor_mldsa,
         })
     }
 
@@ -121,6 +164,84 @@ impl CA {
     /// Fails with [`Error::InvalidInput`] when the key's public half does not
     /// match the certificate's. ML-DSA stays disabled, as on a fresh CA.
     pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self> {
+        let r = Self::restore(cert_pem, key_pem)?;
+        Ok(CA {
+            params: r.params,
+            cert_der: CertificateDer::from(r.cert_der),
+            cert_pem: cert_pem.to_string(),
+            key: Some(r.key),
+            mldsa: RwLock::new(None),
+            anchor_mldsa: r.anchor,
+        })
+    }
+
+    /// Restores a signing CA whose cert declares `mldsa`'s public key in
+    /// `2.5.29.72`. Fails with [`Error::InvalidInput`] when the cert carries no
+    /// such extension or it names a different key or level. Re-signs nothing.
+    pub fn from_pem_with_mldsa(
+        cert_pem: &str,
+        key_pem: &str,
+        mldsa: Arc<MlDsaKeyPair>,
+    ) -> Result<Self> {
+        let mut r = Self::restore(cert_pem, key_pem)?;
+        let public = mldsa.public_key();
+        match &r.anchor {
+            Some(declared)
+                if declared.dsa() == public.dsa() && declared.to_bytes() == public.to_bytes() => {}
+            Some(_) => {
+                return Err(Error::InvalidInput(
+                    "CA cert's ML-DSA key (2.5.29.72) does not match the supplied key".into(),
+                ))
+            }
+            None => {
+                return Err(Error::InvalidInput(
+                    "CA cert carries no ML-DSA key (2.5.29.72)".into(),
+                ))
+            }
+        }
+        r.params
+            .custom_extensions
+            .push(cosign::alt_public_key_extension(&public));
+        Ok(CA {
+            params: r.params,
+            cert_der: CertificateDer::from(r.cert_der),
+            cert_pem: cert_pem.to_string(),
+            key: Some(r.key),
+            mldsa: RwLock::new(Some(mldsa)),
+            anchor_mldsa: Some(public),
+        })
+    }
+
+    /// Migration constructor: re-issues a root cert that has no `2.5.29.72`
+    /// with the same ECDSA key, subject and validity plus `mldsa`'s public key,
+    /// so every cert the old root chained still chains. A cert that already
+    /// declares an ML-DSA key is an error (a declared key is never replaced).
+    pub fn reissue_with_mldsa(
+        cert_pem: &str,
+        key_pem: &str,
+        mldsa: Arc<MlDsaKeyPair>,
+    ) -> Result<Self> {
+        let mut r = Self::restore(cert_pem, key_pem)?;
+        if r.anchor.is_some() {
+            return Err(Error::InvalidInput(
+                "CA cert already declares an ML-DSA key (2.5.29.72)".into(),
+            ));
+        }
+        let public = mldsa.public_key();
+        r.params.custom_extensions = vec![cosign::alt_public_key_extension(&public)];
+        let cert = r.params.self_signed(&r.key)?;
+        Ok(CA {
+            params: r.params,
+            cert_der: cert.der().clone(),
+            cert_pem: cert.pem(),
+            key: Some(r.key),
+            mldsa: RwLock::new(Some(mldsa)),
+            anchor_mldsa: Some(public),
+        })
+    }
+
+    /// The checks and rebuilt params shared by the `from_pem*` constructors.
+    fn restore(cert_pem: &str, key_pem: &str) -> Result<Restored> {
         use x509_parser::prelude::FromDer;
 
         let key = KeyPair::from_pem(key_pem)?;
@@ -151,12 +272,12 @@ impl CA {
             return Err(Error::InvalidInput("persisted CA cert subject does not match the CA's root DN".into()));
         }
 
-        Ok(CA {
+        let anchor = cosign::parse_anchor_public_key(pem_obj.contents())?;
+        Ok(Restored {
             params,
-            cert_der: CertificateDer::from(pem_obj.contents().to_vec()),
-            cert_pem: cert_pem.to_string(),
-            key: Some(key),
-            mldsa: RwLock::new(None),
+            key,
+            cert_der: pem_obj.contents().to_vec(),
+            anchor,
         })
     }
 
@@ -212,7 +333,7 @@ impl CA {
             ExtendedKeyUsagePurpose::ServerAuth,
         ];
 
-        let cert = params.signed_by(&node_key, &issuer)?;
+        let cert = self.sign_with_cosign(params, &node_key, &issuer)?;
 
         if let Some(mldsa) = self.mldsa.read().expect("mldsa lock").as_ref() {
             mldsa.store_signature(serial, cert.der())?;
@@ -267,12 +388,70 @@ impl CA {
         ];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
 
-        let cert = params.signed_by(&op_key, &issuer)?;
+        let cert = self.sign_with_cosign(params, &op_key, &issuer)?;
         Ok(IssuedCert {
             cert_pem: cert.pem(),
             key_pem: op_key.serialize_pem(),
             serial,
         })
+    }
+
+    /// Signs `params` for `key` with the CA's ECDSA key. When the CA holds an
+    /// ML-DSA pair the leaf also carries the co-signature extensions
+    /// (`2.5.29.73` / `2.5.29.74`, see [`crate::cosign`]): pass 1 signs with
+    /// `2.5.29.73` to fix the TBS, the ML-DSA signature is taken over that TBS,
+    /// and pass 2 adds `2.5.29.74` last. A cert whose co-signature would not
+    /// verify is never returned.
+    fn sign_with_cosign(
+        &self,
+        params: CertificateParams,
+        key: &KeyPair,
+        issuer: &Issuer<'_, &KeyPair>,
+    ) -> Result<rcgen::Certificate> {
+        use x509_parser::prelude::FromDer;
+
+        let held = self.mldsa.read().expect("mldsa lock").as_ref().cloned();
+        let Some(kp) = held else {
+            return Ok(params.signed_by(key, issuer)?);
+        };
+
+        let mut pass1 = params;
+        pass1
+            .custom_extensions
+            .push(cosign::alt_signature_algorithm_extension(kp.dsa()));
+        let cert1 = pass1.signed_by(key, issuer)?;
+        let (_, parsed1) = x509_parser::certificate::X509Certificate::from_der(cert1.der())
+            .map_err(|e| Error::InvalidInput(format!("parse co-signed cert DER: {e}")))?;
+        let tbs1: &[u8] = AsRef::<[u8]>::as_ref(&parsed1.tbs_certificate);
+
+        let sig = kp.sign(tbs1)?;
+
+        let mut pass2 = pass1;
+        pass2
+            .custom_extensions
+            .push(cosign::alt_signature_value_extension(&sig));
+        let cert2 = pass2.signed_by(key, issuer)?;
+
+        let spliced = cosign::tbs_without_alt_signature(cert2.der())?;
+        if spliced.as_slice() != tbs1 || kp.public_key().verify(tbs1, &sig).is_err() {
+            return Err(Error::InvalidInput("co-signature self-check failed".into()));
+        }
+        Ok(cert2)
+    }
+
+    /// Checks a leaf cert's ML-DSA co-signature against this CA's ML-DSA key:
+    /// the held pair's public key, else the key the CA cert declares. Errors
+    /// when the CA has neither.
+    pub fn verify_cosign(&self, cert_der: &[u8]) -> Result<cosign::LeafCosign> {
+        let anchor = self
+            .mldsa_public_key()
+            .ok_or_else(|| Error::InvalidInput("CA has no ML-DSA key".into()))?;
+        cosign::verify_leaf(cert_der, &anchor)
+    }
+
+    /// The ML-DSA keypair this CA holds, if any.
+    pub fn mldsa_keypair(&self) -> Option<Arc<MlDsaKeyPair>> {
+        self.mldsa.read().expect("mldsa lock").as_ref().cloned()
     }
 
     /// Enables ML-DSA-65 dual-signing of subsequently issued node certs.
@@ -287,12 +466,15 @@ impl CA {
         Ok(())
     }
 
+    /// The CA's ML-DSA public key: the held pair's, else the one the CA cert
+    /// declares in `2.5.29.72`.
     pub fn mldsa_public_key(&self) -> Option<crate::mldsa::MlDsaPublicKey> {
         self.mldsa
             .read()
             .expect("mldsa lock")
             .as_ref()
             .map(|kp| kp.public_key())
+            .or_else(|| self.anchor_mldsa.clone())
     }
 
     /// Verifies a node cert's out-of-band ML-DSA signature. No-op (returns `Ok`)

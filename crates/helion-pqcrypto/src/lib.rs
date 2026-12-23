@@ -15,3 +15,5 @@ pub mod tls_kx;
 
 pub use ca::CA;
 pub use error::{Error, Result};
+
+pub mod cosign;
