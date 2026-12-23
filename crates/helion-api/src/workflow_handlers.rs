@@ -564,7 +564,9 @@ async fn submit_workflow(
                 format!("job {:?}: invalid working_dir", j.name),
             );
         }
-        if let Err(msg) = validate_artifact_bindings("inputs", &j.inputs, true) {
+        if let Err(msg) =
+            crate::job_handlers::validate_artifact_bindings_ctx("inputs", &j.inputs, true, true)
+        {
             return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
         }
         if let Err(msg) = validate_artifact_bindings("outputs", &j.outputs, false) {

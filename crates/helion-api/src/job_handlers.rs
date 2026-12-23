@@ -62,6 +62,7 @@ const MAX_ARTIFACT_BINDINGS: usize = 64;
 const MAX_ARTIFACT_NAME_LEN: usize = 64;
 const MAX_ARTIFACT_LOCAL_PATH: usize = 512;
 const MAX_ARTIFACT_URI_LEN: usize = 2048;
+const MAX_ARTIFACT_FROM_LEN: usize = 256;
 const MAX_NODE_SELECTOR_ENTRIES: usize = 32;
 const MAX_NODE_SELECTOR_KEY_LEN: usize = 63;
 const MAX_NODE_SELECTOR_VAL_LEN: usize = 253;
@@ -151,6 +152,8 @@ pub(crate) struct ArtifactBindingRequest {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) uri: String,
+    #[serde(default)]
+    pub(crate) from: String,
     #[serde(default)]
     pub(crate) local_path: String,
 }
@@ -513,6 +516,44 @@ pub(crate) fn validate_artifact_bindings(
     bindings: &[ArtifactBindingRequest],
     require_uri: bool,
 ) -> Result<(), String> {
+    validate_artifact_bindings_ctx(kind, bindings, require_uri, false)
+}
+
+/// Shape check for a `from` reference: `<upstream_job>.<OUTPUT_NAME>`, split
+/// at the last dot. Existence and ancestry are the DAG's to check.
+fn validate_artifact_from_shape(r: &str) -> Result<(), String> {
+    if r.is_empty() {
+        return Err("is required".into());
+    }
+    if r.len() > MAX_ARTIFACT_FROM_LEN {
+        return Err(format!("must not exceed {MAX_ARTIFACT_FROM_LEN} bytes"));
+    }
+    if r.bytes().any(|c| c == 0 || c < 0x20 || c == 0x7f) {
+        return Err("must not contain NUL or control bytes".into());
+    }
+    match helion_dag::split_dot_ref(r) {
+        None => Err("must be \"<upstream_job>.<output_name>\"".into()),
+        Some((_, out)) => {
+            if validate_artifact_name(out) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "output name \"{out}\" must match [A-Z_][A-Z0-9_]*"
+                ))
+            }
+        }
+    }
+}
+
+/// Binding validation with workflow context: `allow_from` (valid only for
+/// inputs, i.e. `require_uri`) lets an input name an upstream output via
+/// `from` instead of a `uri`.
+pub(crate) fn validate_artifact_bindings_ctx(
+    kind: &str,
+    bindings: &[ArtifactBindingRequest],
+    require_uri: bool,
+    allow_from: bool,
+) -> Result<(), String> {
     if bindings.len() > MAX_ARTIFACT_BINDINGS {
         return Err(format!(
             "{kind} must not exceed {MAX_ARTIFACT_BINDINGS} entries"
@@ -539,7 +580,30 @@ pub(crate) fn validate_artifact_bindings(
                 "{kind}[{i}].uri must not contain NUL or control bytes"
             ));
         }
+        if !b.from.is_empty() {
+            if !allow_from || !require_uri {
+                return Err(format!(
+                    "{kind}[{i}].from is only valid on workflow-job inputs"
+                ));
+            }
+            if !b.uri.is_empty() {
+                return Err(format!("{kind}[{i}]: uri and from are mutually exclusive"));
+            }
+            if let Err(msg) = validate_artifact_from_shape(&b.from) {
+                return Err(format!("{kind}[{i}].from {msg}"));
+            }
+            // A `from` input is staged under its local_path, so the
+            // loader-library basename guard still applies to it.
+            if let Err(msg) = crate::env_denylist::check_dangerous_artifact_binding("", &b.local_path)
+            {
+                return Err(format!("{kind}[{i}].{msg}"));
+            }
+            continue;
+        }
         if require_uri && b.uri.is_empty() {
+            if allow_from {
+                return Err(format!("{kind}[{i}]: one of uri or from is required"));
+            }
             return Err(format!("{kind}[{i}].uri is required"));
         }
         if !require_uri && !b.uri.is_empty() {
@@ -815,7 +879,7 @@ pub(crate) fn convert_bindings(
         .map(|b| ArtifactBindingRecord {
             name: b.name,
             uri: if b.uri.is_empty() { None } else { Some(b.uri) },
-            from: None,
+            from: if b.from.is_empty() { None } else { Some(b.from) },
             local_path: if b.local_path.is_empty() {
                 None
             } else {
