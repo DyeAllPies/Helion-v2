@@ -19,3 +19,5 @@ pub use error::{Error, Result};
 
 pub mod cosign;
 pub mod cosign_tls;
+pub mod join_token;
+pub mod node_identity;

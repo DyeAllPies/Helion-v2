@@ -11,6 +11,7 @@
 
 mod capacity;
 mod gpu;
+mod identity_store;
 mod labels;
 mod runtime_client;
 mod runtime_proto;
@@ -108,6 +109,13 @@ struct Args {
     /// an active/standby or sharded-control-plane deployment).
     #[arg(long, env = "HELION_COORDINATOR_IDENTITY", default_value = "helion-coordinator")]
     coordinator_identity: String,
+
+    /// File where this node keeps the key and certificate the coordinator
+    /// issued, so a restart can present them (#218). Written 0600. The join
+    /// token is deliberately not an argument: it is read from
+    /// `HELION_NODE_JOIN_TOKEN` so it never shows in `ps` output.
+    #[arg(long, env = "HELION_NODE_IDENTITY_FILE")]
+    identity_file: Option<String>,
 }
 
 /// Mirrors `cmd/helion-node/main.go`'s CA-file wait loop: the coordinator
@@ -264,6 +272,84 @@ struct ReconnectCtx {
     pqc_required: bool,
     /// The co-signature policy of this process, shared by every rebuilt config.
     cosign: helion_pqcrypto::cosign_tls::CosignPolicy,
+    /// Sent on a first `Register` over the bootstrap channel only (#218).
+    join_token: Option<helion_pqcrypto::join_token::JoinToken>,
+    /// Where the issued key and certificate are kept, when configured.
+    identity: Option<std::sync::Arc<identity_store::IdentityStore>>,
+}
+
+/// A request carrying the join token as sensitive metadata when there is one.
+/// Only ever used on the bootstrap channel, which is always TLS (`main` refuses
+/// a token without `--ca-cert`).
+fn with_join_token<T>(
+    msg: T,
+    token: &Option<helion_pqcrypto::join_token::JoinToken>,
+) -> Result<tonic::Request<T>> {
+    let mut req = tonic::Request::new(msg);
+    if let Some(token) = token {
+        let mut value = tonic::metadata::MetadataValue::try_from(token.expose_for_header())
+            .context("join token is not a valid metadata value")?;
+        value.set_sensitive(true);
+        req.metadata_mut().insert(helion_pqcrypto::join_token::METADATA_KEY, value);
+    }
+    Ok(req)
+}
+
+/// A token is only ever sent over TLS, which needs the CA file.
+fn check_token_needs_tls(has_token: bool, has_ca_cert: bool) -> Result<()> {
+    if has_token && !has_ca_cert {
+        anyhow::bail!(
+            "HELION_NODE_JOIN_TOKEN is set but --ca-cert/HELION_CA_CERT is not: the token is only ever sent over TLS"
+        );
+    }
+    Ok(())
+}
+
+/// Saves the issued key and certificate; a failure is logged, never fatal.
+fn save_identity(ctx: &ReconnectCtx, signed: &[u8]) {
+    if let Some(store) = &ctx.identity {
+        if let Err(err) = store.save(signed) {
+            tracing::warn!(error = %err, "could not save the node identity file");
+        }
+    }
+}
+
+/// Reads and checks the saved identity file. Any failure is logged and counts as
+/// absent; the file is never deleted here.
+fn load_saved_identity(
+    store: &identity_store::IdentityStore,
+    node_id: &str,
+    ctx: &ReconnectCtx,
+) -> Option<(String, String)> {
+    let checked = (|| -> Result<Option<(String, String)>> {
+        let Some(bytes) = store.load()? else {
+            return Ok(None);
+        };
+        let (cert_pem, key_pem) = split_signed_certificate(&bytes)?;
+        helion_pqcrypto::node_identity::check_saved_identity(node_id, &cert_pem, &ctx.ca_cert_pem)?;
+        check_issued_certificate(ctx, &cert_pem)?;
+        Ok(Some((cert_pem, key_pem)))
+    })();
+    match checked {
+        Ok(saved) => saved,
+        Err(err) => {
+            tracing::warn!("saved identity discarded: {err}");
+            None
+        }
+    }
+}
+
+/// Registers over a channel that presents the saved certificate, with no token.
+async fn register_with_saved(
+    ctx: &ReconnectCtx,
+    cert_pem: &str,
+    key_pem: &str,
+    req: RegisterRequest,
+) -> Result<helion_proto::RegisterResponse> {
+    let cfg = coordinator_client_config(&ctx.ca_cert_pem, Some((cert_pem, key_pem)), ctx.pqc_required, &ctx.cosign)?;
+    let (_tx, rx) = tokio::sync::watch::channel(cfg);
+    let channel = mtls_channel(&ctx.endpoint, rx, &ctx.coordinator_identity)?;
+    Ok(CoordinatorServiceClient::new(channel).register(req).await?.into_inner())
 }
 
 /// Checks the certificate the coordinator issued to this node against the
@@ -296,26 +382,50 @@ async fn register_and_start_heartbeat(
     total_gpus: u32,
     gpu_allocator: std::sync::Arc<crate::gpu::GpuAllocator>,
     reconnect: Option<ReconnectCtx>,
+    saved: Option<(String, String)>,
 ) -> Result<(
     CoordinatorServiceClient<Channel>,
     Option<(String, String)>,
     Option<tokio::sync::watch::Sender<std::sync::Arc<rustls::ClientConfig>>>,
 )> {
     let capacity = capacity::detect();
-    let register_resp = client
-        .register(RegisterRequest {
-            node_id: node_id.clone(),
-            address: advertise_address.clone(),
-            certificate: Vec::new(),
-            labels: labels::gather_node_labels().into_iter().collect(),
-        })
-        .await
-        .context(
-            "register with coordinator (if this is a TLS handshake failure, check that \
-             --coordinator-identity/HELION_COORDINATOR_IDENTITY matches the coordinator's own \
-             HELION_COORDINATOR_IDENTITY — see #172)",
-        )?
-        .into_inner();
+    let make_request = || RegisterRequest {
+        node_id: node_id.clone(),
+        address: advertise_address.clone(),
+        certificate: Vec::new(),
+        labels: labels::gather_node_labels().into_iter().collect(),
+    };
+
+    // A saved identity registers on a channel that presents it, with no token.
+    let mut resumed: Option<helion_proto::RegisterResponse> = None;
+    if let (Some((cert_pem, key_pem)), Some(ctx)) = (&saved, &reconnect) {
+        match register_with_saved(ctx, cert_pem, key_pem, make_request()).await {
+            Ok(resp) => resumed = Some(resp),
+            Err(err) => {
+                tracing::warn!(error = %err, "registering with the saved identity failed — falling back to the bootstrap channel")
+            }
+        }
+    }
+    let register_resp = match resumed {
+        Some(resp) => resp,
+        None => {
+            let request = match &reconnect {
+                Some(ctx) => with_join_token(make_request(), &ctx.join_token)?,
+                None => tonic::Request::new(make_request()),
+            };
+            client
+                .register(request)
+                .await
+                .context(
+                    "register with coordinator (if this is a TLS handshake failure, check that \
+                     --coordinator-identity/HELION_COORDINATOR_IDENTITY matches the coordinator's own \
+                     HELION_COORDINATOR_IDENTITY — see #172; a coordinator that already knows this \
+                     node id refuses it without its certificate: ask an operator to forget the id \
+                     (POST /admin/nodes/{id}/forget), then restart this node)",
+                )?
+                .into_inner()
+        }
+    };
 
     tracing::info!(
         heartbeat_interval_seconds = register_resp.heartbeat_interval_seconds,
@@ -329,6 +439,7 @@ async fn register_and_start_heartbeat(
         if !register_resp.signed_certificate.is_empty() {
             let (cert_pem, key_pem) = split_signed_certificate(&register_resp.signed_certificate)?;
             check_issued_certificate(&ctx, &cert_pem)?;
+            save_identity(&ctx, &register_resp.signed_certificate);
             let cfg = coordinator_client_config(&ctx.ca_cert_pem, Some((&cert_pem, &key_pem)), ctx.pqc_required, &ctx.cosign)?;
             let (tx, rx) = tokio::sync::watch::channel(cfg);
             let channel = mtls_channel(&ctx.endpoint, rx, &ctx.coordinator_identity)?;
@@ -422,27 +533,42 @@ async fn register_for_renewal(
     advertise_address: &str,
     cert_pem: &str,
     client: &mut CoordinatorServiceClient<Channel>,
-) -> Result<(String, String)> {
+) -> Result<(String, String, Vec<u8>)> {
     let req = RegisterRequest {
         node_id: node_id.to_string(),
         address: advertise_address.to_string(),
         certificate: Vec::new(),
         labels: labels::gather_node_labels().into_iter().collect(),
     };
-    let resp = if helion_pqcrypto::renewal::is_expired(cert_pem)? {
+    let result = if helion_pqcrypto::renewal::is_expired(cert_pem)? {
         let cfg = coordinator_client_config(&ctx.ca_cert_pem, None, ctx.pqc_required, &ctx.cosign)?;
         let (_tx, rx) = tokio::sync::watch::channel(cfg);
         let channel = mtls_channel(&ctx.endpoint, rx, &ctx.coordinator_identity)?;
-        CoordinatorServiceClient::new(channel).register(req).await
+        let request = with_join_token(req, &ctx.join_token)?;
+        CoordinatorServiceClient::new(channel).register(request).await
     } else {
         client.register(req).await
-    }
-    .context("register for certificate renewal")?
-    .into_inner();
+    };
+    let resp = match result {
+        Ok(resp) => resp.into_inner(),
+        Err(status) => {
+            let denied = status.code() == tonic::Code::PermissionDenied;
+            let err = anyhow::Error::new(status).context("register for certificate renewal");
+            return Err(if denied {
+                err.context(
+                    "the coordinator refused this node's id: if its certificate expired or was lost, \
+                     ask an operator to forget it (POST /admin/nodes/{id}/forget); this node retries",
+                )
+            } else {
+                err
+            });
+        }
+    };
     if resp.signed_certificate.is_empty() {
         anyhow::bail!("coordinator issued no signed_certificate");
     }
-    split_signed_certificate(&resp.signed_certificate)
+    let (cert, key) = split_signed_certificate(&resp.signed_certificate)?;
+    Ok((cert, key, resp.signed_certificate))
 }
 
 /// Renews this node's certificate for its whole life: at half of the current
@@ -486,11 +612,12 @@ async fn renew_node_certificate_loop(
             continue;
         }
         let renewed = async {
-            let (new_cert, new_key) =
+            let (new_cert, new_key, signed) =
                 register_for_renewal(&ctx, &node_id, &advertise_address, &cert_pem, &mut client).await?;
             // Checked before any config is built or swapped: a renewal whose
             // certificate fails stays on the old configs and retries.
             check_issued_certificate(&ctx, &new_cert)?;
+            save_identity(&ctx, &signed);
             let (listener_cfg, _) = node_listener_server_config(
                 &ctx.ca_cert_pem,
                 &new_cert,
@@ -624,6 +751,18 @@ async fn main() -> Result<()> {
         .with_total_gpus(args.total_gpus)
         .with_advertise_address(advertise_address.clone());
     if let Some(coordinator_addr) = &args.coordinator_addr {
+        let join_token = helion_pqcrypto::join_token::from_env()?;
+        check_token_needs_tls(join_token.is_some(), args.ca_cert.is_some())?;
+        tracing::info!(has_join_token = join_token.is_some(), "join token");
+        let identity = args
+            .identity_file
+            .as_ref()
+            .map(|p| std::sync::Arc::new(identity_store::IdentityStore::new(p)));
+        if identity.is_none() {
+            tracing::warn!(
+                "no HELION_NODE_IDENTITY_FILE: the issued key and certificate stay in memory; after a restart this node can only re-enrol once an operator has forgotten its id"
+            );
+        }
         let endpoint = normalize_endpoint(coordinator_addr, args.ca_cert.is_some());
         let (channel, reconnect) = match &args.ca_cert {
             Some(ca_path) => {
@@ -650,6 +789,8 @@ async fn main() -> Result<()> {
                         coordinator_identity: args.coordinator_identity.clone(),
                         pqc_required,
                         cosign: cosign.clone(),
+                        join_token,
+                        identity: identity.clone(),
                     }),
                 )
             }
@@ -657,6 +798,10 @@ async fn main() -> Result<()> {
         };
         let client = CoordinatorServiceClient::new(channel);
         let renewal_ctx = reconnect.clone();
+        let saved = match (&identity, &reconnect) {
+            (Some(store), Some(ctx)) => load_saved_identity(store, &node_id, ctx),
+            _ => None,
+        };
         let (client, issued, issued_client_cfg_tx) = register_and_start_heartbeat(
             client,
             node_id.clone(),
@@ -665,6 +810,7 @@ async fn main() -> Result<()> {
             args.total_gpus,
             server.gpu_allocator_handle(),
             reconnect,
+            saved,
         )
         .await?;
         node_identity = issued;
