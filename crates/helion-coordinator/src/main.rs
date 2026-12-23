@@ -119,13 +119,15 @@ use tonic::transport::Server as GrpcServer;
 /// Accepts TCP connections on `listener` and yields the ones whose TLS
 /// handshake completes. Each handshake runs in its own task so a slow client
 /// cannot block the others; a failed or timed-out handshake is dropped.
+/// The current config is cloned out of `cfg` per accepted connection, so a
+/// replaced config (certificate renewal) applies to later connections; the
+/// watch borrow is never held across an await.
 fn tls_incoming(
     listener: tokio::net::TcpListener,
-    cfg: Arc<rustls::ServerConfig>,
+    cfg: tokio::sync::watch::Receiver<Arc<rustls::ServerConfig>>,
 ) -> impl futures_util::Stream<
     Item = Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, std::io::Error>,
 > {
-    let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
         loop {
@@ -144,7 +146,8 @@ fn tls_incoming(
             if let Err(err) = tcp.set_nodelay(true) {
                 tracing::warn!(error = %err, "gRPC set_nodelay failed");
             }
-            let acceptor = acceptor.clone();
+            let current: Arc<rustls::ServerConfig> = Arc::clone(&cfg.borrow());
+            let acceptor = tokio_rustls::TlsAcceptor::from(current);
             let tx = tx.clone();
             tokio::spawn(async move {
                 match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await {
@@ -158,6 +161,65 @@ fn tls_incoming(
         }
     });
     futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) })
+}
+
+/// The gRPC listener's TLS config (TLS 1.3, ALPN h2, verify-if-given client
+/// auth) for a certificate/key pair issued by `ca`. Used at startup and on renewal.
+fn grpc_server_config(
+    ca: &helion_pqcrypto::CA,
+    cert_pem: &str,
+    key_pem: &str,
+    pqc_required: bool,
+) -> Result<Arc<rustls::ServerConfig>> {
+    helion_pqcrypto::ca::ensure_crypto_provider();
+    let mut cfg = ca
+        .server_tls_config_with_client_auth(cert_pem, key_pem, false)
+        .context("configure gRPC TLS")?;
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    helion_pqcrypto::strict::enforce_server_config("gRPC listener", pqc_required, &cfg)?;
+    Ok(Arc::new(cfg))
+}
+
+/// The REST listener's TLS config (verify-if-given client auth) and its
+/// key-exchange posture. Used at startup and on renewal.
+fn rest_server_config(
+    ca: &helion_pqcrypto::CA,
+    cert_pem: &str,
+    key_pem: &str,
+    pqc_required: bool,
+) -> Result<(Arc<rustls::ServerConfig>, helion_pqcrypto::strict::KxPosture)> {
+    helion_pqcrypto::ca::ensure_crypto_provider();
+    let cfg = ca
+        .server_tls_config_with_client_auth(cert_pem, key_pem, false)
+        .context("configure REST TLS")?;
+    let posture = helion_pqcrypto::strict::enforce_server_config("REST listener", pqc_required, &cfg)?;
+    Ok((Arc::new(cfg), posture))
+}
+
+/// Issues a fresh coordinator certificate and moves the node dialler, the gRPC
+/// listener and (when TLS) the REST listener onto it. Everything that can fail
+/// runs before the first swap, except `replace_identity`, which is all-or-nothing
+/// itself. Returns the new certificate PEM.
+fn renew_coordinator_identity(
+    ca: &helion_pqcrypto::CA,
+    identity: &str,
+    pqc_required: bool,
+    node_dial: &NodeDialConfig,
+    grpc_tx: &tokio::sync::watch::Sender<Arc<rustls::ServerConfig>>,
+    rest_tls: Option<&axum_server::tls_rustls::RustlsConfig>,
+) -> Result<String> {
+    let issued = ca.issue_node_cert(identity, &[]).context("issue coordinator certificate")?;
+    let grpc_cfg = grpc_server_config(ca, &issued.cert_pem, &issued.key_pem, pqc_required)?;
+    let rest_cfg = match rest_tls {
+        Some(_) => Some(rest_server_config(ca, &issued.cert_pem, &issued.key_pem, pqc_required)?.0),
+        None => None,
+    };
+    node_dial.replace_identity(ca.cert_pem(), &issued.cert_pem, &issued.key_pem)?;
+    grpc_tx.send_replace(grpc_cfg);
+    if let (Some(rest), Some(cfg)) = (rest_tls, rest_cfg) {
+        rest.reload_from_config(cfg);
+    }
+    Ok(issued.cert_pem)
 }
 
 const AUDIT_RETENTION: Duration = Duration::from_secs(90 * 24 * 3600);
@@ -462,12 +524,10 @@ async fn main() -> Result<()> {
     // CA and is verified normally.
     // Hand-built (TLS 1.3 only, #204): tonic's `ServerTlsConfig` cannot
     // restrict protocol versions.
-    let mut grpc_tls_cfg = bundle
-        .ca
-        .server_tls_config_with_client_auth(&bundle.cert_pem, &bundle.key_pem, false)
-        .context("configure gRPC TLS")?;
-    grpc_tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
-    helion_pqcrypto::strict::enforce_server_config("gRPC listener", pqc_required, &grpc_tls_cfg)?;
+    let grpc_tls_cfg = grpc_server_config(&bundle.ca, &bundle.cert_pem, &bundle.key_pem, pqc_required)?;
+    // Renewal replaces the config through this sender; the listener reads the
+    // receiver for each accepted connection.
+    let (grpc_cfg_tx, grpc_cfg_rx) = tokio::sync::watch::channel(grpc_tls_cfg);
 
     let coordinator_server = CoordinatorServer::new(jobs.clone())
         .with_audit(audit.clone())
@@ -491,7 +551,7 @@ async fn main() -> Result<()> {
         // The hand-built config reads the process-default CryptoProvider
         // (see helion_pqcrypto::ca::ensure_crypto_provider, #146).
         helion_pqcrypto::ca::ensure_crypto_provider();
-        let incoming = tls_incoming(listener, Arc::new(grpc_tls_cfg));
+        let incoming = tls_incoming(listener, grpc_cfg_rx);
         let result = GrpcServer::builder()
             .add_service(helion_proto::coordinator_service_server::CoordinatorServiceServer::new(
                 coordinator_server,
@@ -808,19 +868,14 @@ async fn main() -> Result<()> {
     }));
     // Built here, not inside the task, so a HELION_PQC_REQUIRED refusal stops
     // startup instead of ending a background task (#199).
-    let rest_tls_cfg: Option<rustls::ServerConfig> = if client_cert_tier != helion_api::ClientCertTier::Off {
+    let rest_tls: Option<axum_server::tls_rustls::RustlsConfig> = if client_cert_tier != helion_api::ClientCertTier::Off {
         // Feature 27 (#154) — both `warn` and `on` set the TLS layer to
         // verify-if-given (never require) so /healthz, /readyz, and
         // cert-less bearer-token callers keep working; the tier's
         // enforcement decision lives above this listener, at the app
         // layer, once that's wired (see helion_api::mtls module doc).
-        helion_pqcrypto::ca::ensure_crypto_provider();
-        let rustls_cfg = bundle
-            .ca
-            .server_tls_config_with_client_auth(&bundle.cert_pem, &bundle.key_pem, false)
-            .context("configure REST TLS")?;
-        let rest_posture =
-            helion_pqcrypto::strict::enforce_server_config("REST listener", pqc_required, &rustls_cfg)?;
+        let (rustls_cfg, rest_posture) =
+            rest_server_config(&bundle.ca, &bundle.cert_pem, &bundle.key_pem, pqc_required)?;
         tracing::info!(
             listener = "rest",
             first_kx_group = %rest_posture.first_group,
@@ -828,7 +883,7 @@ async fn main() -> Result<()> {
             pqc_required,
             "TLS key-exchange posture"
         );
-        Some(rustls_cfg)
+        Some(axum_server::tls_rustls::RustlsConfig::from_config(rustls_cfg))
     } else {
         if pqc_required {
             tracing::warn!(
@@ -837,8 +892,10 @@ async fn main() -> Result<()> {
         }
         None
     };
+    // Kept for the renewal task; a clone shares the live config.
+    let rest_tls_for_renewal = rest_tls.clone();
     let http_task = tokio::spawn(async move {
-        let Some(rustls_cfg) = rest_tls_cfg else {
+        let Some(tls_config) = rest_tls else {
             let listener = tokio::net::TcpListener::bind(&http_addr)
                 .await
                 .with_context(|| format!("bind HTTP API listener on {http_addr}"))?;
@@ -847,7 +904,6 @@ async fn main() -> Result<()> {
                 .await
                 .context("HTTP server");
         };
-        let tls_config = axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(rustls_cfg));
         let acceptor = mtls::ClientCertAcceptor::new(axum_server::tls_rustls::RustlsAcceptor::new(tls_config));
         let addr: std::net::SocketAddr =
             http_addr.parse().with_context(|| format!("parse HELION_HTTP_ADDR {http_addr}"))?;
@@ -917,6 +973,67 @@ async fn main() -> Result<()> {
         })
     };
 
+    // ── Background: coordinator certificate renewal ─────────────────────
+    // Replaces the coordinator's certificate at half of its remaining life, for
+    // the gRPC and REST listeners and the node dialler. Open connections are not
+    // dropped; a failed renewal keeps the old certificate and retries.
+    let renewal_task = {
+        let ca = bundle.ca.clone();
+        let identity = cfg.coordinator_identity.clone();
+        let mut current_cert = bundle.cert_pem.clone();
+        let node_dial = node_dial.clone();
+        tokio::spawn(async move {
+            use helion_pqcrypto::renewal;
+            let mut due: Option<std::time::SystemTime> = None;
+            loop {
+                let at = match due {
+                    Some(at) => at,
+                    None => match renewal::renew_at(&current_cert) {
+                        Ok(at) => {
+                            due = Some(at);
+                            at
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "coordinator certificate expiry unreadable — retrying");
+                            tokio::time::sleep(renewal::RENEWAL_RETRY).await;
+                            continue;
+                        }
+                    },
+                };
+                // Short steps on the wall clock: a tokio sleep does not advance
+                // while the host is suspended, so a long sleep could overshoot.
+                let now = std::time::SystemTime::now();
+                if now < at {
+                    let wait = at.duration_since(now).unwrap_or_default();
+                    tokio::time::sleep(wait.min(Duration::from_secs(300))).await;
+                    continue;
+                }
+                match renew_coordinator_identity(
+                    &ca,
+                    &identity,
+                    pqc_required,
+                    &node_dial,
+                    &grpc_cfg_tx,
+                    rest_tls_for_renewal.as_ref(),
+                ) {
+                    Ok(cert_pem) => {
+                        let expires = renewal::not_after(&cert_pem)
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs());
+                        tracing::info!(expires_unix = ?expires, "coordinator certificate renewed");
+                        current_cert = cert_pem;
+                        due = None;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "coordinator certificate renewal failed — keeping the current one");
+                        tokio::time::sleep(renewal::RENEWAL_RETRY).await;
+                    }
+                }
+            }
+        })
+    };
+
     // ── Wait for shutdown signal ─────────────────────────────────────────
     wait_for_shutdown_signal().await;
     tracing::info!("shutdown signal received");
@@ -933,6 +1050,7 @@ async fn main() -> Result<()> {
     prune_task.abort();
     webhook_task.abort();
     daily_root_task.abort();
+    renewal_task.abort();
     if let Some(handle) = reconciler_handle {
         handle.stop().await;
     }

@@ -9,6 +9,7 @@ pub mod mldsa;
 pub mod node_tls;
 pub mod outbound;
 pub mod paramset;
+pub mod renewal;
 pub mod revocation;
 pub mod strict;
 pub mod tls_kx;

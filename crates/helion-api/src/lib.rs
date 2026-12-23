@@ -187,7 +187,8 @@ fn to_proto_binding(b: &ArtifactBindingRecord) -> ArtifactBinding {
 /// certificate, or (development only) plaintext.
 #[derive(Clone)]
 pub struct NodeDialConfig {
-    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    /// Shared by every clone, so [`NodeDialConfig::replace_identity`] reaches all of them.
+    tls: Option<std::sync::Arc<std::sync::RwLock<std::sync::Arc<rustls::ClientConfig>>>>,
     allow_plaintext: bool,
     pqc_required: bool,
 }
@@ -203,10 +204,49 @@ impl NodeDialConfig {
         pqc_required: bool,
         allow_plaintext: bool,
     ) -> anyhow::Result<Self> {
+        let cfg = Self::build_config(ca_pem, cert_pem, key_pem, pqc_required)?;
+        Ok(Self {
+            tls: Some(std::sync::Arc::new(std::sync::RwLock::new(cfg))),
+            allow_plaintext,
+            pqc_required,
+        })
+    }
+
+    fn build_config(
+        ca_pem: &str,
+        cert_pem: &str,
+        key_pem: &str,
+        pqc_required: bool,
+    ) -> anyhow::Result<std::sync::Arc<rustls::ClientConfig>> {
         let mut cfg = helion_pqcrypto::node_tls::coordinator_dial_config(ca_pem, cert_pem, key_pem)?;
         cfg.alpn_protocols = vec![b"h2".to_vec()];
         helion_pqcrypto::strict::enforce_client_config("coordinator node dialer", pqc_required, &cfg)?;
-        Ok(Self { tls: Some(std::sync::Arc::new(cfg)), allow_plaintext, pqc_required })
+        Ok(std::sync::Arc::new(cfg))
+    }
+
+    /// Replaces the coordinator certificate used for every later connection, on
+    /// this value and all its clones. The new config is fully built and checked
+    /// first; on an error the old one stays. Connections already open are not
+    /// touched. An error when this config has no TLS half.
+    pub fn replace_identity(&self, ca_pem: &str, cert_pem: &str, key_pem: &str) -> anyhow::Result<()> {
+        let Some(slot) = &self.tls else {
+            anyhow::bail!("node dial config has no TLS half to replace");
+        };
+        let cfg = Self::build_config(ca_pem, cert_pem, key_pem, self.pqc_required)?;
+        match slot.write() {
+            Ok(mut guard) => *guard = cfg,
+            Err(poisoned) => *poisoned.into_inner() = cfg,
+        }
+        Ok(())
+    }
+
+    /// The config for the next connection, cloned out so no lock outlives the call.
+    fn current_tls(&self) -> Option<std::sync::Arc<rustls::ClientConfig>> {
+        let slot = self.tls.as_ref()?;
+        Some(match slot.read() {
+            Ok(guard) => std::sync::Arc::clone(&guard),
+            Err(poisoned) => std::sync::Arc::clone(&poisoned.into_inner()),
+        })
     }
 
     /// No TLS config, plaintext allowed. Development and tests only.
@@ -256,7 +296,7 @@ impl GrpcNodeDispatcher {
                 .map_err(|e| format!("node {id}: connect failed: {e}"));
         }
 
-        let Some(cfg) = dial.tls.clone() else {
+        let Some(cfg) = dial.current_tls() else {
             return Err(format!(
                 "node {id}: address {} needs TLS but the coordinator has no node dial TLS config (HELION_ALLOW_PLAINTEXT_DISPATCH is for http:// addresses only)",
                 node.address

@@ -60,8 +60,12 @@ The two gRPC listeners treat client certificates differently:
 Limits of the Rust node path: a coordinator restart without
 `HELION_SECRETSTORE_KEK` mints a new CA, which a running node does not
 trust, so the node refuses dispatch until it is restarted (fail closed, the
-same outcome as its heartbeat channel; #193 is deferred). Node certificates
-live 24 h and the listener does not renew them.
+same outcome as its heartbeat channel; #193 is deferred). Coordinator and
+node certificates live 24 h; each side replaces its own at half of the
+remaining life, for new connections in both directions, with no restart and
+no open connection dropped. A node renews by registering again, so a revoked
+node cannot. A failed renewal retries every 60 s on the old certificate. The
+renewal code is not compiled or run yet.
 
 Status: this path is uncompiled and unrun. No handshake over it has been
 executed until a sitting that builds runs the owed tests.

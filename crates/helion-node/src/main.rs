@@ -131,14 +131,9 @@ async fn wait_for_node_bundle(ca_path: &str) -> Result<Bundle> {
     ))
 }
 
-/// Builds an mTLS-configured coordinator channel trusting `ca_cert`, and
-/// presenting `identity` when given. `expected_coordinator_identity` must
-/// match the SAN the target coordinator was issued (#162:
-/// `helion_auth::Bundle::new_coordinator_bundle`'s `identity` param,
-/// `helion-coordinator`'s `HELION_COORDINATOR_IDENTITY`) — this node's own
-/// `--coordinator-identity`/`HELION_COORDINATOR_IDENTITY` is how it's told
-/// which one to trust, rather than both sides sharing one hardcoded
-/// literal.
+/// Builds the TLS 1.3 client config for the coordinator channel, trusting
+/// `ca_pem` and presenting `identity` when given, and enforces
+/// `HELION_PQC_REQUIRED` on it.
 ///
 /// `identity: None` is the bootstrap case: the coordinator's gRPC listener
 /// requires `client_auth_optional` (see #140) precisely because a joining
@@ -147,13 +142,11 @@ async fn wait_for_node_bundle(ca_path: &str) -> Result<Bundle> {
 /// unverifiable self-signed one. Once `Register` returns a
 /// coordinator-issued cert, the channel is rebuilt with `identity: Some(..)`
 /// for `Heartbeat` and callbacks, which then authenticates normally.
-fn mtls_channel(
-    endpoint: &str,
+fn coordinator_client_config(
     ca_pem: &str,
     identity: Option<(&str, &str)>,
-    expected_coordinator_identity: &str,
     pqc_required: bool,
-) -> Result<Channel> {
+) -> Result<std::sync::Arc<rustls::ClientConfig>> {
     // TLS 1.3 only (#204): tonic's `ClientTlsConfig` cannot restrict protocol
     // versions, so the rustls config is built by hand and a custom connector
     // performs the handshake. `tls13_client_config` installs the process-default
@@ -161,12 +154,31 @@ fn mtls_channel(
     let mut cfg = helion_pqcrypto::ca::tls13_client_config(ca_pem, identity)?;
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     helion_pqcrypto::strict::enforce_client_config("node coordinator client", pqc_required, &cfg)?;
-    let cfg = std::sync::Arc::new(cfg);
+    Ok(std::sync::Arc::new(cfg))
+}
+
+/// Builds a lazily connecting mTLS coordinator channel. Each new connection
+/// reads the current client config out of `cfg`, so a replaced config (the
+/// renewed certificate) applies to the next reconnect while open connections
+/// stay as they are. A receiver whose sender was dropped keeps its last value.
+///
+/// `expected_coordinator_identity` must match the SAN the target coordinator
+/// was issued (#162: `helion_auth::Bundle::new_coordinator_bundle`'s
+/// `identity` param, `helion-coordinator`'s `HELION_COORDINATOR_IDENTITY`) —
+/// this node's own `--coordinator-identity`/`HELION_COORDINATOR_IDENTITY` is
+/// how it's told which one to trust, rather than both sides sharing one
+/// hardcoded literal.
+fn mtls_channel(
+    endpoint: &str,
+    cfg: tokio::sync::watch::Receiver<std::sync::Arc<rustls::ClientConfig>>,
+    expected_coordinator_identity: &str,
+) -> Result<Channel> {
     let server_name = rustls::pki_types::ServerName::try_from(expected_coordinator_identity.to_string())
         .context("invalid coordinator identity as TLS server name")?;
 
     let connector = tower::service_fn(move |uri: tonic::transport::Uri| {
-        let cfg = cfg.clone();
+        // Cloned out before the async block: no watch borrow lives across an await.
+        let cfg: std::sync::Arc<rustls::ClientConfig> = std::sync::Arc::clone(&cfg.borrow());
         let server_name = server_name.clone();
         async move {
             let host = uri.host().unwrap_or_default().trim_matches(|c| c == '[' || c == ']').to_string();
@@ -189,6 +201,22 @@ fn mtls_channel(
         None => endpoint.to_string(),
     };
     Ok(Channel::from_shared(endpoint)?.connect_with_connector_lazy(connector))
+}
+
+/// The node listener's TLS config: TLS 1.3, ALPN h2, only the coordinator may
+/// call it, key exchange checked against `HELION_PQC_REQUIRED`. Shared by
+/// startup and renewal.
+fn node_listener_server_config(
+    ca_pem: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    coordinator_identity: &str,
+    pqc_required: bool,
+) -> Result<(std::sync::Arc<rustls::ServerConfig>, helion_pqcrypto::strict::KxPosture)> {
+    let mut cfg = helion_pqcrypto::node_tls::node_listener_config(ca_pem, cert_pem, key_pem, coordinator_identity)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let posture = helion_pqcrypto::strict::enforce_server_config("node listener", pqc_required, &cfg)?;
+    Ok((std::sync::Arc::new(cfg), posture))
 }
 
 /// Splits `RegisterResponse.signed_certificate` (cert PEM + key PEM,
@@ -220,6 +248,7 @@ fn normalize_endpoint(addr: &str, tls: bool) -> String {
 
 /// Endpoint + trust root needed to rebuild the coordinator channel with a
 /// real (coordinator-issued) client identity after `Register` succeeds.
+#[derive(Clone)]
 struct ReconnectCtx {
     endpoint: String,
     ca_cert_pem: String,
@@ -247,7 +276,11 @@ async fn register_and_start_heartbeat(
     total_gpus: u32,
     gpu_allocator: std::sync::Arc<crate::gpu::GpuAllocator>,
     reconnect: Option<ReconnectCtx>,
-) -> Result<(CoordinatorServiceClient<Channel>, Option<(String, String)>)> {
+) -> Result<(
+    CoordinatorServiceClient<Channel>,
+    Option<(String, String)>,
+    Option<tokio::sync::watch::Sender<std::sync::Arc<rustls::ClientConfig>>>,
+)> {
     let capacity = capacity::detect();
     let register_resp = client
         .register(RegisterRequest {
@@ -271,16 +304,14 @@ async fn register_and_start_heartbeat(
 
     let mut client = client;
     let mut issued: Option<(String, String)> = None;
+    let mut client_cfg_tx = None;
     if let Some(ctx) = reconnect {
         if !register_resp.signed_certificate.is_empty() {
             let (cert_pem, key_pem) = split_signed_certificate(&register_resp.signed_certificate)?;
-            let channel = mtls_channel(
-                &ctx.endpoint,
-                &ctx.ca_cert_pem,
-                Some((&cert_pem, &key_pem)),
-                &ctx.coordinator_identity,
-                ctx.pqc_required,
-            )?;
+            let cfg = coordinator_client_config(&ctx.ca_cert_pem, Some((&cert_pem, &key_pem)), ctx.pqc_required)?;
+            let (tx, rx) = tokio::sync::watch::channel(cfg);
+            let channel = mtls_channel(&ctx.endpoint, rx, &ctx.coordinator_identity)?;
+            client_cfg_tx = Some(tx);
             client = CoordinatorServiceClient::new(channel);
             issued = Some((cert_pem, key_pem));
             tracing::info!("reconnected to coordinator with issued certificate");
@@ -356,7 +387,115 @@ async fn register_and_start_heartbeat(
         }
     });
 
-    Ok((returned_client, issued))
+    Ok((returned_client, issued, client_cfg_tx))
+}
+
+/// Registers again with the same node id, address and labels as the first
+/// call and returns the new certificate and key PEM. Through `client` (the
+/// authenticated channel) while `cert_pem` is valid; through a fresh bootstrap
+/// channel with no client identity once it has expired. A revoked node's
+/// `Register` is refused by the coordinator, which is an error here.
+async fn register_for_renewal(
+    ctx: &ReconnectCtx,
+    node_id: &str,
+    advertise_address: &str,
+    cert_pem: &str,
+    client: &mut CoordinatorServiceClient<Channel>,
+) -> Result<(String, String)> {
+    let req = RegisterRequest {
+        node_id: node_id.to_string(),
+        address: advertise_address.to_string(),
+        certificate: Vec::new(),
+        labels: labels::gather_node_labels().into_iter().collect(),
+    };
+    let resp = if helion_pqcrypto::renewal::is_expired(cert_pem)? {
+        let cfg = coordinator_client_config(&ctx.ca_cert_pem, None, ctx.pqc_required)?;
+        let (_tx, rx) = tokio::sync::watch::channel(cfg);
+        let channel = mtls_channel(&ctx.endpoint, rx, &ctx.coordinator_identity)?;
+        CoordinatorServiceClient::new(channel).register(req).await
+    } else {
+        client.register(req).await
+    }
+    .context("register for certificate renewal")?
+    .into_inner();
+    if resp.signed_certificate.is_empty() {
+        anyhow::bail!("coordinator issued no signed_certificate");
+    }
+    split_signed_certificate(&resp.signed_certificate)
+}
+
+/// Renews this node's certificate for its whole life: at half of the current
+/// certificate's remaining life it registers again, builds both the listener
+/// config and the coordinator client config from the answer, and only then
+/// replaces both, so a half-renewed node cannot exist. A failure is logged and
+/// retried after `RENEWAL_RETRY` on the old configs. Never returns and never
+/// stops the node.
+async fn renew_node_certificate_loop(
+    ctx: ReconnectCtx,
+    node_id: String,
+    advertise_address: String,
+    mut cert_pem: String,
+    mut client: CoordinatorServiceClient<Channel>,
+    client_cfg_tx: tokio::sync::watch::Sender<std::sync::Arc<rustls::ClientConfig>>,
+    listener_cfg_tx: tokio::sync::watch::Sender<std::sync::Arc<rustls::ServerConfig>>,
+) {
+    use helion_pqcrypto::renewal;
+    let mut due: Option<std::time::SystemTime> = None;
+    loop {
+        let at = match due {
+            Some(at) => at,
+            None => match renewal::renew_at(&cert_pem) {
+                Ok(at) => {
+                    due = Some(at);
+                    at
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "node certificate expiry unreadable — retrying");
+                    tokio::time::sleep(renewal::RENEWAL_RETRY).await;
+                    continue;
+                }
+            },
+        };
+        // Short steps on the wall clock: a tokio sleep does not advance while
+        // the host is suspended, so a long sleep could overshoot the due time.
+        let now = std::time::SystemTime::now();
+        if now < at {
+            let wait = at.duration_since(now).unwrap_or_default();
+            tokio::time::sleep(wait.min(Duration::from_secs(300))).await;
+            continue;
+        }
+        let renewed = async {
+            let (new_cert, new_key) =
+                register_for_renewal(&ctx, &node_id, &advertise_address, &cert_pem, &mut client).await?;
+            let (listener_cfg, _) = node_listener_server_config(
+                &ctx.ca_cert_pem,
+                &new_cert,
+                &new_key,
+                &ctx.coordinator_identity,
+                ctx.pqc_required,
+            )?;
+            let client_cfg = coordinator_client_config(&ctx.ca_cert_pem, Some((&new_cert, &new_key)), ctx.pqc_required)?;
+            Ok::<_, anyhow::Error>((new_cert, listener_cfg, client_cfg))
+        }
+        .await;
+        match renewed {
+            Ok((new_cert, listener_cfg, client_cfg)) => {
+                listener_cfg_tx.send_replace(listener_cfg);
+                client_cfg_tx.send_replace(client_cfg);
+                let expires = renewal::not_after(&new_cert)
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                tracing::info!(expires_unix = ?expires, "node certificate renewed");
+                cert_pem = new_cert;
+                due = None;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "node certificate renewal failed — keeping the current one");
+                tokio::time::sleep(renewal::RENEWAL_RETRY).await;
+            }
+        }
+    }
 }
 
 /// Periodically reaps orphaned per-job staging directories — a crashed
@@ -432,6 +571,11 @@ async fn main() -> Result<()> {
     let listener_coordinator_identity = args.coordinator_identity.clone();
     let mut node_ca_pem: Option<String> = None;
     let mut node_identity: Option<(String, String)> = None;
+    let mut node_renewal: Option<(
+        ReconnectCtx,
+        CoordinatorServiceClient<Channel>,
+        tokio::sync::watch::Sender<std::sync::Arc<rustls::ClientConfig>>,
+    )> = None;
     let mut server = server::Server::new(args.runtime_socket, node_id.clone())
         .with_total_gpus(args.total_gpus)
         .with_advertise_address(advertise_address.clone());
@@ -446,13 +590,13 @@ async fn main() -> Result<()> {
                 // coordinator can't verify this node's throwaway self-signed
                 // cert against its own CA, so it presents none at all and
                 // relies on client_auth_optional + app-level pinning).
-                let channel = mtls_channel(
-                    &endpoint,
+                // The sender is dropped at once: the bootstrap config never changes.
+                let (_bootstrap_tx, bootstrap_rx) = tokio::sync::watch::channel(coordinator_client_config(
                     ca_cert_pem.as_str(),
                     None,
-                    &args.coordinator_identity,
                     pqc_required,
-                )?;
+                )?);
+                let channel = mtls_channel(&endpoint, bootstrap_rx, &args.coordinator_identity)?;
                 (
                     channel,
                     Some(ReconnectCtx {
@@ -466,10 +610,11 @@ async fn main() -> Result<()> {
             None => (Channel::from_shared(endpoint)?.connect_lazy(), None),
         };
         let client = CoordinatorServiceClient::new(channel);
-        let (client, issued) = register_and_start_heartbeat(
+        let renewal_ctx = reconnect.clone();
+        let (client, issued, issued_client_cfg_tx) = register_and_start_heartbeat(
             client,
-            node_id,
-            advertise_address,
+            node_id.clone(),
+            advertise_address.clone(),
             server.running_jobs_handle(),
             args.total_gpus,
             server.gpu_allocator_handle(),
@@ -477,6 +622,10 @@ async fn main() -> Result<()> {
         )
         .await?;
         node_identity = issued;
+        node_renewal = match (renewal_ctx, issued_client_cfg_tx) {
+            (Some(ctx), Some(tx)) => Some((ctx, client.clone(), tx)),
+            _ => None,
+        };
         server = server.with_coordinator_client(client);
     }
     if !args.no_staging {
@@ -501,14 +650,8 @@ async fn main() -> Result<()> {
         // The CA is pinned from the file read at startup (#193): a coordinator
         // restarted with a fresh CA is refused by this listener until the node
         // restarts and reads the new CA file; no hot reload yet.
-        let mut cfg = helion_pqcrypto::node_tls::node_listener_config(
-            &ca_pem,
-            &cert_pem,
-            &key_pem,
-            &listener_coordinator_identity,
-        )?;
-        cfg.alpn_protocols = vec![b"h2".to_vec()];
-        let posture = helion_pqcrypto::strict::enforce_server_config("node listener", pqc_required, &cfg)?;
+        let (cfg, posture) =
+            node_listener_server_config(&ca_pem, &cert_pem, &key_pem, &listener_coordinator_identity, pqc_required)?;
         tracing::info!(
             listener = "node-grpc",
             first_kx_group = %posture.first_group,
@@ -516,10 +659,28 @@ async fn main() -> Result<()> {
             pqc_required,
             "TLS key-exchange posture"
         );
-        // The config is built once and the node's certificate lives 24h, so
-        // until renewal lands a node running past that lifetime is refused by
-        // the coordinator's verification. The sender stays alive for the server's life.
-        let (_cfg_tx, cfg_rx) = tokio::sync::watch::channel(std::sync::Arc::new(cfg));
+        // The listener reads this channel for each accepted connection. The
+        // renewal task owns the sender and replaces the config at half of the
+        // certificate's remaining life; open connections are not dropped.
+        let (listener_cfg_tx, cfg_rx) = tokio::sync::watch::channel(cfg);
+        match node_renewal {
+            Some((ctx, client, client_cfg_tx)) => {
+                tokio::spawn(renew_node_certificate_loop(
+                    ctx,
+                    node_id,
+                    advertise_address,
+                    cert_pem,
+                    client,
+                    client_cfg_tx,
+                    listener_cfg_tx,
+                ));
+            }
+            None => {
+                // The listener keeps the last config after its sender is dropped.
+                tracing::warn!("no renewal context: this node's certificate will not be renewed");
+                drop(listener_cfg_tx);
+            }
+        }
         let listener = tokio::net::TcpListener::bind(addr).await?;
         tracing::info!(%addr, "helion-node listening (TLS 1.3, coordinator-only)");
         tonic::transport::Server::builder()
