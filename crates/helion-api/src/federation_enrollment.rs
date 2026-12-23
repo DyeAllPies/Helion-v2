@@ -667,6 +667,33 @@ fn audit_change(
     }
 }
 
+/// Audits an enroll or rotate refused by validation. The reason is one of
+/// the static validation messages, so it carries no token or URL; the name
+/// is attacker-chosen, so it is truncated. An audit write failure is logged
+/// and the normal 400 still returned.
+fn audit_refusal(
+    state: &FederationEnrollmentApiState,
+    principal: &helion_authz::Principal,
+    operation: &str,
+    name: &str,
+    reason: &str,
+) {
+    if let Some(audit) = &state.audit {
+        if let Err(err) = audit.log(
+            EventType::FederationClusterRejected,
+            &principal.id(),
+            json!({
+                "operation": operation,
+                "name": name.chars().take(MAX_NAME_CHARS).collect::<String>(),
+                "reason": reason,
+            }),
+            Some(principal),
+        ) {
+            tracing::error!(error = %err, "audit log federation cluster refusal failed");
+        }
+    }
+}
+
 async fn list_clusters(
     State(state): State<FederationEnrollmentApiState>,
     AuthenticatedClaims {
@@ -726,6 +753,9 @@ async fn enroll_cluster(
     let result = state
         .store
         .enroll(&req.name, &req.base_url, &req.bearer_token, &principal.id());
+    if let Err(FederationClusterError::Validation(reason)) = &result {
+        audit_refusal(&state, &principal, "enroll", &req.name, reason);
+    }
     mutation_response(
         &state,
         EventType::FederationClusterEnrolled,
@@ -764,6 +794,9 @@ async fn rotate_cluster(
         &req.bearer_token,
         &principal.id(),
     );
+    if let Err(FederationClusterError::Validation(reason)) = &result {
+        audit_refusal(&state, &principal, "rotate", &name, reason);
+    }
     mutation_response(
         &state,
         EventType::FederationClusterRotated,

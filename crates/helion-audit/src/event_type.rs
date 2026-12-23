@@ -85,6 +85,8 @@ pub enum EventType {
     FederationClusterRotated,
     #[serde(rename = "federation.cluster_removed")]
     FederationClusterRemoved,
+    #[serde(rename = "federation.cluster_rejected")]
+    FederationClusterRejected,
     #[serde(rename = "datasets.upload_url_issued")]
     DatasetUploadUrlIssued,
     #[serde(rename = "datasets.upload_proxy_put")]
@@ -158,6 +160,7 @@ impl EventType {
             Self::FederationClusterEnrolled => "federation.cluster_enrolled",
             Self::FederationClusterRotated => "federation.cluster_rotated",
             Self::FederationClusterRemoved => "federation.cluster_removed",
+            Self::FederationClusterRejected => "federation.cluster_rejected",
             Self::DatasetUploadUrlIssued => "datasets.upload_url_issued",
             Self::DatasetUploadProxyPut => "datasets.upload_proxy_put",
             Self::DatasetMultipartInit => "datasets.multipart_init",

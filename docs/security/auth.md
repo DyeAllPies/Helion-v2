@@ -321,9 +321,11 @@ Fixed:
 
 Open follow-ups:
 
-- F5 (LOW) refused enrollments are not audited, only committed changes;
-  `is_blocked_target` lacks 100.64.0.0/10 (CGNAT) and is shared with webhook
-  delivery, so changing it needs its own issue.
+- F5 (LOW) a refused enroll or rotate (validation) now emits
+  `federation.cluster_rejected` with `operation`, `name` (truncated to 64
+  characters) and `reason`, never the token or URL; authorization refusals
+  are `authz_deny`. `is_blocked_target` lacks 100.64.0.0/10 (CGNAT) and is
+  shared with webhook delivery, so changing it needs its own issue.
 - F6 (INFO) the plaintext token in memory is not zeroized; the KEK is an env
   var by the secretstore's design.
 
