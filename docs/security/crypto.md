@@ -221,11 +221,13 @@ re-issue and pass only while `HELION_PQC_REQUIRED` is off. A changed
 development only) and a plaintext REST listener (client-certificate tier off)
 check nothing; `HELION_PQC_REQUIRED=1` refuses plaintext dispatch.
 
-The end-to-end handshake behaviour, including a certificate whose ML-DSA half
-is wrong while ECDSA is valid, is covered by
-`crates/helion-pqcrypto/tests/cosign_handshake.rs` (to be added). A raw byte
-flip is not a test of this: it breaks the ECDSA signature first and says
-nothing about ML-DSA.
+`crates/helion-pqcrypto/tests/cosign_handshake.rs` covers the end-to-end
+behaviour with real handshakes: certificates whose ML-DSA half is wrong while
+ECDSA is valid, classical certificates with the requirement on and off, and a
+leaf that names its own anchor. Without a handshake, it also tests building a
+TLS config over an anchor with no ML-DSA key and the check `Register` and
+renewal make. A raw byte flip is not a test of this: it breaks the ECDSA
+signature first and says nothing about ML-DSA.
 
 #### Go build
 
