@@ -151,23 +151,85 @@ tcpdump -i any -w helion.pcap port 50051
 
 ### ML-DSA node certificate signing
 
-Node certificates carry a dual signature: ECDSA P-256 (classical) **and**
-ML-DSA-65 (Dilithium-3, NIST FIPS 204). The coordinator verifies both
-signatures on registration.
+Helion certificates carry two signatures: ECDSA P-256 (classical) **and**
+ML-DSA (NIST FIPS 204; ML-DSA-65 by default). The two builds differ in where
+the ML-DSA signature lives and where it is checked, so each is described
+separately.
 
-- Implemented in `internal/pqcrypto/mldsa.go` and
-  `internal/pqcrypto/ca.go`
-- Rust build: `crates/helion-pqcrypto/src/mldsa.rs` on aws-lc-rs (`PqdsaKeyPair`), level by `HELION_PQC_DSA`; the key is held as a 32-byte seed
-- A certificate with a tampered signature is rejected at the `Register`
-  RPC.
+#### Rust build
 
-**Tampering test:**
+The ML-DSA half is embedded in the certificate, so the same handshake that
+checks ECDSA can check it. The root carries the CA's ML-DSA public key
+(extension `2.5.29.72`, an SPKI); every leaf carries the algorithm
+(`2.5.29.73`) and the signature (`2.5.29.74`). All three are non-critical, so
+browsers ignore them. The signature is pure ML-DSA with an empty context,
+over the TBSCertificate with the `2.5.29.74` extension removed (it cannot sign
+itself). The ECDSA signature covers the whole TBS. The level comes from
+`HELION_PQC_DSA`. The format is in `crates/helion-pqcrypto/src/cosign.rs`.
 
-```bash
-# Modify any byte in a node certificate, then attempt registration:
-xxd -p node.crt | sed 's/00/FF/1' | xxd -r -p > node_tampered.crt
-# Expected: gRPC Unauthenticated — ML-DSA signature invalid
-```
+**Where each signature is checked.** ECDSA is checked by rustls's WebPki
+verifier. ML-DSA is checked by a wrapper around that verifier
+(`crates/helion-pqcrypto/src/cosign_tls.rs`), in the same handshake and on
+both ends, so a certificate cannot pass one check without the other. The
+wrapper sits on six configurations:
+
+- the coordinator's gRPC listener and its REST listener (client certificate;
+  REST verifies a client certificate only if one is given, so a connection
+  with none never reaches the check);
+- the node's channel to the coordinator (server certificate);
+- the node's dispatch listener and the coordinator's dispatch dial (both
+  directions, TLS 1.3);
+- `Register` (`CA::verify_node_cert_mldsa_der`), only when the request
+  carries a certificate. It checks the request's certificate field, not the
+  peer certificate of the connection; the peer-certificate identity is #218.
+
+Every certificate renewal (coordinator, node) is checked before it replaces
+the old one.
+
+**What each side trusts.** The ML-DSA key of its own trust anchor: the CA
+certificate the coordinator holds, or the node's `HELION_CA_CERT` / CA file
+(first certificate of the file). Never a key named by the peer's certificate
+chain, which an attacker who can present a chain controls.
+
+**Outcomes:**
+
+| Peer certificate | `HELION_PQC_REQUIRED=1` | `HELION_PQC_REQUIRED=0` |
+|---|---|---|
+| Valid ECDSA and valid ML-DSA | accepted | accepted |
+| ML-DSA half present and wrong, malformed, partial, duplicated or at another level | refused | refused |
+| No ML-DSA half | refused | accepted; a warning is logged once per certificate serial |
+| Trust anchor without `2.5.29.72` | startup refused | startup continues with a warning |
+
+With `HELION_PQC_REQUIRED=0`, the missing-half case is no barrier against
+someone who can forge ECDSA: they simply omit the extension. A node pointed
+at a Go coordinator's CA file, or at a CA file written before the migration,
+has a trust anchor without `2.5.29.72`.
+
+**CA migration.** An existing CA gains an ML-DSA key by re-issuing the root
+with the same ECDSA key, subject and validity plus `2.5.29.72`
+(`CaMigration`, `crates/helion-auth/src/bundle.rs`). Nodes must reload
+`HELION_CA_CERT` / `HELION_CA_FILE`: a node reads it at startup and does not
+reload it while running. Certificates issued before the migration need
+re-issue and pass only while `HELION_PQC_REQUIRED` is off. A changed
+`HELION_PQC_DSA` refuses startup.
+
+**Not covered.** Plaintext dispatch (`HELION_ALLOW_PLAINTEXT_DISPATCH=1`,
+development only) and a plaintext REST listener (client-certificate tier off)
+check nothing; `HELION_PQC_REQUIRED=1` refuses plaintext dispatch.
+
+The end-to-end handshake behaviour, including a certificate whose ML-DSA half
+is wrong while ECDSA is valid, is covered by
+`crates/helion-pqcrypto/tests/cosign_handshake.rs` (to be added). A raw byte
+flip is not a test of this: it breaks the ECDSA signature first and says
+nothing about ML-DSA.
+
+#### Go build
+
+The co-signature is verified only at `Register`, out of band, against an
+in-memory map keyed by certificate serial, and only when the request carries a
+certificate (`internal/cluster/registry_register.go`,
+`internal/pqcrypto/mldsa.go`). No TLS handshake checks it. Go puts no ML-DSA
+signature in the certificate, and a restart loses the map.
 
 ## 3. Node revocation
 

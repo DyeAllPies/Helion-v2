@@ -372,8 +372,9 @@ The operator path stays classical until a trigger below fires. The project
 aims for complete post-quantum hybrid cryptography, so this gap is recorded
 with an exit and not dismissed.
 Node-to-coordinator links already carry hybrid key exchange (#198).
-ML-DSA co-signing of node certs is not active today (`CA::enable_mldsa` has
-no production caller, #200), and this section does not claim it.
+Node and operator certificates carry the ML-DSA co-signature and the Rust
+listeners check it in the handshake. Browsers do not check it (it sits in a
+non-critical extension), so the operator path stays classical for browsers.
 
 ### Revisit triggers
 
@@ -402,7 +403,7 @@ TTL.
   certified authenticator with ML-DSA in the FIDO Metadata Service when it
   was filed.
 - **(d) CA dual-signing.** The CA can dual-sign operator certs with
-  ML-DSA-65 once node-cert co-signing is wired (#200) and a client verifies
-  it.
-  *Status at writing (2026-12-22, read in the code):* not met; node-cert
-  co-signing has no production caller yet (#200).
+  ML-DSA-65 and a client verifies it.
+  *Status at writing (2026-12-22, read in the code):* partly met; the CA
+  dual-signs node and operator certificates and the Rust servers verify it.
+  The "a client verifies it" half is still not met for browsers.

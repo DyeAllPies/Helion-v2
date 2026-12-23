@@ -41,7 +41,7 @@ operator guides:
 | Rogue client dispatching jobs to a node | The Go node agent's listener accepts only the coordinator's CA-signed certificate. |
 | Intercepted coordinator↔node traffic (today) | TLS 1.3 with X25519 key exchange. |
 | Intercepted traffic decrypted by future quantum computer | Hybrid ML-KEM (Kyber-768) key exchange. |
-| Tampered node certificate | ML-DSA (Dilithium-3) out-of-band signature verified on every registration. |
+| Tampered node certificate | ML-DSA co-signature embedded in the certificate, verified in every Rust TLS handshake and at registration. |
 | New cert silently replacing an existing node's cert | SHA-256 certificate fingerprint pinned on first registration; mismatch rejected. |
 | Revoked node with active heartbeat stream | Active gRPC stream closed immediately on revocation via done channel. |
 | Attacker with filesystem access reads secret plaintext from BadgerDB | **Feature 30.** Per-job DEKs wrap each secret value in AES-256-GCM; DEKs wrapped in AES-256-GCM under a coordinator-held root KEK. Rotation supported via `/admin/secretstore/rotate`. |
