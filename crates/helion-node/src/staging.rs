@@ -169,10 +169,8 @@ impl Stager {
 
         let mut resolved = Vec::with_capacity(prepared.outputs.len());
         for output in &prepared.outputs {
-            let src = safe_join(&prepared.working_dir, &output.local_path)
-                .map_err(|e| other(format!("output {}: {e}", output.name)))?;
             let r = self
-                .upload(&prepared.job_id, output, &src)
+                .upload(&prepared.job_id, output, &prepared.working_dir)
                 .await
                 .map_err(|e| other(format!("output {}: {e}", output.name)))?;
             resolved.push(r);
@@ -276,26 +274,32 @@ impl Stager {
         Ok(())
     }
 
-    /// Reads `src`, pushes it into the store under a job-scoped key, and
-    /// reports back size + sha256. Refuses symlinks — an output path
-    /// that happens to point outside the workdir must not surreptitiously
-    /// end up in the artifact store.
+    /// Opens `<workdir>/<local_path>` without following a symlink in any
+    /// part below the workdir (or in the workdir's last component), reads
+    /// type and size from the opened handle, pushes that same handle into
+    /// the store under a job-scoped key, and reports back size + sha256.
+    /// An output path that points outside the workdir must not end up in
+    /// the artifact store.
     async fn upload(
         &self,
         job_id: &str,
         binding: &ArtifactBinding,
-        src: &Path,
+        workdir: &Path,
     ) -> Result<ResolvedOutput> {
-        let metadata = tokio::fs::symlink_metadata(src).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                other(format!("output file missing: {}", binding.local_path))
-            } else {
-                other(format!("lstat: {e}"))
-            }
-        })?;
-        if metadata.is_symlink() {
-            return Err(other(format!("output {:?} is a symlink", binding.local_path)));
-        }
+        let full = safe_join(workdir, &binding.local_path)
+            .map_err(|e| other(format!("output {}: {e}", binding.name)))?;
+        let rel = full
+            .strip_prefix(workdir)
+            .map_err(|_| other("output path escapes working directory"))?;
+        let parts: Vec<String> =
+            rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+
+        let wd = workdir.to_path_buf();
+        let joined = tokio::task::spawn_blocking(move || open_output_nofollow(&wd, &parts));
+        let opened = joined.await.map_err(|e| other(format!("open task: {e}")))?;
+        let std_file = opened.map_err(|e| map_open_error(&e, &binding.local_path))?;
+
+        let metadata = std_file.metadata()?;
         if !metadata.is_file() {
             return Err(other(format!("output {:?} is not a regular file", binding.local_path)));
         }
@@ -305,8 +309,21 @@ impl Stager {
                 binding.local_path
             )));
         }
+        // A job could hard-link a file the node can read into its workdir
+        // where `fs.protected_hardlinks` is 0 or job and node share a uid.
+        // A legitimate output is created fresh and has nlink 1, so refusing
+        // fails closed and loses no good output. A hard link cannot cross
+        // filesystems, so this matters only for a workdir on the target's
+        // filesystem.
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
+            return Err(other(format!(
+                "output {:?} has more than one hard link",
+                binding.local_path
+            )));
+        }
 
-        let mut file = File::open(src).await?;
+        let mut file = File::from_std(std_file);
         let key = format!("jobs/{job_id}/{}", binding.local_path.replace('\\', "/"));
         let uri = self.store.put(&key, &mut file, Some(metadata.len())).await?;
         let stat = self.store.stat(&uri).await?;
@@ -336,6 +353,7 @@ pub struct Prepared {
     keep: bool,
 }
 
+// `remove_dir_all` does not follow symlinks (a symlink is unlinked, not entered).
 impl Drop for Prepared {
     fn drop(&mut self) {
         if self.keep {
@@ -347,6 +365,106 @@ impl Drop for Prepared {
             }
         }
     }
+}
+
+/// Opens `<workdir>/<parts...>` read-only, walking with `openat` and
+/// `O_NOFOLLOW` on the workdir's last component and on every part, so a
+/// symlink in any of them fails (ELOOP on Linux) instead of being followed.
+/// A symlinked work root above the workdir still works. The last part is
+/// opened `O_NONBLOCK` so a FIFO returns at once; the caller's type check
+/// then refuses it.
+#[cfg(unix)]
+fn open_output_nofollow(workdir: &Path, parts: &[String]) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    fn cstr(bytes: &[u8]) -> std::io::Result<CString> {
+        CString::new(bytes).map_err(|e| Error::new(ErrorKind::InvalidInput, e))
+    }
+
+    let (last, dirs) = parts
+        .split_last()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "empty output path"))?;
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+    let root = cstr(workdir.as_os_str().as_bytes())?;
+    // SAFETY: `root` is a valid NUL-terminated string; the result is checked.
+    let fd = unsafe { libc::open(root.as_ptr(), dir_flags) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened descriptor we own.
+    let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    for part in dirs {
+        let name = cstr(part.as_bytes())?;
+        // SAFETY: `dir` is a live descriptor, `name` a valid C string.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), dir_flags) };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: `fd` is a freshly opened descriptor we own.
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+
+    let name = cstr(last.as_bytes())?;
+    let file_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    // SAFETY: `dir` is a live descriptor, `name` a valid C string.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), file_flags) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened descriptor we own.
+    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Non-Unix fallback: `symlink_metadata` on each prefix, then a plain
+/// open. It does NOT stop a swap between the check and the open and may
+/// miss Windows junctions; the real guarantee is Unix only.
+#[cfg(not(unix))]
+fn open_output_nofollow(workdir: &Path, parts: &[String]) -> std::io::Result<std::fs::File> {
+    let mut cur = workdir.to_path_buf();
+    let check = |p: &Path| -> std::io::Result<()> {
+        if std::fs::symlink_metadata(p)?.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "path contains a symlink",
+            ));
+        }
+        Ok(())
+    };
+    check(&cur)?;
+    for part in parts {
+        cur.push(part);
+        check(&cur)?;
+    }
+    std::fs::File::open(&cur)
+}
+
+/// Maps an error from [`open_output_nofollow`] to a staging error.
+fn map_open_error(e: &std::io::Error, local_path: &str) -> StagingError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return other(format!("output file missing: {local_path}"));
+    }
+    #[cfg(unix)]
+    match e.raw_os_error() {
+        Some(libc::ELOOP) => {
+            // The working directory itself being a symlink also lands here.
+            return other(format!(
+                "output {local_path:?} is a symlink, has a symlink in its path, \
+                 or its working directory is a symlink"
+            ));
+        }
+        Some(libc::ENOTDIR) => {
+            return other(format!(
+                "output {local_path:?} has a non-directory or a symlink in its path"
+            ));
+        }
+        _ => {}
+    }
+    other(format!("open: {e}"))
 }
 
 fn path_to_string(p: &Path) -> String {
