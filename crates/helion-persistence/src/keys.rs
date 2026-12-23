@@ -70,6 +70,16 @@ pub fn ca_key_enc_key() -> Vec<u8> {
     format!("{PREFIX_AUTH}ca_key:enc").into_bytes()
 }
 
+/// Key for the mTLS CA ML-DSA key seed record (plaintext form; never written).
+pub fn ca_mldsa_seed_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}ca_mldsa_seed").into_bytes()
+}
+
+/// Key for the mTLS CA ML-DSA key seed record (envelope-encrypted form).
+pub fn ca_mldsa_seed_enc_key() -> Vec<u8> {
+    format!("{PREFIX_AUTH}ca_mldsa_seed:enc").into_bytes()
+}
+
 /// Key for the sealed audit signing seeds (envelope-encrypted blob).
 pub fn audit_sign_seed_enc_key() -> Vec<u8> {
     format!("{PREFIX_AUTH}audit_sign_key:enc").into_bytes()

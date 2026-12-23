@@ -263,8 +263,13 @@ async fn main() -> Result<()> {
     // surfacing as an opaque TLS handshake failure on the node's first RPC.
     tracing::info!(identity = %cfg.coordinator_identity, "mTLS coordinator identity");
     let auth_store = Arc::new(Store::open(db_root.join("auth")).context("open auth store")?);
-    let bundle = Bundle::load_or_create_coordinator_bundle(&auth_store, secret_ring.as_deref(), &cfg.coordinator_identity)
+    let bundle = Bundle::load_or_create_coordinator_bundle(&auth_store, secret_ring.as_deref(), &cfg.coordinator_identity, pqc_params.dsa)
         .context("load or create mTLS bundle")?;
+    match bundle.ca_migration {
+        helion_auth::CaMigration::None => {}
+        helion_auth::CaMigration::MlDsaAdded => tracing::warn!("CA certificate re-issued with the ML-DSA public key (same ECDSA key, subject and validity): nodes must reload HELION_CA_CERT / HELION_CA_FILE; node and operator certs issued before this carry no ML-DSA co-signature and are accepted only while HELION_PQC_REQUIRED is off"),
+        helion_auth::CaMigration::MlDsaAddedUnpersisted => tracing::warn!("CA certificate re-issued with the ML-DSA public key (same ECDSA key, subject and validity): nodes must reload HELION_CA_CERT / HELION_CA_FILE; node and operator certs issued before this carry no ML-DSA co-signature and are accepted only while HELION_PQC_REQUIRED is off; not persisted (no keyring): every restart mints a new ML-DSA key"),
+    }
     if secret_ring.is_none() {
         tracing::warn!("HELION_SECRETSTORE_KEK not set — the mTLS CA is not persisted; a coordinator restart mints a new CA and every node must be restarted with the new CA cert");
     }

@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use helion_pqcrypto::mldsa::MlDsaKeyPair;
+use helion_pqcrypto::paramset::PqcDsa;
 use helion_pqcrypto::CA;
 
 use crate::error::{Error, Result};
@@ -13,6 +15,46 @@ pub struct Bundle {
     pub ca: Arc<CA>,
     pub cert_pem: String,
     pub key_pem: String,
+    /// Whether this boot added an ML-DSA key to a pre-existing CA root.
+    pub ca_migration: CaMigration,
+}
+
+/// What [`Bundle::load_or_create_coordinator_bundle`] did to a persisted CA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaMigration {
+    /// The CA was created or loaded unchanged.
+    None,
+    /// A root without an ML-DSA key was re-issued with one, and persisted.
+    MlDsaAdded,
+    /// As `MlDsaAdded`, but with no keyring: the new key lives in memory only.
+    MlDsaAddedUnpersisted,
+}
+
+/// Seed record: `[level as u8 (65 or 87), 32-byte seed]`.
+fn encode_mldsa_seed(dsa: PqcDsa, seed: &[u8; 32]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(33);
+    v.push(dsa.level() as u8);
+    v.extend_from_slice(seed);
+    v
+}
+
+fn decode_mldsa_seed(bytes: &[u8]) -> Result<(PqcDsa, Vec<u8>)> {
+    if bytes.len() != 33 {
+        return Err(Error::Other(format!(
+            "persisted CA ML-DSA seed record has {} bytes, expected 33",
+            bytes.len()
+        )));
+    }
+    let dsa = match bytes[0] {
+        65 => PqcDsa::MlDsa65,
+        87 => PqcDsa::MlDsa87,
+        b => {
+            return Err(Error::Other(format!(
+                "persisted CA ML-DSA seed record has unknown level byte {b}"
+            )))
+        }
+    };
+    Ok((dsa, bytes[1..].to_vec()))
 }
 
 /// Identity a coordinator uses when none is configured — a single-
@@ -50,6 +92,7 @@ impl Bundle {
             ca: Arc::new(ca),
             cert_pem: issued.cert_pem,
             key_pem: issued.key_pem,
+            ca_migration: CaMigration::None,
         })
     }
 
@@ -76,23 +119,47 @@ impl Bundle {
     /// [`crate::Error::SecretLocked`]; a legacy plaintext key record is used
     /// as found (and sealed when a keyring is configured), but no new
     /// plaintext copy is ever written. Any other unreadable key fails.
+    ///
+    /// The CA's ML-DSA key is persisted as a 33-byte seed record (level byte
+    /// and seed) sealed under `ring`, written before the ECDSA key and the
+    /// cert. Invariant: a persisted root that declares an ML-DSA key is never
+    /// paired with a freshly generated one; a new key is generated only when
+    /// the root declares none. A declared key whose seed is missing, a seed
+    /// level that differs from `dsa` or from the root's, or any unreadable
+    /// seed record is an error. A root with no ML-DSA key is re-issued with
+    /// one (same ECDSA key, subject and validity), reported in
+    /// [`Bundle::ca_migration`]; with no keyring that key is in memory only.
     pub fn load_or_create_coordinator_bundle(
         store: &helion_persistence::Store,
         ring: Option<&helion_secretstore::KeyRing>,
         identity: &str,
+        dsa: PqcDsa,
     ) -> Result<Self> {
+        let seed_plain = helion_persistence::ca_mldsa_seed_key();
+        let seed_enc = helion_persistence::ca_mldsa_seed_enc_key();
+        let mut migration = CaMigration::None;
         let cert_key = helion_persistence::ca_cert_key();
         let plain_key = helion_persistence::ca_key_key();
         let enc_key = helion_persistence::ca_key_enc_key();
 
         let ca = match store.get_raw(&cert_key) {
             Err(helion_persistence::Error::NotFound) => {
-                let ca = CA::new(None)?;
+                let ca = CA::new_with_mldsa(None, dsa)?;
                 // Without a keyring the key could only be stored plaintext,
                 // so persist nothing and keep this boot's CA in memory only.
                 let Some(ring) = ring else {
-                    return Self::from_ca(ca, identity);
+                    return Self::from_ca(ca, identity, migration);
                 };
+                let kp = ca
+                    .mldsa_keypair()
+                    .ok_or_else(|| Error::Other("fresh CA has no ML-DSA key".into()))?;
+                put_sealed_secret(
+                    store,
+                    Some(ring),
+                    &seed_plain,
+                    &seed_enc,
+                    &encode_mldsa_seed(kp.dsa(), kp.seed()),
+                )?;
                 let key_pem = ca
                     .key_pem()
                     .ok_or_else(|| Error::Other("fresh CA has no private key".into()))?;
@@ -115,26 +182,104 @@ impl Bundle {
                 };
                 let key_pem = String::from_utf8(sealed.plaintext.clone())
                     .map_err(|e| Error::Other(format!("persisted CA key is not UTF-8: {e}")))?;
-                let ca = CA::from_pem(&cert_pem, &key_pem)?;
+                let base = CA::from_pem(&cert_pem, &key_pem)?;
+                let anchor = helion_pqcrypto::cosign::parse_anchor_public_key(base.cert_der())?;
                 // Only ever re-seal under a keyring: a plaintext key record
                 // found without one is used as is, never rewritten.
                 if let (true, Some(ring)) = (sealed.needs_migration, ring) {
                     put_sealed_secret(store, Some(ring), &plain_key, &enc_key, &sealed.plaintext)?;
                 }
-                ca
+                let seed = match get_sealed_secret(store, ring, &seed_plain, &seed_enc) {
+                    Ok(s) => Some(s),
+                    Err(Error::Persistence(helion_persistence::Error::NotFound)) => {
+                        // A present but unreadable :enc record reads as
+                        // absent above; never treat it as "no seed".
+                        match store.get_raw(&seed_enc) {
+                            Err(helion_persistence::Error::NotFound) => None,
+                            Ok(_) => {
+                                return Err(Error::Other(
+                                    "persisted CA ML-DSA seed record is unreadable; refusing to mint a replacement".into(),
+                                ))
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    Err(e) => return Err(e),
+                };
+                let loaded = match &seed {
+                    Some(s) => {
+                        let (level, bytes) = decode_mldsa_seed(&s.plaintext)?;
+                        if level != dsa || anchor.as_ref().is_some_and(|a| a.dsa() != level) {
+                            return Err(Error::Other(format!(
+                                "HELION_PQC_DSA={} but the persisted CA ML-DSA key is level {}; re-keying is not automatic",
+                                dsa.level(),
+                                level.level()
+                            )));
+                        }
+                        Some(Arc::new(MlDsaKeyPair::from_seed(level, &bytes)?))
+                    }
+                    None => None,
+                };
+                match (anchor.is_some(), loaded) {
+                    (true, Some(kp)) => {
+                        let ca = CA::from_pem_with_mldsa(&cert_pem, &key_pem, kp)?;
+                        if let (Some(s), Some(ring)) = (&seed, ring) {
+                            if s.needs_migration {
+                                put_sealed_secret(store, Some(ring), &seed_plain, &seed_enc, &s.plaintext)?;
+                            }
+                        }
+                        ca
+                    }
+                    (true, None) => {
+                        return Err(Error::Other(
+                            "persisted CA cert declares an ML-DSA key but its seed record is missing; refusing to mint a replacement".into(),
+                        ))
+                    }
+                    (false, Some(kp)) => {
+                        // Crash after the seed write, before the cert write.
+                        let ca = CA::reissue_with_mldsa(&cert_pem, &key_pem, kp)?;
+                        store.put_raw(&cert_key, ca.cert_pem().as_bytes())?;
+                        migration = CaMigration::MlDsaAdded;
+                        ca
+                    }
+                    (false, None) => {
+                        let kp = Arc::new(MlDsaKeyPair::generate_for(dsa)?);
+                        match ring {
+                            Some(ring) => {
+                                put_sealed_secret(
+                                    store,
+                                    Some(ring),
+                                    &seed_plain,
+                                    &seed_enc,
+                                    &encode_mldsa_seed(kp.dsa(), kp.seed()),
+                                )?;
+                                let ca = CA::reissue_with_mldsa(&cert_pem, &key_pem, kp)?;
+                                store.put_raw(&cert_key, ca.cert_pem().as_bytes())?;
+                                migration = CaMigration::MlDsaAdded;
+                                ca
+                            }
+                            None => {
+                                // The seed must not be written plaintext.
+                                migration = CaMigration::MlDsaAddedUnpersisted;
+                                CA::reissue_with_mldsa(&cert_pem, &key_pem, kp)?
+                            }
+                        }
+                    }
+                }
             }
         };
 
-        Self::from_ca(ca, identity)
+        Self::from_ca(ca, identity, migration)
     }
 
     /// Issues the coordinator cert for `identity` from `ca`.
-    fn from_ca(ca: CA, identity: &str) -> Result<Self> {
+    fn from_ca(ca: CA, identity: &str, ca_migration: CaMigration) -> Result<Self> {
         let issued = ca.issue_node_cert(identity, &[])?;
         Ok(Bundle {
             ca: Arc::new(ca),
             cert_pem: issued.cert_pem,
             key_pem: issued.key_pem,
+            ca_migration,
         })
     }
 
@@ -147,6 +292,7 @@ impl Bundle {
             ca,
             cert_pem: issued.cert_pem,
             key_pem: issued.key_pem,
+            ca_migration: CaMigration::None,
         })
     }
 
@@ -204,7 +350,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = helion_persistence::Store::open(dir.path().join("db")).expect("open");
         let first =
-            Bundle::load_or_create_coordinator_bundle(&store, None, DEFAULT_COORDINATOR_IDENTITY)
+            Bundle::load_or_create_coordinator_bundle(&store, None, DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65)
                 .unwrap();
         for key in [
             helion_persistence::ca_cert_key(),
@@ -217,7 +363,7 @@ mod tests {
             ));
         }
         let second =
-            Bundle::load_or_create_coordinator_bundle(&store, None, DEFAULT_COORDINATOR_IDENTITY)
+            Bundle::load_or_create_coordinator_bundle(&store, None, DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65)
                 .unwrap();
         assert_ne!(first.ca.cert_pem(), second.ca.cert_pem());
     }
@@ -278,7 +424,7 @@ mod tests {
         let first = Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(7)),
-            DEFAULT_COORDINATOR_IDENTITY,
+            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
         )
         .unwrap();
         assert_eq!(
@@ -296,7 +442,7 @@ mod tests {
         let second = Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(7)),
-            DEFAULT_COORDINATOR_IDENTITY,
+            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
         )
         .unwrap();
         assert_eq!(second.ca.cert_pem(), first.ca.cert_pem());
@@ -327,7 +473,7 @@ mod tests {
         let first = Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(7)),
-            DEFAULT_COORDINATOR_IDENTITY,
+            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
         )
         .unwrap();
         let cert_before = store.get_raw(&helion_persistence::ca_cert_key()).unwrap();
@@ -336,7 +482,7 @@ mod tests {
         let second = Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(9)),
-            DEFAULT_COORDINATOR_IDENTITY,
+            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
         );
         assert!(matches!(&second, Err(e) if !matches!(e, Error::SecretLocked)));
         assert_eq!(
@@ -351,7 +497,7 @@ mod tests {
         let third = Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(7)),
-            DEFAULT_COORDINATOR_IDENTITY,
+            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
         )
         .unwrap();
         assert_eq!(third.ca.cert_pem(), first.ca.cert_pem());
@@ -365,14 +511,14 @@ mod tests {
         Bundle::load_or_create_coordinator_bundle(
             &store,
             Some(&kek_ring(7)),
-            DEFAULT_COORDINATOR_IDENTITY,
+            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
         )
         .unwrap();
         let cert_before = store.get_raw(&helion_persistence::ca_cert_key()).unwrap();
         let second = Bundle::load_or_create_coordinator_bundle(
             &store,
             None,
-            DEFAULT_COORDINATOR_IDENTITY,
+            DEFAULT_COORDINATOR_IDENTITY, PqcDsa::MlDsa65,
         );
         assert!(matches!(second, Err(Error::SecretLocked)));
         assert_eq!(
