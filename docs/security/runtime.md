@@ -290,8 +290,12 @@ documentation; it has not been run here.
 declared outputs after the job ends. On Unix the Rust node refuses an output
 if its path below the working directory, or the working directory itself, is a
 symlink, if it is not a regular file, or if it has more than one hard link, so
-a job cannot make the node upload a file the job could not read. The Go node
-checks only the last part of the path, so it still follows a symlinked folder.
+a job cannot make the node upload a file the job could not read. The node also
+records the working directory's device and inode when it makes it, and refuses
+uploads if the path no longer leads to that directory, so a swapped parent
+folder is refused too. At most the size checked on the opened file is uploaded.
+These refusals and the size limit are tested on Linux. The Go node checks only
+the last part of the path, so it still follows a symlinked folder.
 
 **Not covered.**
 

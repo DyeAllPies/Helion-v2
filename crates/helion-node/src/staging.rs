@@ -64,6 +64,9 @@ pub enum StagingError {
 
 type Result<T> = std::result::Result<T, StagingError>;
 
+/// Device and inode of a directory, which name it however its path changes.
+type DirId = (u64, u64);
+
 fn other(msg: impl Into<String>) -> StagingError {
     StagingError::Other(msg.into())
 }
@@ -118,10 +121,11 @@ impl Stager {
         inputs: &[ArtifactBinding],
         outputs: &[ArtifactBinding],
     ) -> Result<Prepared> {
-        let workdir = self.mint_workdir(job_id, working_dir)?;
+        let (workdir, workdir_id) = self.mint_workdir(job_id, working_dir)?;
 
         let mut prepared = Prepared {
             working_dir: workdir,
+            workdir_id,
             env_additions: HashMap::with_capacity(inputs.len() + outputs.len()),
             job_id: job_id.to_string(),
             outputs: outputs.to_vec(),
@@ -176,7 +180,12 @@ impl Stager {
         let mut resolved = Vec::with_capacity(prepared.outputs.len());
         for output in &prepared.outputs {
             let r = self
-                .upload(&prepared.job_id, output, &prepared.working_dir)
+                .upload(
+                    &prepared.job_id,
+                    output,
+                    &prepared.working_dir,
+                    prepared.workdir_id,
+                )
                 .await
                 .map_err(|e| other(format!("output {}: {e}", output.name)))?;
             resolved.push(r);
@@ -221,12 +230,13 @@ impl Stager {
         Ok(removed)
     }
 
-    fn mint_workdir(&self, job_id: &str, suffix: &str) -> Result<PathBuf> {
+    fn mint_workdir(&self, job_id: &str, suffix: &str) -> Result<(PathBuf, DirId)> {
         std::fs::create_dir_all(&self.work_root)
             .map_err(|e| other(format!("create work root: {e}")))?;
-        let base = self.work_root.join(sanitise_job_dir_name(job_id, suffix));
-        match std::fs::create_dir(&base) {
-            Ok(()) => Ok(base),
+        let name = sanitise_job_dir_name(job_id, suffix);
+        let base = self.work_root.join(&name);
+        match create_workdir(&self.work_root, &name) {
+            Ok(id) => Ok((base, id)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(other(format!("workdir {} already exists", base.display())))
             }
@@ -294,6 +304,9 @@ impl Stager {
     /// part below the workdir (or in the workdir's last component), reads
     /// type and size from the opened handle, pushes that same handle into
     /// the store under a job-scoped key, and reports back size + sha256.
+    /// On Unix the workdir must still be the directory `workdir_id` names.
+    /// At most the size read from the handle is uploaded, so a file that
+    /// grows after the size check cannot pass the cap.
     /// An output path that points outside the workdir must not end up in
     /// the artifact store.
     async fn upload(
@@ -301,6 +314,7 @@ impl Stager {
         job_id: &str,
         binding: &ArtifactBinding,
         workdir: &Path,
+        workdir_id: DirId,
     ) -> Result<ResolvedOutput> {
         let full = safe_join(workdir, &binding.local_path)
             .map_err(|e| other(format!("output {}: {e}", binding.name)))?;
@@ -313,7 +327,8 @@ impl Stager {
             .collect();
 
         let wd = workdir.to_path_buf();
-        let joined = tokio::task::spawn_blocking(move || open_output_nofollow(&wd, &parts));
+        let joined =
+            tokio::task::spawn_blocking(move || open_output_nofollow(&wd, workdir_id, &parts));
         let opened = joined.await.map_err(|e| other(format!("open task: {e}")))?;
         let std_file = opened.map_err(|e| map_open_error(&e, &binding.local_path))?;
 
@@ -344,7 +359,7 @@ impl Stager {
             )));
         }
 
-        let mut file = File::from_std(std_file);
+        let mut file = tokio::io::AsyncReadExt::take(File::from_std(std_file), metadata.len());
         let key = format!("jobs/{job_id}/{}", binding.local_path.replace('\\', "/"));
         let uri = self
             .store
@@ -372,6 +387,7 @@ pub struct Prepared {
     /// `HELION_INPUT_<NAME>` / `HELION_OUTPUT_<NAME>` entries to merge
     /// into the job's env.
     pub env_additions: HashMap<String, String>,
+    workdir_id: DirId,
     job_id: String,
     outputs: Vec<ArtifactBinding>,
     keep: bool,
@@ -391,17 +407,58 @@ impl Drop for Prepared {
     }
 }
 
+/// Creates `<root>/<name>` and returns its identity. Both steps go through
+/// one handle on `root`, so swapping the work root between them does not
+/// change which directory is identified. `root` itself may be a symlink.
+#[cfg(unix)]
+fn create_workdir(root: &Path, name: &str) -> std::io::Result<DirId> {
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let root = std::fs::File::open(root)?;
+    let name = CString::new(name).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+    // SAFETY: `root` is a live descriptor, `name` a valid C string.
+    if unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o777) } < 0 {
+        return Err(Error::last_os_error());
+    }
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: as above; the result is checked.
+    let fd = unsafe { libc::openat(root.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened descriptor we own.
+    let dir = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let metadata = dir.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Non-Unix fallback: no identity is recorded.
+#[cfg(not(unix))]
+fn create_workdir(root: &Path, name: &str) -> std::io::Result<DirId> {
+    std::fs::create_dir(root.join(name))?;
+    Ok((0, 0))
+}
+
 /// Opens `<workdir>/<parts...>` read-only, walking with `openat` and
 /// `O_NOFOLLOW` on the workdir's last component and on every part, so a
 /// symlink in any of them fails (ELOOP on Linux) instead of being followed.
 /// A symlinked work root above the workdir still works. The last part is
 /// opened `O_NONBLOCK` so a FIFO returns at once; the caller's type check
-/// then refuses it.
+/// then refuses it. The opened workdir must have the identity `expected`,
+/// which also refuses a swapped parent of the workdir.
 #[cfg(unix)]
-fn open_output_nofollow(workdir: &Path, parts: &[String]) -> std::io::Result<std::fs::File> {
+fn open_output_nofollow(
+    workdir: &Path,
+    expected: DirId,
+    parts: &[String],
+) -> std::io::Result<std::fs::File> {
     use std::ffi::CString;
     use std::io::{Error, ErrorKind};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
     fn cstr(bytes: &[u8]) -> std::io::Result<CString> {
@@ -420,7 +477,12 @@ fn open_output_nofollow(workdir: &Path, parts: &[String]) -> std::io::Result<std
         return Err(Error::last_os_error());
     }
     // SAFETY: `fd` is a freshly opened descriptor we own.
-    let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    let root_dir = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let metadata = root_dir.metadata()?;
+    if (metadata.dev(), metadata.ino()) != expected {
+        return Err(Error::other("working directory was replaced"));
+    }
+    let mut dir = OwnedFd::from(root_dir);
 
     for part in dirs {
         let name = cstr(part.as_bytes())?;
@@ -448,7 +510,11 @@ fn open_output_nofollow(workdir: &Path, parts: &[String]) -> std::io::Result<std
 /// open. It does NOT stop a swap between the check and the open and may
 /// miss Windows junctions; the real guarantee is Unix only.
 #[cfg(not(unix))]
-fn open_output_nofollow(workdir: &Path, parts: &[String]) -> std::io::Result<std::fs::File> {
+fn open_output_nofollow(
+    workdir: &Path,
+    _expected: DirId,
+    parts: &[String],
+) -> std::io::Result<std::fs::File> {
     let mut cur = workdir.to_path_buf();
     let check = |p: &Path| -> std::io::Result<()> {
         if std::fs::symlink_metadata(p)?.is_symlink() {
@@ -716,6 +782,248 @@ mod tests {
             let err = stager.finalize(prepared, true).await.unwrap_err();
             assert!(err.to_string().contains("symlink"));
         }
+    }
+
+    // --- output uploads stay inside the working directory (#228) -----------
+
+    #[cfg(unix)]
+    const MODEL: &str = "out/model.bin";
+
+    /// A directory outside every working directory, holding a secret.
+    #[cfg(unix)]
+    fn outside_dir() -> tempfile::TempDir {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), b"node-secret").unwrap();
+        outside
+    }
+
+    #[cfg(unix)]
+    fn put_file(path: &Path, body: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn holds_regular_file(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|entry| {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            kind.is_file() || (kind.is_dir() && holds_regular_file(&entry.path()))
+        })
+    }
+
+    #[cfg(unix)]
+    async fn prepare_output(stager: &Stager, local_path: &str) -> Prepared {
+        let outputs = vec![binding("MODEL", "", local_path, "")];
+        stager.prepare("job-out", "", &[], &outputs).await.unwrap()
+    }
+
+    #[cfg(unix)]
+    async fn assert_refused(
+        stager: &Stager,
+        prepared: Prepared,
+        artifacts_dir: &Path,
+        reason: &str,
+    ) {
+        let err = stager.finalize(prepared, true).await.unwrap_err();
+        assert!(err.to_string().contains(reason), "unexpected error: {err}");
+        assert!(!holds_regular_file(artifacts_dir), "something was stored");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_file_linked_outside_is_refused() {
+        let (artifacts_dir, _work_dir, stager) = fixture().await;
+        let outside = outside_dir();
+        let prepared = prepare_output(&stager, MODEL).await;
+        std::os::unix::fs::symlink(
+            outside.path().join("secret"),
+            prepared.working_dir.join(MODEL),
+        )
+        .unwrap();
+
+        assert_refused(&stager, prepared, artifacts_dir.path(), "symlink").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_folder_linked_outside_is_refused() {
+        let (artifacts_dir, _work_dir, stager) = fixture().await;
+        let outside = outside_dir();
+        put_file(&outside.path().join("model.bin"), b"node-secret");
+        let prepared = prepare_output(&stager, MODEL).await;
+        let folder = prepared.working_dir.join("out");
+        std::fs::remove_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
+
+        assert_refused(&stager, prepared, artifacts_dir.path(), "symlink").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parent_of_output_folder_linked_outside_is_refused() {
+        let (artifacts_dir, _work_dir, stager) = fixture().await;
+        let outside = outside_dir();
+        put_file(&outside.path().join("b/model.bin"), b"node-secret");
+        let prepared = prepare_output(&stager, "a/b/model.bin").await;
+        let parent = prepared.working_dir.join("a");
+        std::fs::remove_dir_all(&parent).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &parent).unwrap();
+
+        assert_refused(&stager, prepared, artifacts_dir.path(), "symlink").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn working_dir_linked_outside_is_refused() {
+        let (artifacts_dir, _work_dir, stager) = fixture().await;
+        let outside = outside_dir();
+        put_file(&outside.path().join(MODEL), b"node-secret");
+        let prepared = prepare_output(&stager, MODEL).await;
+        std::fs::remove_dir_all(&prepared.working_dir).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &prepared.working_dir).unwrap();
+
+        assert_refused(&stager, prepared, artifacts_dir.path(), "symlink").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn work_root_swapped_under_the_working_dir_is_refused() {
+        let (artifacts_dir, _work_dir, fixture_stager) = fixture().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let stager = Stager::new(fixture_stager.store.clone(), root.clone(), false);
+        let outside = outside_dir();
+        let prepared = prepare_output(&stager, MODEL).await;
+        std::fs::rename(&root, tmp.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &root).unwrap();
+        let decoy = outside
+            .path()
+            .join(prepared.working_dir.file_name().unwrap());
+        put_file(&decoy.join(MODEL), b"node-secret");
+
+        assert_refused(&stager, prepared, artifacts_dir.path(), "replaced").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nested_regular_output_uploads() {
+        let (_artifacts_dir, _work_dir, stager) = fixture().await;
+        let prepared = prepare_output(&stager, "a/b/c/model.bin").await;
+        std::fs::write(prepared.working_dir.join("a/b/c/model.bin"), b"weights").unwrap();
+
+        let resolved = stager.finalize(prepared, true).await.unwrap();
+        assert_eq!(resolved[0].size, 7);
+        let mut stored = Vec::new();
+        let mut reader = stager.store.get(&resolved[0].uri).await.unwrap();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut stored)
+            .await
+            .unwrap();
+        assert_eq!(stored, b"weights");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hard_linked_output_is_refused() {
+        let (artifacts_dir, _work_dir, stager) = fixture().await;
+        let outside = outside_dir();
+        let prepared = prepare_output(&stager, MODEL).await;
+        std::fs::hard_link(
+            outside.path().join("secret"),
+            prepared.working_dir.join(MODEL),
+        )
+        .unwrap();
+
+        assert_refused(&stager, prepared, artifacts_dir.path(), "hard link").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fifo_output_is_refused_without_hanging() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let (artifacts_dir, _work_dir, stager) = fixture().await;
+        let prepared = prepare_output(&stager, MODEL).await;
+        let fifo = prepared.working_dir.join(MODEL);
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated string; the result is checked.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        // Pinned and passed by reference: dropping the future would drop
+        // `Prepared`, unlink the FIFO and leave the blocking open stuck.
+        let mut fut = std::pin::pin!(stager.finalize(prepared, true));
+        let Ok(result) = tokio::time::timeout(Duration::from_secs(5), &mut fut).await else {
+            // A writer releases the stuck open, or the runtime never shuts down.
+            let _writer = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
+            panic!("finalize hung on a FIFO output");
+        };
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+        assert!(!holds_regular_file(artifacts_dir.path()));
+    }
+
+    /// Appends to the output file between the size check and the read.
+    #[cfg(unix)]
+    struct GrowingStore {
+        inner: LocalStore,
+        work_root: PathBuf,
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Store for GrowingStore {
+        async fn put(
+            &self,
+            key: &str,
+            reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            size: Option<u64>,
+        ) -> helion_artifacts::Result<Uri> {
+            let output = self.work_root.join("job-out").join(MODEL);
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(output)
+                .unwrap();
+            std::io::Write::write_all(&mut file, b"appended-later").unwrap();
+            self.inner.put(key, reader, size).await
+        }
+        async fn get(
+            &self,
+            uri: &Uri,
+        ) -> helion_artifacts::Result<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>> {
+            self.inner.get(uri).await
+        }
+        async fn stat(&self, uri: &Uri) -> helion_artifacts::Result<helion_artifacts::Metadata> {
+            self.inner.stat(uri).await
+        }
+        async fn delete(&self, uri: &Uri) -> helion_artifacts::Result<()> {
+            self.inner.delete(uri).await
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_growing_after_the_size_check_uploads_only_that_size() {
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let store = GrowingStore {
+            inner: LocalStore::new(artifacts_dir.path().to_str().unwrap())
+                .await
+                .unwrap(),
+            work_root: work_dir.path().to_path_buf(),
+        };
+        let stager = Stager::new(Arc::new(store), work_dir.path().to_path_buf(), false);
+        let prepared = prepare_output(&stager, MODEL).await;
+        std::fs::write(prepared.working_dir.join(MODEL), b"weights").unwrap();
+
+        let resolved = stager.finalize(prepared, true).await.unwrap();
+        assert_eq!(resolved[0].size, 7);
     }
 
     // --- sweep (ported from sweep_test.go) ---------------------------------
