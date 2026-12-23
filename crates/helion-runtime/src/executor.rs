@@ -100,19 +100,17 @@ impl Executor {
             let disabled = std::env::var("HELION_RUNTIME_SECCOMP")
                 .map(|v| v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("disabled"))
                 .unwrap_or(false);
-            if disabled {
-                tracing::warn!(
-                    "seccomp filter disabled via HELION_RUNTIME_SECCOMP={} (opt-in; reduces isolation)",
-                    std::env::var("HELION_RUNTIME_SECCOMP").unwrap_or_default()
-                );
-                None
-            } else {
-                match crate::seccomp_filter::build_allowlist() {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        tracing::warn!("seccomp compile failed: {}", e);
-                        None
-                    }
+            match seccomp_program(disabled, crate::seccomp_filter::build_allowlist) {
+                Ok(p) => p,
+                Err(e) => {
+                    return RunResponse {
+                        job_id: req.job_id.clone(),
+                        exit_code: -1,
+                        error: format!(
+                            "seccomp filter failed to compile, job not started (set HELION_RUNTIME_SECCOMP=off to run without it): {e}"
+                        ),
+                        ..Default::default()
+                    };
                 }
             }
         };
@@ -241,6 +239,27 @@ impl Executor {
             error: String::new(),
             kill_reason,
         }
+    }
+}
+
+/// Decide the seccomp program for a job. `disabled` (the operator's
+/// HELION_RUNTIME_SECCOMP switch) yields no filter with a warning; otherwise a
+/// filter that fails to build is an error, so the job is not started unfiltered.
+#[cfg(target_os = "linux")]
+fn seccomp_program(
+    disabled: bool,
+    build: impl FnOnce() -> anyhow::Result<seccompiler::BpfProgram>,
+) -> Result<Option<seccompiler::BpfProgram>, String> {
+    if disabled {
+        tracing::warn!(
+            "seccomp filter disabled via HELION_RUNTIME_SECCOMP={} (opt-in; reduces isolation)",
+            std::env::var("HELION_RUNTIME_SECCOMP").unwrap_or_default()
+        );
+        return Ok(None);
+    }
+    match build() {
+        Ok(p) => Ok(Some(p)),
+        Err(e) => Err(e.to_string()),
     }
 }
 
