@@ -2119,6 +2119,14 @@ async fn node_reliability_federation_aggregate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::server::{ClientHello, ResolvesServerCert};
+    use rustls::sign::CertifiedKey;
+    use rustls::{NamedGroup, ServerConfig, ServerConnection};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{mpsc, Arc, Mutex};
 
     fn params(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
         pairs
@@ -2507,5 +2515,145 @@ mod tests {
             ],
         )];
         assert_eq!(merge_retry_effectiveness_rows(batches).len(), 2);
+    }
+
+    /// What the server saw of one client handshake.
+    struct Seen {
+        offered: Vec<NamedGroup>,
+        negotiated: Option<NamedGroup>,
+        error: Option<rustls::Error>,
+    }
+
+    /// Records the groups the ClientHello offers, then answers with `key`.
+    #[derive(Debug)]
+    struct RecordGroups {
+        offered: Arc<Mutex<Vec<NamedGroup>>>,
+        key: Arc<CertifiedKey>,
+    }
+
+    impl ResolvesServerCert for RecordGroups {
+        fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            *self.offered.lock().unwrap() = hello.named_groups().unwrap_or_default().to_vec();
+            Some(self.key.clone())
+        }
+    }
+
+    /// Drives one server handshake over `sock` with only `kx_groups`.
+    fn observe(
+        sock: &mut TcpStream,
+        kx_groups: Vec<&'static dyn SupportedKxGroup>,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> Seen {
+        let provider = Arc::new(CryptoProvider {
+            kx_groups,
+            ..aws_lc_rs::default_provider()
+        });
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let resolver = RecordGroups {
+            offered: offered.clone(),
+            key: Arc::new(CertifiedKey::from_der(vec![cert], key, &provider).unwrap()),
+        };
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver));
+        let mut conn = ServerConnection::new(Arc::new(config)).unwrap();
+        let mut error = None;
+        while conn.is_handshaking() {
+            if let Err(e) = conn.complete_io(sock) {
+                error = Some(
+                    *e.into_inner()
+                        .expect("a TLS error, not a socket error")
+                        .downcast::<rustls::Error>()
+                        .expect("a rustls error"),
+                );
+                break;
+            }
+        }
+        let offered = offered.lock().unwrap().clone();
+        Seen {
+            offered,
+            negotiated: conn.negotiated_key_exchange_group().map(|g| g.name()),
+            error,
+        }
+    }
+
+    fn hybrid_only() -> Vec<&'static dyn SupportedKxGroup> {
+        vec![aws_lc_rs::kx_group::X25519MLKEM768]
+    }
+
+    fn classical_only() -> Vec<&'static dyn SupportedKxGroup> {
+        use aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
+        vec![X25519, SECP256R1, SECP384R1]
+    }
+
+    /// Sends one request from the federation client to a peer limited to
+    /// `kx_groups`. The client refuses the peer's certificate (it trusts webpki
+    /// roots only), after the server has chosen the group.
+    async fn federation_handshake(
+        strict: bool,
+        kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> Seen {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cert = helion_pqcrypto::ca::CA::new(None)
+            .unwrap()
+            .issue_node_cert("localhost-server", &[])
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let mut sock = sock.unwrap();
+                sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .unwrap();
+                let seen = observe(
+                    &mut sock,
+                    kx_groups.clone(),
+                    CertificateDer::from_pem_slice(cert.cert_pem.as_bytes()).unwrap(),
+                    PrivateKeyDer::from_pem_slice(cert.key_pem.as_bytes()).unwrap(),
+                );
+                if tx.send(seen).is_err() {
+                    break;
+                }
+            }
+        });
+        let sent = federation_http_client(strict)
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await;
+        assert!(sent.is_err());
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn federation_client_negotiates_hybrid_with_hybrid_only_peer_in_both_modes() {
+        for strict in [false, true] {
+            let seen = federation_handshake(strict, hybrid_only()).await;
+            assert_eq!(seen.offered.first(), Some(&NamedGroup::X25519MLKEM768));
+            assert_eq!(
+                seen.negotiated,
+                Some(NamedGroup::X25519MLKEM768),
+                "strict={strict}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn federation_client_falls_back_to_x25519_with_classical_only_peer() {
+        let seen = federation_handshake(false, classical_only()).await;
+        assert_eq!(seen.negotiated, Some(NamedGroup::X25519));
+    }
+
+    #[tokio::test]
+    async fn strict_federation_client_refuses_classical_only_peer() {
+        let seen = federation_handshake(true, classical_only()).await;
+        assert_eq!(
+            seen.error,
+            Some(rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::NoKxGroupsInCommon
+            ))
+        );
     }
 }
