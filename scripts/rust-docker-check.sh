@@ -43,8 +43,20 @@
 #   ./scripts/rust-docker-check.sh clippy -p helion-api -- -D warnings
 #   ./scripts/rust-docker-check.sh test -p helion-persistence
 #
-# With no args, runs build + clippy + test for the whole workspace (same
-# as test-rust-docker.sh, but cached).
+# With no args, runs build + clippy + test for the whole workspace: the
+# stages of test-rust-docker.sh, but cached, and with --keep-going (build,
+# clippy) and --no-fail-fast (test) so one run reports every crate. `cargo
+# test` has no stable --keep-going, so a test target that does not compile
+# still stops the test stage. A failing stage stops the later ones.
+#
+# Output:
+#   Each run writes its full logs to its own directory under
+#   .tmp/rust-docker-check/ in the checkout (build.log, clippy.log, test.log;
+#   cargo.log when arguments are given). The path is printed at the start.
+#   The logs are written as the stage runs, so a slow or hung stage can be
+#   followed with `tail -f`. stdout holds only a summary of each stage: the
+#   exit code, the failed tests and first error lines, and the log's tail.
+#   Run directories accumulate and may be deleted at any time.
 
 set -euo pipefail
 
@@ -96,14 +108,42 @@ fi
 echo "==> Ensuring $BASE_IMAGE is up to date"
 docker build -q -f "$ROOT_DIR/Dockerfile.rust-dev-base" -t "$BASE_IMAGE" "$ROOT_DIR" >/dev/null
 
-CMD="cargo build --workspace"
-CLIPPY_CMD="cargo clippy --workspace -- -D warnings"
-TEST_CMD="cargo test --workspace"
+# `cargo test` has no stable --keep-going, so a test target that does not
+# compile still stops the test stage.
+CMD="cargo build --workspace --keep-going"
+CLIPPY_CMD="cargo clippy --workspace --keep-going -- -D warnings"
+TEST_CMD="cargo test --workspace --no-fail-fast"
+BUILD_LOG="build"
 if [ "$#" -gt 0 ]; then
   CMD="cargo $*"
+  BUILD_LOG="cargo"
   CLIPPY_CMD=""
   TEST_CMD=""
 fi
+
+# One directory per run: no stale or shared log. Made on the host, so a Linux
+# user owns it.
+RUN_REL=".tmp/rust-docker-check/$(date +%Y%m%d-%H%M%S)-$$"
+mkdir -p "$ROOT_DIR/$RUN_REL"
+LOG_HOST="$(cygpath -m "$ROOT_DIR/$RUN_REL" 2>/dev/null || printf '%s' "$ROOT_DIR/$RUN_REL")"
+echo "==> Full logs: $LOG_HOST"
+
+# Runs inside the container. A quoted heredoc, so nothing in it needs escaping
+# for the `bash -c "..."` string it is interpolated into.
+summarize_fn="$(cat <<'SUMMARY'
+summarize() {  # log file, exit code
+  if [ "$2" -ne 0 ]; then
+    echo '--- failed tests ---'
+    # All of them, no line-number prefix: readers of cargo output match these at column 0.
+    grep -a -E '^test .* \.\.\. FAILED$' "$1"
+    echo '--- error, panic and result lines (first 40) ---'
+    grep -a -n -E '^error|panicked at|^test result: FAILED' "$1" | head -n 40
+  fi
+  echo "--- last 20 of $(wc -l < "$1") lines of $1 ---"
+  tail -n 20 "$1"
+}
+SUMMARY
+)"
 
 echo "==> Running in Docker ($BASE_IMAGE), registry+git shared, target volume $TARGET_VOL"
 MSYS_NO_PATHCONV=1 docker run --rm \
@@ -116,20 +156,21 @@ MSYS_NO_PATHCONV=1 docker run --rm \
   "$BASE_IMAGE" \
   bash -c "
     set -uo pipefail
-    $CMD > /tmp/build.log 2>&1 && BUILD_EXIT=0 || BUILD_EXIT=\$?
+    $summarize_fn
+    $CMD > $RUN_REL/$BUILD_LOG.log 2>&1 && BUILD_EXIT=0 || BUILD_EXIT=\$?
     echo BUILD_EXIT=\$BUILD_EXIT
-    tail -n 200 /tmp/build.log
+    summarize $RUN_REL/$BUILD_LOG.log \$BUILD_EXIT
     if [ \$BUILD_EXIT -ne 0 ]; then exit \$BUILD_EXIT; fi
     if [ -n '$CLIPPY_CMD' ]; then
-      $CLIPPY_CMD > /tmp/clippy.log 2>&1 && CLIPPY_EXIT=0 || CLIPPY_EXIT=\$?
+      $CLIPPY_CMD > $RUN_REL/clippy.log 2>&1 && CLIPPY_EXIT=0 || CLIPPY_EXIT=\$?
       echo CLIPPY_EXIT=\$CLIPPY_EXIT
-      tail -n 200 /tmp/clippy.log
+      summarize $RUN_REL/clippy.log \$CLIPPY_EXIT
       if [ \$CLIPPY_EXIT -ne 0 ]; then exit \$CLIPPY_EXIT; fi
     fi
     if [ -n '$TEST_CMD' ]; then
-      $TEST_CMD > /tmp/test.log 2>&1 && TEST_EXIT=0 || TEST_EXIT=\$?
+      $TEST_CMD > $RUN_REL/test.log 2>&1 && TEST_EXIT=0 || TEST_EXIT=\$?
       echo TEST_EXIT=\$TEST_EXIT
-      tail -n 200 /tmp/test.log
+      summarize $RUN_REL/test.log \$TEST_EXIT
       if [ \$TEST_EXIT -ne 0 ]; then exit \$TEST_EXIT; fi
     fi
   "
