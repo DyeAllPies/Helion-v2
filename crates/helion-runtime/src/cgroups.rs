@@ -257,7 +257,7 @@ mod tests {
     //   HELION_RUNTIME_SECCOMP=off HELION_RUNTIME_SANDBOX=off \
     //     cargo test -p helion-runtime real_cgroup -- --ignored --test-threads=1
     //
-    // SECCOMP=off: the default filter kills the scripts' `sleep` and `cat`.
+    // SECCOMP=off: these tests have not been run with the filter on.
     // SANDBOX=off: a kernel without Landlock would otherwise refuse the jobs.
     // Swap must be off (docker: --memory-swap equal to --memory), or the OOM
     // test's job swaps instead of being killed.

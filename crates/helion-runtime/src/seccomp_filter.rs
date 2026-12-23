@@ -243,6 +243,8 @@ fn allowed_syscalls() -> Vec<i64> {
 /// `/bin/sh -c` scripts that must run under the default filter. They chain
 /// with `&&`: a filter kill ends only the child that made the call, so the
 /// script itself has to fail with it.
+/// A script must not leave the process group (no `setsid`, `set -m` or
+/// daemonising), because the tracer waits on that group.
 #[cfg(test)]
 pub(crate) const ORDINARY_JOBS: &[&str] = &[
     "sleep 0.1 && echo ok",
@@ -362,15 +364,14 @@ mod tests {
                 let event = status >> 16;
                 if event == libc::PTRACE_EVENT_SECCOMP {
                     let mut regs: libc::user_regs_struct = std::mem::zeroed();
-                    if libc::ptrace(
+                    let read = libc::ptrace(
                         libc::PTRACE_GETREGS,
                         who,
                         null,
                         &mut regs as *mut libc::user_regs_struct,
-                    ) == 0
-                    {
-                        unlisted.insert(regs.orig_rax as i64);
-                    }
+                    );
+                    // -1 stands for a stop whose number could not be read.
+                    unlisted.insert(if read == 0 { regs.orig_rax as i64 } else { -1 });
                 }
                 let stop = libc::WSTOPSIG(status);
                 let deliver = if event != 0 || stop == libc::SIGTRAP || stop == libc::SIGSTOP {
@@ -403,24 +404,32 @@ mod tests {
         );
     }
 
+    /// Make syscall `nr` in a child under the production filter. The child
+    /// then exits 0 without exec, so no later syscall but that exit runs.
+    fn probe_syscall(nr: libc::c_long) -> std::process::ExitStatus {
+        let program = build_allowlist().expect("build_allowlist");
+        let mut cmd = Command::new("/bin/true");
+        // SAFETY: runs after fork in the child; only syscalls. The -1
+        // arguments make the call fail harmlessly if it is allowed.
+        unsafe {
+            cmd.pre_exec(move || {
+                apply(&program)?;
+                let bad: libc::c_long = -1;
+                libc::syscall(nr, bad, bad, bad, bad, bad);
+                libc::_exit(0)
+            });
+        }
+        cmd.status().expect("spawn probe child")
+    }
+
     #[test]
     fn refused_syscalls_kill_the_process() {
+        // Positive control: an allowed call leaves the child to exit 0.
+        let status = probe_syscall(libc::SYS_getpid);
+        assert_eq!(status.code(), Some(0), "getpid probe: {status:?}");
         for nr in REFUSED {
-            let program = build_allowlist().expect("build_allowlist");
-            let mut cmd = Command::new("/bin/true");
-            // SAFETY: runs after fork in the child; only syscalls. The -1
-            // arguments make the call fail harmlessly if it is allowed.
-            unsafe {
-                cmd.pre_exec(move || {
-                    apply(&program)?;
-                    let bad: libc::c_long = -1;
-                    libc::syscall(nr, bad, bad, bad, bad, bad);
-                    Ok(())
-                });
-            }
-            let status = cmd.status().expect("spawn /bin/true");
             assert_eq!(
-                status.signal(),
+                probe_syscall(nr).signal(),
                 Some(libc::SIGSYS),
                 "syscall {nr} did not kill the process"
             );

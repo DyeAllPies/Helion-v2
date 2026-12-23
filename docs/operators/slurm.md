@@ -59,8 +59,8 @@ error, never as "job not found".
 - Plain `http` is accepted only for `localhost` or a loopback IP literal, or
   with `HELION_SLURM_ALLOW_HTTP=1`. Otherwise the coordinator refuses to start.
 - A loopback `http://` endpoint ignores `HTTP_PROXY` and `ALL_PROXY`. Other
-  endpoints honour the proxy variables, and with `HELION_SLURM_ALLOW_HTTP=1` a
-  proxy sees the token.
+  endpoints honour the proxy variables, and over plain http
+  (`HELION_SLURM_ALLOW_HTTP=1`) the proxy sees the token.
 - Redirects are never followed; each request times out after 20 seconds.
 - The endpoint is not run through the webhook egress filter, which blocks
   private ranges: a cluster endpoint is operator-configured and usually private.
