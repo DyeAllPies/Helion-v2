@@ -135,7 +135,7 @@ pub fn abi_version() -> io::Result<u32> {
     if r < 0 {
         let e = io::Error::last_os_error();
         return Err(io::Error::other(format!(
-            "Landlock unavailable (needs Linux 5.13+ with Landlock enabled): {e}"
+            "Landlock unavailable (needs Linux 5.13+ with Landlock enabled; set HELION_RUNTIME_SANDBOX=off to run jobs without the sandbox): {e}"
         )));
     }
     Ok(r as u32)
@@ -235,7 +235,7 @@ fn grant_working_dir(ruleset: RawFd, dir: &str, access: u64) -> io::Result<()> {
     if raw < 0 {
         let e = io::Error::last_os_error();
         return Err(io::Error::other(format!(
-            "working directory {dir} refused (the sandbox itself is available; the path must exist, be a directory and contain no symlink, e.g. in TMPDIR): {e}"
+            "working directory {dir} refused (it must exist, be a directory and have no symlink in its path): {e}"
         )));
     }
     // SAFETY: raw is a freshly opened descriptor we own.

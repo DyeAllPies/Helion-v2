@@ -33,6 +33,9 @@ the exact section that owns the feature.
 | `HELION_ALLOW_ISOLATION` | Node | `false` | Enable Linux namespace isolation (needs root / `CAP_SYS_ADMIN`). |
 | `HELION_RUNTIME` | Node | `go` | Runtime backend: `go` (subprocess) or `rust` (cgroup v2 + seccomp). |
 | `HELION_RUNTIME_SOCKET` | Node | _(unset)_ | Unix socket path for the Rust runtime. |
+| `HELION_RUNTIME_SANDBOX` | Runtime, Node (Rust) | on | Job filesystem sandbox (Landlock). `off`, `0` or `disabled` turns it off — see [security/runtime.md § 6](../security/runtime.md#6-job-filesystem-sandbox-225). |
+| `HELION_RUNTIME_SANDBOX_READ` | Runtime | _(unset)_ | Colon-separated extra paths a job may read and execute. |
+| `HELION_RUNTIME_SANDBOX_WRITE` | Runtime | _(unset)_ | Colon-separated extra paths a job may read, write and create under. |
 | `HELION_DEFAULT_TIMEOUT_SEC` | Runtime | `300` | Fallback job timeout when `TimeoutSeconds` is unset or ≤ 0. |
 | `HELION_ALLOWED_COMMANDS` | Runtime | _(unset)_ | Comma-separated command allowlist; unset = allow-all (dev). |
 | `HELION_RATE_LIMIT_RPS` | Coordinator | `10` | Per-node job-submission rate limit — see [security/auth.md § 2](../security/auth.md#2-rate-limiting). |

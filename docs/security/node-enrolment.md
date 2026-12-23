@@ -54,9 +54,12 @@ coordinator. A node that restarts without a saved identity after that, or
 whose first Register succeeded but whose reply was lost, needs the forget
 step.
 
-**Limit: the key is only as safe as the jobs.** A job runs with the node
-agent's privileges, so a job can read the node's key. No job isolation or
-file protection is described here.
+**Limit: the key is only as safe as the jobs.** A job runs as the node's
+user. The Rust runtime's job sandbox
+([runtime.md § 6](runtime.md#6-job-filesystem-sandbox-225)) is what keeps the
+identity file and the coordinator's root token from it. With
+`HELION_RUNTIME_SANDBOX=off`, or with `HELION_RUNTIME=go`, a job can read the
+node's key. The sandbox has not been built or run yet.
 
 **Go build.** It has the same gap: `internal/grpcserver/handlers.go` trusts
 `req.NodeId`, and `RequireAnyClientCert` in `internal/pqcrypto/ca.go` verifies

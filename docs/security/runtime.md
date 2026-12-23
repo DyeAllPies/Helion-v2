@@ -214,3 +214,81 @@ New backend events surfaced to the dashboard:
 |-------|------|----------------|
 | `ml.resolve_failed` | Workflow job's artifact resolver fails (upstream missing, output missing) | Audit log + event bus today; future Pipelines DAG view |
 | `job.unschedulable` (extended) | Same as before, plus `reason` field: `no_healthy_node` / `no_matching_label` / `all_matching_unhealthy` | Event-feed view shows the reason verbatim today |
+
+## 6. Job filesystem sandbox (#225)
+
+A job runs as the node's user, so without a sandbox it can read the node's
+identity file, the coordinator's root token and the runtime socket. The Rust
+runtime now confines each job with Landlock. None of this has been built or
+run on a kernel yet: what follows is what the code is written to do.
+
+**What is stopped.** A job cannot read or write:
+
+- the node identity file and the runtime socket's directory (`/run/helion` in
+  the images);
+- `/app/state` (root token, CA material) and `/app/artifacts`, unless a path
+  there is listed in the two extra-path variables;
+- `/proc/<pid>/environ` and `mem` of the node or the runtime, nor ptrace them.
+
+The runtime also drops a connection to its socket from anything but its parent
+process (the node), checked on the peer's pid and uid.
+
+**Allow-list.** Complete; nothing else is granted.
+
+- Read and execute: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`,
+  `/libx32`, `/opt`, `/etc`, `/proc`, `/sys`, and each path in
+  `HELION_RUNTIME_SANDBOX_READ`.
+- `/dev`: read, write and list; no execute, no creating files.
+- Everything the kernel's ABI handles (read, write, create, remove,
+  execute): `/tmp`, `/var/tmp`, `/dev/shm`, the job's `working_dir` when it
+  is not empty (the stager mints it under `/tmp/helion-jobs`), and each path
+  in `HELION_RUNTIME_SANDBOX_WRITE`.
+
+`HELION_RUNTIME_SANDBOX_READ` and `HELION_RUNTIME_SANDBOX_WRITE` hold
+colon-separated paths. A path that does not exist is skipped. The working
+directory is opened without following any symlink, so a job cannot swap it
+for a link into `/app/state`; a refused one stops the job with
+`job sandbox could not be set up, job not started: working directory <dir>
+refused (it must exist, be a directory and have no symlink in its path): <os
+error>`.
+
+**Switching it off.** `HELION_RUNTIME_SANDBOX=off` (also `0` or `disabled`,
+any case) runs jobs with no sandbox and disables the socket peer check and the
+non-dumpable setting; the runtime logs a warning for each job. The Rust node
+reads the same variable.
+
+**A kernel without Landlock.** Landlock needs Linux 5.13 or later with it
+enabled. A container seccomp profile that refuses its syscalls would likely
+give the same error; that has not been checked.
+The job is then not started, and its error reads `job sandbox could not be set
+up, job not started: Landlock unavailable (needs Linux 5.13+ with Landlock
+enabled; set HELION_RUNTIME_SANDBOX=off to run jobs without the sandbox): ...`.
+
+**Placement rules.** The identity file and the socket must not sit under
+`/tmp`, `/var/tmp`, `/dev`, `/dev/shm`, `/proc`, `/sys` or any path listed in
+the two extra-path variables, because a job can reach those. A job with an
+empty `working_dir` inherits the runtime's cwd (`/app` in the images), which
+the sandbox does not let it read, so it loses its working directory.
+
+**Ptrace and `/proc/<pid>/environ`.** Two layers. The Rust node and the
+runtime make themselves non-dumpable, which blocks `environ`, `mem` and ptrace
+from a same-user process. Separately, by the kernel's Landlock documentation a
+sandboxed process cannot ptrace a process outside its own sandbox, which also
+covers the Go node and other jobs. The second layer is expected from that
+documentation; it has not been run here.
+
+**Output uploads (#228).** The node, which is not sandboxed, uploads a job's
+declared outputs after the job ends. On Unix the Rust node refuses an output
+if its path below the working directory, or the working directory itself, is a
+symlink, if it is not a regular file, or if it has more than one hard link, so
+a job cannot make the node upload a file the job could not read. The Go node
+checks only the last part of the path, so it still follows a symlinked folder.
+
+**Not covered.**
+
+- Signals sent to the node.
+- Abstract unix sockets.
+- Sibling jobs' files under `/tmp`, `/var/tmp` and `/dev/shm`, which every job
+  may touch.
+- `HELION_RUNTIME=go`: the Go runtime runs jobs with no sandbox, so a node's
+  key there is only as safe as the jobs it runs.

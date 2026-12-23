@@ -135,7 +135,7 @@ impl Executor {
                         job_id: req.job_id.clone(),
                         exit_code: -1,
                         error: format!(
-                            "job sandbox unavailable, job not started (set HELION_RUNTIME_SANDBOX=off to run without it): {e}"
+                            "job sandbox could not be set up, job not started: {e}"
                         ),
                         ..Default::default()
                     };
