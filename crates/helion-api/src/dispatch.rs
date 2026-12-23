@@ -4,6 +4,14 @@
 //! `Dispatch` RPC. Ported from `internal/cluster/dispatch.go`'s
 //! `DispatchLoop`/`dispatchPending`.
 //!
+//! Compute-backend jobs (#60, #61): a backend registered with a cap
+//! ([`BackendRegistry::register_with_cap`]) takes at most that many jobs in
+//! flight (Scheduled, Dispatching or Running, counted from the job records);
+//! at the cap its pending jobs stay pending with no unschedulable reason
+//! while other backends and node jobs go on. Within equal priority, backend
+//! jobs are submitted bigger request first; node jobs keep their order. A
+//! pending job that already holds a backend handle is never submitted again.
+//!
 //! Deferred, matching `helion-scheduler`'s lib.rs doc comment for why each
 //! piece isn't ported here:
 //! - **Artifact-reference resolution** (`ResolveJobInputs`/
@@ -234,7 +242,11 @@ impl DispatchLoop {
     /// ([`JobStore::set_backend_handle`]); from then on the poll task
     /// ([`DispatchLoop::run_backend_poll`]) owns the job. A failed submit
     /// fails the job and runs the retry and workflow tail.
-    fn route_to_backend(&self, job: &helion_scheduler::record::JobRecord, name: &str) {
+    ///
+    /// Returns `true` once the job has reached Dispatching (a slot is taken,
+    /// whether or not `submit` later fails), `false` on the unavailable path,
+    /// when the job already holds a handle, and when either transition fails.
+    fn route_to_backend(&self, job: &helion_scheduler::record::JobRecord, name: &str) -> bool {
         let backend = self.backends.as_ref().and_then(|r| r.get(name));
         let Some(backend) = backend else {
             tracing::warn!(job_id = %job.id, backend = name, "dispatch: backend unavailable, job stays pending");
@@ -245,8 +257,16 @@ impl DispatchLoop {
                     tracing::warn!(job_id = %job.id, %err, "dispatch: persist unschedulable reason failed");
                 }
             }
-            return;
+            return false;
         };
+
+        // A Pending job holding a handle should not exist. Submitting it again
+        // would start a second run; the poll task already polls any
+        // non-terminal job with a handle, so the existing run is not lost.
+        if !job.backend_handle.is_empty() {
+            tracing::error!(job_id = %job.id, handle = %job.backend_handle, backend = name, "dispatch: pending job already holds a backend handle, not submitting again");
+            return false;
+        }
 
         if job.unschedulable_reason.is_some() {
             if let Err(err) = self.jobs.set_unschedulable_reason(&job.id, None) {
@@ -257,13 +277,13 @@ impl DispatchLoop {
         let opts = TransitionOptions::default();
         if let Err(err) = self.jobs.transition(&job.id, JobStatus::Scheduled, opts.clone()) {
             tracing::warn!(job_id = %job.id, %err, "dispatch: schedule transition failed");
-            return;
+            return false;
         }
         let dispatching = match self.jobs.transition(&job.id, JobStatus::Dispatching, opts) {
             Ok(record) => record,
             Err(err) => {
                 tracing::warn!(job_id = %job.id, %err, "dispatch: dispatching transition failed");
-                return;
+                return false;
             }
         };
         // This attempt's mark: a re-run puts `attempt` back to 0, but not this.
@@ -271,7 +291,9 @@ impl DispatchLoop {
 
         let jobs = Arc::clone(&self.jobs);
         let workflows = self.workflows.clone();
-        let job = job.clone();
+        // The Dispatching record carries `dispatched_at_nanos`, which
+        // `attempt_key` reads; the Pending record taken before it does not.
+        let job = dispatching;
         let name = name.to_string();
         tokio::task::spawn_blocking(move || {
             let submitted = match backend.submit(&job) {
@@ -317,6 +339,7 @@ impl DispatchLoop {
                 }
             }
         });
+        true
     }
 
     /// Runs until `shutdown` is set to `true`: one task, so poll passes never
@@ -469,11 +492,27 @@ impl DispatchLoop {
     /// One dispatch pass. Mirrors `dispatchPending` (minus the artifact
     /// resolution and event-publishing steps — see module doc comment).
     async fn dispatch_pending(&self) {
-        self.scheduler.set_node_usage(compute_node_usage(&self.jobs.non_terminal()));
+        let non_terminal = self.jobs.non_terminal();
+        self.scheduler.set_node_usage(compute_node_usage(&non_terminal));
+        let mut in_flight = helion_scheduler::backend::count_in_flight(&non_terminal);
 
         let eligible = self.build_eligible_set();
 
-        for job in self.jobs.pending_by_priority() {
+        // Backend jobs are re-ordered among their own slots (bigger request
+        // first within equal priority); node jobs and their slots stay put.
+        let mut pending = self.jobs.pending_by_priority();
+        let is_backend =
+            |j: &helion_scheduler::record::JobRecord| j.spec.as_ref().is_some_and(|s| !s.backend.is_empty());
+        let mut backend_jobs: Vec<_> = pending.iter().filter(|j| is_backend(j)).cloned().collect();
+        backend_jobs.sort_by(helion_scheduler::backend::pending_order);
+        let mut sorted = backend_jobs.into_iter();
+        for slot in pending.iter_mut().filter(|j| is_backend(j)) {
+            if let Some(next) = sorted.next() {
+                *slot = next;
+            }
+        }
+
+        for job in pending {
             let spec = job.spec.as_ref();
             let workflow_id = spec.and_then(|s| s.workflow_id.as_deref());
             if let Some(workflow_id) = workflow_id {
@@ -487,7 +526,16 @@ impl DispatchLoop {
             }
 
             if let Some(name) = spec.map(|s| s.backend.as_str()).filter(|b| !b.is_empty()) {
-                self.route_to_backend(&job, name);
+                let cap = self.backends.as_ref().and_then(|r| r.max_in_flight(name));
+                if let Some(cap) = cap {
+                    if in_flight.get(name).copied().unwrap_or(0) >= cap {
+                        tracing::debug!(job_id = %job.id, backend = name, cap, "dispatch: backend at its in-flight cap, job stays pending");
+                        continue;
+                    }
+                }
+                if self.route_to_backend(&job, name) {
+                    *in_flight.entry(name.to_string()).or_insert(0) += 1;
+                }
                 continue;
             }
 

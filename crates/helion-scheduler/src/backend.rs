@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::record::JobRecord;
+use crate::status::JobStatus;
 
 /// Longest accepted backend name, in bytes.
 pub const MAX_BACKEND_NAME_LEN: usize = 64;
@@ -37,7 +38,11 @@ pub trait ComputeBackend: Send + Sync {
     /// be called again for the same handle, so both should be idempotent.
     /// `submit` should be idempotent per job id too: if the coordinator
     /// stops between `submit` returning and the handle being stored, the job
-    /// is listed as `Lost` after the restart, not resubmitted.
+    /// is listed as `Lost` after the restart, not resubmitted. [`attempt_key`]
+    /// is the same for one dispatch attempt and different for a re-run, so an
+    /// adapter that names or tags the run by it can look the run up before
+    /// submitting. The job id is the dedup identity, never the name or id the
+    /// scheduler returns.
     ///
     /// The record's `spec.env` holds secret values in plain text
     /// (`secret_keys` names them), so an adapter must refuse a job with
@@ -56,6 +61,8 @@ pub trait ComputeBackend: Send + Sync {
 #[derive(Default, Clone)]
 pub struct BackendRegistry {
     backends: HashMap<String, Arc<dyn ComputeBackend>>,
+    /// Per-backend in-flight caps; a backend with no entry has no cap.
+    max_in_flight_caps: HashMap<String, usize>,
 }
 
 impl BackendRegistry {
@@ -63,8 +70,32 @@ impl BackendRegistry {
         Self::default()
     }
 
+    /// Registers `b` under `name` with no in-flight cap.
     pub fn register(&mut self, name: impl Into<String>, b: Arc<dyn ComputeBackend>) {
-        self.backends.insert(name.into(), b);
+        self.register_with_cap(name, b, 0);
+    }
+
+    /// Registers `b` under `name`, allowing at most `max_in_flight` of its
+    /// jobs in flight at once (see [`count_in_flight`]); 0 means no cap.
+    /// Registering a name again replaces both the backend and its cap.
+    pub fn register_with_cap(
+        &mut self,
+        name: impl Into<String>,
+        b: Arc<dyn ComputeBackend>,
+        max_in_flight: usize,
+    ) {
+        let name = name.into();
+        if max_in_flight == 0 {
+            self.max_in_flight_caps.remove(&name);
+        } else {
+            self.max_in_flight_caps.insert(name.clone(), max_in_flight);
+        }
+        self.backends.insert(name, b);
+    }
+
+    /// The in-flight cap of `name`; `None` for no cap or an unknown name.
+    pub fn max_in_flight(&self, name: &str) -> Option<usize> {
+        self.max_in_flight_caps.get(name).copied()
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn ComputeBackend>> {
@@ -85,6 +116,56 @@ impl BackendRegistry {
         names.sort();
         names
     }
+}
+
+/// Jobs in flight per backend name: those with a non-empty `spec.backend`
+/// whose status is Scheduled, Dispatching or Running. Counted from the
+/// records, so the count survives a restart and no counter is held anywhere.
+/// A job marked Lost while the backend may still run it stops counting, so
+/// the cap can be exceeded on the backend by those runs.
+pub fn count_in_flight(jobs: &[JobRecord]) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for job in jobs {
+        let Some(spec) = job.spec.as_ref() else { continue };
+        if spec.backend.is_empty() {
+            continue;
+        }
+        if matches!(
+            job.status(),
+            JobStatus::Scheduled | JobStatus::Dispatching | JobStatus::Running
+        ) {
+            *counts.entry(spec.backend.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// `(gpus, slots, cpu_millicores, memory_bytes)` of the job's request, all
+/// zero when the spec or its resources are absent.
+fn request_size(job: &JobRecord) -> (u32, u32, u32, u64) {
+    match job.spec.as_ref().and_then(|s| s.resources.as_ref()) {
+        Some(r) => (r.gpus, r.slots, r.cpu_millicores, r.memory_bytes),
+        None => (0, 0, 0, 0),
+    }
+}
+
+/// Submit order for pending jobs: effective priority descending, then the
+/// bigger request first (its wait overlaps the small jobs), then
+/// `created_at_nanos` ascending. Size only breaks priority ties.
+pub fn pending_order(a: &JobRecord, b: &JobRecord) -> std::cmp::Ordering {
+    crate::priority::effective_priority(b)
+        .cmp(&crate::priority::effective_priority(a))
+        .then_with(|| request_size(b).cmp(&request_size(a)))
+        .then_with(|| a.created_at_nanos.cmp(&b.created_at_nanos))
+}
+
+/// Key naming one dispatch attempt of `job`: the job id and the
+/// `dispatched_at_nanos` of the attempt. It is the same for one attempt
+/// (and survives a coordinator restart) and different for a re-run, which
+/// puts `dispatched_at_nanos` anew. An adapter that names or tags a run by it
+/// can look the run up before submitting.
+pub fn attempt_key(job: &JobRecord) -> String {
+    format!("{}-{}", job.id, job.dispatched_at_nanos.unwrap_or(0))
 }
 
 /// `""` is valid (a node). Otherwise 1 to [`MAX_BACKEND_NAME_LEN`] bytes of
