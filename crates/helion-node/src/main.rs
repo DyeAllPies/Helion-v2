@@ -687,6 +687,33 @@ fn spawn_stale_workdir_sweep(stager: std::sync::Arc<Stager>) {
     });
 }
 
+/// Marks the node process non-dumpable (#225) so a job running as the same
+/// user cannot read `/proc/<node pid>/environ` or `/mem`, or ptrace the node
+/// (the proc files become root-owned). Linux only. `HELION_RUNTIME_SANDBOX`
+/// set to off/0/disabled (case-insensitive) skips it, with a warning.
+fn make_non_dumpable() {
+    let off = std::env::var("HELION_RUNTIME_SANDBOX").is_ok_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("disabled")
+    });
+    if off {
+        tracing::warn!("HELION_RUNTIME_SANDBOX is off: the node stays readable to jobs (/proc/<pid>/environ, ptrace)");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) takes only integer
+        // arguments, touches no memory we own, and only changes a process flag.
+        let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        if rc != 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "prctl(PR_SET_DUMPABLE, 0) failed: the node stays readable to jobs"
+            );
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -694,6 +721,7 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    make_non_dumpable();
 
     let args = Args::parse();
     // Logged at info so a node/coordinator identity mismatch (#162/#172)

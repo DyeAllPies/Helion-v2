@@ -1939,6 +1939,7 @@ dependencies = [
  "helion-pqcrypto",
  "helion-proto",
  "hyper-util",
+ "libc",
  "prost",
  "prost-build",
  "prost-types",
