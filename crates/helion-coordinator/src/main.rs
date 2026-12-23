@@ -577,6 +577,9 @@ async fn main() -> Result<()> {
     // persistent `CounterVec` into it is a separate, pre-existing gap
     // this issue doesn't widen into).
     let event_counters = Arc::new(EventCounters::new().expect("static counter definitions are well-formed"));
+    // #61 — one registry shared by the submit handlers and the dispatch
+    // loop. No config source registers a backend yet, so it stays empty.
+    let backend_registry = Arc::new(helion_scheduler::backend::BackendRegistry::new());
     let job_state = JobApiState {
         jobs: jobs.clone(),
         auth: auth_state.clone(),
@@ -587,6 +590,7 @@ async fn main() -> Result<()> {
         reveal_secret_limiter: Arc::new(helion_api::RateLimiter::new(0.2, 3.0)),
         events: Some(Arc::new(event_bus.clone())),
         event_counters: Some(event_counters.clone()),
+        backends: backend_registry.clone(),
     };
     let workflow_state = WorkflowApiState {
         workflows: workflows.clone(),
@@ -597,6 +601,7 @@ async fn main() -> Result<()> {
         env_denylist_exceptions: Vec::new(),
         events: Some(Arc::new(event_bus.clone())),
         event_counters: Some(event_counters.clone()),
+        backends: backend_registry.clone(),
     };
     let service_state = ServiceApiState { services: Some(services.clone()), auth: auth_state.clone() };
     let registry_rate_limiter = Arc::new(helion_api::RateLimiter::new(2.0, 30.0));
@@ -916,6 +921,7 @@ async fn main() -> Result<()> {
     let dispatch_loop = Arc::new(
         DispatchLoop::new(jobs.clone(), dispatch_scheduler, node_dispatcher, Duration::from_secs(2))
             .with_workflows(workflows.clone())
+            .with_backends(backend_registry.clone())
             .with_event_bus(event_bus.clone()),
     );
     tracing::info!("dispatch loop initialized");

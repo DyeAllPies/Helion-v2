@@ -114,6 +114,9 @@ pub struct JobApiState {
     /// `None` mirrors `s.metrics == nil`. `record_submission` (#171) skips
     /// `inc_submission_rejected` without it.
     pub event_counters: Option<Arc<helion_metrics::EventCounters>>,
+    /// Configured compute backends (#61); empty means every `backend` name
+    /// on a submit is rejected.
+    pub backends: Arc<helion_scheduler::backend::BackendRegistry>,
 }
 
 impl FromRef<JobApiState> for AuthState {
@@ -226,6 +229,8 @@ struct SubmitRequest {
     working_dir: String,
     #[serde(default)]
     limits: Option<ResourceLimitsRequest>,
+    #[serde(default)]
+    backend: String,
 }
 
 /// Shared with `workflow_handlers::submit_workflow` (#170) — both routes
@@ -658,6 +663,25 @@ fn validate_resource_limits(limits: &ResourceLimitsRequest) -> Result<(), String
     {
         return Err(format!(
             "limits.cpu_quota_us must not exceed {MAX_CPU_CORES} \u{d7} cpu_period_us"
+        ));
+    }
+    Ok(())
+}
+
+/// `""` (a node) is always valid; any other name must be well-formed and
+/// registered (#61).
+pub(crate) fn validate_backend(
+    name: &str,
+    registry: &helion_scheduler::backend::BackendRegistry,
+) -> Result<(), String> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    helion_scheduler::backend::validate_backend_name(name)?;
+    if !registry.contains(name) {
+        return Err(format!(
+            "unknown backend {name:?}; configured backends: {:?}",
+            registry.names()
         ));
     }
     Ok(())
@@ -1279,6 +1303,21 @@ async fn submit_job(
         );
         return error_response(StatusCode::BAD_REQUEST, msg);
     }
+    if let Err(msg) = validate_backend(&req.backend, &state.backends) {
+        record_submission(
+            state.events.as_ref(),
+            state.event_counters.as_ref(),
+            &principal,
+            operator_cn,
+            user_agent,
+            "job",
+            &req.id,
+            dry_run,
+            false,
+            &msg,
+        );
+        return error_response(StatusCode::BAD_REQUEST, msg);
+    }
     if let Err(resp) = check_secret_set_policy(
         state.secret_policy.as_deref(),
         state.audit.as_deref(),
@@ -1362,6 +1401,7 @@ async fn submit_job(
             cpu_period_us: l.cpu_period_us,
         }),
         encrypted_env: std::collections::HashMap::new(),
+        backend: req.backend,
     };
 
     let record = JobRecord::from_data(
@@ -1710,6 +1750,7 @@ mod tests {
             reveal_secret_limiter: Arc::new(RateLimiter::new(1.0, 3.0)),
             events: None,
             event_counters: None,
+            backends: Arc::new(Default::default()),
         };
         (dir, state, tokens)
     }

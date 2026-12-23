@@ -25,6 +25,10 @@
 //! should thread the job's real selector/GPU request through once
 //! `JobRecord` carries them. [`mark_in_flight_jobs_lost`] is kept
 //! unchanged for callers with no scheduler/dispatcher wired up yet.
+//!
+//! A job whose spec names a compute backend (#61) is never sent to a node
+//! here: a pending one is left to the dispatch loop, any other non-terminal
+//! one is marked `Lost` since no backend handle is stored yet.
 
 use std::collections::HashMap;
 
@@ -107,6 +111,17 @@ fn recover_one(
     lost_reason_prefix: &str,
     outcome: &mut RecoveryOutcome,
 ) {
+    if job.spec.as_ref().map_or(false, |s| !s.backend.is_empty()) {
+        if job.status() != JobStatus::Pending {
+            let _ = store.mark_lost(
+                &job.id,
+                &format!("{lost_reason_prefix}: backend job cannot be recovered (no stored handle)"),
+            );
+            outcome.lost += 1;
+        }
+        return;
+    }
+
     let node = match scheduler.pick_for_job(&HashMap::new(), 0) {
         Ok(node) => node,
         Err(err) => {

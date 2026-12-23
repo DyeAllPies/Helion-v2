@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use helion_events::{topics, Event, EventBus};
+use helion_scheduler::backend::BackendRegistry;
 use helion_scheduler::node_record::NodeRecord;
 use helion_scheduler::recovery::NodeDispatcher;
 use helion_scheduler::scheduler::{Scheduler, SchedulerError};
@@ -47,6 +48,7 @@ use serde_json::json;
 const REASON_NO_HEALTHY_NODE: &str = "no_healthy_node";
 const REASON_NO_MATCHING_LABEL: &str = "no_matching_label";
 const REASON_ALL_MATCHING_STALE: &str = "all_matching_unhealthy";
+const REASON_BACKEND_UNAVAILABLE: &str = "backend_unavailable";
 
 /// Periodically polls `jobs` for pending work, picks a node via
 /// `scheduler`, and dispatches via `dispatcher`. Mirrors `dispatch.go`'s
@@ -58,6 +60,7 @@ pub struct DispatchLoop {
     dispatcher: Arc<dyn NodeDispatcher + Send + Sync>,
     interval: Duration,
     event_bus: Option<EventBus>,
+    backends: Option<Arc<BackendRegistry>>,
 }
 
 impl DispatchLoop {
@@ -67,7 +70,15 @@ impl DispatchLoop {
         dispatcher: Arc<dyn NodeDispatcher + Send + Sync>,
         interval: Duration,
     ) -> Self {
-        Self { jobs, workflows: None, scheduler, dispatcher, interval, event_bus: None }
+        Self { jobs, workflows: None, scheduler, dispatcher, interval, event_bus: None, backends: None }
+    }
+
+    /// Attaches the compute-backend registry (#61). A job whose spec names a
+    /// backend is routed to it and never to a node; without a registry (or
+    /// with the name missing from it) the job stays pending.
+    pub fn with_backends(mut self, b: Arc<BackendRegistry>) -> Self {
+        self.backends = Some(b);
+        self
     }
 
     /// Attaches a `WorkflowStore`, enabling dependency-aware dispatch for
@@ -170,6 +181,64 @@ impl DispatchLoop {
         Some(eligible)
     }
 
+    /// Routes a job that names compute backend `name` (#61) to that backend
+    /// instead of a node. A missing registry or name leaves the job pending
+    /// with reason `backend_unavailable`; it is never sent to a node.
+    ///
+    /// The backend's handle is not persisted and `poll`/`cancel` are not
+    /// called yet; the next slice adds a handle field on `JobRecord`, the
+    /// poll loop and cancel.
+    fn route_to_backend(&self, job: &helion_scheduler::record::JobRecord, name: &str) {
+        let backend = self.backends.as_ref().and_then(|r| r.get(name));
+        let Some(backend) = backend else {
+            tracing::warn!(job_id = %job.id, backend = name, "dispatch: backend unavailable, job stays pending");
+            if job.unschedulable_reason.as_deref() != Some(REASON_BACKEND_UNAVAILABLE) {
+                if let Err(err) =
+                    self.jobs.set_unschedulable_reason(&job.id, Some(REASON_BACKEND_UNAVAILABLE))
+                {
+                    tracing::warn!(job_id = %job.id, %err, "dispatch: persist unschedulable reason failed");
+                }
+            }
+            return;
+        };
+
+        if job.unschedulable_reason.is_some() {
+            if let Err(err) = self.jobs.set_unschedulable_reason(&job.id, None) {
+                tracing::warn!(job_id = %job.id, %err, "dispatch: clear unschedulable reason failed");
+            }
+        }
+
+        let opts = TransitionOptions::default();
+        if let Err(err) = self.jobs.transition(&job.id, JobStatus::Scheduled, opts.clone()) {
+            tracing::warn!(job_id = %job.id, %err, "dispatch: schedule transition failed");
+            return;
+        }
+        if let Err(err) = self.jobs.transition(&job.id, JobStatus::Dispatching, opts) {
+            tracing::warn!(job_id = %job.id, %err, "dispatch: dispatching transition failed");
+            return;
+        }
+
+        let jobs = Arc::clone(&self.jobs);
+        let job = job.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || match backend.submit(&job) {
+            Ok(handle) => {
+                tracing::info!(job_id = %job.id, backend = %name, handle, "job submitted to backend");
+            }
+            Err(e) => {
+                tracing::warn!(job_id = %job.id, backend = %name, err = %e, "dispatch: backend submit failed");
+                let _ = jobs.transition(
+                    &job.id,
+                    JobStatus::Failed,
+                    TransitionOptions {
+                        err_msg: Some(format!("backend {name} submit failed: {e}")),
+                        ..Default::default()
+                    },
+                );
+            }
+        });
+    }
+
     /// One dispatch pass. Mirrors `dispatchPending` (minus the artifact
     /// resolution and event-publishing steps — see module doc comment).
     async fn dispatch_pending(&self) {
@@ -188,6 +257,11 @@ impl DispatchLoop {
                         continue;
                     }
                 }
+            }
+
+            if let Some(name) = spec.map(|s| s.backend.as_str()).filter(|b| !b.is_empty()) {
+                self.route_to_backend(&job, name);
+                continue;
             }
 
             let empty_selector = std::collections::HashMap::new();

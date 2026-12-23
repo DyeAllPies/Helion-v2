@@ -58,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
 use crate::job_handlers::{
     check_secret_set_policy, convert_bindings, parse_dry_run, record_submission, redact_secret_env,
-    validate_artifact_bindings, validate_node_selector, validate_secret_keys,
+    validate_artifact_bindings, validate_backend, validate_node_selector, validate_secret_keys,
     validate_service_spec, ArtifactBindingRequest, ServiceSpecRequest, SubmitQuery,
     FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS, MAX_WORKING_DIR_LEN,
 };
@@ -93,6 +93,8 @@ pub struct WorkflowApiState {
     /// `None` mirrors `s.metrics == nil`, same as
     /// `JobApiState::event_counters` (#171).
     pub event_counters: Option<Arc<helion_metrics::EventCounters>>,
+    /// Configured compute backends (#61), same as `JobApiState::backends`.
+    pub backends: Arc<helion_scheduler::backend::BackendRegistry>,
 }
 
 impl FromRef<WorkflowApiState> for AuthState {
@@ -150,6 +152,8 @@ struct WorkflowJobRequest {
     secret_keys: Vec<String>,
     #[serde(default)]
     service: Option<ServiceSpecRequest>,
+    #[serde(default)]
+    backend: String,
 }
 
 #[derive(Deserialize)]
@@ -565,6 +569,9 @@ async fn submit_workflow(
         if let Err(msg) = validate_node_selector(&j.node_selector) {
             return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
         }
+        if let Err(msg) = validate_backend(&j.backend, &state.backends) {
+            return error_response(StatusCode::BAD_REQUEST, format!("job {:?}: {msg}", j.name));
+        }
         // Issue 38 — a service job is only safe as a DAG leaf: anything
         // depending on it would otherwise wait on a terminal state
         // (Completed) ServeReady never produces.
@@ -675,6 +682,7 @@ async fn submit_workflow(
                 working_dir: j.working_dir,
                 limits: None,
                 encrypted_env: HashMap::new(),
+                backend: j.backend,
             };
             let mut wj = WorkflowJob::new(j.name)
                 .depends_on(j.depends_on)
@@ -970,6 +978,7 @@ mod tests {
             env_denylist_exceptions: Vec::new(),
             events: None,
             event_counters: None,
+            backends: Arc::new(Default::default()),
         };
         (dir, state, tokens)
     }

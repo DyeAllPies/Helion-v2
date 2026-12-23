@@ -93,6 +93,7 @@
 //! #103/#106/#107 closed): see [`workflow_params`], [`workflow_resolve`],
 //! [`workflow_lineage`].
 
+pub mod backend;
 pub mod certpin;
 pub mod job;
 pub mod join_policy;

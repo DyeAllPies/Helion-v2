@@ -322,6 +322,9 @@ pub struct JobSpec {
     /// `crate::secret_env::{on_disk_copy, in_memory_form}`.
     #[prost(map = "string, message", tag = "15")]
     pub encrypted_env: std::collections::HashMap<String, helion_secretstore::EncryptedEnvValue>,
+    /// Name of a configured compute backend (#61); empty means a Helion node.
+    #[prost(string, tag = "16")]
+    pub backend: String,
 }
 
 /// cgroup-v2 resource limits enforced on the job's process by the node
@@ -584,6 +587,7 @@ mod tests {
             working_dir: "/work/train".to_string(),
             limits: Some(ResourceLimitsRecord { memory_bytes: 8_000_000_000, cpu_quota_us: 50_000, cpu_period_us: 100_000 }),
             encrypted_env: std::collections::HashMap::new(),
+            backend: String::new(),
         };
 
         let r = JobRecord::new("job-spec").with_spec(spec);
