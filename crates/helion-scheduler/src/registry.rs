@@ -59,6 +59,12 @@ pub enum RegistryError {
     #[error("registry: node not registered: {0}")]
     NotRegistered(String),
 
+    #[error("node id {0} is the coordinator's identity and cannot be registered")]
+    ReservedNodeId(String),
+
+    #[error("a CA is wired but the coordinator identity is not set")]
+    CoordinatorIdentityUnset,
+
     #[error("persistence error: {0}")]
     Persistence(#[from] helion_persistence::Error),
 }
@@ -91,6 +97,7 @@ pub struct NodeRegistry {
     revoked: RwLock<HashSet<String>>,
     cert_pinner: RwLock<Option<CertPinner>>,
     ca: RwLock<Option<Arc<CA>>>,
+    coordinator_identity: RwLock<Option<String>>,
     persistence: PersistenceStore,
     stale_after: Duration,
 }
@@ -125,6 +132,7 @@ impl NodeRegistry {
             revoked: RwLock::new(HashSet::new()),
             cert_pinner: RwLock::new(None),
             ca: RwLock::new(None),
+            coordinator_identity: RwLock::new(None),
             persistence: PersistenceStore::open(path)?,
             stale_after: 2 * heartbeat_interval,
         })
@@ -138,6 +146,7 @@ impl NodeRegistry {
             revoked: RwLock::new(HashSet::new()),
             cert_pinner: RwLock::new(None),
             ca: RwLock::new(None),
+            coordinator_identity: RwLock::new(None),
             persistence,
             stale_after: 2 * heartbeat_interval,
         }
@@ -154,6 +163,16 @@ impl NodeRegistry {
     /// node cert on success. Intended for startup wiring only.
     pub fn set_ca(&self, ca: Arc<CA>) {
         *self.ca.write().expect("ca lock poisoned") = Some(ca);
+    }
+
+    /// Sets the coordinator's identity (its certificate's CN). A node may not
+    /// register under it, and registration with a CA wired is refused until it
+    /// is set. Intended for startup wiring only.
+    pub fn set_coordinator_identity(&self, identity: &str) {
+        *self
+            .coordinator_identity
+            .write()
+            .expect("coordinator_identity lock poisoned") = Some(identity.to_string());
     }
 
     fn append_audit(&self, event_type: &str, target: &str, detail: &str) {
@@ -194,6 +213,21 @@ impl NodeRegistry {
         certificate: Option<&[u8]>,
     ) -> Result<RegisterOutcome> {
         validate_node_id(node_id).map_err(RegistryError::InvalidNodeId)?;
+
+        match self
+            .coordinator_identity
+            .read()
+            .expect("coordinator_identity lock poisoned")
+            .as_deref()
+        {
+            Some(identity) if node_id.eq_ignore_ascii_case(identity) => {
+                return Err(RegistryError::ReservedNodeId(node_id.to_string()));
+            }
+            None if self.ca.read().expect("ca lock poisoned").is_some() => {
+                return Err(RegistryError::CoordinatorIdentityUnset);
+            }
+            _ => {}
+        }
 
         if self.is_revoked(node_id) {
             return Err(RegistryError::Revoked(node_id.to_string()));
@@ -501,6 +535,7 @@ mod tests {
         let (_dir, reg) = open_temp();
         let ca = Arc::new(CA::new(None).unwrap());
         reg.set_ca(ca);
+        reg.set_coordinator_identity("helion-coordinator");
         let got = reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None).unwrap();
         let signed = got.signed_certificate.as_ref().expect("signed cert issued");
         assert!(String::from_utf8_lossy(signed).contains("BEGIN CERTIFICATE"));
@@ -515,6 +550,7 @@ mod tests {
         // cert whose ML-DSA signature is now stored — present that cert's
         // DER back on a re-register to exercise the verification path.
         reg.set_ca(ca.clone());
+        reg.set_coordinator_identity("helion-coordinator");
         let first = reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None).unwrap();
         let cert_pem = std::str::from_utf8(first.signed_certificate.as_ref().unwrap()).unwrap();
         let block = pem::parse(cert_pem).unwrap();
@@ -530,6 +566,7 @@ mod tests {
         let ca = Arc::new(CA::new(None).unwrap());
         ca.enable_mldsa().unwrap();
         reg.set_ca(ca);
+        reg.set_coordinator_identity("helion-coordinator");
 
         // A cert never signed by this CA's ML-DSA key has no stored
         // signature — verification must reject it, not silently pass.

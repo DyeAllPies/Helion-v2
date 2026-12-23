@@ -232,6 +232,8 @@ fn registry_err_to_status(err: RegistryError) -> Status {
         RegistryError::FingerprintMismatch(_) => Status::permission_denied(err.to_string()),
         RegistryError::MlDsaVerification(_) => Status::permission_denied(err.to_string()),
         RegistryError::NotRegistered(_) => Status::not_found(err.to_string()),
+        RegistryError::ReservedNodeId(_) => Status::permission_denied(err.to_string()),
+        RegistryError::CoordinatorIdentityUnset => Status::failed_precondition(err.to_string()),
         RegistryError::Persistence(_) => Status::internal(err.to_string()),
     }
 }

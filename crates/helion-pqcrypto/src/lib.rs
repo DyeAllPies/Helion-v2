@@ -6,6 +6,7 @@
 pub mod ca;
 pub mod error;
 pub mod mldsa;
+pub mod node_tls;
 pub mod outbound;
 pub mod paramset;
 pub mod revocation;
