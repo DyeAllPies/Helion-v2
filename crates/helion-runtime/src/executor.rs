@@ -115,6 +115,34 @@ impl Executor {
             }
         };
 
+        // ── Linux: Landlock ruleset (parent side, before fork) ────────────────
+        //
+        // Jobs may read and write only the allow-list in sandbox.rs, so they
+        // cannot read Helion state. `HELION_RUNTIME_SANDBOX=off` is the
+        // explicit operator opt-out; a kernel without Landlock otherwise
+        // refuses the job (fail closed).
+        #[cfg(target_os = "linux")]
+        let sandbox_ruleset = if crate::sandbox::disabled() {
+            tracing::warn!(
+                "job sandbox disabled via HELION_RUNTIME_SANDBOX (opt-in; jobs can read Helion state)"
+            );
+            None
+        } else {
+            match crate::sandbox::build_ruleset(&req.working_dir) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    return RunResponse {
+                        job_id: req.job_id.clone(),
+                        exit_code: -1,
+                        error: format!(
+                            "job sandbox unavailable, job not started (set HELION_RUNTIME_SANDBOX=off to run without it): {e}"
+                        ),
+                        ..Default::default()
+                    };
+                }
+            }
+        };
+
         // ── build Command ─────────────────────────────────────────────────────
         let mut cmd = std::process::Command::new(&req.command);
         cmd.args(&req.args);
@@ -132,19 +160,34 @@ impl Executor {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        // ── Linux/Unix: install seccomp in child via pre_exec ─────────────────
+        // ── Linux: install Landlock, then seccomp, in child via pre_exec ──────
+        // A failure here makes spawn return Err: the job does not run.
         #[cfg(target_os = "linux")]
-        if let Some(prog) = seccomp_prog {
+        if sandbox_ruleset.is_some() || seccomp_prog.is_some() {
             use std::os::unix::process::CommandExt;
+            let sandbox_fd = sandbox_ruleset.as_ref().map(|r| r.raw());
             // SAFETY: runs after fork in child process; only async-signal-safe
-            // operations (prctl) are performed.
+            // operations (prctl, the landlock_restrict_self syscall) are
+            // performed, on values built before fork.
             unsafe {
-                cmd.pre_exec(move || crate::seccomp_filter::apply(&prog));
+                cmd.pre_exec(move || {
+                    if let Some(fd) = sandbox_fd {
+                        crate::sandbox::restrict_self(fd)?;
+                    }
+                    if let Some(prog) = &seccomp_prog {
+                        crate::seccomp_filter::apply(prog)?;
+                    }
+                    Ok(())
+                });
             }
         }
 
         // ── spawn ─────────────────────────────────────────────────────────────
-        let child = match cmd.spawn() {
+        let spawned = cmd.spawn();
+        // The ruleset fd is only needed until the child has been forked.
+        #[cfg(target_os = "linux")]
+        drop(sandbox_ruleset);
+        let child = match spawned {
             Ok(c) => c,
             Err(e) => {
                 return RunResponse {

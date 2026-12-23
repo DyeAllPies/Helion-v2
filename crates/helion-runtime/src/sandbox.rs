@@ -1,0 +1,329 @@
+// src/sandbox.rs — Landlock filesystem sandbox for jobs, plus the helpers the
+// runtime uses to protect itself (non-dumpable, socket peer check).
+//
+// Landlock is driven with raw syscalls (libc is already a dependency; no
+// landlock or nix crate). The ruleset is built on the parent side before fork
+// (allocation is fine there); the child only calls `restrict_self`, which is
+// async-signal-safe (prctl + one syscall, no allocation, no logging).
+//
+// Not run or tested in the sitting that wrote this file (fast mode): the first
+// reading is CI.
+
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+// Landlock syscall numbers: the same on every architecture since Linux 5.13.
+const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+
+const LANDLOCK_CREATE_RULESET_VERSION: libc::c_ulong = 1 << 0;
+const LANDLOCK_RULE_PATH_BENEATH: libc::c_ulong = 1;
+const NO_FLAGS: libc::c_ulong = 0;
+
+const ACCESS_EXECUTE: u64 = 1 << 0;
+const ACCESS_WRITE_FILE: u64 = 1 << 1;
+const ACCESS_READ_FILE: u64 = 1 << 2;
+const ACCESS_READ_DIR: u64 = 1 << 3;
+const ACCESS_REMOVE_DIR: u64 = 1 << 4;
+const ACCESS_REMOVE_FILE: u64 = 1 << 5;
+const ACCESS_MAKE_CHAR: u64 = 1 << 6;
+const ACCESS_MAKE_DIR: u64 = 1 << 7;
+const ACCESS_MAKE_REG: u64 = 1 << 8;
+const ACCESS_MAKE_SOCK: u64 = 1 << 9;
+const ACCESS_MAKE_FIFO: u64 = 1 << 10;
+const ACCESS_MAKE_BLOCK: u64 = 1 << 11;
+const ACCESS_MAKE_SYM: u64 = 1 << 12;
+/// ABI 2.
+const ACCESS_REFER: u64 = 1 << 13;
+/// ABI 3.
+const ACCESS_TRUNCATE: u64 = 1 << 14;
+
+/// Every access right ABI 1 knows (bits 0-12).
+const ACCESS_ABI1: u64 = ACCESS_EXECUTE
+    | ACCESS_WRITE_FILE
+    | ACCESS_READ_FILE
+    | ACCESS_READ_DIR
+    | ACCESS_REMOVE_DIR
+    | ACCESS_REMOVE_FILE
+    | ACCESS_MAKE_CHAR
+    | ACCESS_MAKE_DIR
+    | ACCESS_MAKE_REG
+    | ACCESS_MAKE_SOCK
+    | ACCESS_MAKE_FIFO
+    | ACCESS_MAKE_BLOCK
+    | ACCESS_MAKE_SYM;
+
+/// The only rights that make sense on a non-directory.
+const ACCESS_FILE_ONLY: u64 =
+    ACCESS_EXECUTE | ACCESS_WRITE_FILE | ACCESS_READ_FILE | ACCESS_TRUNCATE;
+
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+
+/// struct landlock_ruleset_attr (the kernel accepts a struct smaller than it
+/// knows, so only the first field is declared).
+#[repr(C)]
+struct RulesetAttr {
+    handled_access_fs: u64,
+}
+
+/// struct landlock_path_beneath_attr.
+#[repr(C, packed)]
+struct PathBeneath {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+/// struct open_how (openat2), size 24.
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// A Landlock ruleset file descriptor (O_CLOEXEC, closed on drop).
+pub struct Ruleset(OwnedFd);
+
+impl Ruleset {
+    pub fn raw(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+/// True when `v`, trimmed, is off, 0 or disabled (case-insensitive).
+fn is_off(v: &str) -> bool {
+    let v = v.trim();
+    v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("disabled")
+}
+
+/// True when the operator turned the sandbox off with HELION_RUNTIME_SANDBOX.
+pub fn disabled() -> bool {
+    std::env::var("HELION_RUNTIME_SANDBOX")
+        .map(|v| is_off(&v))
+        .unwrap_or(false)
+}
+
+/// Colon-separated paths from the environment variable `var`; empty items
+/// are dropped.
+pub fn env_paths(var: &str) -> Vec<PathBuf> {
+    match std::env::var(var) {
+        Ok(v) => v
+            .split(':')
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Landlock ABI version of the running kernel, or an error when Landlock is
+/// not usable (ENOSYS, EOPNOTSUPP, EPERM from a seccomp profile, ...).
+pub fn abi_version() -> io::Result<u32> {
+    // SAFETY: plain syscall with a null attr and size 0 (version query).
+    let r = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<RulesetAttr>(),
+            NO_FLAGS,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if r < 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::other(format!(
+            "Landlock unavailable (needs Linux 5.13+ with Landlock enabled): {e}"
+        )));
+    }
+    Ok(r as u32)
+}
+
+fn handled_for(abi: u32) -> u64 {
+    let mut m = ACCESS_ABI1;
+    if abi >= 2 {
+        m |= ACCESS_REFER;
+    }
+    if abi >= 3 {
+        m |= ACCESS_TRUNCATE;
+    }
+    m
+}
+
+fn is_dir_fd(fd: RawFd) -> io::Result<bool> {
+    // SAFETY: st is fully written by a successful fstat.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::fstat(fd, &mut st) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
+}
+
+fn add_rule(ruleset: RawFd, path_fd: RawFd, access: u64) -> io::Result<()> {
+    let attr = PathBeneath {
+        allowed_access: access,
+        parent_fd: path_fd,
+    };
+    // SAFETY: attr outlives the call; the kernel reads 12 bytes from it.
+    let r = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset as libc::c_long,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &attr as *const PathBeneath,
+            NO_FLAGS,
+        )
+    };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Grant `access` beneath `path`. A missing path is skipped.
+fn grant(ruleset: RawFd, path: &Path, access: u64, handled: u64) -> io::Result<()> {
+    let c = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::other(format!("path contains NUL: {}", path.display())))?;
+    // SAFETY: c is a valid NUL-terminated string.
+    let raw = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if raw < 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ENOENT) {
+            tracing::debug!(path = %path.display(), "sandbox: path absent, not granted");
+            return Ok(());
+        }
+        return Err(io::Error::other(format!("open {}: {e}", path.display())));
+    }
+    // SAFETY: raw is a freshly opened descriptor we own.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut access = access & handled;
+    // A directory-only right on a file is EINVAL.
+    if !is_dir_fd(fd.as_raw_fd())? {
+        access &= ACCESS_FILE_ONLY;
+    }
+    add_rule(ruleset, fd.as_raw_fd(), access)
+        .map_err(|e| io::Error::other(format!("landlock add rule {}: {e}", path.display())))
+}
+
+/// Grant `access` beneath the request's working directory, opened with
+/// openat2 and RESOLVE_NO_SYMLINKS. Other jobs can write to /tmp, so one
+/// could swap the folder, or a parent of it, for a symlink to /app/state
+/// before this open, and a plain open would then make the grant follow it
+/// (a read-only grant from HELION_RUNTIME_SANDBOX_READ stays read-only for
+/// the same reason). Every error is returned, ENOENT included.
+fn grant_working_dir(ruleset: RawFd, dir: &str, access: u64) -> io::Result<()> {
+    let c = CString::new(dir)
+        .map_err(|_| io::Error::other(format!("working_dir contains NUL: {dir}")))?;
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY) as u64,
+        mode: 0,
+        resolve: RESOLVE_NO_SYMLINKS,
+    };
+    // SAFETY: c and how outlive the call; size matches struct open_how.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD as libc::c_long,
+            c.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>() as libc::c_ulong,
+        )
+    };
+    if raw < 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::other(format!(
+            "working directory {dir} refused (the sandbox itself is available; the path must exist, be a directory and contain no symlink, e.g. in TMPDIR): {e}"
+        )));
+    }
+    // SAFETY: raw is a freshly opened descriptor we own.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+    add_rule(ruleset, fd.as_raw_fd(), access)
+        .map_err(|e| io::Error::other(format!("landlock add rule {dir}: {e}")))
+}
+
+/// Build the job ruleset (parent side, before fork).
+pub fn build_ruleset(working_dir: &str) -> io::Result<Ruleset> {
+    let abi = abi_version()?;
+    let handled = handled_for(abi);
+
+    let attr = RulesetAttr {
+        handled_access_fs: handled,
+    };
+    // SAFETY: attr outlives the call; size is that of the struct.
+    let r = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr as *const RulesetAttr,
+            std::mem::size_of::<RulesetAttr>() as libc::c_ulong,
+            NO_FLAGS,
+        )
+    };
+    if r < 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::other(format!("landlock create ruleset: {e}")));
+    }
+    // SAFETY: r is a new descriptor we own (the kernel sets O_CLOEXEC).
+    let ruleset = Ruleset(unsafe { OwnedFd::from_raw_fd(r as RawFd) });
+    let rs = ruleset.raw();
+
+    let read_exec = ACCESS_READ_FILE | ACCESS_READ_DIR | ACCESS_EXECUTE;
+    for p in [
+        "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/etc", "/proc",
+        "/sys",
+    ] {
+        grant(rs, Path::new(p), read_exec, handled)?;
+    }
+    for p in env_paths("HELION_RUNTIME_SANDBOX_READ") {
+        grant(rs, &p, read_exec, handled)?;
+    }
+
+    // /dev: no EXECUTE, no MAKE_*; GPU nodes keep working.
+    let dev = ACCESS_READ_FILE | ACCESS_WRITE_FILE | ACCESS_READ_DIR | ACCESS_TRUNCATE;
+    grant(rs, Path::new("/dev"), dev, handled)?;
+
+    for p in ["/tmp", "/var/tmp", "/dev/shm"] {
+        grant(rs, Path::new(p), handled, handled)?;
+    }
+    for p in env_paths("HELION_RUNTIME_SANDBOX_WRITE") {
+        grant(rs, &p, handled, handled)?;
+    }
+    if !working_dir.is_empty() {
+        grant_working_dir(rs, working_dir, handled)?;
+    }
+
+    Ok(ruleset)
+}
+
+/// Enter the sandbox (child side, after fork). Async-signal-safe: only
+/// prctl and one syscall; no allocation, no logging.
+pub fn restrict_self(fd: RawFd) -> io::Result<()> {
+    // SAFETY: plain prctl / syscall with integer arguments.
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, fd as libc::c_long, NO_FLAGS) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Mark this process non-dumpable (no ptrace or /proc/<pid>/mem by same-uid
+/// processes).
+pub fn make_non_dumpable() -> io::Result<()> {
+    // SAFETY: plain prctl with integer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A socket peer is allowed only when it is this process's parent and runs as
+/// the same uid. Every other input is refused.
+pub fn peer_allowed(peer_pid: Option<i32>, peer_uid: u32, parent_pid: i32, my_uid: u32) -> bool {
+    peer_pid == Some(parent_pid) && peer_uid == my_uid
+}

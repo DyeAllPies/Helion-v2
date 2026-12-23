@@ -22,6 +22,8 @@ mod executor;
 mod ipc;
 mod proto;
 #[cfg(target_os = "linux")]
+mod sandbox;
+#[cfg(target_os = "linux")]
 mod seccomp_filter;
 
 use anyhow::Result;
@@ -49,6 +51,21 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
+    // Linux: unless the operator turned the sandbox off, make this process
+    // non-dumpable and remember who may talk to it (its parent, the node).
+    #[cfg(target_os = "linux")]
+    let sandbox_on = !sandbox::disabled();
+    #[cfg(target_os = "linux")]
+    let (parent_pid, my_uid) = if sandbox_on {
+        if let Err(e) = sandbox::make_non_dumpable() {
+            tracing::warn!("make non-dumpable failed: {}", e);
+        }
+        // SAFETY: getppid and geteuid take no arguments and cannot fail.
+        unsafe { (libc::getppid(), libc::geteuid()) }
+    } else {
+        (0, 0)
+    };
+
     // Remove stale socket file from a previous run.
     let _ = std::fs::remove_file(&args.socket);
 
@@ -64,6 +81,29 @@ async fn main() -> Result<()> {
 
     loop {
         let (stream, _) = listener.accept().await?;
+        // Fail closed: only the runtime's parent process (same uid) may use
+        // the socket. HELION_RUNTIME_SANDBOX=off lifts this.
+        #[cfg(target_os = "linux")]
+        if sandbox_on {
+            match stream.peer_cred() {
+                Ok(c) if sandbox::peer_allowed(c.pid(), c.uid(), parent_pid, my_uid) => {}
+                Ok(c) => {
+                    tracing::warn!(
+                        peer_pid = ?c.pid(),
+                        peer_uid = c.uid(),
+                        "socket peer is not the runtime's parent; connection dropped"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "socket peer credentials unavailable ({}); connection dropped",
+                        e
+                    );
+                    continue;
+                }
+            }
+        }
         let exec = Arc::clone(&executor);
         tokio::spawn(async move {
             if let Err(e) = ipc::handle_connection(stream, exec).await {
