@@ -12,19 +12,16 @@
 //! jobs are submitted bigger request first; node jobs keep their order. A
 //! pending job that already holds a backend handle is never submitted again.
 //!
+//! Artifact-reference resolution (#231): `dispatch_pending` rewrites each
+//! `from:` input of a pending job to the completed upstream's uri and sha256
+//! (`ResolveJobInputs`, `UpdateResolvedInputs`) before the job is split into
+//! the node path and the backend path. An unresolvable reference fails the
+//! job and publishes `ml.resolve_failed`.
+//!
 //! Deferred, matching `helion-scheduler`'s lib.rs doc comment for why each
 //! piece isn't ported here:
-//! - **Artifact-reference resolution** (`ResolveJobInputs`/
-//!   `workflow_resolve.go`/`job_update_inputs.go`'s `UpdateResolvedInputs`):
-//!   jobs dispatch with `spec.inputs` exactly as recorded — `from:`
-//!   references are not rewritten to concrete upstream URIs here. That
-//!   rewrite lands with the follow-up tracking workflow parameter
-//!   substitution / artifact resolution (#76). Because of this, the
-//!   `ml.resolve_failed` event (which only fires on a resolution failure)
-//!   and the per-`Input` `artifact.downloaded` emit in `sendToNode` (which
-//!   walks `job.Inputs` post-resolution) stay unwired here too — #111 wires
-//!   the `EventBus` itself but there's no resolver call site yet to
-//!   publish from. Both land alongside #76's resolver port.
+//! - **`artifact.downloaded` per input**: the per-`Input` emit in Go's
+//!   `sendToNode` is still not ported.
 //! - **Live event-bus publishing for `job.unschedulable` + the
 //!   `job.completed`/`job.failed` re-trigger** (#111): now wired — see
 //!   [`DispatchLoop::with_event_bus`]. `tracing` spans remain alongside the
@@ -794,7 +791,7 @@ impl DispatchLoop {
             }
         }
 
-        for job in pending {
+        for mut job in pending {
             let spec = job.spec.as_ref();
             let workflow_id = spec.and_then(|s| s.workflow_id.as_deref());
             if let Some(workflow_id) = workflow_id {
@@ -806,6 +803,13 @@ impl DispatchLoop {
                     }
                 }
             }
+
+            // Resolve `from` references before the node/backend split so both
+            // paths see a real uri and sha256 (#231).
+            if !self.resolve_inputs_for_dispatch(&mut job) {
+                continue;
+            }
+            let spec = job.spec.as_ref();
 
             if let Some(name) = spec.map(|s| s.backend.as_str()).filter(|b| !b.is_empty()) {
                 let cap = self.backends.as_ref().and_then(|r| r.max_in_flight(name));
@@ -886,6 +890,92 @@ impl DispatchLoop {
                 send_to_node(&jobs, dispatcher.as_ref(), &node, &job);
             });
             tracing::debug!(job_id, node_id, node_addr, "dispatch: rpc fired");
+        }
+    }
+}
+
+impl DispatchLoop {
+    /// Rewrites each `from` input of a pending job to the completed
+    /// upstream's uri and sha256, before the job is split into the node and
+    /// backend paths. Returns false when the job must be skipped this tick
+    /// (it failed, or it is no longer pending).
+    ///
+    /// The stored record is written only when the result differs from what it
+    /// holds, because a job held back by the in-flight cap or by an
+    /// unschedulable check is resolved again on every tick.
+    fn resolve_inputs_for_dispatch(&self, job: &mut helion_scheduler::record::JobRecord) -> bool {
+        let has_from = job
+            .spec
+            .as_ref()
+            .is_some_and(|s| s.inputs.iter().any(|i| i.from.as_deref().is_some_and(|f| !f.is_empty())));
+        if !has_from {
+            return true;
+        }
+
+        match helion_scheduler::workflow_resolve::resolve_job_inputs(job, &*self.jobs) {
+            Err(e) => {
+                tracing::warn!(job_id = %job.id, err = %e, "dispatch: artifact resolution failed");
+                if let Some(bus) = &self.event_bus {
+                    let spec = job.spec.as_ref();
+                    let from = spec
+                        .and_then(|s| s.inputs.iter().find_map(|i| i.from.as_deref().filter(|f| !f.is_empty())))
+                        .unwrap_or("");
+                    let (upstream, output_name) = helion_dag::split_dot_ref(from).unwrap_or((from, ""));
+                    let workflow_id = spec.and_then(|s| s.workflow_id.as_deref()).unwrap_or("");
+                    bus.publish(Event::new(
+                        topics::ML_RESOLVE_FAILED,
+                        json!({
+                            "job_id": job.id,
+                            "workflow_id": workflow_id,
+                            "upstream": upstream,
+                            "output_name": output_name,
+                            "reason": e.to_string(),
+                        }),
+                    ));
+                }
+                self.fail_before_dispatch(&job.id, format!("artifact resolution: {e}"));
+                false
+            }
+            Ok(resolved) => {
+                if job.spec.as_ref().is_some_and(|s| s.inputs == resolved) {
+                    return true;
+                }
+                match self.jobs.update_resolved_inputs(&job.id, resolved.clone()) {
+                    Ok(true) => {
+                        if let Some(spec) = job.spec.as_mut() {
+                            spec.inputs = resolved;
+                        }
+                        true
+                    }
+                    Ok(false) => {
+                        tracing::debug!(job_id = %job.id, "dispatch: job no longer pending, resolved inputs not stored");
+                        false
+                    }
+                    Err(e) => {
+                        tracing::warn!(job_id = %job.id, err = %e, "dispatch: persisting resolved inputs failed");
+                        self.fail_before_dispatch(&job.id, format!("persist resolved inputs: {e}"));
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Moves a still-pending job to Failed and wakes its workflow so the
+    /// dependants cascade. It does not retry: an unresolvable reference is
+    /// deterministic (the upstream did not produce the output), so a retry
+    /// would fail the same way.
+    fn fail_before_dispatch(&self, id: &str, msg: String) {
+        let opts = TransitionOptions { err_msg: Some(msg), ..Default::default() };
+        match self.jobs.transition(id, JobStatus::Failed, opts) {
+            Ok(_) => {
+                if let Some(w) = &self.workflows {
+                    w.on_job_completed(id, JobStatus::Failed, &self.jobs);
+                }
+            }
+            Err(e) => {
+                tracing::debug!(job_id = %id, err = %e, "dispatch: fail-before-dispatch transition skipped");
+            }
         }
     }
 }
