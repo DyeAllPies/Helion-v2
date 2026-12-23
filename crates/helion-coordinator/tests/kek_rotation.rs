@@ -52,6 +52,7 @@ fn start(tmp: &Path, kek: &[u8; 32], version: u32, kek_v1: Option<&[u8; 32]>) ->
         .env("HELION_DB_PATH", tmp.join("db"))
         .env("HELION_TOKEN_FILE", tmp.join("root-token"))
         .env("HELION_CA_FILE", tmp.join("ca.pem"))
+        .env("HELION_ARTIFACTS_PATH", tmp.join("artifacts"))
         .env("HELION_GRPC_ADDR", "127.0.0.1:0")
         .env("HELION_HTTP_ADDR", "127.0.0.1:0")
         .env("HELION_ROTATE_TOKEN", "false")

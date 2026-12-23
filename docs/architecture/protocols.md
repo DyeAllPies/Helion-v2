@@ -97,6 +97,12 @@ Accepted values: `1`/`true`/`yes` (truthy), `0`/`false`/`no`/empty
 (falsy); any other value returns `400` so a typo never silently becomes
 a real submission.
 
+The Rust coordinator refuses, at submit, a job id, workflow id or workflow
+job name that is empty, is over 128 bytes, holds `/`, `\` or a control
+character, or is `.` or `..`; other characters are accepted, and ids
+already stored are not re-checked. The Go coordinator refuses only empty
+ones. A workflow job's id is `{workflow_id}/{name}`.
+
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/healthz` | none | Liveness probe |

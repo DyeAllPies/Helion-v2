@@ -60,8 +60,9 @@ use crate::job_handlers::{
     backend_stages, check_secret_set_policy, convert_bindings, parse_dry_run, record_submission,
     redact_secret_env, validate_artifact_bindings, validate_backend, validate_backend_job_fields,
     validate_backend_working_dir, validate_node_selector, validate_secret_keys,
-    validate_service_spec, ArtifactBindingRequest, ServiceSpecRequest, SubmitQuery,
-    FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS, MAX_WORKING_DIR_LEN,
+    validate_service_spec, validate_submit_id, ArtifactBindingRequest, ServiceSpecRequest,
+    SubmitQuery, FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS,
+    MAX_WORKING_DIR_LEN,
 };
 
 /// Mirrors `handleSubmitWorkflow`'s `maxWorkflowJobs` cap.
@@ -473,6 +474,9 @@ async fn submit_workflow(
     if req.id.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "id is required");
     }
+    if let Err(msg) = validate_submit_id("id", &req.id) {
+        return error_response(StatusCode::BAD_REQUEST, msg);
+    }
     if req.jobs.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "at least one job is required");
     }
@@ -495,6 +499,9 @@ async fn submit_workflow(
     for j in &req.jobs {
         if j.name.is_empty() {
             return error_response(StatusCode::BAD_REQUEST, "all jobs must have a name");
+        }
+        if let Err(msg) = validate_submit_id("job name", &j.name) {
+            return error_response(StatusCode::BAD_REQUEST, msg);
         }
         if j.command.is_empty() {
             return error_response(
@@ -1879,5 +1886,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn submit_id_workflow_rejects_unsafe_id() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let workflows = Arc::clone(&state.workflows);
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        for id in crate::job_handlers::unsafe_ids() {
+            let resp = client
+                .post(format!("http://{addr}/workflows"))
+                .json(&submit_body(
+                    &id,
+                    serde_json::json!([{"name": "a", "command": "echo"}]),
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{id:?}");
+            assert!(workflows.get(&id).is_err(), "{id:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_id_workflow_rejects_unsafe_job_name() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let workflows = Arc::clone(&state.workflows);
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        for (n, id) in crate::job_handlers::unsafe_ids().into_iter().enumerate() {
+            let wf = format!("wf-{n}");
+            let resp = client
+                .post(format!("http://{addr}/workflows"))
+                .json(&submit_body(
+                    &wf,
+                    serde_json::json!([{"name": id, "command": "echo"}]),
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{id:?}");
+            assert!(workflows.get(&wf).is_err(), "{id:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_id_workflow_accepts() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let jobs = Arc::clone(&state.jobs);
+        let addr = spawn(state).await;
+        let wf = "x".repeat(128);
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                &wf,
+                serde_json::json!([{"name": "step 1:a", "command": "echo"}]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        assert!(jobs.get(&format!("{wf}/step 1:a")).is_ok());
     }
 }

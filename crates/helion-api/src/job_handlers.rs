@@ -467,6 +467,28 @@ impl JobRecordExt for JobRecord {
 
 // ── Validation (mirrors handlers_jobs.go's validateSubmitRequest family) ──
 
+/// Longest job id, workflow id or workflow job name accepted at submit, in bytes.
+pub(crate) const MAX_ID_LEN: usize = 128;
+
+/// The one check on a caller-chosen id at submit. Anything the Go coordinator
+/// took is taken, except what is unsafe in an artifact key: `/` and `\`
+/// (nesting under another job), `.` and `..`, control characters, and a length
+/// over `MAX_ID_LEN`. Ids already stored are not checked, so they still load.
+pub(crate) fn validate_submit_id(what: &str, id: &str) -> Result<(), String> {
+    if id.len() > MAX_ID_LEN {
+        return Err(format!("{what} must not exceed {MAX_ID_LEN} bytes"));
+    }
+    if id == "." || id == ".." {
+        return Err(format!("{what} must not be \".\" or \"..\""));
+    }
+    if id.chars().any(|c| c.is_control() || c == '/' || c == '\\') {
+        return Err(format!(
+            "{what} must not contain '/', '\\' or control characters"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_artifact_name(name: &str) -> bool {
     if name.is_empty() || name.len() > MAX_ARTIFACT_NAME_LEN {
         return false;
@@ -1449,6 +1471,9 @@ async fn submit_job(
     if req.id.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "id is required");
     }
+    if let Err(msg) = validate_submit_id("id", &req.id) {
+        return error_response(StatusCode::BAD_REQUEST, msg);
+    }
     if req.command.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "command is required");
     }
@@ -1918,6 +1943,18 @@ async fn list_jobs(
         size,
     })
     .into_response()
+}
+
+/// Ids that submit must refuse, shared with the workflow handler tests.
+#[cfg(test)]
+pub(crate) fn unsafe_ids() -> Vec<String> {
+    let mut ids: Vec<String> = [
+        "../x", "a/b", "a\\b", ".", "..", "a\0b", "a\nb", "a\u{7f}b", "a\u{85}b",
+    ]
+    .map(String::from)
+    .to_vec();
+    ids.push("x".repeat(129));
+    ids
 }
 
 #[cfg(test)]
@@ -2858,5 +2895,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 400);
+    }
+
+    fn accepted_ids() -> Vec<String> {
+        let mut ids: Vec<String> = ["job-1", "job 1", "a:b.c_d", "job#1?x%2F", "..x", "jöb-ü"]
+            .map(String::from)
+            .to_vec();
+        ids.push("x".repeat(128));
+        ids
+    }
+
+    #[test]
+    fn submit_id_rules() {
+        for id in unsafe_ids() {
+            assert!(validate_submit_id("id", &id).is_err(), "{id:?}");
+        }
+        for id in accepted_ids() {
+            assert!(validate_submit_id("id", &id).is_ok(), "{id:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_id_job_rejects_unsafe() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let jobs = Arc::clone(&state.jobs);
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        for id in unsafe_ids() {
+            for path in ["jobs", "jobs?dry_run=true"] {
+                let resp = client
+                    .post(format!("http://{addr}/{path}"))
+                    .json(&submit_body(&id))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 400, "{path} {id:?}");
+            }
+            assert!(jobs.get(&id).is_err(), "{id:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_id_job_accepts_unusual() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        for id in accepted_ids() {
+            let resp = client
+                .post(format!("http://{addr}/jobs"))
+                .json(&submit_body(&id))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 201, "{id:?}");
+        }
+    }
+
+    /// Why submit refuses these ids: what the artifact store does with them.
+    #[tokio::test]
+    async fn submit_id_in_artifact_key() {
+        use helion_artifacts::{KeyUrier, LocalStore};
+
+        let dir = tempdir().unwrap();
+        let store = LocalStore::new(dir.path()).await.unwrap();
+        let long = format!("jobs/{}/out", "x".repeat(2000));
+        for key in ["jobs/../x/out", "jobs/a\nb/out", long.as_str()] {
+            assert!(store.uri_for_key(key).is_err(), "{key:?}");
+        }
+        assert_eq!(
+            store.uri_for_key("jobs/./out").unwrap(),
+            store.uri_for_key("jobs/out").unwrap()
+        );
+        assert!(store.uri_for_key("jobs/wf/step/out").is_ok());
+    }
+
+    /// The submit check must never reach ids that are already on disk.
+    #[test]
+    fn submit_id_stored_still_loads() {
+        let dir = tempdir().unwrap();
+        let ids = ["old/id".to_string(), "x".repeat(500)];
+        {
+            let jobs = JobStore::open(dir.path().join("jobs")).unwrap();
+            for id in &ids {
+                jobs.submit(id.as_str()).unwrap();
+            }
+        }
+        let jobs = JobStore::open(dir.path().join("jobs")).unwrap();
+        jobs.restore().unwrap();
+        for id in &ids {
+            assert!(jobs.get(id).is_ok(), "{id:?}");
+        }
     }
 }
