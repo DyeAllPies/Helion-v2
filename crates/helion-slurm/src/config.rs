@@ -39,6 +39,12 @@ pub struct SlurmConfig {
     pub max_in_flight: usize,
     /// PEM file of extra trust anchors for an https endpoint.
     pub ca_file: Option<PathBuf>,
+    /// Directory on a filesystem the coordinator and the compute nodes share,
+    /// where job inputs and outputs are staged; `None` means jobs with
+    /// inputs or outputs are refused.
+    pub stage_dir: Option<PathBuf>,
+    /// The compute nodes' path to `stage_dir` (defaults to `stage_dir`).
+    pub stage_dir_remote: Option<PathBuf>,
 }
 
 // Written by hand so no token, and no path a token is read from, can reach a log.
@@ -55,6 +61,8 @@ impl std::fmt::Debug for SlurmConfig {
             .field("work_dir", &self.work_dir)
             .field("max_in_flight", &self.max_in_flight)
             .field("ca_file", &self.ca_file.is_some())
+            .field("stage_dir", &self.stage_dir)
+            .field("stage_dir_remote", &self.stage_dir_remote)
             .finish()
     }
 }
@@ -201,6 +209,23 @@ impl SlurmConfig {
 
         let ca_file = get("HELION_SLURM_CA_FILE").map(PathBuf::from);
 
+        let abs_path = |name: &str| -> Result<Option<PathBuf>> {
+            match get(name) {
+                None => Ok(None),
+                Some(v) => {
+                    if v.contains('\0') || !std::path::Path::new(&v).is_absolute() {
+                        bail!("{name} must be an absolute path");
+                    }
+                    Ok(Some(PathBuf::from(v)))
+                }
+            }
+        };
+        let stage_dir = abs_path("HELION_SLURM_STAGE_DIR")?;
+        let stage_dir_remote = abs_path("HELION_SLURM_STAGE_DIR_REMOTE")?;
+        if stage_dir.is_none() && stage_dir_remote.is_some() {
+            bail!("HELION_SLURM_STAGE_DIR_REMOTE needs HELION_SLURM_STAGE_DIR");
+        }
+
         Ok(Some(SlurmConfig {
             url,
             api_version,
@@ -212,6 +237,8 @@ impl SlurmConfig {
             work_dir,
             max_in_flight,
             ca_file,
+            stage_dir,
+            stage_dir_remote,
         }))
     }
 }

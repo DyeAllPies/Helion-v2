@@ -623,6 +623,10 @@ async fn main() -> Result<()> {
     };
     let ws_state =
         WsApiState { jobs: jobs.clone(), auth: auth_state.clone(), event_bus: Some(event_bus.clone()), registry: Some(registry.clone()) };
+    let stage_store: Arc<dyn helion_artifacts::Store> = match &artifact_backend {
+        ArtifactBackend::Local(s) => s.clone(),
+        ArtifactBackend::S3(s) => s.clone(),
+    };
     let artifact_state = ArtifactApiState {
         backend: artifact_backend,
         upload_tokens: Some(upload_tokens_store),
@@ -931,6 +935,7 @@ async fn main() -> Result<()> {
         DispatchLoop::new(jobs.clone(), dispatch_scheduler, node_dispatcher, Duration::from_secs(2))
             .with_workflows(workflows.clone())
             .with_backends(backend_registry.clone())
+            .with_artifact_store(stage_store.clone())
             .with_event_bus(event_bus.clone()),
     );
     tracing::info!("dispatch loop initialized");

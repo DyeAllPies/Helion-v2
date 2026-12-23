@@ -38,6 +38,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::backend_stage::{self, BackendStager, StageError};
+
 use helion_events::{topics, Event, EventBus};
 use helion_scheduler::backend::{BackendRegistry, BackendStatus};
 use helion_scheduler::node_record::NodeRecord;
@@ -70,6 +72,87 @@ pub struct DispatchLoop {
     event_bus: Option<EventBus>,
     backends: Option<Arc<BackendRegistry>>,
     backend_poll_interval: Duration,
+    /// Copies inputs in and uploads outputs for backend jobs; `None` until
+    /// [`DispatchLoop::with_artifact_store`].
+    stager: Option<Arc<BackendStager>>,
+    /// Ids of jobs whose output upload is running, so a later poll tick does
+    /// not start a second one.
+    finalizing: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Consecutive transient upload errors per job id and backend handle, so
+    /// a later attempt never inherits an older attempt's count.
+    upload_errors: Arc<std::sync::Mutex<HashMap<(String, String), PollErrors>>>,
+}
+
+/// Every this many poll ticks the stage directories are swept.
+const SWEEP_EVERY_TICKS: u64 = 60;
+
+/// Removes a job id from the `finalizing` set when dropped, so an upload that
+/// ends by any path (a panic included) frees its job for the next tick.
+struct FinalizeGuard {
+    set: Arc<std::sync::Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for FinalizeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.set.lock() {
+            set.remove(&self.id);
+        }
+    }
+}
+
+/// Counts one transient upload problem for `job` and fails it only once
+/// `POLL_ERROR_GIVE_UP_COUNT` of them span `POLL_ERROR_GIVE_UP_AFTER`;
+/// before that the next tick retries.
+fn note_transient_upload_error(
+    jobs: &JobStore,
+    workflows: Option<&WorkflowStore>,
+    upload_errors: &std::sync::Mutex<HashMap<(String, String), PollErrors>>,
+    job: &helion_scheduler::record::JobRecord,
+    msg: &str,
+) {
+    tracing::warn!(job_id = %job.id, err = %msg, "upload: transient error; the next tick retries");
+    let key = (job.id.clone(), job.backend_handle.clone());
+    let give_up = match upload_errors.lock() {
+        Ok(mut map) => {
+            let e = map.entry(key.clone()).or_insert_with(|| PollErrors {
+                count: 0,
+                first: std::time::Instant::now(),
+                last_err: String::new(),
+            });
+            e.count += 1;
+            e.last_err = msg.to_string();
+            e.count >= POLL_ERROR_GIVE_UP_COUNT && e.first.elapsed() >= POLL_ERROR_GIVE_UP_AFTER
+        }
+        Err(_) => false,
+    };
+    if give_up {
+        if let Ok(mut map) = upload_errors.lock() {
+            map.remove(&key);
+        }
+        fail_upload(jobs, workflows, job, msg);
+    }
+}
+
+/// Fails `job` after its outputs could not be uploaded, then runs the retry
+/// and workflow tail. Only while the record is non-terminal and still holds
+/// the same backend handle.
+fn fail_upload(jobs: &JobStore, workflows: Option<&WorkflowStore>, job: &helion_scheduler::record::JobRecord, msg: &str) {
+    let Ok(record) = jobs.get(&job.id) else { return };
+    if record.status().is_terminal() || record.backend_handle != job.backend_handle {
+        return;
+    }
+    let opts = TransitionOptions {
+        exit_code: 1,
+        err_msg: Some(format!("outputs not uploaded: {msg}")),
+        ..Default::default()
+    };
+    match jobs.transition(&job.id, JobStatus::Failed, opts) {
+        Ok(_) => finish_job(jobs, workflows, &job.id, JobStatus::Failed),
+        Err(err) => {
+            tracing::debug!(job_id = %job.id, %err, "upload: failing the job did not apply");
+        }
+    }
 }
 
 /// How often the poll task reads every backend job's state.
@@ -117,7 +200,17 @@ impl DispatchLoop {
             event_bus: None,
             backends: None,
             backend_poll_interval: BACKEND_POLL_INTERVAL,
+            stager: None,
+            finalizing: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            upload_errors: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Attaches the artifact store the stager copies inputs from and uploads
+    /// outputs to. Without it a backend job with inputs or outputs fails.
+    pub fn with_artifact_store(mut self, store: Arc<dyn helion_artifacts::Store>) -> Self {
+        self.stager = Some(Arc::new(BackendStager::new(store)));
+        self
     }
 
     /// Sets how often the backend poll task runs (default 10 s).
@@ -295,36 +388,67 @@ impl DispatchLoop {
         // `attempt_key` reads; the Pending record taken before it does not.
         let job = dispatching;
         let name = name.to_string();
+        // Copying runs on this job's own blocking thread, never on the
+        // dispatch task, so `block_on` here is not on a runtime worker.
+        let rt = tokio::runtime::Handle::current();
+        let stager = self.stager.clone();
+        let dirs = backend.stage_dirs();
         tokio::task::spawn_blocking(move || {
-            let submitted = match backend.submit(&job) {
-                Ok(handle) if handle.is_empty() => Err("backend returned an empty handle".to_string()),
-                other => other,
+            let has_bindings = job
+                .spec
+                .as_ref()
+                .is_some_and(|s| !s.inputs.is_empty() || !s.outputs.is_empty());
+            let staged = if has_bindings {
+                match (&stager, &dirs) {
+                    (Some(st), Some(d)) => rt.block_on(st.stage_in(d, &job)),
+                    _ => Err("the backend does not stage inputs or outputs".to_string()),
+                }
+            } else {
+                Ok(job.clone())
             };
-            let failure = match submitted {
-                Ok(handle) => match jobs.set_backend_handle(&job.id, &handle, dispatched_at) {
-                    Ok(true) => {
-                        tracing::info!(job_id = %job.id, backend = %name, handle, "job submitted to backend");
-                        None
-                    }
-                    Ok(false) => {
-                        // Cancelled or lost while `submit` ran, or cancelled and
-                        // re-run into a newer attempt: nobody owns this run.
-                        tracing::warn!(job_id = %job.id, backend = %name, handle, "job left Dispatching while submitting; cancelling the orphan run");
-                        if let Err(e) = backend.cancel(&handle) {
-                            tracing::error!(job_id = %job.id, backend = %name, handle, err = %e, "cancel of orphan backend run failed; the run may still be live");
-                        }
-                        None
-                    }
-                    Err(e) => {
-                        if let Err(ce) = backend.cancel(&handle) {
-                            tracing::error!(job_id = %job.id, backend = %name, handle, err = %ce, "cancel of unrecorded backend run failed; the run may still be live");
-                        }
-                        Some(format!("backend {name} handle not recorded: {e}"))
-                    }
-                },
+            let failure = match staged {
                 Err(e) => {
-                    tracing::warn!(job_id = %job.id, backend = %name, err = %e, "dispatch: backend submit failed");
-                    Some(format!("backend {name} submit failed: {e}"))
+                    tracing::warn!(job_id = %job.id, backend = %name, err = %e, "dispatch: stage-in failed");
+                    Some(format!("backend {name} stage-in failed: {e}"))
+                }
+                Ok(submit_job) => {
+                    let submitted = match backend.submit(&submit_job) {
+                        Ok(handle) if handle.is_empty() => Err("backend returned an empty handle".to_string()),
+                        other => other,
+                    };
+                    let failure = match submitted {
+                        Ok(handle) => match jobs.set_backend_handle(&job.id, &handle, dispatched_at) {
+                            Ok(true) => {
+                                tracing::info!(job_id = %job.id, backend = %name, handle, "job submitted to backend");
+                                None
+                            }
+                            Ok(false) => {
+                                // Cancelled or lost while `submit` ran, or cancelled and
+                                // re-run into a newer attempt: nobody owns this run.
+                                tracing::warn!(job_id = %job.id, backend = %name, handle, "job left Dispatching while submitting; cancelling the orphan run");
+                                if let Err(e) = backend.cancel(&handle) {
+                                    tracing::error!(job_id = %job.id, backend = %name, handle, err = %e, "cancel of orphan backend run failed; the run may still be live");
+                                }
+                                None
+                            }
+                            Err(e) => {
+                                if let Err(ce) = backend.cancel(&handle) {
+                                    tracing::error!(job_id = %job.id, backend = %name, handle, err = %ce, "cancel of unrecorded backend run failed; the run may still be live");
+                                }
+                                Some(format!("backend {name} handle not recorded: {e}"))
+                            }
+                        },
+                        Err(e) => {
+                            tracing::warn!(job_id = %job.id, backend = %name, err = %e, "dispatch: backend submit failed");
+                            Some(format!("backend {name} submit failed: {e}"))
+                        }
+                    };
+                    if failure.is_some() && has_bindings {
+                        if let Some(d) = &dirs {
+                            backend_stage::remove_job_dir(d, &job);
+                        }
+                    }
+                    failure
                 }
             };
             if let Some(msg) = failure {
@@ -348,6 +472,7 @@ impl DispatchLoop {
         let mut ticker = tokio::time::interval(self.backend_poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut errors: HashMap<String, PollErrors> = HashMap::new();
+        let mut ticks: u64 = 0;
 
         loop {
             tokio::select! {
@@ -358,6 +483,10 @@ impl DispatchLoop {
                 }
                 _ = ticker.tick() => {
                     self.poll_backends(&mut errors).await;
+                    ticks += 1;
+                    if ticks % SWEEP_EVERY_TICKS == 0 {
+                        self.sweep_stage_dirs();
+                    }
                 }
             }
         }
@@ -385,6 +514,13 @@ impl DispatchLoop {
                 tracing::warn!(job_id = %job.id, backend = name, "poll: backend not registered, job left as is");
                 continue;
             };
+
+            // Restart path: the backend already reported Succeeded, and may
+            // have purged the run, so go straight to the upload.
+            if job.backend_finished {
+                self.start_finalize(job.clone());
+                continue;
+            }
 
             let handle = job.backend_handle.clone();
             let polled = {
@@ -434,6 +570,11 @@ impl DispatchLoop {
         }
 
         errors.retain(|id, _| seen.contains(id));
+        if let Ok(mut map) = self.upload_errors.lock() {
+            let live: HashSet<(String, String)> =
+                jobs.iter().map(|j| (j.id.clone(), j.backend_handle.clone())).collect();
+            map.retain(|k, _| live.contains(k));
+        }
     }
 
     /// Applies one polled `status` to job `id`, but only while the record
@@ -443,6 +584,13 @@ impl DispatchLoop {
     fn apply_backend_status(&self, id: &str, handle: &str, status: BackendStatus) {
         let Ok(record) = self.jobs.get(id) else { return };
         if record.status().is_terminal() || record.backend_handle != handle {
+            return;
+        }
+
+        if matches!(status, BackendStatus::Succeeded)
+            && record.spec.as_ref().is_some_and(|s| !s.outputs.is_empty())
+        {
+            self.begin_output_upload(&record, handle);
             return;
         }
 
@@ -486,6 +634,140 @@ impl DispatchLoop {
             Err(err) => {
                 tracing::debug!(job_id = id, %err, "poll: terminal transition refused (cancel or lost won)");
             }
+        }
+    }
+
+    /// A backend reported Succeeded for a job with outputs: the job stays
+    /// Running, is marked finished, and its outputs are uploaded before it
+    /// can be Completed. Without a stager or staging directory the job fails.
+    fn begin_output_upload(&self, record: &helion_scheduler::record::JobRecord, handle: &str) {
+        let id = record.id.as_str();
+        if record.status() == JobStatus::Dispatching {
+            if let Err(err) = self.jobs.transition(id, JobStatus::Running, TransitionOptions::default()) {
+                tracing::debug!(job_id = id, %err, "poll: running transition refused");
+                return;
+            }
+        }
+        let name = record.spec.as_ref().map(|s| s.backend.as_str()).unwrap_or("");
+        let can_stage = self.stager.is_some()
+            && self.backends.as_ref().and_then(|r| r.get(name)).and_then(|b| b.stage_dirs()).is_some();
+        if !can_stage {
+            let opts = TransitionOptions {
+                exit_code: 1,
+                err_msg: Some("outputs cannot be uploaded: the backend does not stage".to_string()),
+                ..Default::default()
+            };
+            match self.jobs.transition(id, JobStatus::Failed, opts) {
+                Ok(_) => finish_job(&self.jobs, self.workflows.as_deref(), id, JobStatus::Failed),
+                Err(err) => tracing::debug!(job_id = id, %err, "poll: failing the job did not apply"),
+            }
+            return;
+        }
+        match self.jobs.mark_backend_finished(id, handle) {
+            Ok(true) => match self.jobs.get(id) {
+                Ok(fresh) => self.start_finalize(fresh),
+                Err(err) => tracing::warn!(job_id = id, %err, "poll: re-read after finish mark failed"),
+            },
+            Ok(false) => tracing::debug!(job_id = id, "poll: finish mark not applied; the next tick retries"),
+            Err(err) => tracing::warn!(job_id = id, %err, "poll: finish mark failed; the next tick retries"),
+        }
+    }
+
+    /// Starts the output upload of a finished backend job on a blocking
+    /// thread of its own, so no other job's poll waits on it. One upload per
+    /// job runs at a time.
+    fn start_finalize(&self, job: helion_scheduler::record::JobRecord) {
+        let name = job.spec.as_ref().map(|s| s.backend.clone()).unwrap_or_default();
+        let dirs = self
+            .backends
+            .as_ref()
+            .and_then(|r| r.get(&name))
+            .and_then(|b| b.stage_dirs());
+        let (Some(stager), Some(dirs)) = (self.stager.clone(), dirs) else {
+            // A restart without the stage directory (or the store) must not
+            // leave a finished job Running for good: count it like a
+            // transient error, so the job fails after the give-up window.
+            note_transient_upload_error(
+                &self.jobs,
+                self.workflows.as_deref(),
+                &self.upload_errors,
+                &job,
+                "outputs cannot be uploaded: the backend does not stage",
+            );
+            return;
+        };
+        match self.finalizing.lock() {
+            Ok(mut set) => {
+                if !set.insert(job.id.clone()) {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+        let guard = FinalizeGuard { set: Arc::clone(&self.finalizing), id: job.id.clone() };
+        let jobs = Arc::clone(&self.jobs);
+        let workflows = self.workflows.clone();
+        let upload_errors = Arc::clone(&self.upload_errors);
+        let rt = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            // A share that is not mounted for a moment makes every output look
+            // missing; that must not fail a good job.
+            let result = if !dirs.coordinator.join(backend_stage::job_dir_name(&job)).is_dir() {
+                Err(StageError::Transient("the job's stage directory is not visible".to_string()))
+            } else {
+                rt.block_on(stager.upload_outputs(&dirs, &job))
+            };
+            match result {
+                Ok(outputs) => match jobs.complete_backend_job(&job.id, &job.backend_handle, outputs) {
+                    Ok(true) => {
+                        backend_stage::remove_job_dir(&dirs, &job);
+                        if let Ok(mut m) = upload_errors.lock() {
+                            m.remove(&(job.id.clone(), job.backend_handle.clone()));
+                        }
+                        finish_job(&jobs, workflows.as_deref(), &job.id, JobStatus::Completed);
+                    }
+                    Ok(false) => {
+                        if let Ok(mut m) = upload_errors.lock() {
+                            m.remove(&(job.id.clone(), job.backend_handle.clone()));
+                        }
+                        tracing::debug!(job_id = %job.id, "upload: job no longer awaiting completion; uploaded objects stay in the store");
+                    }
+                    Err(err) => {
+                        tracing::warn!(job_id = %job.id, %err, "upload: completing the job failed; the next tick retries");
+                    }
+                },
+                Err(StageError::Permanent(m)) => {
+                    tracing::warn!(job_id = %job.id, err = %m, "upload: permanent error");
+                    if let Ok(mut map) = upload_errors.lock() {
+                        map.remove(&(job.id.clone(), job.backend_handle.clone()));
+                    }
+                    fail_upload(&jobs, workflows.as_deref(), &job, &m);
+                }
+                Err(StageError::Transient(m)) => {
+                    note_transient_upload_error(&jobs, workflows.as_deref(), &upload_errors, &job, &m);
+                }
+            }
+        });
+    }
+
+    /// Removes stage directories no live job owns, on a blocking thread per
+    /// backend. The age floor protects one made after the `live` snapshot.
+    fn sweep_stage_dirs(&self) {
+        let Some(registry) = self.backends.as_ref() else { return };
+        let live: HashSet<String> = self
+            .jobs
+            .non_terminal()
+            .iter()
+            .filter(|j| j.spec.as_ref().is_some_and(|s| !s.backend.is_empty()))
+            .map(backend_stage::job_dir_name)
+            .collect();
+        for name in registry.names() {
+            let Some(dirs) = registry.get(&name).and_then(|b| b.stage_dirs()) else { continue };
+            let live = live.clone();
+            tokio::task::spawn_blocking(move || {
+                backend_stage::sweep(&dirs, &live, backend_stage::SWEEP_MIN_AGE);
+            });
         }
     }
 

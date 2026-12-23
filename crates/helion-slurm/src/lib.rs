@@ -268,6 +268,12 @@ impl SlurmBackend {
         }
         .map_err(|e| anyhow!("slurm TLS config: {e}"))?;
 
+        if let Some(dir) = &cfg.stage_dir {
+            if !dir.is_dir() {
+                return Err(anyhow!("HELION_SLURM_STAGE_DIR is not an existing directory"));
+            }
+        }
+
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT)
@@ -427,6 +433,12 @@ impl SlurmBackend {
 }
 
 impl ComputeBackend for SlurmBackend {
+    fn stage_dirs(&self) -> Option<helion_scheduler::backend::StageDirs> {
+        let local = self.cfg.stage_dir.clone()?;
+        let remote = self.cfg.stage_dir_remote.clone().unwrap_or_else(|| local.clone());
+        Some(helion_scheduler::backend::StageDirs { coordinator: local, backend: remote })
+    }
+
     fn submit(&self, job: &JobRecord) -> Result<String, String> {
         let spec = job
             .spec
