@@ -55,6 +55,9 @@ services:
       # CN, so this Go-era var has nothing to reconcile and setting it is a
       # startup-fatal no-op rather than the silent one it used to be.
       - HELION_CA_FILE=/app/state/ca.pem
+      # #218: a new node is admitted by this token, set on the coordinator and
+      # on each node. Development only; generate with `openssl rand -hex 32`.
+      - HELION_NODE_JOIN_TOKEN=e2e-dev-join-token-0123456789abcdef0123456789abcdef
       # Feature 39 — E2E runs on TLS-on (was: HELION_REST_TLS=off).
       # HELION_REST_CLIENT_CERT_REQUIRED=warn flips the TLS
       # ClientAuth setting from RequireAnyClientCert (appropriate
@@ -126,6 +129,11 @@ services:
       - HELION_COORDINATOR=coordinator:9090
       - HELION_ADVERTISE_ADDRESS=node1:8080
       - HELION_CA_CERT=/app/state/ca.pem
+      # #218: development only; generate with `openssl rand -hex 32`.
+      - HELION_NODE_JOIN_TOKEN=e2e-dev-join-token-0123456789abcdef0123456789abcdef
+      # The identity file holds the node's private key: keep it in the node's
+      # own container filesystem, never on the volume shared with other nodes.
+      - HELION_NODE_IDENTITY_FILE=/run/helion/node-identity.pem
       - RUST_LOG=info
       # Feature 11 — Stager uses the same S3 backend as the coordinator,
       # so node-side VerifyStore at startup talks to the compose MinIO
@@ -159,6 +167,10 @@ services:
       - HELION_COORDINATOR=coordinator:9090
       - HELION_ADVERTISE_ADDRESS=node2:8081
       - HELION_CA_CERT=/app/state/ca.pem
+      # #218: development only; generate with `openssl rand -hex 32`.
+      - HELION_NODE_JOIN_TOKEN=e2e-dev-join-token-0123456789abcdef0123456789abcdef
+      # Private key: node-local path, not the shared e2e-state volume.
+      - HELION_NODE_IDENTITY_FILE=/run/helion/node-identity.pem
       - RUST_LOG=info
       # Feature 11 — same S3 backend as node1; see the node1 env block
       # for the rationale. Both nodes share one bucket so an artifact

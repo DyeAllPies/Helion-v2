@@ -24,6 +24,17 @@
 name: helion-v2-e2e
 
 services:
+  # #218: node1 and node2 run the Go node binary (Dockerfile.node-python), which
+  # cannot send a join token, so this overlay opens registration on the
+  # coordinator (development only; it logs a warning at startup). The empty
+  # token overrides the e2e overlay's by key and reads as unset, never as "no
+  # token needed". node-rust below runs the Rust node; an open coordinator
+  # ignores a token, so it gets none.
+  coordinator:
+    environment:
+      - HELION_NODE_JOIN_TOKEN=
+      - HELION_ALLOW_OPEN_REGISTRATION=1
+
   node1:
     build:
       context: .

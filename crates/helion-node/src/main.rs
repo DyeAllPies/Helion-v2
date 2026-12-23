@@ -287,7 +287,7 @@ fn with_join_token<T>(
 ) -> Result<tonic::Request<T>> {
     let mut req = tonic::Request::new(msg);
     if let Some(token) = token {
-        let mut value = tonic::metadata::MetadataValue::try_from(token.expose_for_header())
+        let mut value = tonic::metadata::AsciiMetadataValue::try_from(token.expose_for_header())
             .context("join token is not a valid metadata value")?;
         value.set_sensitive(true);
         req.metadata_mut().insert(helion_pqcrypto::join_token::METADATA_KEY, value);

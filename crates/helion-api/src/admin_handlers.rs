@@ -322,6 +322,7 @@ async fn revoke_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use helion_scheduler::registry::RegisterAuth;
     use std::net::SocketAddr;
     use std::time::Duration;
 
@@ -378,7 +379,13 @@ mod tests {
     async fn revoke_removes_node_from_registry() {
         let (_dir, state, tokens, registry) = open_state();
         registry
-            .register("node-1", "10.0.0.1:9000", Default::default(), None)
+            .register(
+                "node-1",
+                "10.0.0.1:9000",
+                Default::default(),
+                None,
+                &RegisterAuth::admitted(),
+            )
             .unwrap();
         let token = tokens
             .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
@@ -401,7 +408,13 @@ mod tests {
     async fn revoke_with_no_body_uses_default_reason() {
         let (_dir, state, tokens, registry) = open_state();
         registry
-            .register("node-1", "10.0.0.1:9000", Default::default(), None)
+            .register(
+                "node-1",
+                "10.0.0.1:9000",
+                Default::default(),
+                None,
+                &RegisterAuth::admitted(),
+            )
             .unwrap();
         let token = tokens
             .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
@@ -421,7 +434,13 @@ mod tests {
     async fn revoke_cancels_active_stream() {
         let (_dir, mut state, tokens, registry) = open_state();
         registry
-            .register("node-1", "10.0.0.1:9000", Default::default(), None)
+            .register(
+                "node-1",
+                "10.0.0.1:9000",
+                Default::default(),
+                None,
+                &RegisterAuth::admitted(),
+            )
             .unwrap();
         let coordinator_server = crate::CoordinatorServer::new(Arc::new(
             helion_scheduler::store::JobStore::open(_dir.path().join("jobs")).unwrap(),

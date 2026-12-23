@@ -45,13 +45,16 @@ use helion_proto::{
     Ack, HeartbeatAck, HeartbeatMessage, JobResult, LogChunk, NodeCommand, RegisterRequest,
     RegisterResponse, ServiceEvent,
 };
-use helion_scheduler::registry::{HeartbeatCapacity, NodeRegistry, RegistryError};
+use helion_pqcrypto::join_token;
+use helion_scheduler::join_policy::JoinPolicy;
+use helion_scheduler::registry::{HeartbeatCapacity, NodeRegistry, RegisterAuth, RegistryError};
 use helion_scheduler::service_registry::{ServiceEndpoint, ServiceRegistry};
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::{JobStore, JobStoreError, TransitionOptions};
 use helion_scheduler::workflow_store::WorkflowStore;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::grpc_listener::PeerAuth;
 use crate::rate_limit::RateLimiter;
 
 /// A registered heartbeat stream's cancellation handle plus a generation
@@ -117,6 +120,8 @@ pub struct CoordinatorServer {
     /// interceptors, so this is checked per-message inside the loop, same
     /// as the Go original.
     heartbeat_rate_limiter: Option<Arc<RateLimiter>>,
+    /// Who may enrol a NEW node id (#218). Defaults to `Closed`.
+    join_policy: JoinPolicy,
 }
 
 impl CoordinatorServer {
@@ -131,7 +136,55 @@ impl CoordinatorServer {
             streams: Arc::new(Mutex::new(HashMap::new())),
             next_generation: Arc::new(AtomicU64::new(0)),
             heartbeat_rate_limiter: None,
+            join_policy: JoinPolicy::Closed,
         }
+    }
+
+    /// Sets who may enrol a new node id (#218). Without it no new node can register.
+    pub fn with_join_policy(mut self, policy: JoinPolicy) -> Self {
+        self.join_policy = policy;
+        self
+    }
+
+    /// The node id the caller's certificate was issued to. Absence of the
+    /// transport's [`PeerAuth`] is a refusal, never a pass.
+    fn require_certificate<T>(&self, req: &Request<T>) -> Result<String, Status> {
+        let auth = peer_auth(req)?;
+        auth.node_cn
+            .ok_or_else(|| Status::unauthenticated("a client certificate is required"))
+    }
+
+    /// `require_certificate`, then the certificate must name `claimed`, the node
+    /// id in the message, and the node must not be revoked.
+    fn require_node<T>(&self, req: &Request<T>, claimed: &str) -> Result<String, Status> {
+        let cn = self.require_certificate(req)?;
+        if claimed.is_empty() {
+            return Err(Status::invalid_argument("node_id required"));
+        }
+        if cn != claimed {
+            tracing::warn!(
+                certificate_node = %cn,
+                claimed_node = %claimed,
+                "certificate does not match node_id"
+            );
+            return Err(Status::permission_denied("certificate does not match node_id"));
+        }
+        if let Some(registry) = &self.registry {
+            if registry.is_revoked(&cn) {
+                return Err(Status::permission_denied("node is revoked"));
+            }
+        }
+        Ok(cn)
+    }
+
+    /// With a registry wired, the node must be enrolled (a forgotten id is refused).
+    fn require_enrolled(&self, cn: &str) -> Result<(), Status> {
+        if let Some(registry) = &self.registry {
+            if !registry.is_enrolled(cn) {
+                return Err(Status::permission_denied("node is not enrolled"));
+            }
+        }
+        Ok(())
     }
 
     pub fn with_audit(mut self, audit: Arc<AuditLogger>) -> Self {
@@ -225,6 +278,15 @@ fn unregister_stream_in(streams: &Mutex<HashMap<String, StreamHandle>>, node_id:
     }
 }
 
+/// The transport-derived identity of the caller. No extension means the
+/// interceptor did not run: refuse.
+fn peer_auth<T>(req: &Request<T>) -> Result<PeerAuth, Status> {
+    req.extensions()
+        .get::<PeerAuth>()
+        .cloned()
+        .ok_or_else(|| Status::unauthenticated("no verified connection identity"))
+}
+
 fn registry_err_to_status(err: RegistryError) -> Status {
     match err {
         RegistryError::InvalidNodeId(_) => Status::invalid_argument(err.to_string()),
@@ -235,6 +297,9 @@ fn registry_err_to_status(err: RegistryError) -> Status {
         RegistryError::ReservedNodeId(_) => Status::permission_denied(err.to_string()),
         RegistryError::CoordinatorIdentityUnset => Status::failed_precondition(err.to_string()),
         RegistryError::Persistence(_) => Status::internal(err.to_string()),
+        RegistryError::CertificateRequired(_) => Status::permission_denied(err.to_string()),
+        RegistryError::JoinRefused => Status::permission_denied(err.to_string()),
+        RegistryError::IssueFailed(_) => Status::internal(err.to_string()),
     }
 }
 
@@ -251,7 +316,20 @@ impl CoordinatorService for CoordinatorServer {
         &self,
         request: Request<RegisterRequest>,
     ) -> Result<Response<RegisterResponse>, Status> {
+        let auth = peer_auth(&request)?;
+        // The token is read before `into_inner`, never logged, never in an error.
+        let admitted = auth.tls
+            && self.join_policy.admits(
+                request
+                    .metadata()
+                    .get(join_token::METADATA_KEY)
+                    .and_then(|v| v.to_str().ok()),
+            );
         let req = request.into_inner();
+
+        if req.node_id.is_empty() {
+            return Err(Status::invalid_argument("node_id required"));
+        }
 
         let Some(registry) = &self.registry else {
             // No registry injected — mirrors the Go fallback used by the
@@ -260,9 +338,29 @@ impl CoordinatorService for CoordinatorServer {
         };
 
         let certificate = (!req.certificate.is_empty()).then_some(req.certificate.as_slice());
+        let register_auth = RegisterAuth { cert_cn: auth.node_cn, admitted };
         let outcome = registry
-            .register(&req.node_id, &req.address, req.labels.clone(), certificate)
-            .map_err(registry_err_to_status)?;
+            .register(&req.node_id, &req.address, req.labels.clone(), certificate, &register_auth)
+            .map_err(|err| {
+                match &err {
+                    RegistryError::JoinRefused => {
+                        tracing::warn!(
+                            node_id = %req.node_id,
+                            reason = "join refused",
+                            "register refused"
+                        );
+                    }
+                    RegistryError::CertificateRequired(_) => {
+                        tracing::warn!(
+                            node_id = %req.node_id,
+                            reason = "certificate required",
+                            "register refused"
+                        );
+                    }
+                    _ => {}
+                }
+                registry_err_to_status(err)
+            })?;
 
         Ok(Response::new(RegisterResponse {
             node_id: req.node_id,
@@ -286,6 +384,8 @@ impl CoordinatorService for CoordinatorServer {
         &self,
         request: Request<Streaming<HeartbeatMessage>>,
     ) -> Result<Response<Self::HeartbeatStream>, Status> {
+        // Identity comes from the certificate, checked before anything is spawned.
+        let cn = self.require_certificate(&request)?;
         let mut inbound = request.into_inner();
         let registry = self.registry.clone();
         let rate_limiter = self.heartbeat_rate_limiter.clone();
@@ -306,9 +406,32 @@ impl CoordinatorService for CoordinatorServer {
                     Err(_) => break,   // context cancelled / network error
                 };
 
-                if cancel_rx.is_none() && !msg.node_id.is_empty() {
-                    let (generation, rx_cancel) = register_stream_in(&streams, &next_generation, &msg.node_id);
-                    cancel_rx = Some((msg.node_id.clone(), generation, rx_cancel));
+                // Every message, before the rate limiter, the stream map and
+                // the registry: the node id must be the certificate's.
+                if msg.node_id.is_empty() {
+                    let _ = tx.send(Err(Status::invalid_argument("node_id required"))).await;
+                    break;
+                }
+                if msg.node_id != cn {
+                    tracing::warn!(
+                        certificate_node = %cn,
+                        claimed_node = %msg.node_id,
+                        "heartbeat node_id does not match certificate"
+                    );
+                    let _ = tx
+                        .send(Err(Status::permission_denied("certificate does not match node_id")))
+                        .await;
+                    break;
+                }
+                if registry.as_ref().is_some_and(|r| r.is_revoked(&cn)) {
+                    let _ = tx.send(Err(Status::unauthenticated("node is revoked"))).await;
+                    break;
+                }
+
+                if cancel_rx.is_none() {
+                    let (generation, rx_cancel) =
+                        register_stream_in(&streams, &next_generation, &cn);
+                    cancel_rx = Some((cn.clone(), generation, rx_cancel));
                 }
 
                 // Check whether this stream has been revoked via
@@ -328,22 +451,25 @@ impl CoordinatorService for CoordinatorServer {
                 // Rate-limit per heartbeat message; streaming RPCs bypass
                 // unary interceptors.
                 if let Some(limiter) = &rate_limiter {
-                    if !msg.node_id.is_empty() && !limiter.allow(&msg.node_id) {
+                    if !limiter.allow(&cn) {
                         if let Some(audit) = &audit {
-                            let details = serde_json::json!({ "node_id": msg.node_id });
+                            let details = serde_json::json!({ "node_id": cn });
                             if let Err(err) = audit.log(
                                 EventType::RateLimitHit,
-                                &msg.node_id,
+                                &cn,
                                 details,
-                                Some(&Principal::node(msg.node_id.clone())),
+                                Some(&Principal::node(cn.clone())),
                             ) {
-                                tracing::warn!(node_id = %msg.node_id, error = %err, "audit log rate_limit_hit failed");
+                                tracing::warn!(
+                                    node_id = %cn,
+                                    error = %err,
+                                    "audit log rate_limit_hit failed"
+                                );
                             }
                         }
                         let _ = tx
                             .send(Err(Status::resource_exhausted(format!(
-                                "heartbeat rate limit exceeded for node {}",
-                                msg.node_id
+                                "heartbeat rate limit exceeded for node {cn}"
                             ))))
                             .await;
                         break;
@@ -358,7 +484,7 @@ impl CoordinatorService for CoordinatorServer {
                         total_gpus: msg.total_gpus,
                         gpus_in_use: msg.gpus_in_use,
                     };
-                    match registry.handle_heartbeat(&msg.node_id, msg.running_jobs, capacity) {
+                    match registry.handle_heartbeat(&cn, msg.running_jobs, capacity) {
                         Ok(()) => {}
                         Err(RegistryError::NotRegistered(node_id)) => {
                             let _ = tx
@@ -369,7 +495,7 @@ impl CoordinatorService for CoordinatorServer {
                             break;
                         }
                         Err(err) => {
-                            tracing::error!(node_id = %msg.node_id, %err, "heartbeat handler error");
+                            tracing::error!(node_id = %cn, %err, "heartbeat handler error");
                             // Non-fatal for other errors — log and continue,
                             // same as the Go original.
                         }
@@ -400,6 +526,9 @@ impl CoordinatorService for CoordinatorServer {
     /// security violations, gives the job a chance to retry, and (if not
     /// retried) notifies the workflow system before acking.
     async fn report_result(&self, request: Request<JobResult>) -> Result<Response<Ack>, Status> {
+        // The gate comes first, before any lookup (no existence oracle).
+        let cn = self.require_node(&request, &request.get_ref().node_id)?;
+        self.require_enrolled(&cn)?;
         let result = request.into_inner();
 
         let job = self
@@ -410,15 +539,18 @@ impl CoordinatorService for CoordinatorServer {
         // A job's node_id is pinned at dispatch time. A node reporting a
         // result for a job pinned to a *different* node is either a stale
         // retry after reassignment or a compromised node attempting to
-        // poison another node's job — reject either way.
-        if let Some(pinned) = &job.node_id {
-            if !result.node_id.is_empty() && pinned != &result.node_id {
+        // poison another node's job — reject either way. A job with no pin
+        // is refused too (fail closed). The comparison is with the
+        // certificate's node id, never the message's.
+        match &job.node_id {
+            Some(pinned) if pinned == &cn => {}
+            Some(_) => {
                 if let Some(audit) = &self.audit {
                     // Security-violation channel so this surfaces on the
                     // same SIEM/alert path as Seccomp / OOMKilled.
-                    if let Err(err) =
-                        audit.log_security_violation(&result.node_id, &result.job_id, "node_id_mismatch")
-                    {
+                    let violation =
+                        audit.log_security_violation(&cn, &result.job_id, "node_id_mismatch");
+                    if let Err(err) = violation {
                         tracing::warn!(error = %err, "audit node_id mismatch failed");
                     }
                 }
@@ -427,10 +559,16 @@ impl CoordinatorService for CoordinatorServer {
                     result.job_id
                 )));
             }
+            None => {
+                return Err(Status::permission_denied(format!(
+                    "job {} is not pinned to a node",
+                    result.job_id
+                )));
+            }
         }
 
         let mut opts = TransitionOptions {
-            node_id: (!result.node_id.is_empty()).then(|| result.node_id.clone()),
+            node_id: Some(cn.clone()),
             exit_code: result.exit_code,
             err_msg: None,
         };
@@ -458,7 +596,7 @@ impl CoordinatorService for CoordinatorServer {
         if let Some(audit) = &self.audit {
             if matches!(result.error.as_str(), "Seccomp" | "OOMKilled") {
                 if let Err(err) =
-                    audit.log_security_violation(&result.node_id, &result.job_id, &result.error)
+                    audit.log_security_violation(&cn, &result.job_id, &result.error)
                 {
                     tracing::warn!(error = %err, "audit security violation failed");
                 }
@@ -489,8 +627,18 @@ impl CoordinatorService for CoordinatorServer {
         &self,
         request: Request<Streaming<LogChunk>>,
     ) -> Result<Response<Ack>, Status> {
+        let cn = self.require_certificate(&request)?;
+        if let Some(registry) = &self.registry {
+            if registry.is_revoked(&cn) {
+                return Err(Status::permission_denied("node is revoked"));
+            }
+        }
+        self.require_enrolled(&cn)?;
         let mut stream = request.into_inner();
         while let Some(chunk) = stream.message().await? {
+            if chunk.node_id != cn {
+                return Err(Status::permission_denied("certificate does not match node_id"));
+            }
             tracing::debug!(
                 job_id = %chunk.job_id,
                 node_id = %chunk.node_id,
@@ -514,6 +662,8 @@ impl CoordinatorService for CoordinatorServer {
         &self,
         request: Request<ServiceEvent>,
     ) -> Result<Response<Ack>, Status> {
+        let cn = self.require_node(&request, &request.get_ref().node_id)?;
+        self.require_enrolled(&cn)?;
         let evt = request.into_inner();
 
         if evt.job_id.is_empty() {
@@ -534,22 +684,21 @@ impl CoordinatorService for CoordinatorServer {
         // service-registry record inherits it.
         let mut owner_principal = String::new();
         if let Ok(job) = self.jobs.get(&evt.job_id) {
-            if let Some(pinned) = &job.node_id {
-                if !evt.node_id.is_empty() && pinned != &evt.node_id {
-                    if let Some(audit) = &self.audit {
-                        if let Err(err) = audit.log_security_violation(
-                            &evt.node_id,
-                            &evt.job_id,
-                            "service_event_node_id_mismatch",
-                        ) {
-                            tracing::warn!(error = %err, "audit node mismatch failed");
-                        }
+            // A `None` pin is a mismatch too (fail closed).
+            if job.node_id.as_deref() != Some(cn.as_str()) {
+                if let Some(audit) = &self.audit {
+                    if let Err(err) = audit.log_security_violation(
+                        &cn,
+                        &evt.job_id,
+                        "service_event_node_id_mismatch",
+                    ) {
+                        tracing::warn!(error = %err, "audit node mismatch failed");
                     }
-                    return Err(Status::permission_denied(format!(
-                        "service event for job {} was reported by the wrong node",
-                        evt.job_id
-                    )));
                 }
+                return Err(Status::permission_denied(format!(
+                    "service event for job {} was reported by the wrong node",
+                    evt.job_id
+                )));
             }
             owner_principal = job.owner_principal.clone();
         }
@@ -616,6 +765,12 @@ mod tests {
     use super::*;
     use helion_scheduler::status::JobStatus as Status_;
 
+    /// Attaches the identity the interceptor would derive from a TLS handshake.
+    fn peer<T>(mut r: Request<T>, cn: Option<&str>) -> Request<T> {
+        r.extensions_mut().insert(PeerAuth { tls: true, node_cn: cn.map(str::to_string) });
+        r
+    }
+
     fn open_store() -> (tempfile::TempDir, Arc<JobStore>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = JobStore::open(dir.path().join("db")).expect("open");
@@ -642,13 +797,16 @@ mod tests {
         let server = CoordinatorServer::new(jobs.clone());
 
         let resp = server
-            .report_result(Request::new(JobResult {
-                job_id: "job-1".into(),
-                node_id: "node-1".into(),
-                success: true,
-                exit_code: 0,
-                ..Default::default()
-            }))
+            .report_result(peer(
+                Request::new(JobResult {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    success: true,
+                    exit_code: 0,
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -664,14 +822,17 @@ mod tests {
         let server = CoordinatorServer::new(jobs.clone());
 
         server
-            .report_result(Request::new(JobResult {
-                job_id: "job-1".into(),
-                node_id: "node-1".into(),
-                success: false,
-                exit_code: 1,
-                error: "boom".into(),
-                ..Default::default()
-            }))
+            .report_result(peer(
+                Request::new(JobResult {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    success: false,
+                    exit_code: 1,
+                    error: "boom".into(),
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
             .await
             .unwrap();
 
@@ -687,12 +848,15 @@ mod tests {
         let server = CoordinatorServer::new(jobs.clone());
 
         let err = server
-            .report_result(Request::new(JobResult {
-                job_id: "job-1".into(),
-                node_id: "node-2".into(),
-                success: true,
-                ..Default::default()
-            }))
+            .report_result(peer(
+                Request::new(JobResult {
+                    job_id: "job-1".into(),
+                    node_id: "node-2".into(),
+                    success: true,
+                    ..Default::default()
+                }),
+                Some("node-2"),
+            ))
             .await
             .unwrap_err();
 
@@ -707,10 +871,14 @@ mod tests {
         let server = CoordinatorServer::new(jobs);
 
         let err = server
-            .report_result(Request::new(JobResult {
-                job_id: "missing".into(),
-                ..Default::default()
-            }))
+            .report_result(peer(
+                Request::new(JobResult {
+                    job_id: "missing".into(),
+                    node_id: "node-1".into(),
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
             .await
             .unwrap_err();
 
@@ -737,7 +905,10 @@ mod tests {
         let server = CoordinatorServer::new(jobs);
 
         let resp = server
-            .register(Request::new(RegisterRequest { node_id: "node-1".into(), ..Default::default() }))
+            .register(peer(
+                Request::new(RegisterRequest { node_id: "node-1".into(), ..Default::default() }),
+                None,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -750,14 +921,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (_jdir, jobs) = open_store();
         let registry = open_registry(dir.path());
-        let server = CoordinatorServer::new(jobs).with_registry(registry.clone(), 15);
+        let server = CoordinatorServer::new(jobs)
+            .with_registry(registry.clone(), 15)
+            .with_join_policy(JoinPolicy::Open);
 
         let resp = server
-            .register(Request::new(RegisterRequest {
-                node_id: "node-1".into(),
-                address: "10.0.0.1:9090".into(),
-                ..Default::default()
-            }))
+            .register(peer(
+                Request::new(RegisterRequest {
+                    node_id: "node-1".into(),
+                    address: "10.0.0.1:9090".into(),
+                    ..Default::default()
+                }),
+                None,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -772,10 +948,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (_jdir, jobs) = open_store();
         let registry = open_registry(dir.path());
-        let server = CoordinatorServer::new(jobs).with_registry(registry, 10);
+        let server = CoordinatorServer::new(jobs)
+            .with_registry(registry, 10)
+            .with_join_policy(JoinPolicy::Open);
 
         let err = server
-            .register(Request::new(RegisterRequest { node_id: "-bad".into(), ..Default::default() }))
+            .register(peer(
+                Request::new(RegisterRequest { node_id: "-bad".into(), ..Default::default() }),
+                None,
+            ))
             .await
             .unwrap_err();
 
@@ -798,7 +979,14 @@ mod tests {
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(CoordinatorServiceServer::new(server))
+                .add_service(CoordinatorServiceServer::with_interceptor(
+                    server,
+                    |mut r: Request<()>| -> Result<Request<()>, Status> {
+                        r.extensions_mut()
+                            .insert(PeerAuth { tls: true, node_cn: Some("node-1".into()) });
+                        Ok(r)
+                    },
+                ))
                 .serve_with_incoming(incoming)
                 .await
                 .unwrap();
@@ -814,7 +1002,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (_jdir, jobs) = open_store();
         let registry = open_registry(dir.path());
-        registry.register("node-1", "10.0.0.1:9090", Default::default(), None).unwrap();
+        registry
+            .register(
+                "node-1",
+                "10.0.0.1:9090",
+                Default::default(),
+                None,
+                &RegisterAuth::admitted(),
+            )
+            .unwrap();
         let server = CoordinatorServer::new(jobs).with_registry(registry.clone(), 10);
         let mut client = serve_heartbeat(server).await;
 
@@ -838,7 +1034,10 @@ mod tests {
         let server = CoordinatorServer::new(jobs).with_registry(registry, 10);
         let mut client = serve_heartbeat(server).await;
 
-        let msgs = vec![HeartbeatMessage { node_id: "nope".into(), seq: 1, ..Default::default() }];
+        // The certificate is node-1's and node-1 never registered: identity
+        // passes, the registry answers NotRegistered.
+        let msgs =
+            vec![HeartbeatMessage { node_id: "node-1".into(), seq: 1, ..Default::default() }];
         let mut stream = client
             .heartbeat(tokio_stream::iter(msgs))
             .await
@@ -900,7 +1099,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (_jdir, jobs) = open_store();
         let registry = open_registry(dir.path());
-        registry.register("node-1", "10.0.0.1:9090", Default::default(), None).unwrap();
+        registry
+            .register(
+                "node-1",
+                "10.0.0.1:9090",
+                Default::default(),
+                None,
+                &RegisterAuth::admitted(),
+            )
+            .unwrap();
         let server = CoordinatorServer::new(jobs).with_registry(registry, 10);
         // Grab a handle to the same stream registry the spawned heartbeat
         // task will use, before `server` moves into the gRPC service —
@@ -943,7 +1150,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (_jdir, jobs) = open_store();
         let registry = open_registry(dir.path());
-        registry.register("node-1", "10.0.0.1:9090", Default::default(), None).unwrap();
+        registry
+            .register(
+                "node-1",
+                "10.0.0.1:9090",
+                Default::default(),
+                None,
+                &RegisterAuth::admitted(),
+            )
+            .unwrap();
         // burst 1: the second message in the same instant exceeds it.
         let limiter = Arc::new(RateLimiter::new(0.001, 1.0));
         let server = CoordinatorServer::new(jobs).with_registry(registry, 10).with_heartbeat_rate_limiter(limiter);
@@ -973,12 +1188,15 @@ mod tests {
         let server = CoordinatorServer::new(jobs).with_audit(audit.clone());
 
         server
-            .report_result(Request::new(JobResult {
-                job_id: "job-1".into(),
-                node_id: "node-2".into(),
-                success: true,
-                ..Default::default()
-            }))
+            .report_result(peer(
+                Request::new(JobResult {
+                    job_id: "job-1".into(),
+                    node_id: "node-2".into(),
+                    success: true,
+                    ..Default::default()
+                }),
+                Some("node-2"),
+            ))
             .await
             .unwrap_err();
 
@@ -995,13 +1213,16 @@ mod tests {
         let server = CoordinatorServer::new(jobs).with_audit(audit.clone());
 
         server
-            .report_result(Request::new(JobResult {
-                job_id: "job-1".into(),
-                node_id: "node-1".into(),
-                success: false,
-                error: "Seccomp".into(),
-                ..Default::default()
-            }))
+            .report_result(peer(
+                Request::new(JobResult {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    success: false,
+                    error: "Seccomp".into(),
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
             .await
             .unwrap();
 
@@ -1018,13 +1239,16 @@ mod tests {
         let server = CoordinatorServer::new(jobs).with_audit(audit.clone());
 
         server
-            .report_result(Request::new(JobResult {
-                job_id: "job-1".into(),
-                node_id: "node-1".into(),
-                success: false,
-                error: "boom".into(),
-                ..Default::default()
-            }))
+            .report_result(peer(
+                Request::new(JobResult {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    success: false,
+                    error: "boom".into(),
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
             .await
             .unwrap();
 
@@ -1061,12 +1285,15 @@ mod tests {
         let server = CoordinatorServer::new(jobs.clone()).with_workflows(workflows.clone());
 
         server
-            .report_result(Request::new(JobResult {
-                job_id: "wf-1/a".into(),
-                node_id: "node-1".into(),
-                success: true,
-                ..Default::default()
-            }))
+            .report_result(peer(
+                Request::new(JobResult {
+                    job_id: "wf-1/a".into(),
+                    node_id: "node-1".into(),
+                    success: true,
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
             .await
             .unwrap();
 
@@ -1080,12 +1307,15 @@ mod tests {
         let server = CoordinatorServer::new(jobs.clone());
 
         let resp = server
-            .report_service_event(Request::new(ServiceEvent {
-                job_id: "job-1".into(),
-                node_id: "node-1".into(),
-                ready: true,
-                ..Default::default()
-            }))
+            .report_service_event(peer(
+                Request::new(ServiceEvent {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    ready: true,
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -1102,7 +1332,7 @@ mod tests {
             CoordinatorServer::new(jobs).with_services(Arc::new(ServiceRegistry::new()));
 
         let err = server
-            .report_service_event(Request::new(ServiceEvent::default()))
+            .report_service_event(peer(Request::new(ServiceEvent::default()), Some("node-1")))
             .await
             .unwrap_err();
 
@@ -1123,15 +1353,18 @@ mod tests {
         let server = CoordinatorServer::new(jobs.clone()).with_services(services.clone());
 
         let resp = server
-            .report_service_event(Request::new(ServiceEvent {
-                job_id: "job-1".into(),
-                node_id: "node-1".into(),
-                node_address: "10.0.0.4".into(),
-                port: 8080,
-                health_path: "/healthz".into(),
-                ready: true,
-                ..Default::default()
-            }))
+            .report_service_event(peer(
+                Request::new(ServiceEvent {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    node_address: "10.0.0.4".into(),
+                    port: 8080,
+                    health_path: "/healthz".into(),
+                    ready: true,
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -1158,13 +1391,16 @@ mod tests {
         let server = CoordinatorServer::new(jobs.clone()).with_services(services.clone());
 
         server
-            .report_service_event(Request::new(ServiceEvent {
-                job_id: "job-1".into(),
-                node_id: "node-1".into(),
-                ready: false,
-                consecutive_failures: 3,
-                ..Default::default()
-            }))
+            .report_service_event(peer(
+                Request::new(ServiceEvent {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    ready: false,
+                    consecutive_failures: 3,
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
             .await
             .unwrap();
 
@@ -1181,12 +1417,15 @@ mod tests {
         let server = CoordinatorServer::new(jobs.clone()).with_services(services.clone());
 
         let err = server
-            .report_service_event(Request::new(ServiceEvent {
-                job_id: "job-1".into(),
-                node_id: "node-2".into(),
-                ready: true,
-                ..Default::default()
-            }))
+            .report_service_event(peer(
+                Request::new(ServiceEvent {
+                    job_id: "job-1".into(),
+                    node_id: "node-2".into(),
+                    ready: true,
+                    ..Default::default()
+                }),
+                Some("node-2"),
+            ))
             .await
             .unwrap_err();
 
@@ -1205,12 +1444,15 @@ mod tests {
             .with_audit(audit.clone());
 
         server
-            .report_service_event(Request::new(ServiceEvent {
-                job_id: "job-1".into(),
-                node_id: "node-1".into(),
-                ready: false,
-                ..Default::default()
-            }))
+            .report_service_event(peer(
+                Request::new(ServiceEvent {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    ready: false,
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
             .await
             .unwrap();
 
@@ -1236,7 +1478,14 @@ mod tests {
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(CoordinatorServiceServer::new(server))
+                .add_service(CoordinatorServiceServer::with_interceptor(
+                    server,
+                    |mut r: Request<()>| -> Result<Request<()>, Status> {
+                        r.extensions_mut()
+                            .insert(PeerAuth { tls: true, node_cn: Some("node-1".into()) });
+                        Ok(r)
+                    },
+                ))
                 .serve_with_incoming(incoming)
                 .await
                 .unwrap();

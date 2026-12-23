@@ -84,6 +84,7 @@ mod env_denylist;
 mod federation_enrollment;
 mod global_rate_limit;
 mod groups_handlers;
+mod grpc_listener;
 mod job_handlers;
 mod log_handlers;
 mod mtls;
@@ -111,6 +112,7 @@ pub use federation_enrollment::{
 };
 pub use global_rate_limit::{global_rate_limit, GLOBAL_BURST, GLOBAL_RATE};
 pub use groups_handlers::{router as groups_router, GroupsApiState};
+pub use grpc_listener::{peer_interceptor, tls_incoming, PeerAuth};
 pub use job_handlers::{router as job_router, JobApiState};
 pub use log_handlers::{router as log_router, LogApiState};
 pub use mtls::{

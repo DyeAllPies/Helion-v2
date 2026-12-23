@@ -78,6 +78,10 @@ pub struct Config {
     /// Same purpose as `global_rate_limit_rps`. Must be >= 1 (a burst below 1
     /// would reject every request); there is no off value.
     pub global_rate_limit_burst: f64,
+    /// Who may enrol a NEW node id (#218): `HELION_NODE_JOIN_TOKEN` (a token),
+    /// `HELION_ALLOW_OPEN_REGISTRATION` (open, development only) or neither
+    /// (closed). Both set, or an invalid token, is fatal. Not `Debug` on purpose.
+    pub join_policy: helion_scheduler::join_policy::JoinPolicy,
 }
 
 pub struct WebauthnConfig {
@@ -268,6 +272,9 @@ impl Config {
             1.0,
         )?;
 
+        let join_policy =
+            helion_scheduler::join_policy::JoinPolicy::from_env().map_err(anyhow::Error::msg)?;
+
         Ok(Config {
             db_path,
             grpc_addr,
@@ -286,6 +293,7 @@ impl Config {
             scheduler_policy,
             global_rate_limit_rps,
             global_rate_limit_burst,
+            join_policy,
         })
     }
 }

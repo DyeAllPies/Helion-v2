@@ -450,7 +450,7 @@ async fn get_metrics_prometheus(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helion_scheduler::registry::HeartbeatCapacity;
+    use helion_scheduler::registry::{HeartbeatCapacity, RegisterAuth};
     use reqwest::header;
     use std::collections::HashMap;
     use std::net::SocketAddr;
@@ -547,7 +547,9 @@ mod tests {
     async fn readyz_ready_once_a_node_is_registered() {
         let dir = tempdir().unwrap();
         let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
-        registry.register("node-1", "127.0.0.1:9000", HashMap::new(), None).unwrap();
+        registry
+            .register("node-1", "127.0.0.1:9000", HashMap::new(), None, &RegisterAuth::admitted())
+            .unwrap();
         let (_auth_dir, state, _token) = auth_state(registry);
         let addr = spawn(state).await;
 
@@ -570,7 +572,9 @@ mod tests {
     async fn list_nodes_reports_health_and_capacity() {
         let dir = tempdir().unwrap();
         let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
-        registry.register("node-1", "127.0.0.1:9000", HashMap::new(), None).unwrap();
+        registry
+            .register("node-1", "127.0.0.1:9000", HashMap::new(), None, &RegisterAuth::admitted())
+            .unwrap();
         registry
             .handle_heartbeat(
                 "node-1",
@@ -744,7 +748,9 @@ mod tests {
     async fn metrics_reports_job_and_node_counts() {
         let dir = tempdir().unwrap();
         let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
-        registry.register("node-1", "127.0.0.1:9000", HashMap::new(), None).unwrap();
+        registry
+            .register("node-1", "127.0.0.1:9000", HashMap::new(), None, &RegisterAuth::admitted())
+            .unwrap();
         registry
             .handle_heartbeat(
                 "node-1",
@@ -785,7 +791,9 @@ mod tests {
     async fn prometheus_metrics_requires_no_auth_and_exposes_text_format() {
         let dir = tempdir().unwrap();
         let registry = Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
-        registry.register("node-1", "127.0.0.1:9000", HashMap::new(), None).unwrap();
+        registry
+            .register("node-1", "127.0.0.1:9000", HashMap::new(), None, &RegisterAuth::admitted())
+            .unwrap();
         registry
             .handle_heartbeat(
                 "node-1",

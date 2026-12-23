@@ -36,6 +36,9 @@ impl IdentityStore {
         let temp = parent.join(temp_name);
 
         let result = (|| -> Result<()> {
+            // A crash can leave this name behind, and a container's process id
+            // repeats, so clear it before `create_new` would refuse it.
+            let _ = std::fs::remove_file(&temp);
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]

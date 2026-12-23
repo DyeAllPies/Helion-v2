@@ -43,6 +43,9 @@ services:
       - HELION_TOKEN_FILE=/app/state/root-token
       - HELION_CA_FILE=/app/state/ca.pem
       - HELION_ARTIFACTS_PATH=/app/state/artifacts
+      # #218: a new node is admitted by this token, set on the coordinator and
+      # on each node. Development only; generate with `openssl rand -hex 32`.
+      - HELION_NODE_JOIN_TOKEN=e2e-dev-join-token-0123456789abcdef0123456789abcdef
       - RUST_LOG=info
     volumes:
       - rust-e2e-state:/app/state
@@ -60,6 +63,10 @@ services:
       - HELION_COORDINATOR=coordinator:9090
       - HELION_ADVERTISE_ADDRESS=node1:9100
       - HELION_CA_CERT=/app/state/ca.pem
+      # #218: development only; generate with `openssl rand -hex 32`.
+      - HELION_NODE_JOIN_TOKEN=e2e-dev-join-token-0123456789abcdef0123456789abcdef
+      # Private key: node-local path, not the shared rust-e2e-state volume.
+      - HELION_NODE_IDENTITY_FILE=/run/helion/node-identity.pem
       - HELION_NO_STAGING=true
       - RUST_LOG=info
     volumes:
@@ -80,6 +87,10 @@ services:
       - HELION_COORDINATOR=coordinator:9090
       - HELION_ADVERTISE_ADDRESS=node2:9100
       - HELION_CA_CERT=/app/state/ca.pem
+      # #218: development only; generate with `openssl rand -hex 32`.
+      - HELION_NODE_JOIN_TOKEN=e2e-dev-join-token-0123456789abcdef0123456789abcdef
+      # Private key: node-local path, not the shared rust-e2e-state volume.
+      - HELION_NODE_IDENTITY_FILE=/run/helion/node-identity.pem
       - HELION_NO_STAGING=true
       - RUST_LOG=info
     volumes:

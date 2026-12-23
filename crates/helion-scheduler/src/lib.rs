@@ -95,6 +95,7 @@
 
 pub mod certpin;
 pub mod job;
+pub mod join_policy;
 pub mod node_record;
 pub mod priority;
 pub mod record;

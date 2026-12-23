@@ -16,6 +16,7 @@
 //! groups/{name}                 – Feature-38 group-membership record.
 //! secretpolicy/rules/{id}       – Per-key secret-ACL policy rule record.
 //! webhooks/{id}                 – Issue #9 webhook registration record.
+//! enrolled/{nodeID}             – durable enrolment marker ("enrolled:<id>"/"revoked:<id>"); no TTL.
 //! ```
 //!
 //! The separator is `/` so a byte-order prefix scan returns every key under a
@@ -34,6 +35,7 @@ pub const PREFIX_LOGS: &str = "logs/";
 pub const PREFIX_GROUPS: &str = "groups/";
 pub const PREFIX_SECRET_POLICY: &str = "secretpolicy/rules/";
 pub const PREFIX_WEBHOOKS: &str = "webhooks/";
+pub const PREFIX_ENROLLED: &str = "enrolled/";
 
 /// Key for the JWT signing secret (plaintext form).
 pub fn jwt_secret_key() -> Vec<u8> {
@@ -93,6 +95,11 @@ pub fn audit_sign_pub_key() -> Vec<u8> {
 /// Key for a node record. `addr` is the node's address, e.g. `"10.0.0.1:8080"`.
 pub fn node_key(addr: &str) -> Vec<u8> {
     format!("{PREFIX_NODES}{addr}").into_bytes()
+}
+
+/// Key for a node's durable enrolment marker. `node_id` is its registration identifier.
+pub fn enrolled_key(node_id: &str) -> Vec<u8> {
+    format!("{PREFIX_ENROLLED}{node_id}").into_bytes()
 }
 
 /// Key for a job record. `id` is the job's unique string identifier.

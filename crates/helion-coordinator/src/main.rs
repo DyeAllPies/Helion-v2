@@ -108,6 +108,7 @@ use helion_events::EventBus;
 use helion_metrics::EventCounters;
 use helion_persistence::Store;
 use helion_scheduler::certpin::CertPinner;
+use helion_scheduler::join_policy::JoinPolicy;
 use helion_scheduler::recovery;
 use helion_scheduler::registry::NodeRegistry;
 use helion_scheduler::scheduler::{policy_from_env_value, Scheduler};
@@ -116,57 +117,11 @@ use helion_scheduler::store::JobStore;
 use helion_scheduler::workflow_store::WorkflowStore;
 use tonic::transport::Server as GrpcServer;
 
-/// Accepts TCP connections on `listener` and yields the ones whose TLS
-/// handshake completes. Each handshake runs in its own task so a slow client
-/// cannot block the others; a failed or timed-out handshake is dropped.
-/// The current config is cloned out of `cfg` per accepted connection, so a
-/// replaced config (certificate renewal) applies to later connections; the
-/// watch borrow is never held across an await.
-fn tls_incoming(
-    listener: tokio::net::TcpListener,
-    cfg: tokio::sync::watch::Receiver<Arc<rustls::ServerConfig>>,
-) -> impl futures_util::Stream<
-    Item = Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, std::io::Error>,
-> {
-    let (tx, rx) = tokio::sync::mpsc::channel(64);
-    tokio::spawn(async move {
-        loop {
-            let accepted = tokio::select! {
-                _ = tx.closed() => break,
-                accepted = listener.accept() => accepted,
-            };
-            let (tcp, peer) = match accepted {
-                Ok(pair) => pair,
-                Err(err) => {
-                    tracing::warn!(error = %err, "gRPC accept failed");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            };
-            if let Err(err) = tcp.set_nodelay(true) {
-                tracing::warn!(error = %err, "gRPC set_nodelay failed");
-            }
-            let current: Arc<rustls::ServerConfig> = Arc::clone(&cfg.borrow());
-            let acceptor = tokio_rustls::TlsAcceptor::from(current);
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await {
-                    Ok(Ok(tls)) => {
-                        let _ = tx.send(Ok(tls)).await;
-                    }
-                    Ok(Err(err)) => tracing::debug!(%peer, error = %err, "gRPC TLS handshake failed"),
-                    Err(_) => tracing::debug!(%peer, "gRPC TLS handshake timed out"),
-                }
-            });
-        }
-    });
-    futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) })
-}
-
 /// The gRPC listener's TLS config (TLS 1.3, ALPN h2, verify-if-given client
 /// auth) for a certificate/key pair issued by `ca`. Used at startup and on renewal.
 /// A client certificate is also checked for its ML-DSA co-signature, under
-/// `ca`'s key and policy.
+/// `ca`'s key and policy. The listener still allows a client with no certificate
+/// (a joining node has none); the handlers refuse it (#218).
 fn grpc_server_config(
     ca: &helion_pqcrypto::CA,
     cert_pem: &str,
@@ -348,6 +303,9 @@ async fn main() -> Result<()> {
     }
     if secret_ring.is_none() {
         tracing::warn!("HELION_SECRETSTORE_KEK not set — the mTLS CA is not persisted; a coordinator restart mints a new CA and every node must be restarted with the new CA cert");
+        // No earlier certificate can authenticate against the new CA, so every
+        // node enrols again; keeping the ids "known" would lock them all out.
+        registry.clear_enrolled_after_new_ca();
     }
     // Wires ML-DSA out-of-band verification + coordinator-signed cert
     // issuance into Register — see `NodeRegistry::set_ca`'s doc comment.
@@ -534,12 +492,10 @@ async fn main() -> Result<()> {
 
     // ── gRPC server (mTLS): CoordinatorService (node -> coordinator) ────
     // `false` = verify-if-given: a joining node's bootstrap channel presents no
-    // client cert at all (see helion-node::bootstrap) since its throwaway
-    // self-signed cert can't chain to this coordinator's CA. Trust for that
-    // initial Register call comes from app-level pin-on-first-seen
-    // (NodeRegistry::register), not the TLS layer. Once registered, the node
-    // reconnects using its coordinator-issued cert, which does chain to the
-    // CA and is verified normally.
+    // client cert, so the listener cannot demand one; every handler instead
+    // requires a certificate whose CN is the node id in the message, except a
+    // first Register, which needs the join token (or open registration, #218).
+    // Once registered, the node reconnects using its coordinator-issued cert.
     // Hand-built (TLS 1.3 only, #204): tonic's `ServerTlsConfig` cannot
     // restrict protocol versions.
     let grpc_tls_cfg = grpc_server_config(&bundle.ca, &bundle.cert_pem, &bundle.key_pem, pqc_required)?;
@@ -554,7 +510,21 @@ async fn main() -> Result<()> {
         .with_registry(registry.clone(), cfg.heartbeat_interval.as_secs() as i64)
         // Mirrors Go's ratelimit.NewNodeLimiter() default (DefaultRateLimit
         // = 10 rps, burst == rate).
-        .with_heartbeat_rate_limiter(Arc::new(helion_api::RateLimiter::new(10.0, 10.0)));
+        .with_heartbeat_rate_limiter(Arc::new(helion_api::RateLimiter::new(10.0, 10.0)))
+        .with_join_policy(cfg.join_policy.clone());
+
+    // Once, before the listener binds. No line carries the token.
+    match &cfg.join_policy {
+        JoinPolicy::Token(_) => tracing::info!(
+            "join token configured: a new node must present it (TLS only, constant-time compare); a known node id re-registers only with its own certificate"
+        ),
+        JoinPolicy::Closed => tracing::warn!(
+            "neither HELION_NODE_JOIN_TOKEN nor HELION_ALLOW_OPEN_REGISTRATION is set: no NEW node can register; nodes already enrolled keep working; set HELION_NODE_JOIN_TOKEN here and on each node"
+        ),
+        JoinPolicy::Open => tracing::warn!(
+            "HELION_ALLOW_OPEN_REGISTRATION is set: any client that reaches the gRPC port can enrol a NEW node id (development only)"
+        ),
+    }
 
     // Cloned out before `coordinator_server` moves into the gRPC service
     // wrapper below — the REST admin revoke route (#168) needs to trigger
@@ -569,11 +539,14 @@ async fn main() -> Result<()> {
         // The hand-built config reads the process-default CryptoProvider
         // (see helion_pqcrypto::ca::ensure_crypto_provider, #146).
         helion_pqcrypto::ca::ensure_crypto_provider();
-        let incoming = tls_incoming(listener, grpc_cfg_rx);
+        let incoming = helion_api::tls_incoming(listener, grpc_cfg_rx);
+        use helion_proto::coordinator_service_server::CoordinatorServiceServer;
+        let service = CoordinatorServiceServer::with_interceptor(
+            coordinator_server,
+            helion_api::peer_interceptor(),
+        );
         let result = GrpcServer::builder()
-            .add_service(helion_proto::coordinator_service_server::CoordinatorServiceServer::new(
-                coordinator_server,
-            ))
+            .add_service(service)
             .serve_with_incoming(incoming)
             .await;
         if let Err(err) = &result {

@@ -313,6 +313,7 @@ mod tests {
     use crate::auth::AuthState;
     use futures_util::{SinkExt, StreamExt};
     use helion_auth::TokenManager;
+    use helion_scheduler::registry::RegisterAuth;
     use std::time::Duration;
     use tokio_tungstenite::tungstenite::Message as TMessage;
 
@@ -592,7 +593,15 @@ mod tests {
         let (_jdir, jobs) = open_store();
         jobs.submit("job-1").unwrap();
         let (_rdir, registry) = open_registry();
-        registry.register("node-1", "127.0.0.1:9000", std::collections::HashMap::new(), None).unwrap();
+        registry
+            .register(
+                "node-1",
+                "127.0.0.1:9000",
+                std::collections::HashMap::new(),
+                None,
+                &RegisterAuth::admitted(),
+            )
+            .unwrap();
         let tokens = token_manager(dir.path());
         let token = tokens.generate_token("user-1", "user", Duration::from_secs(60)).unwrap();
         let state = WsApiState { jobs, auth: AuthState { tokens, groups: None }, event_bus: None, registry: Some(registry) };
