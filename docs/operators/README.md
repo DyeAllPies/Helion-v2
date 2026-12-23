@@ -47,15 +47,20 @@ the exact section that owns the feature.
 |---|---|---|---|
 | `HELION_CA_CERT_TTL_DAYS` | Coordinator | `730` | Internal CA certificate lifetime. |
 | `HELION_NODE_CERT_TTL_HOURS` | Coordinator | `24` | Node certificate lifetime (renewed on each Register). |
-| `HELION_NODE_PINS` | Coordinator | _(unset)_ | Pre-configured cert pins `nodeID:sha256hex,…`; unlisted nodes use first-seen. |
+| `HELION_NODE_PINS` | Coordinator | _(unset)_ | Pre-configured cert pins `nodeID:sha256hex,…`; applies to a certificate a Register carries. |
 | `HELION_CA_FILE` | All | _(unset)_ | Path to the coordinator CA PEM for in-cluster TLS. |
 | `HELION_EXTRA_SANS` | Coordinator | _(unset)_ | Comma-separated extra SANs added to the coordinator's REST cert. |
 | `HELION_ALLOW_PLAINTEXT_DISPATCH` | Coordinator, Node | `0` | Development only. `1` allows plaintext `http://` node addresses on dispatch (coordinator) and dispatch without a node certificate (node); logs a warning. `HELION_PQC_REQUIRED` wins over it. |
+| `HELION_NODE_JOIN_TOKEN` | Coordinator, Node | _(unset)_ | Secret a new node id needs to enrol; 32 or more visible ASCII characters, sent only over TLS. Generate with `openssl rand -hex 32`. |
+| `HELION_ALLOW_OPEN_REGISTRATION` | Coordinator | `0` | Development only. `1` admits new node ids with no token; the coordinator refuses to start with it and a token both set. |
+| `HELION_NODE_IDENTITY_FILE` | Node | _(unset)_ | Path of the saved node key and certificate (one file, mode `0600`). |
 | `HELION_PQC_REQUIRED` | Coordinator, Node | `0` | `1` fails startup if hybrid-KEM silently downgrades to classical (Rust coordinator gRPC and REST, and the node agent; logs a `TLS key-exchange posture` line with `first_kx_group`). `1` also refuses a peer certificate with no ML-DSA co-signature, and a trust anchor without one, on every Rust TLS path; `0` accepts such a certificate with a warning once per serial. See [security/crypto.md § 2](../security/crypto.md#2-post-quantum-cryptography). |
 | `HELION_PQC_KEM` | Coordinator, Node | `768` | `768` or `1024`. ML-KEM level of the TLS key exchange: `768` offers X25519MLKEM768 first, `1024` offers SecP384r1MLKEM1024 (P-384 ECDH + ML-KEM-1024) first; both keep the classical groups after it. At `1024` the group applies to the gRPC listener, the node's client, the process default, and the federation and webhook clients. Those two offer SecP384r1MLKEM1024, then X25519MLKEM768, then the classical groups, and with `HELION_PQC_REQUIRED` only the two hybrid groups; sqlx (Postgres) is not reached. At `1024` the key exchange has not been run yet, neither between two Helion ends nor against a second implementation (#205). An unknown value fails startup. See [security/pqc-inventory.md](../security/pqc-inventory.md). |
 | `HELION_PQC_DSA` | Coordinator, Node | `65` | `65` or `87`. ML-DSA level of the node-cert co-signature (checked in every TLS handshake and at Register). An unknown value fails startup. |
 | `HELION_REST_TLS` | Coordinator | `on` | `off` disables REST TLS (feature 39 retired the opt-out from default). |
 | `HELION_REST_CLIENT_CERT_REQUIRED` | Coordinator | `off` | `off` / `warn` / `on`. Operator-cert mTLS. See [security/operator-auth.md § 1](../security/operator-auth.md#1-browser-mtls-feature-27). |
+
+To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order in which to upgrade nodes and coordinator, see [security/crypto.md, Node enrolment and identity](../security/crypto.md#node-enrolment-and-identity).
 
 ### Tokens and auth
 
