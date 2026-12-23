@@ -412,6 +412,11 @@ pub struct JobRecord {
     /// means not reported; same rules as `peak_memory_bytes`.
     #[prost(uint64, optional, tag = "18")]
     pub cpu_time_us: Option<u64>,
+    /// The backend reported the run Succeeded and the job's outputs are
+    /// still to be uploaded; false otherwise. Cleared when the job goes back
+    /// to Pending.
+    #[prost(bool, tag = "19")]
+    pub backend_finished: bool,
 }
 
 impl JobRecord {
@@ -448,6 +453,7 @@ impl JobRecord {
             backend_handle: String::new(),
             peak_memory_bytes: None,
             cpu_time_us: None,
+            backend_finished: false,
         }
     }
 

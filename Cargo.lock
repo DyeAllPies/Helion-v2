@@ -1746,6 +1746,7 @@ dependencies = [
  "helion-webauthn",
  "helion-webhooks",
  "hyper-util",
+ "libc",
  "prometheus",
  "prost",
  "rand 0.8.8",

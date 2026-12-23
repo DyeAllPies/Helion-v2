@@ -6,6 +6,7 @@
 //! backend, so a job naming one stays pending until a backend is configured.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::record::JobRecord;
@@ -55,6 +56,13 @@ pub trait ComputeBackend: Send + Sync {
 
     /// Asks the backend to stop the run named by `handle`.
     fn cancel(&self, handle: &str) -> Result<(), String>;
+
+    /// `Some` means the backend runs jobs that carry `inputs` or `outputs`,
+    /// staged through that directory. `None` (the default) means it does
+    /// not, and such jobs are refused.
+    fn stage_dirs(&self) -> Option<StageDirs> {
+        None
+    }
 }
 
 /// Named backends. Empty by default.
@@ -166,6 +174,15 @@ pub fn pending_order(a: &JobRecord, b: &JobRecord) -> std::cmp::Ordering {
 /// can look the run up before submitting.
 pub fn attempt_key(job: &JobRecord) -> String {
     format!("{}-{}", job.id, job.dispatched_at_nanos.unwrap_or(0))
+}
+
+/// One directory that both the coordinator and the backend's compute nodes
+/// mount. `coordinator` is its path in this process; `backend` is the same
+/// directory as the job sees it (the two paths may differ).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageDirs {
+    pub coordinator: PathBuf,
+    pub backend: PathBuf,
 }
 
 /// `""` is valid (a node). Otherwise 1 to [`MAX_BACKEND_NAME_LEN`] bytes of

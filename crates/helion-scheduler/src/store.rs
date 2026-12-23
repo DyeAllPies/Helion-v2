@@ -61,7 +61,7 @@ use helion_persistence::Store as PersistenceStore;
 use helion_secretstore::KeyRing;
 use serde_json::json;
 
-use crate::record::JobRecord;
+use crate::record::{ArtifactOutputRecord, JobRecord};
 use crate::retry::{self, RetryContext};
 use crate::secret_env;
 use crate::status::{self, JobStatus};
@@ -539,6 +539,12 @@ impl JobStore {
         job.attempt = 0;
         job.node_id = None;
         job.backend_handle.clear();
+        job.backend_finished = false;
+        if let Some(s) = job.spec.as_mut() {
+            if !s.backend.is_empty() {
+                s.resolved_outputs.clear();
+            }
+        }
         job.dispatched_at_nanos = None;
         job.peak_memory_bytes = None;
         job.cpu_time_us = None;
@@ -600,6 +606,12 @@ impl JobStore {
         job.set_status(JobStatus::Pending);
         job.node_id = None;
         job.backend_handle.clear();
+        job.backend_finished = false;
+        if let Some(s) = job.spec.as_mut() {
+            if !s.backend.is_empty() {
+                s.resolved_outputs.clear();
+            }
+        }
         job.dispatched_at_nanos = None;
         job.peak_memory_bytes = None;
         job.cpu_time_us = None;
@@ -707,6 +719,12 @@ impl JobStore {
         job.set_status(JobStatus::Pending);
         job.node_id = None;
         job.backend_handle.clear();
+        job.backend_finished = false;
+        if let Some(s) = job.spec.as_mut() {
+            if !s.backend.is_empty() {
+                s.resolved_outputs.clear();
+            }
+        }
         job.dispatched_at_nanos = None;
         job.peak_memory_bytes = None;
         job.cpu_time_us = None;
@@ -754,6 +772,95 @@ impl JobStore {
         // The handle text stays out of the audit line on purpose.
         self.append_audit("job.backend_handle", id, "stored");
         Ok(true)
+    }
+
+    /// Records that the backend reported the run named by `handle` as
+    /// Succeeded and the job's outputs are still to be uploaded (#61).
+    /// Returns `Ok(false)` unless the job is `Running` with that handle, so a
+    /// cancel, a loss or a re-run in between leaves it untouched. `Ok(true)`
+    /// when the flag is set, including when it already was.
+    pub fn mark_backend_finished(&self, id: &str, handle: &str) -> Result<bool> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        if job.status() != JobStatus::Running || job.backend_handle != handle {
+            return Ok(false);
+        }
+        if job.backend_finished {
+            return Ok(true);
+        }
+
+        job.backend_finished = true;
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persist_job(&key, job) {
+            job.backend_finished = false;
+            return Err(err);
+        }
+        drop(jobs);
+
+        // The handle text stays out of the audit line on purpose.
+        self.append_audit("job.backend_finished", id, "outputs pending");
+        Ok(true)
+    }
+
+    /// Writes `outputs` as the job's `spec.resolved_outputs` and then moves
+    /// it to `Completed` with exit code 0 (#61). The outputs are persisted
+    /// before the status moves, so a Completed backend job always carries
+    /// them. Returns `Ok(false)` unless the job is `Running` with `handle`,
+    /// has `backend_finished` set and has a spec, and also when a cancel (or
+    /// another terminal transition) won between the two steps.
+    ///
+    /// A crash between the two steps leaves the job Running with the flag set
+    /// and the outputs written, so the upload is retried after the restart.
+    /// `backend_finished` stays set on the Completed record.
+    pub fn complete_backend_job(
+        &self,
+        id: &str,
+        handle: &str,
+        outputs: Vec<ArtifactOutputRecord>,
+    ) -> Result<bool> {
+        {
+            let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+            let job = jobs
+                .get_mut(id)
+                .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+            if job.status() != JobStatus::Running
+                || job.backend_handle != handle
+                || !job.backend_finished
+                || job.spec.is_none()
+            {
+                return Ok(false);
+            }
+
+            let previous = match job.spec.as_mut() {
+                Some(spec) => std::mem::replace(&mut spec.resolved_outputs, outputs),
+                None => return Ok(false),
+            };
+
+            let key = helion_persistence::job_key(id);
+            if let Err(err) = self.persist_job(&key, job) {
+                if let Some(spec) = job.spec.as_mut() {
+                    spec.resolved_outputs = previous;
+                }
+                return Err(err);
+            }
+        }
+
+        match self.transition(
+            id,
+            JobStatus::Completed,
+            TransitionOptions { exit_code: 0, ..Default::default() },
+        ) {
+            Ok(_) => Ok(true),
+            Err(JobStoreError::AlreadyTerminal(..)) | Err(JobStoreError::InvalidTransition { .. }) => {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Mirrors `shares.go`'s `UpdateShares`: read-modify-write of `Shares`
