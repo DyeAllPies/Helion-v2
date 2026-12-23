@@ -200,10 +200,34 @@ impl WorkflowJob {
     /// Projects onto [`helion_dag::WorkflowJob`] — the DAG validator's
     /// even-narrower view (no `priority`/`job_id`, which don't affect
     /// graph shape).
+    ///
+    /// The spec's input and output bindings are carried too, so the DAG
+    /// validator sees each input's `from` reference and rejects an unknown,
+    /// non-ancestor or undeclared one at submit rather than at dispatch.
     pub(crate) fn to_dag(&self) -> helion_dag::WorkflowJob {
+        let (inputs, outputs): (Vec<_>, Vec<_>) = match &self.spec {
+            Some(spec) => (
+                spec.inputs
+                    .iter()
+                    .map(|b| {
+                        helion_dag::ArtifactBinding::with_from(
+                            b.name.clone(),
+                            b.from.clone().unwrap_or_default(),
+                        )
+                    })
+                    .collect(),
+                spec.outputs
+                    .iter()
+                    .map(|b| helion_dag::ArtifactBinding::new(b.name.clone()))
+                    .collect(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
         helion_dag::WorkflowJob::new(self.name.clone())
             .depends_on(self.depends_on.clone())
             .condition(self.condition_value())
+            .inputs(inputs)
+            .outputs(outputs)
     }
 }
 

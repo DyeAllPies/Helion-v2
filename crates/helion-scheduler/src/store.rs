@@ -61,7 +61,7 @@ use helion_persistence::Store as PersistenceStore;
 use helion_secretstore::KeyRing;
 use serde_json::json;
 
-use crate::record::{ArtifactOutputRecord, JobRecord};
+use crate::record::{ArtifactBindingRecord, ArtifactOutputRecord, JobRecord};
 use crate::retry::{self, RetryContext};
 use crate::secret_env;
 use crate::status::{self, JobStatus};
@@ -861,6 +861,78 @@ impl JobStore {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Stores the attested `outputs` as the job's `spec.resolved_outputs`
+    /// without moving its status. The node path writes them before the
+    /// Completed transition, so a Completed node job always carries them (as
+    /// [`Self::complete_backend_job`] does for backend jobs). Only a `Running`
+    /// job with a spec is written, because `report_result` moves Dispatching
+    /// to Running first; a replayed report on a finished job cannot overwrite
+    /// them. Returns `Ok(false)` with no write otherwise. Persisted before
+    /// returning; the old vector is restored on a persist error. No audit
+    /// line: the later transition audits.
+    pub fn set_resolved_outputs(
+        &self,
+        id: &str,
+        outputs: Vec<ArtifactOutputRecord>,
+    ) -> Result<bool> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        if job.status() != JobStatus::Running || job.spec.is_none() {
+            return Ok(false);
+        }
+
+        let previous = match job.spec.as_mut() {
+            Some(spec) => std::mem::replace(&mut spec.resolved_outputs, outputs),
+            None => return Ok(false),
+        };
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persist_job(&key, job) {
+            if let Some(spec) = job.spec.as_mut() {
+                spec.resolved_outputs = previous;
+            }
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    /// Replaces the job's `spec.inputs` with the dispatch-time resolved
+    /// bindings, so `GET /jobs/{id}` shows what dispatched. `from` stays on
+    /// each entry (lineage). Mirrors Go `UpdateResolvedInputs`. Only a
+    /// `Pending` job with a spec is written; `Ok(false)` otherwise. Persisted
+    /// before returning; the old inputs are restored on a persist error.
+    pub fn update_resolved_inputs(
+        &self,
+        id: &str,
+        inputs: Vec<ArtifactBindingRecord>,
+    ) -> Result<bool> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        if job.status() != JobStatus::Pending || job.spec.is_none() {
+            return Ok(false);
+        }
+
+        let previous = match job.spec.as_mut() {
+            Some(spec) => std::mem::replace(&mut spec.inputs, inputs),
+            None => return Ok(false),
+        };
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persist_job(&key, job) {
+            if let Some(spec) = job.spec.as_mut() {
+                spec.inputs = previous;
+            }
+            return Err(err);
+        }
+        Ok(true)
     }
 
     /// Mirrors `shares.go`'s `UpdateShares`: read-modify-write of `Shares`
