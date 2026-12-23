@@ -125,6 +125,30 @@ sockets, perf counters) will be killed with `kill_reason="Seccomp"`. Making
 the filter configurable per-job is expected to land alongside the ML
 pipeline GPU work.
 
+Ordinary shell jobs also need these calls, each added from a trace taken in
+the Debian 12 dev container:
+
+- `vfork`: start a command. It grants what `clone` does; the child inherits
+  the filter and the Landlock domain.
+- `gettid`: the caller's own thread id (`python3`). No new access.
+- `sysinfo`: host uptime, load, memory, swap and process count (`python3`).
+  The sandbox already lets a job read `/proc`.
+- `statfs`: filesystem type, size and free space behind any path the job can
+  name (`ls -l`, `cp`, `mkdir`). Landlock does not govern it, so denied paths
+  are included. This is new information about the host's disks.
+- `getxattr`, `lgetxattr`: the value of a named extended attribute on any path
+  that file permissions allow (`ls -l`), including paths Landlock refuses to
+  open, as Landlock has no xattr right. `listxattr` is not allowed. Helion
+  sets no extended attributes.
+- `fadvise64`: an advisory page-cache hint on a file the job already has open
+  (`cat`, `cp`). It can also evict that file's cached pages.
+
+Two tests name a missing call or show the kill:
+`ordinary_jobs_need_no_unlisted_syscall` (a tracer that prints the numbers)
+and `ordinary_jobs_run_under_default_filter` (the same jobs through the
+executor). Ubuntu 26.04 userland has not been run; its coreutils differ, so
+CI is the first reading.
+
 ### 4.3 What the runtime does **not** do
 
 - **Artifact staging**. Input download and output upload live in the Go

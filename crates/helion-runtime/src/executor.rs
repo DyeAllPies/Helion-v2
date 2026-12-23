@@ -646,6 +646,37 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn ordinary_jobs_run_under_default_filter() {
+        use crate::seccomp_filter::{ordinary_job_dir, ORDINARY_JOBS};
+
+        let exec = Executor::new();
+        for (i, script) in ORDINARY_JOBS.iter().enumerate() {
+            let dir = ordinary_job_dir("exec", i);
+            let resp = exec.run(RunRequest {
+                job_id: format!("test-ordinary-{i}"),
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), (*script).into()],
+                env: Default::default(),
+                timeout_seconds: 10,
+                limits: None,
+                working_dir: dir.to_string_lossy().into_owned(),
+                is_service: false,
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+
+            assert!(
+                resp.kill_reason.is_empty() && resp.exit_code == 0,
+                "{script}: kill_reason {:?}, exit {}, error {:?}, stderr: {}",
+                resp.kill_reason,
+                resp.exit_code,
+                resp.error,
+                String::from_utf8_lossy(&resp.stderr)
+            );
+        }
+    }
+
     /// When `working_dir` is set, the child process must be cd'd into it
     /// before exec. This mirrors Go's `TestGoRuntime_WorkingDir_CdIntoIt`
     /// and is load-bearing for artifact staging (internal/staging) on the

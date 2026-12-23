@@ -28,6 +28,11 @@ use std::collections::BTreeMap;
 ///   2. A malicious job cannot inspect the EPERM return and adapt its
 ///      behaviour — it is terminated before it can react.
 pub fn build_allowlist() -> Result<BpfProgram> {
+    build_with(SeccompAction::KillProcess)
+}
+
+/// Compile the allowlist with `default` as the action for unlisted syscalls.
+fn build_with(default: SeccompAction) -> Result<BpfProgram> {
     // Each entry: (syscall_number, vec_of_conditions).
     // An empty conditions vec means "always allow this syscall".
     let rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = allowed_syscalls()
@@ -37,10 +42,10 @@ pub fn build_allowlist() -> Result<BpfProgram> {
 
     let filter = SeccompFilter::new(
         rules,
-        // Default action for syscalls NOT in the allowlist:
-        // kill the process and deliver SIGSYS (signal 31), which the
-        // runtime detects as kill_reason = "Seccomp".
-        SeccompAction::KillProcess,
+        // Default action for syscalls NOT in the allowlist. Production uses
+        // KillProcess: SIGSYS (signal 31), which the runtime detects as
+        // kill_reason = "Seccomp".
+        default,
         // Action for syscalls IN the allowlist (matching empty conditions).
         SeccompAction::Allow,
         // Target architecture — must match the process being filtered.
@@ -80,6 +85,9 @@ fn allowed_syscalls() -> Vec<i64> {
         libc::SYS_prctl,
         libc::SYS_arch_prctl,
         libc::SYS_prlimit64,
+        libc::SYS_vfork, // a shell or runtime starts a command; grants what clone does
+        libc::SYS_gettid, // a program reads its own thread id
+        libc::SYS_sysinfo, // a program sizes itself by host memory, load and uptime
         libc::SYS_nanosleep,
         libc::SYS_clock_nanosleep,
         libc::SYS_clock_gettime,
@@ -124,6 +132,10 @@ fn allowed_syscalls() -> Vec<i64> {
         libc::SYS_stat,
         libc::SYS_lstat,
         libc::SYS_statx,
+        libc::SYS_statfs, // `ls -l`, `cp`, `mkdir`: filesystem type and space, any path
+        libc::SYS_getxattr, // `ls -l`: read an attribute, even where Landlock denies open
+        libc::SYS_lgetxattr, // the same, without following a final symlink
+        libc::SYS_fadvise64, // `cat`, `cp`: page-cache hint on an open fd
         libc::SYS_newfstatat,
         libc::SYS_access,
         libc::SYS_faccessat,
@@ -228,11 +240,192 @@ fn allowed_syscalls() -> Vec<i64> {
     ]
 }
 
+/// `/bin/sh -c` scripts that must run under the default filter. They chain
+/// with `&&`: a filter kill ends only the child that made the call, so the
+/// script itself has to fail with it.
+#[cfg(test)]
+pub(crate) const ORDINARY_JOBS: &[&str] = &[
+    "sleep 0.1 && echo ok",
+    "cat /proc/version && echo",
+    "ls -l . && echo",
+    "cp a b && cp -r d e && echo",
+    "mkdir -p m/n && echo",
+    "echo x | cat | head -n 1 | grep -qx x && echo",
+    "env && echo",
+    "date && echo",
+    "head -n 1 a && echo",
+    "tail -n 1 a && echo",
+    "grep x a && echo",
+    "if command -v python3 >/dev/null; then python3 -c 'print(1)'; fi && echo",
+];
+
+/// A fresh working directory for one ordinary job, holding file `a` and
+/// directory `d` with one file. The caller removes it.
+#[cfg(test)]
+pub(crate) fn ordinary_job_dir(tag: &str, index: usize) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "helion-rt-job-{}-{tag}-{index}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("d")).expect("mkdir job dir");
+    std::fs::write(dir.join("a"), "x\n").expect("write a");
+    std::fs::write(dir.join("d").join("f"), "x\n").expect("write d/f");
+    dir
+}
+
 // ── unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, Stdio};
+
+    /// Syscalls on the refused list: each must stay out of the allowlist.
+    const REFUSED: [libc::c_long; 8] = [
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_kexec_load,
+        libc::SYS_kexec_file_load,
+        libc::SYS_bpf,
+        libc::SYS_mount,
+        libc::SYS_init_module,
+    ];
+
+    /// Run `script` in `dir` under the job sandbox with a filter that reports
+    /// unlisted syscalls to this thread instead of killing. Returns their
+    /// numbers and the top shell's exit code (None if a signal ended it).
+    fn unlisted_syscalls(script: &str, dir: &str) -> (BTreeSet<i64>, Option<i32>) {
+        let program = build_with(SeccompAction::Trace(0)).expect("build trace filter");
+        let ruleset = crate::sandbox::build_ruleset(dir).expect("build ruleset");
+        let fd = ruleset.raw();
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script])
+            .env_clear()
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        // SAFETY: runs after fork in the child; only syscalls, on values
+        // built before fork.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::ptrace(libc::PTRACE_TRACEME) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                crate::sandbox::restrict_self(fd)?;
+                apply(&program)
+            });
+        }
+        // The child is not reaped through `Child`: the loop below waits for it.
+        let pid = cmd.spawn().expect("spawn traced shell").id() as libc::pid_t;
+        drop(ruleset);
+
+        let mut unlisted = BTreeSet::new();
+        let mut exit_code = None;
+        let mut status: libc::c_int = 0;
+        // SAFETY: ptrace and waitpid on our own traced child, from the thread
+        // that is its tracer; `status` and `regs` outlive the calls.
+        unsafe {
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid, "no exec stop");
+            assert!(libc::WIFSTOPPED(status), "child did not stop after exec");
+            let options = libc::PTRACE_O_TRACESECCOMP
+                | libc::PTRACE_O_TRACEFORK
+                | libc::PTRACE_O_TRACEVFORK
+                | libc::PTRACE_O_TRACECLONE
+                | libc::PTRACE_O_EXITKILL;
+            let null = std::ptr::null_mut::<libc::c_void>();
+            assert_eq!(
+                libc::ptrace(libc::PTRACE_SETOPTIONS, pid, null, options as libc::c_long),
+                0,
+                "PTRACE_SETOPTIONS"
+            );
+            libc::ptrace(libc::PTRACE_CONT, pid, null, 0 as libc::c_long);
+
+            // The process group, never -1: other tests' children run here too.
+            loop {
+                let who = libc::waitpid(-pid, &mut status, libc::__WALL);
+                if who < 0 {
+                    break;
+                }
+                if !libc::WIFSTOPPED(status) {
+                    if who == pid && libc::WIFEXITED(status) {
+                        exit_code = Some(libc::WEXITSTATUS(status));
+                    }
+                    continue;
+                }
+                let event = status >> 16;
+                if event == libc::PTRACE_EVENT_SECCOMP {
+                    let mut regs: libc::user_regs_struct = std::mem::zeroed();
+                    if libc::ptrace(
+                        libc::PTRACE_GETREGS,
+                        who,
+                        null,
+                        &mut regs as *mut libc::user_regs_struct,
+                    ) == 0
+                    {
+                        unlisted.insert(regs.orig_rax as i64);
+                    }
+                }
+                let stop = libc::WSTOPSIG(status);
+                let deliver = if event != 0 || stop == libc::SIGTRAP || stop == libc::SIGSTOP {
+                    0
+                } else {
+                    stop
+                };
+                libc::ptrace(libc::PTRACE_CONT, who, null, deliver as libc::c_long);
+            }
+        }
+        (unlisted, exit_code)
+    }
+
+    #[test]
+    fn ordinary_jobs_need_no_unlisted_syscall() {
+        let mut failures = Vec::new();
+        for (i, script) in ORDINARY_JOBS.iter().enumerate() {
+            let dir = ordinary_job_dir("trace", i);
+            let (unlisted, code) = unlisted_syscalls(script, dir.to_str().expect("utf-8 dir"));
+            let _ = std::fs::remove_dir_all(&dir);
+            if !unlisted.is_empty() || code != Some(0) {
+                failures.push(format!("{script} -> {unlisted:?} (exit {code:?})"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "ordinary jobs made unlisted syscalls or failed; numbers map to names in \
+             /usr/include/x86_64-linux-gnu/asm/unistd_64.h:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn refused_syscalls_kill_the_process() {
+        for nr in REFUSED {
+            let program = build_allowlist().expect("build_allowlist");
+            let mut cmd = Command::new("/bin/true");
+            // SAFETY: runs after fork in the child; only syscalls. The -1
+            // arguments make the call fail harmlessly if it is allowed.
+            unsafe {
+                cmd.pre_exec(move || {
+                    apply(&program)?;
+                    let bad: libc::c_long = -1;
+                    libc::syscall(nr, bad, bad, bad, bad, bad);
+                    Ok(())
+                });
+            }
+            let status = cmd.status().expect("spawn /bin/true");
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGSYS),
+                "syscall {nr} did not kill the process"
+            );
+        }
+    }
 
     /// Verify the allowlist compiles to a valid BPF program without panicking.
     #[test]
@@ -292,11 +485,7 @@ mod tests {
     #[test]
     fn dangerous_syscalls_blocked() {
         let syscalls = allowed_syscalls();
-        for nr in [
-            libc::SYS_ptrace,
-            libc::SYS_kexec_load,
-            libc::SYS_process_vm_readv,
-        ] {
+        for nr in REFUSED {
             assert!(
                 !syscalls.contains(&nr),
                 "dangerous syscall {} must NOT be in allowlist",
