@@ -17,6 +17,7 @@ mod runtime_proto;
 mod server;
 mod service_probe;
 mod staging;
+mod tls_listener;
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -246,7 +247,7 @@ async fn register_and_start_heartbeat(
     total_gpus: u32,
     gpu_allocator: std::sync::Arc<crate::gpu::GpuAllocator>,
     reconnect: Option<ReconnectCtx>,
-) -> Result<CoordinatorServiceClient<Channel>> {
+) -> Result<(CoordinatorServiceClient<Channel>, Option<(String, String)>)> {
     let capacity = capacity::detect();
     let register_resp = client
         .register(RegisterRequest {
@@ -269,6 +270,7 @@ async fn register_and_start_heartbeat(
     );
 
     let mut client = client;
+    let mut issued: Option<(String, String)> = None;
     if let Some(ctx) = reconnect {
         if !register_resp.signed_certificate.is_empty() {
             let (cert_pem, key_pem) = split_signed_certificate(&register_resp.signed_certificate)?;
@@ -280,6 +282,7 @@ async fn register_and_start_heartbeat(
                 ctx.pqc_required,
             )?;
             client = CoordinatorServiceClient::new(channel);
+            issued = Some((cert_pem, key_pem));
             tracing::info!("reconnected to coordinator with issued certificate");
         } else {
             tracing::warn!("coordinator issued no signed_certificate — staying on bootstrap channel");
@@ -353,7 +356,7 @@ async fn register_and_start_heartbeat(
         }
     });
 
-    Ok(returned_client)
+    Ok((returned_client, issued))
 }
 
 /// Periodically reaps orphaned per-job staging directories — a crashed
@@ -426,6 +429,9 @@ async fn main() -> Result<()> {
     let addr = args.listen.parse()?;
     let advertise_address = args.advertise_address.clone().unwrap_or_else(|| args.listen.clone());
     let node_id = args.node_id.clone();
+    let listener_coordinator_identity = args.coordinator_identity.clone();
+    let mut node_ca_pem: Option<String> = None;
+    let mut node_identity: Option<(String, String)> = None;
     let mut server = server::Server::new(args.runtime_socket, node_id.clone())
         .with_total_gpus(args.total_gpus)
         .with_advertise_address(advertise_address.clone());
@@ -435,6 +441,7 @@ async fn main() -> Result<()> {
             Some(ca_path) => {
                 let bundle = wait_for_node_bundle(ca_path).await?;
                 let ca_cert_pem = bundle.ca.cert_pem().to_string();
+                node_ca_pem = Some(ca_cert_pem.clone());
                 // Bootstrap channel: no client identity (see #140 — the
                 // coordinator can't verify this node's throwaway self-signed
                 // cert against its own CA, so it presents none at all and
@@ -459,7 +466,7 @@ async fn main() -> Result<()> {
             None => (Channel::from_shared(endpoint)?.connect_lazy(), None),
         };
         let client = CoordinatorServiceClient::new(channel);
-        let client = register_and_start_heartbeat(
+        let (client, issued) = register_and_start_heartbeat(
             client,
             node_id,
             advertise_address,
@@ -469,6 +476,7 @@ async fn main() -> Result<()> {
             reconnect,
         )
         .await?;
+        node_identity = issued;
         server = server.with_coordinator_client(client);
     }
     if !args.no_staging {
@@ -484,6 +492,54 @@ async fn main() -> Result<()> {
         server = server.with_stager(stager);
     }
 
+    let allow_plaintext = helion_pqcrypto::node_tls::allow_plaintext_dispatch_from_env()?;
+    let identity_pair = match (node_ca_pem, node_identity) {
+        (Some(ca), Some((cert, key))) => Some((ca, cert, key)),
+        _ => None,
+    };
+    if let Some((ca_pem, cert_pem, key_pem)) = identity_pair {
+        // The CA is pinned from the file read at startup (#193): a coordinator
+        // restarted with a fresh CA is refused by this listener until the node
+        // restarts and reads the new CA file; no hot reload yet.
+        let mut cfg = helion_pqcrypto::node_tls::node_listener_config(
+            &ca_pem,
+            &cert_pem,
+            &key_pem,
+            &listener_coordinator_identity,
+        )?;
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let posture = helion_pqcrypto::strict::enforce_server_config("node listener", pqc_required, &cfg)?;
+        tracing::info!(
+            listener = "node-grpc",
+            first_kx_group = %posture.first_group,
+            hybrid = posture.offers_hybrid,
+            pqc_required,
+            "TLS key-exchange posture"
+        );
+        // The config is built once and the node's certificate lives 24h, so
+        // until renewal lands a node running past that lifetime is refused by
+        // the coordinator's verification. The sender stays alive for the server's life.
+        let (_cfg_tx, cfg_rx) = tokio::sync::watch::channel(std::sync::Arc::new(cfg));
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!(%addr, "helion-node listening (TLS 1.3, coordinator-only)");
+        tonic::transport::Server::builder()
+            .add_service(NodeServiceServer::new(server))
+            .serve_with_incoming(tls_listener::tls_incoming(listener, cfg_rx))
+            .await?;
+        return Ok(());
+    }
+
+    if pqc_required {
+        anyhow::bail!("HELION_PQC_REQUIRED=1: the node listener would be plaintext");
+    }
+    if !allow_plaintext {
+        anyhow::bail!(
+            "the node listener would be plaintext and accept dispatch from any caller: no coordinator \
+             address, no --ca-cert/HELION_CA_CERT, or no certificate issued by the coordinator. \
+             Set HELION_ALLOW_PLAINTEXT_DISPATCH=1 only for development"
+        );
+    }
+    tracing::warn!("node listener is plaintext and unauthenticated (HELION_ALLOW_PLAINTEXT_DISPATCH is set)");
     tracing::info!(%addr, "helion-node listening");
     tonic::transport::Server::builder()
         .add_service(NodeServiceServer::new(server))
