@@ -278,6 +278,11 @@ async fn main() -> Result<()> {
     // HELION_CA_FILE is unset.
     helion_auth::write_ca_file(bundle.ca.cert_pem().as_bytes(), &cfg.ca_file).context("write CA file")?;
 
+    // `TokenManager::new` below takes the auth store, so the audit signing key loads here.
+    let audit_signer = helion_audit::AuditSigner::load_or_create(&auth_store, secret_ring.as_deref(), pqc_params.dsa)
+        .context("load audit signing key")?
+        .map(Arc::new);
+
     // ── Auth: token manager + root-token rotation ───────────────────────
     let token_manager =
         Arc::new(TokenManager::new(auth_store, secret_ring.clone()).context("create token manager")?);
@@ -294,7 +299,20 @@ async fn main() -> Result<()> {
 
     // ── Audit log ─────────────────────────────────────────────────────
     let audit_store = Arc::new(Store::open(db_root.join("audit")).context("open audit store")?);
-    let audit = Arc::new(AuditLogger::new(audit_store, Some(AUDIT_RETENTION)));
+    let audit = Arc::new(AuditLogger::new(audit_store, Some(AUDIT_RETENTION)).with_signer(audit_signer.clone()));
+    match &audit_signer {
+        Some(signer) => {
+            let pk = signer.public_keys();
+            tracing::info!(
+                key_id = %pk.key_id,
+                ed25519 = %pk.ed25519,
+                mldsa_level = pk.mldsa_level,
+                mldsa = %pk.mldsa,
+                "audit root signing keys"
+            );
+        }
+        None => tracing::warn!("HELION_SECRETSTORE_KEK not set, so audit daily roots are not signed"),
+    }
     if let Err(err) = audit.log_coordinator_start(env!("CARGO_PKG_VERSION"), None) {
         tracing::warn!(error = %err, "failed to log coordinator start");
     }
@@ -823,6 +841,15 @@ async fn main() -> Result<()> {
     tracing::info!("dispatch loop initialized");
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    // The loop computes yesterday's root at each UTC midnight, as the Go
+    // coordinator does. It stops when this sender is sent or dropped, so the
+    // sender is held until shutdown.
+    let (daily_root_stop_tx, daily_root_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daily_root_task = {
+        let daily_root_audit = audit.clone();
+        tokio::spawn(async move { helion_audit::daily_root::run_daily_root_loop(&daily_root_audit, daily_root_stop_rx).await })
+    };
     let dispatch_task = {
         let dispatch_loop = dispatch_loop.clone();
         let shutdown_rx = shutdown_rx.clone();
@@ -862,6 +889,7 @@ async fn main() -> Result<()> {
     wait_for_shutdown_signal().await;
     tracing::info!("shutdown signal received");
     let _ = shutdown_tx.send(true);
+    let _ = daily_root_stop_tx.send(());
 
     if let Err(err) = audit.log_coordinator_stop("graceful shutdown", None) {
         tracing::warn!(error = %err, "failed to log coordinator stop");
@@ -872,6 +900,7 @@ async fn main() -> Result<()> {
     dispatch_task.abort();
     prune_task.abort();
     webhook_task.abort();
+    daily_root_task.abort();
     if let Some(handle) = reconciler_handle {
         handle.stop().await;
     }
