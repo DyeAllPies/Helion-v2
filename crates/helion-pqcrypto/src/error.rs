@@ -16,6 +16,8 @@ pub enum Error {
     MlDsaVerify,
     #[error("ML-DSA: no stored signature for cert serial {0}")]
     MlDsaSignatureMissing(String),
+    #[error("ML-DSA: {0}")]
+    MlDsa(String),
     #[error("invalid serial hex: {0}")]
     InvalidSerial(String),
     #[error("revocation not found")]

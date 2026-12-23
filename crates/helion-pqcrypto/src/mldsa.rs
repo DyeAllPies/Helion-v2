@@ -10,57 +10,80 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use ml_dsa::{
-    Generate, KeyExport, Keypair, MlDsa65, MlDsa87, Signer, SigningKey, Verifier, VerifyingKey,
+use aws_lc_rs::signature::{
+    KeyPair, PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm, UnparsedPublicKey,
+    ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87, ML_DSA_87_SIGNING,
 };
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::paramset::PqcDsa;
 
+/// Length in bytes of an ML-DSA key seed (FIPS 204 `xi`), at either level.
+pub const SEED_LEN: usize = 32;
+
+fn signing_alg(dsa: PqcDsa) -> &'static PqdsaSigningAlgorithm {
+    match dsa {
+        PqcDsa::MlDsa65 => &ML_DSA_65_SIGNING,
+        PqcDsa::MlDsa87 => &ML_DSA_87_SIGNING,
+    }
+}
+
+fn verify_alg(dsa: PqcDsa) -> &'static PqdsaVerificationAlgorithm {
+    match dsa {
+        PqcDsa::MlDsa65 => &ML_DSA_65,
+        PqcDsa::MlDsa87 => &ML_DSA_87,
+    }
+}
+
 /// An ML-DSA public key (level 65 or 87), distributed to nodes so they can
 /// verify the coordinator's out-of-band signatures.
 #[derive(Clone)]
-pub enum MlDsaPublicKey {
-    V65(VerifyingKey<MlDsa65>),
-    V87(VerifyingKey<MlDsa87>),
+pub struct MlDsaPublicKey {
+    dsa: PqcDsa,
+    bytes: Vec<u8>,
 }
 
 impl MlDsaPublicKey {
+    pub fn dsa(&self) -> PqcDsa {
+        self.dsa
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        match self {
-            MlDsaPublicKey::V65(k) => k.to_bytes().to_vec(),
-            MlDsaPublicKey::V87(k) => k.to_bytes().to_vec(),
+        self.bytes.clone()
+    }
+
+    /// Builds a public key from its raw FIPS 204 encoding at the given level.
+    pub fn from_bytes(dsa: PqcDsa, bytes: &[u8]) -> Result<Self> {
+        let want = signing_alg(dsa).public_key_len();
+        if bytes.len() != want {
+            return Err(Error::InvalidInput(format!(
+                "ML-DSA public key must be {want} bytes, got {}",
+                bytes.len()
+            )));
         }
+        Ok(MlDsaPublicKey {
+            dsa,
+            bytes: bytes.to_vec(),
+        })
     }
 
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
-        match self {
-            MlDsaPublicKey::V65(k) => {
-                let sig = ml_dsa::Signature::<MlDsa65>::decode(
-                    &signature.try_into().map_err(|_| Error::MlDsaVerify)?,
-                )
-                .ok_or(Error::MlDsaVerify)?;
-                k.verify(message, &sig).map_err(|_| Error::MlDsaVerify)
-            }
-            MlDsaPublicKey::V87(k) => {
-                let sig = ml_dsa::Signature::<MlDsa87>::decode(
-                    &signature.try_into().map_err(|_| Error::MlDsaVerify)?,
-                )
-                .ok_or(Error::MlDsaVerify)?;
-                k.verify(message, &sig).map_err(|_| Error::MlDsaVerify)
-            }
+        if signature.len() != signing_alg(self.dsa).signature_len() {
+            return Err(Error::MlDsaVerify);
         }
+        UnparsedPublicKey::new(verify_alg(self.dsa), &self.bytes)
+            .verify(message, signature)
+            .map_err(|_| Error::MlDsaVerify)
     }
 }
 
-enum DsaSigningKey {
-    V65(SigningKey<MlDsa65>),
-    V87(SigningKey<MlDsa87>),
-}
-
 /// An ML-DSA keypair plus the out-of-band signature map, owned by the CA.
+/// The key is held as its 32-byte seed.
 pub struct MlDsaKeyPair {
-    signing_key: DsaSigningKey,
+    dsa: PqcDsa,
+    key: PqdsaKeyPair,
+    seed: Zeroizing<[u8; SEED_LEN]>,
     /// Pre-computed signatures, keyed by certificate serial number — the
     /// same "two-pass" workaround the Go `CA.mldsaSigs` map uses, since the
     /// signature can only be computed after the cert DER exists.
@@ -68,40 +91,68 @@ pub struct MlDsaKeyPair {
 }
 
 impl MlDsaKeyPair {
-    pub fn generate() -> Self {
+    pub fn generate() -> Result<Self> {
         Self::generate_for(PqcDsa::MlDsa65)
     }
 
     /// Generates a keypair at the given ML-DSA level.
-    pub fn generate_for(dsa: PqcDsa) -> Self {
-        let signing_key = match dsa {
-            PqcDsa::MlDsa65 => DsaSigningKey::V65(SigningKey::<MlDsa65>::generate()),
-            PqcDsa::MlDsa87 => DsaSigningKey::V87(SigningKey::<MlDsa87>::generate()),
-        };
-        MlDsaKeyPair {
-            signing_key,
-            sigs: RwLock::new(HashMap::new()),
+    pub fn generate_for(dsa: PqcDsa) -> Result<Self> {
+        let mut seed = Zeroizing::new([0u8; SEED_LEN]);
+        aws_lc_rs::rand::fill(&mut seed[..])
+            .map_err(|_| Error::MlDsa("random seed generation failed".into()))?;
+        Self::from_seed(dsa, &seed[..])
+    }
+
+    /// Rebuilds a keypair from its 32-byte seed.
+    pub fn from_seed(dsa: PqcDsa, seed: &[u8]) -> Result<Self> {
+        if seed.len() != SEED_LEN {
+            return Err(Error::InvalidInput(format!(
+                "ML-DSA seed must be {SEED_LEN} bytes, got {}",
+                seed.len()
+            )));
         }
+        let key = PqdsaKeyPair::from_seed(signing_alg(dsa), seed)
+            .map_err(|e| Error::MlDsa(format!("seed rejected: {e}")))?;
+        let mut held = Zeroizing::new([0u8; SEED_LEN]);
+        held.copy_from_slice(seed);
+        Ok(MlDsaKeyPair {
+            dsa,
+            key,
+            seed: held,
+            sigs: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// The 32-byte seed the key is held as.
+    pub fn seed(&self) -> &[u8; SEED_LEN] {
+        &self.seed
+    }
+
+    pub fn dsa(&self) -> PqcDsa {
+        self.dsa
     }
 
     pub fn public_key(&self) -> MlDsaPublicKey {
-        match &self.signing_key {
-            DsaSigningKey::V65(k) => MlDsaPublicKey::V65(k.verifying_key().clone()),
-            DsaSigningKey::V87(k) => MlDsaPublicKey::V87(k.verifying_key().clone()),
+        MlDsaPublicKey {
+            dsa: self.dsa,
+            bytes: self.key.public_key().as_ref().to_vec(),
         }
     }
 
     /// Signs `cert_der` and stores the signature under `serial`, called right
     /// after a node cert is issued.
-    pub fn store_signature(&self, serial: u64, cert_der: &[u8]) {
-        let sig_bytes = match &self.signing_key {
-            DsaSigningKey::V65(k) => k.sign(cert_der).encode().to_vec(),
-            DsaSigningKey::V87(k) => k.sign(cert_der).encode().to_vec(),
-        };
+    pub fn store_signature(&self, serial: u64, cert_der: &[u8]) -> Result<()> {
+        let mut sig = vec![0u8; signing_alg(self.dsa).signature_len()];
+        let n = self
+            .key
+            .sign(cert_der, &mut sig)
+            .map_err(|_| Error::MlDsa("signing failed".into()))?;
+        sig.truncate(n);
         self.sigs
             .write()
             .expect("mldsa sigs lock")
-            .insert(serial, sig_bytes);
+            .insert(serial, sig);
+        Ok(())
     }
 
     /// Verifies the stored signature for a node cert presented as DER bytes,

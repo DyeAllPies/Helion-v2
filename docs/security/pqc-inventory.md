@@ -28,7 +28,7 @@ are for the legacy tree and share a row with the Rust ones.
 | `Protocol versions` | every rustls config Helion builds for its own mTLS | TLS 1.3 only on the REST listener, the gRPC listener and the node's coordinator channel. Clients to third parties (federation, webhooks, Postgres, S3) also offer TLS 1.2, which has no ML-KEM group. | `TLS13_ONLY` and `tls13_client_config` in `crates/helion-pqcrypto/src/ca.rs` (#204) | Hybrid on Helion's own mTLS; hybrid only where 1.3 is negotiated elsewhere | Coordinator-to-node dispatch and the node's own listener are plaintext: #213. |
 | `Node and CA certificates` | node identity, CA | ECDSA P-256 (rcgen `KeyPair::generate` default; Go `internal/pqcrypto/ca.go:61, 118`). CA TTL 730 days, node cert 24 h. | `crates/helion-pqcrypto/src/ca.rs` (`DEFAULT_CA_TTL_DAYS`, `DEFAULT_NODE_TTL_HOURS`) | Quantum-vulnerable (Shor breaks the signature; a forged cert authenticates a peer) | PQ or composite certificates once rustls / webpki accept them. That support is not established; it is not assumed here. |
 | `Operator certificates` | browser mTLS | ECDSA P-256, 90-day default | `ca.rs` `DEFAULT_OPERATOR_TTL_DAYS`; Go `internal/pqcrypto/ca.go:235` | Quantum-vulnerable | Per-layer text: [operator-auth.md](operator-auth.md) section 4 (#210, landed); not restated here. Owner: none open. |
-| `ML-DSA co-signature` | node registration | ML-DSA-65 (ML-DSA-87 selectable with `HELION_PQC_DSA=87`) over the cert DER, held in an in-memory map by serial, checked only at Register. The CA built by `CA::from_pem` starts with no ML-DSA key. `enable_mldsa` has no non-test caller (`git grep -n enable_mldsa -- crates`: only tests in `ca.rs` and `registry.rs`). | `crates/helion-pqcrypto/src/ca.rs`, `mldsa.rs`; Go `internal/pqcrypto/mldsa.go` (circl `mldsa65` hard-coded, no switch; Go OID labels are #201) | Inert (Rust build) | #200 gives it a caller. |
+| `ML-DSA co-signature` | node registration | ML-DSA-65 (ML-DSA-87 selectable with `HELION_PQC_DSA=87`) over the cert DER, signed with aws-lc-rs (`PqdsaKeyPair`, key held as a 32-byte seed), held in an in-memory map by serial, checked only at Register. The CA built by `CA::from_pem` starts with no ML-DSA key. `enable_mldsa` has no non-test caller (`git grep -n enable_mldsa -- crates`: only tests in `ca.rs` and `registry.rs`). | `crates/helion-pqcrypto/src/ca.rs`, `mldsa.rs`; Go `internal/pqcrypto/mldsa.go` (circl `mldsa65` hard-coded, no switch; Go OID labels are #201) | Inert (Rust build) | #200 gives it a caller. |
 | `JWT` | API tokens | HS256 (HMAC-SHA256); secret is 32 random bytes | `crates/helion-auth/src/token.rs` (`validate_token`; secret generation near `vec![0u8; 32]` filled by `rand::thread_rng()`); Go `internal/auth/jwt.go:339` | Quantum-safe (a 256-bit key keeps 128 bits against Grover) | None needed. |
 | `WebAuthn` | hardware-authenticator login | ES256 and RS256 only (webauthn-rs-proto 0.5.5 `cose.rs` `secure_algs`, as read in #210) | `crates/helion-api/src/webauthn_handlers.rs` | Quantum-vulnerable | See [operator-auth.md](operator-auth.md) section 4 (#210, landed). Owner: none open. Web facts, each with its grade: Mozilla bug 2064183 reports no certified ML-DSA authenticator in the FIDO Metadata Service at filing and is still open (search excerpt); COSE ML-DSA values -49 (ML-DSA-65) and -50 (ML-DSA-87) come from a W3C list post (search excerpt); RFC 9964 is reported by a secondary source only; nothing was found on browser ML-DSA client certificates (absence of a result, not proof). |
 | `Secret envelope` | secrets at rest | AES-256-GCM; 32-byte KEK, per-encrypt 32-byte DEK, random 12-byte nonces | `crates/helion-secretstore/src/keyring.rs` (`KEK_SIZE = 32`); Go `internal/secretstore/secretstore.go:433-460` (`cipher.NewGCM`) | Quantum-safe | None needed. |
@@ -67,6 +67,19 @@ complete post-quantum hybrid cryptography and the repo's pattern of shipping
 the stricter level as an opt-in switch. The default moves to 1024/87 when
 #205 and #200 have landed and the owner chooses.
 
+Backend decision (#209): ML-DSA runs on aws-lc-rs 1.18.1, the one
+post-quantum implementation already linked (by rustls). `ml-dsa 0.1.1` says
+it was never independently audited, and two stacks meant two sets of code to
+track. The out-of-band ML-KEM had no caller and was deleted in 2c4c350. The
+aws-lc-rs ML-DSA API is stable (no `unstable` feature). The key is held as
+its 32-byte seed (`MlDsaKeyPair::seed`, `from_seed`), which is what #200
+persists. Both stacks use the raw FIPS 204 public-key bytes (1952 at level
+65, 2592 at 87; read from source, not run) and the empty signing context
+(signature sizes 3309 / 4627; read from source, not run). Signatures are
+never persisted (in-memory map), so no stored signature has to interoperate.
+A sign-and-size test at both levels and `cargo tree -d` are the checks that
+confirm this on a machine that builds.
+
 ## 4. Deprecation policy
 
 Inference from the repo's fail-closed startup knobs, not an enforced rule.
@@ -98,7 +111,7 @@ Inference from the repo's fail-closed startup knobs, not an enforced rule.
 - #206 (landed): `Outbound TLS clients`, `Postgres` and `S3` are written as landed.
 - #207: sign the audit Merkle root; edits `Audit tamper evidence`.
 - #208 (landed): webhook minimum secret; `Webhook signatures` is written as landed.
-- #209: the unused out-of-band KEM is deleted. Moving ML-DSA to aws-lc-rs is open; edits `ML-DSA co-signature`.
+- #209 (landed): moved ML-DSA to aws-lc-rs; the out-of-band KEM was deleted earlier; edited row `ML-DSA co-signature` and section 3.
 - #210 (landed): per-layer operator text in [operator-auth.md](operator-auth.md) section 4.
 - #211 (landed): build tooling only; no row here.
 - #213: TLS and caller checks on coordinator-to-node dispatch; edits `Protocol versions`.

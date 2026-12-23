@@ -215,7 +215,7 @@ impl CA {
         let cert = params.signed_by(&node_key, &issuer)?;
 
         if let Some(mldsa) = self.mldsa.read().expect("mldsa lock").as_ref() {
-            mldsa.store_signature(serial, cert.der());
+            mldsa.store_signature(serial, cert.der())?;
         }
 
         Ok(IssuedCert {
@@ -282,7 +282,7 @@ impl CA {
 
     /// Enables ML-DSA dual-signing at the given level.
     pub fn enable_mldsa_for(&self, dsa: crate::paramset::PqcDsa) -> Result<()> {
-        let kp = MlDsaKeyPair::generate_for(dsa);
+        let kp = MlDsaKeyPair::generate_for(dsa)?;
         *self.mldsa.write().expect("mldsa lock") = Some(Arc::new(kp));
         Ok(())
     }

@@ -55,6 +55,7 @@ simultaneously.
 - Enabled by default in Go 1.26+
 - Implemented in `internal/pqcrypto/hybrid.go` using the Cloudflare `circl`
   library (ML-KEM primitives from NIST FIPS 203)
+- Rust build: the key exchange comes from rustls's aws-lc-rs provider (`hybrid_provider()` in `crates/helion-pqcrypto/src/ca.rs`); there is no separate out-of-band ML-KEM module (removed, #209)
 
 **Surfaces covered.** Hybrid-KEM applies to BOTH coordinator-facing
 listeners:
@@ -128,6 +129,7 @@ signatures on registration.
 
 - Implemented in `internal/pqcrypto/mldsa.go` and
   `internal/pqcrypto/ca.go`
+- Rust build: `crates/helion-pqcrypto/src/mldsa.rs` on aws-lc-rs (`PqdsaKeyPair`), level by `HELION_PQC_DSA`; the key is held as a 32-byte seed
 - A certificate with a tampered signature is rejected at the `Register`
   RPC.
 
