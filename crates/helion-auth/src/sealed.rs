@@ -129,3 +129,105 @@ pub fn rewrap_auth_secrets(store: &Store, ring: &KeyRing) -> Result<(usize, usiz
     }
     Ok((rewrapped, scanned))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU32;
+    use tempfile::{tempdir, TempDir};
+
+    fn v(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).unwrap()
+    }
+
+    /// Listed literally, not taken from [`sealed_auth_keys`]: a record dropped
+    /// from that list must still be seeded here, so the sweep test sees it.
+    fn records() -> [(Vec<u8>, &'static [u8]); 5] {
+        [
+            (helion_persistence::ca_key_enc_key(), b"ca-key"),
+            (helion_persistence::ca_mldsa_seed_enc_key(), b"ca-seed"),
+            (helion_persistence::jwt_secret_enc_key(), b"jwt-secret"),
+            (helion_persistence::root_token_enc_key(), b"root-token"),
+            (helion_persistence::audit_sign_seed_enc_key(), b"audit-seed"),
+        ]
+    }
+
+    /// A store holding all five records sealed under v1, and the v1 ring.
+    fn sealed_under_v1() -> (TempDir, Store, KeyRing) {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let ring = KeyRing::new(v(1), &[7u8; 32]).unwrap();
+        for (key, plain) in records() {
+            store.put(&key, &ring.encrypt(plain).unwrap()).unwrap();
+        }
+        (dir, store, ring)
+    }
+
+    fn activate_v2(ring: &KeyRing) {
+        ring.add_kek(v(2), &[9u8; 32]).unwrap();
+        ring.set_active(v(2)).unwrap();
+    }
+
+    fn env_at(store: &Store, key: &[u8]) -> EncryptedEnvValue {
+        store.get(key).unwrap()
+    }
+
+    fn assert_all_decrypt(store: &Store, ring: &KeyRing) {
+        for (key, plain) in records() {
+            assert_eq!(ring.decrypt(&env_at(store, &key)).unwrap(), plain);
+        }
+    }
+
+    #[test]
+    fn sweep_moves_every_sealed_record_to_the_active_kek_and_is_idempotent() {
+        let (_dir, store, ring) = sealed_under_v1();
+        activate_v2(&ring);
+
+        assert_eq!(rewrap_auth_secrets(&store, &ring).unwrap(), (5, 5));
+        assert_eq!(rewrap_auth_secrets(&store, &ring).unwrap(), (0, 5));
+
+        // The point of a rotation: the old KEK can now be dropped.
+        ring.remove_kek(v(1)).unwrap();
+        assert_all_decrypt(&store, &ring);
+    }
+
+    #[test]
+    fn interrupted_sweep_leaves_every_record_readable_and_resumes() {
+        let (_dir, store, ring) = sealed_under_v1();
+        activate_v2(&ring);
+        let root_key = helion_persistence::root_token_enc_key();
+        let saved = store.get_raw(&root_key).unwrap();
+        store.put_raw(&root_key, &[0xff, 0xff, 0xff]).unwrap();
+
+        let err = rewrap_auth_secrets(&store, &ring).unwrap_err().to_string();
+        assert!(err.contains("root_token:enc"), "{err}");
+        // Records before the failure are on v2, the one after it is still on
+        // v1, and every one of them still opens.
+        let [ca, seed, jwt, _, audit] = records();
+        for ((key, plain), version) in [(ca, 2), (seed, 2), (jwt, 2), (audit, 1)] {
+            let env = env_at(&store, &key);
+            assert_eq!(env.kek_version, version);
+            assert_eq!(ring.decrypt(&env).unwrap(), plain);
+        }
+
+        store.put_raw(&root_key, &saved).unwrap();
+        assert_eq!(rewrap_auth_secrets(&store, &ring).unwrap(), (2, 5));
+        ring.remove_kek(v(1)).unwrap();
+        assert_all_decrypt(&store, &ring);
+    }
+
+    #[test]
+    fn sweep_fails_on_a_record_under_an_unloaded_kek() {
+        let (_dir, store, ring) = sealed_under_v1();
+        activate_v2(&ring);
+        let jwt_key = helion_persistence::jwt_secret_enc_key();
+        let other = KeyRing::new(v(3), &[11u8; 32]).unwrap();
+        store
+            .put(&jwt_key, &other.encrypt(b"jwt-secret").unwrap())
+            .unwrap();
+
+        let err = rewrap_auth_secrets(&store, &ring).unwrap_err().to_string();
+        assert!(err.contains("jwt_secret:enc"), "{err}");
+        assert_eq!(env_at(&store, &jwt_key).kek_version, 3);
+    }
+}

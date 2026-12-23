@@ -478,6 +478,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rotate_rewraps_the_auth_store_secrets() {
+        let (_dir, state, tokens) = open_state();
+        let auth_store = state.auth_store.clone();
+        let keyring = state.keyring.clone();
+        // Seals the JWT signing secret under v1.
+        let manager =
+            helion_auth::TokenManager::new(auth_store.clone(), Some(keyring.clone())).unwrap();
+        let old = manager
+            .generate_token("carol", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+
+        keyring
+            .add_kek(
+                NonZeroU32::new(2).unwrap(),
+                &[9u8; helion_secretstore::KEK_SIZE],
+            )
+            .unwrap();
+        keyring.set_active(NonZeroU32::new(2).unwrap()).unwrap();
+
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/admin/secretstore/rotate"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["rewrapped_envelopes"], 1);
+        assert_eq!(body["scanned_records"], 1);
+
+        // With v1 gone, a manager built afresh still verifies the old token,
+        // so it loaded the same secret rather than minting a new one.
+        keyring.remove_kek(NonZeroU32::new(1).unwrap()).unwrap();
+        let reloaded = helion_auth::TokenManager::new(auth_store, Some(keyring)).unwrap();
+        reloaded.validate_token(&old).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rotate_fails_when_an_auth_record_is_corrupt() {
+        let (_dir, state, tokens) = open_state();
+        state
+            .auth_store
+            .put_raw(&helion_persistence::ca_key_enc_key(), &[0xff, 0xff, 0xff])
+            .unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/admin/secretstore/rotate"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 500);
+    }
+
+    #[tokio::test]
     async fn non_admin_is_forbidden() {
         let (_dir, state, tokens) = open_state();
         let token = tokens
