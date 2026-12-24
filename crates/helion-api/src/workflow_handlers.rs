@@ -792,6 +792,11 @@ async fn submit_workflow(
         return (StatusCode::OK, Json(body)).into_response();
     }
 
+    // A workflow id and a standalone job id are one namespace: both name `jobs/<id>/` and `logs/<id>/`.
+    if wf.validate_dag().is_ok() && state.jobs.reserve_workflow_id(&wf.id).is_err() {
+        return error_response(StatusCode::CONFLICT, "id is already used by a job");
+    }
+
     if let Err(err) = state.workflows.submit(wf) {
         return workflow_error_response(err);
     }
@@ -1935,6 +1940,32 @@ mod tests {
             assert_eq!(resp.status(), 400, "{id:?}");
             assert!(workflows.get(&wf).is_err(), "{id:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn submit_id_workflow_refuses_a_job_id() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let jobs = Arc::clone(&state.jobs);
+        let workflows = Arc::clone(&state.workflows);
+        jobs.submit("w").unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                "w",
+                serde_json::json!([{"name": "step", "command": "echo"}]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "id is already used by a job");
+        assert!(workflows.get("w").is_err());
+        assert!(jobs.get("w/step").is_err());
     }
 
     #[tokio::test]

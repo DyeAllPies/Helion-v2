@@ -52,8 +52,8 @@
 //! goroutine-equivalent to detach onto; `auditWG`/`Close`'s drain logic is
 //! therefore moot here and not ported.
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use helion_events::{topics, Event, EventBus};
@@ -74,6 +74,9 @@ pub enum JobStoreError {
 
     #[error("job: id already exists: {0}")]
     AlreadyExists(String),
+
+    #[error("job: id is used by a workflow: {0}")]
+    IdUsedByWorkflow(String),
 
     #[error("job: invalid state transition: {from:?} -> {to:?} not permitted")]
     InvalidTransition { from: JobStatus, to: JobStatus },
@@ -123,6 +126,9 @@ pub struct JobStore {
     persistence: PersistenceStore,
     event_bus: Option<EventBus>,
     keyring: Option<Arc<KeyRing>>,
+    /// Workflow ids, which a standalone job may not take. Only locked while
+    /// the `jobs` lock is held.
+    workflow_ids: Mutex<HashSet<String>>,
 }
 
 impl JobStore {
@@ -135,6 +141,7 @@ impl JobStore {
             persistence: PersistenceStore::open(path)?,
             event_bus: None,
             keyring: None,
+            workflow_ids: Mutex::new(HashSet::new()),
         })
     }
 
@@ -146,6 +153,7 @@ impl JobStore {
             persistence,
             event_bus: None,
             keyring: None,
+            workflow_ids: Mutex::new(HashSet::new()),
         }
     }
 
@@ -226,8 +234,18 @@ impl JobStore {
         if jobs.contains_key(&record.id) {
             return Err(JobStoreError::AlreadyExists(record.id.clone()));
         }
+        let workflow_id = record.spec.as_ref().and_then(|s| s.workflow_id.clone());
+        let mut claimed = self
+            .workflow_ids
+            .lock()
+            .expect("workflow ids lock poisoned");
+        if workflow_id.is_none() && claimed.contains(&record.id) {
+            return Err(JobStoreError::IdUsedByWorkflow(record.id.clone()));
+        }
         let key = helion_persistence::job_key(&record.id);
         self.persist_job(&key, &record)?;
+        claimed.extend(workflow_id);
+        drop(claimed);
         let id = record.id.clone();
         // Go's `events.JobSubmitted(id, command, priority)` payload (#190).
         let command = record
@@ -241,6 +259,22 @@ impl JobStore {
 
         self.append_audit("job.submitted", &id, "");
         self.publish(Event::new(topics::JOB_SUBMITTED, submitted));
+        Ok(())
+    }
+
+    /// Claims `id` for a workflow. A workflow id and a standalone job id are
+    /// one namespace: both name `jobs/<id>/` and `logs/<id>/`, so a shared id
+    /// would mix the artifacts and logs of the two. Fails with
+    /// [`JobStoreError::AlreadyExists`] when a job holds `id`.
+    pub fn reserve_workflow_id(&self, id: &str) -> Result<()> {
+        let jobs = self.jobs.write().expect("jobs lock poisoned");
+        if jobs.contains_key(id) {
+            return Err(JobStoreError::AlreadyExists(id.to_string()));
+        }
+        self.workflow_ids
+            .lock()
+            .expect("workflow ids lock poisoned")
+            .insert(id.to_string());
         Ok(())
     }
 
@@ -293,8 +327,13 @@ impl JobStore {
             .persistence
             .list(helion_persistence::PREFIX_JOBS.as_bytes())?;
         let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let mut restored_ids = self
+            .workflow_ids
+            .lock()
+            .expect("workflow ids lock poisoned");
         for mut r in records {
             secret_env::in_memory_job(&mut r, self.keyring.as_deref())?;
+            restored_ids.extend(r.spec.as_ref().and_then(|s| s.workflow_id.clone()));
             jobs.insert(r.id.clone(), r);
         }
         Ok(())
@@ -2026,6 +2065,77 @@ mod tests {
 
         assert_eq!(store.get("job-a").unwrap().status(), JobStatus::Pending);
         assert_eq!(store.get("job-b").unwrap().status(), JobStatus::Dispatching);
+    }
+
+    // ── one namespace for workflow and job ids ───────────────────────
+
+    /// The materialized job `w/a` of workflow `w`.
+    fn workflow_job_record() -> JobRecord {
+        JobRecord::new("w/a").with_spec(crate::record::JobSpec {
+            workflow_id: Some("w".to_string()),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn id_namespace_refuses_a_standalone_job_under_a_workflow_id() {
+        let (_dir, store) = open_temp();
+        store.reserve_workflow_id("w").unwrap();
+        let err = store.submit("w").unwrap_err();
+        assert!(matches!(err, JobStoreError::IdUsedByWorkflow(_)));
+        assert!(store.get("w").is_err());
+    }
+
+    #[test]
+    fn id_namespace_refuses_a_workflow_id_a_job_holds() {
+        let (_dir, store) = open_temp();
+        store.submit("w").unwrap();
+        let err = store.reserve_workflow_id("w").unwrap_err();
+        assert!(matches!(err, JobStoreError::AlreadyExists(_)));
+    }
+
+    #[test]
+    fn id_namespace_survives_restore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("db");
+        {
+            let store = JobStore::open(&db_path).unwrap();
+            store.submit_record(workflow_job_record()).unwrap();
+        }
+
+        let store = JobStore::open(&db_path).unwrap();
+        store.restore().unwrap();
+        let err = store.submit("w").unwrap_err();
+        assert!(matches!(err, JobStoreError::IdUsedByWorkflow(_)));
+    }
+
+    #[test]
+    fn id_namespace_workflow_jobs_claim_their_workflow_id() {
+        let (_dir, store) = open_temp();
+        store.submit_record(workflow_job_record()).unwrap();
+        let err = store.submit("w").unwrap_err();
+        assert!(matches!(err, JobStoreError::IdUsedByWorkflow(_)));
+    }
+
+    #[test]
+    fn concurrent_submits_of_one_id_take_exactly_one() {
+        let (_dir, store) = open_temp();
+        for i in 0..50 {
+            let id = format!("race-{i}");
+            let barrier = std::sync::Barrier::new(2);
+            let (workflow, job) = std::thread::scope(|s| {
+                let workflow = s.spawn(|| {
+                    barrier.wait();
+                    store.reserve_workflow_id(&id).is_ok()
+                });
+                let job = s.spawn(|| {
+                    barrier.wait();
+                    store.submit(id.as_str()).is_ok()
+                });
+                (workflow.join().unwrap(), job.join().unwrap())
+            });
+            assert!(workflow != job, "{id}: workflow={workflow} job={job}");
+        }
     }
 
     // ── backend stage directory ──────────────────────────────────────

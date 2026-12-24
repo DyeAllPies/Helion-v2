@@ -290,6 +290,11 @@ URI shape for node-generated artifacts:
 cross-job integrity attestation — `attestOutputs` rejects any
 URI that doesn't match the reporting job's ID.
 
+A workflow id and a standalone job id are one namespace (a workflow
+job's id is `<workflow id>/<name>`), so `POST /jobs` and
+`POST /workflows` answer 409 for an id the other kind already uses.
+A pair already stored under one id is left as it is.
+
 #### 5.1.1 Coordinator-side wiring (opt-in, separate from the node agent)
 
 The node agent and the coordinator each decide independently whether to

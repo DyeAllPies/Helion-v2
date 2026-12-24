@@ -1428,6 +1428,9 @@ fn job_store_error_response(err: JobStoreError) -> axum::response::Response {
         JobStoreError::AlreadyExists(_) => {
             error_response(StatusCode::CONFLICT, "job with this id already exists")
         }
+        JobStoreError::IdUsedByWorkflow(_) => {
+            error_response(StatusCode::CONFLICT, "id is already used by a workflow")
+        }
         JobStoreError::AlreadyTerminal(..) => error_response(StatusCode::CONFLICT, err.to_string()),
         JobStoreError::NotMutable => error_response(StatusCode::CONFLICT, err.to_string()),
         JobStoreError::InvalidTransition { .. } => {
@@ -2955,6 +2958,27 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), 201, "{id:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn submit_id_job_refuses_a_workflow_id() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let jobs = Arc::clone(&state.jobs);
+        jobs.reserve_workflow_id("w").unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&submit_body("w"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "id is already used by a workflow");
+        assert!(jobs.get("w").is_err());
     }
 
     /// Why submit refuses these ids: what the artifact store does with them.
