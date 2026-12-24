@@ -795,10 +795,10 @@ impl JobStore {
     /// Mirrors `resetToPending`: bypasses the transition table to force a
     /// non-terminal job back to `Pending`, clearing its node assignment.
     /// Unlike [`JobStore::reset_for_rerun`] (terminal jobs only, an
-    /// operator-requested re-run), this is for crash-recovery redispatch:
-    /// a job that crashed mid-`Dispatching`/`Running` needs a fresh
-    /// `Pending` → `Dispatching` cycle on whatever node accepts it this
-    /// time. A no-op (not an error) if the job is already `Pending`.
+    /// operator-requested re-run), this is for placing a job again: one that
+    /// a restart caught before it was sent, or whose node is gone or stays
+    /// unreachable, needs a fresh `Pending` → `Dispatching` cycle. A no-op
+    /// (not an error) if the job is already `Pending`.
     pub fn reset_to_pending(&self, id: &str) -> Result<JobRecord> {
         let mut jobs = self.jobs.write().expect("jobs lock poisoned");
         let job = jobs

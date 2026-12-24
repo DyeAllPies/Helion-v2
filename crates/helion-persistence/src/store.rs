@@ -63,7 +63,8 @@ impl Store {
 
     /// Identical to [`Store::put`] except the entry expires after `ttl`.
     ///
-    /// Use this for `nodes/` entries (ttl = 2x heartbeat interval) and
+    /// Use this for `nodes/` entries (ttl = the node registry's record life,
+    /// 24 h by default) and
     /// `tokens/` entries (ttl = remaining token lifetime).
     pub fn put_with_ttl<T: Message>(&self, key: &[u8], value: &T, ttl: Duration) -> Result<()> {
         let expires_at = now_nanos() + ttl.as_nanos() as i64;

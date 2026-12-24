@@ -608,33 +608,17 @@ async fn main() -> Result<()> {
     )
     .context("configure node dispatch TLS")?;
 
-    // ── Crash recovery: redispatch or mark-lost every non-terminal job ──
-    {
-        // Validated in Config::from_env — resource-aware is rejected there.
-        let policy = policy_from_env_value(cfg.scheduler_policy.as_deref())
-            .expect("HELION_SCHEDULER already validated by Config::from_env");
-        let scheduler = Scheduler::new(registry.clone(), policy);
-        let dispatcher =
-            GrpcNodeDispatcher::new(tokio::runtime::Handle::current(), node_dial.clone());
-        let outcome = tokio::task::spawn_blocking({
-            let jobs = jobs.clone();
-            move || {
-                recovery::recover_non_terminal_jobs(
-                    &jobs,
-                    &scheduler,
-                    &dispatcher,
-                    "coordinator restart",
-                )
-            }
-        })
-        .await
-        .context("crash recovery task panicked")?;
-        tracing::info!(
-            dispatched = outcome.dispatched,
-            lost = outcome.lost,
-            "crash recovery complete"
-        );
-    }
+    // ── Crash recovery: settle what needs no node ───────────────────────
+    // Nothing is sent here: no restored node is healthy before it heartbeats.
+    // The dispatch loop asks each in-flight job's own node, once that node is
+    // registered.
+    let outcome = recovery::recover_non_terminal_jobs(&jobs, "coordinator restart");
+    tracing::info!(
+        requeued = outcome.requeued,
+        adopted = outcome.adopted,
+        lost = outcome.lost,
+        "crash recovery complete"
+    );
 
     // ── gRPC server (mTLS): CoordinatorService (node -> coordinator) ────
     // `false` = verify-if-given: a joining node's bootstrap channel presents no

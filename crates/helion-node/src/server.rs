@@ -114,10 +114,11 @@ impl Server {
 
     /// Claims `job_id` for one run; `None` means it is already running. A
     /// second run would share the first's GPU release and cancel entry, so
-    /// the caller starts nothing. It still acks `accepted: true`: to the
-    /// coordinator's restart recovery a refusal means the job is lost, and
-    /// the live run's result would then be refused. That accepted duplicate
-    /// is recorded on the id, so the run knows to report its failure.
+    /// the caller starts nothing. It still acks `accepted: true`: the
+    /// coordinator sends a job again after a broken call or a restart, a
+    /// refusal would fail a job still `Dispatching`, and the live run's result
+    /// would then be refused. That accepted duplicate is recorded on the id,
+    /// so the run knows to report its failure.
     fn claim(&self, job_id: &str) -> Option<RunningId> {
         {
             let mut ids = self.running_ids.lock().unwrap();

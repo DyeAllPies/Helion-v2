@@ -22,11 +22,11 @@
 //!   bridges the compile-time typestate (`job.rs`) and the `HashMap`
 //!   `JobStore` needs to hold jobs of differing lifecycle stages in one
 //!   collection.
-//! - [`recovery`]: crash recovery, mark-lost *and* redispatch. Ported
-//!   from `recovery.go` — on restart, after `JobStore::restore()`, scan
-//!   for in-flight jobs and either redispatch them via
-//!   [`scheduler::Scheduler`] + a [`recovery::NodeDispatcher`], or mark
-//!   them `Lost` if no healthy node accepts them (#75).
+//! - [`recovery`]: crash recovery. Ported from `recovery.go` — on restart,
+//!   after `JobStore::restore()`, send nothing: requeue jobs that had not
+//!   reached a node, leave those that may be on one for the dispatch loop to
+//!   ask about, and mark `Lost` what nothing can follow up. Also holds the
+//!   [`recovery::NodeDispatcher`] send seam (#75).
 //! - [`scheduler`]: `Scheduler`, `Policy` (`RoundRobinPolicy`/
 //!   `LeastLoadedPolicy`), label-selector and GPU-capacity filtering.
 //!   Ported from `scheduler.go`/`policy.go` (#75).

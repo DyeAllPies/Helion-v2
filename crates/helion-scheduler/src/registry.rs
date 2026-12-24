@@ -33,15 +33,27 @@
 //! its pin but cannot proactively close a connection. The gRPC handlers
 //! refuse a revoked node on its next message (#218).
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use helion_persistence::Store as PersistenceStore;
+use helion_pqcrypto::ca::DEFAULT_NODE_TTL_HOURS;
 use helion_pqcrypto::CA;
 
 use crate::certpin::{self, CertPinner, FingerprintMismatch};
 use crate::node_record::{sanitise_node_labels, validate_node_id, NodeRecord};
+
+/// How long a stored node record lives after its last write: the default life
+/// of a node certificate ([`DEFAULT_NODE_TTL_HOURS`]), after which the node has
+/// to join again anyway. A node registers only when it starts and when it
+/// renews that certificate, so one that kept running through a coordinator
+/// outage is accepted again only if its record is restored. A running
+/// coordinator rewrites the records of the nodes it knows
+/// ([`NodeRegistry::prune_stale_nodes`] the silent ones), so in effect this is
+/// the longest downtime a node is restored after.
+const NODE_RECORD_TTL: Duration = Duration::from_secs(DEFAULT_NODE_TTL_HOURS as u64 * 3600);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
@@ -157,6 +169,9 @@ pub struct NodeRegistry {
     coordinator_identity: RwLock<Option<String>>,
     persistence: PersistenceStore,
     stale_after: Duration,
+    /// Life of a stored node record: [`NODE_RECORD_TTL`], or `stale_after`
+    /// if that is longer.
+    record_ttl: Duration,
 }
 
 /// Returned by [`NodeRegistry::register`]. Derefs to the stored
@@ -181,8 +196,8 @@ impl std::ops::Deref for RegisterOutcome {
 
 impl NodeRegistry {
     /// `heartbeat_interval` mirrors the Go constructor's parameter:
-    /// `stale_after` is fixed at 2x it, and persisted node entries carry a
-    /// TTL of the same 2x, matching `persistence_nodes.go`'s `SaveNode`.
+    /// `stale_after` is fixed at 2x it. Persisted node entries live much
+    /// longer, see `NODE_RECORD_TTL`.
     pub fn open(path: impl AsRef<std::path::Path>, heartbeat_interval: Duration) -> Result<Self> {
         Ok(Self {
             nodes: RwLock::new(HashMap::new()),
@@ -193,6 +208,7 @@ impl NodeRegistry {
             coordinator_identity: RwLock::new(None),
             persistence: PersistenceStore::open(path)?,
             stale_after: 2 * heartbeat_interval,
+            record_ttl: NODE_RECORD_TTL.max(2 * heartbeat_interval),
         })
     }
 
@@ -208,7 +224,14 @@ impl NodeRegistry {
             coordinator_identity: RwLock::new(None),
             persistence,
             stale_after: 2 * heartbeat_interval,
+            record_ttl: NODE_RECORD_TTL.max(2 * heartbeat_interval),
         }
+    }
+
+    /// Lets a test see a record expire.
+    #[cfg(test)]
+    fn set_record_ttl(&mut self, ttl: Duration) {
+        self.record_ttl = ttl;
     }
 
     /// Injects a [`CertPinner`] so [`NodeRegistry::register`] enforces
@@ -249,10 +272,7 @@ impl NodeRegistry {
 
     fn persist_node(&self, record: &NodeRecord) {
         let key = helion_persistence::node_key(&record.address);
-        if let Err(err) = self
-            .persistence
-            .put_with_ttl(&key, record, self.stale_after)
-        {
+        if let Err(err) = self.persistence.put_with_ttl(&key, record, self.record_ttl) {
             tracing::error!(node_id = %record.node_id, %err, "registry: persist node failed");
         }
     }
@@ -335,6 +355,10 @@ impl NodeRegistry {
         }
 
         let is_new = !nodes.contains_key(node_id);
+        let moved_from = nodes
+            .get(node_id)
+            .map(|n| n.address.clone())
+            .filter(|old| old != address);
         let entry = nodes
             .entry(node_id.to_string())
             .or_insert_with(|| NodeRecord::new(node_id, address));
@@ -345,6 +369,15 @@ impl NodeRegistry {
         // Written while the `nodes` lock is held, so a forget, undo or revoke
         // (which hold it) is ordered with this write and cannot be undone by it.
         self.persist_node(&snapshot);
+        // Records are keyed by address, so a move leaves one behind. The key is
+        // left alone when another node is now at that address.
+        if let Some(old) = moved_from {
+            if !nodes.values().any(|n| n.address == old) {
+                if let Err(err) = self.persistence.delete(&helion_persistence::node_key(&old)) {
+                    tracing::error!(node_id, %err, "registry: delete old node record failed");
+                }
+            }
+        }
         drop(enrolled);
         drop(nodes);
 
@@ -401,7 +434,7 @@ impl NodeRegistry {
     }
 
     /// Deletes every `nodes/` record whose node id is in `ids`. Records are
-    /// keyed by address, and a node that moved leaves one under its old
+    /// keyed by address, and a node that moved can have left one under an old
     /// address, so this scans rather than deriving the key. Returns the first
     /// store error (later records are still attempted).
     fn delete_node_records(&self, ids: &HashSet<String>) -> Result<()> {
@@ -542,7 +575,14 @@ impl NodeRegistry {
             // cannot interleave and have its delete undone.
             {
                 let nodes = self.nodes.read().expect("nodes lock poisoned");
-                if nodes.contains_key(&record.node_id) {
+                // Records are keyed by address: a node seen there later keeps
+                // the key.
+                let taken = nodes.values().any(|n| {
+                    n.node_id != record.node_id
+                        && n.address == record.address
+                        && written_at(n) > written_at(&record)
+                });
+                if nodes.contains_key(&record.node_id) && !taken {
                     self.persist_node(&record);
                 }
             }
@@ -686,12 +726,39 @@ impl NodeRegistry {
                 enrolled.insert(id);
             }
         }
-        for mut record in records {
+        // A node that moved may have left a record at an old address: the one
+        // written last is the node's, the others are deleted.
+        let mut latest: HashMap<String, NodeRecord> = HashMap::new();
+        let mut superseded: Vec<String> = Vec::new();
+        for record in records {
             if revoked_now.contains(&record.node_id) || reserved(&record.node_id) {
                 continue;
             }
+            match latest.entry(record.node_id.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(record);
+                }
+                Entry::Occupied(mut slot) => {
+                    let older = if written_at(&record) > written_at(slot.get()) {
+                        slot.insert(record)
+                    } else {
+                        record
+                    };
+                    superseded.push(older.address);
+                }
+            }
+        }
+        for address in superseded {
+            if let Err(err) = self
+                .persistence
+                .delete(&helion_persistence::node_key(&address))
+            {
+                tracing::error!(%address, %err, "registry: delete old node record failed");
+            }
+        }
+        for (id, mut record) in latest {
             record.last_seen_nanos = None;
-            nodes.insert(record.node_id.clone(), record);
+            nodes.insert(id, record);
         }
         // Upgrade path: nodes that ran before enrolment records existed stay
         // known, so they keep working through the first restart.
@@ -785,6 +852,11 @@ impl NodeRegistry {
         if let Err(err) = &saved {
             tracing::error!(node_id, %err, "registry: persist revocation failed");
         }
+        // So no record brings the node back, even if the write above failed.
+        let ids: HashSet<String> = std::iter::once(node_id.to_string()).collect();
+        if let Err(err) = self.delete_node_records(&ids) {
+            tracing::error!(node_id, %err, "registry: delete node record failed");
+        }
         drop(enrolled);
         drop(nodes);
 
@@ -808,6 +880,12 @@ impl NodeRegistry {
             .expect("revoked lock poisoned")
             .contains(node_id)
     }
+}
+
+/// When `record` was last written by its node: its latest heartbeat or
+/// registration, or its first registration once a restore has cleared that.
+fn written_at(record: &NodeRecord) -> i64 {
+    record.last_seen_nanos.unwrap_or(record.registered_at_nanos)
 }
 
 fn format_labels_for_audit(m: &HashMap<String, String>) -> String {
@@ -1176,6 +1254,26 @@ mod tests {
         assert!(reg.prune_stale_nodes().is_empty());
     }
 
+    #[test]
+    fn a_dead_node_does_not_replace_a_live_one_at_its_address() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = NodeRegistry::open(dir.path().join("db"), Duration::from_millis(250)).unwrap();
+        join(&reg, "old-id", "h:8080", &adm());
+        // Past `stale_after`, so only `old-id` is stale at the prune.
+        std::thread::sleep(Duration::from_millis(600));
+        join(&reg, "new-id", "h:8080", &adm());
+        reg.handle_heartbeat("new-id", 0, HeartbeatCapacity::default())
+            .expect("heartbeat");
+        assert_eq!(reg.prune_stale_nodes(), vec!["old-id".to_string()]);
+        drop(reg);
+
+        let reg = reopen(&dir);
+        reg.restore().unwrap();
+        assert!(reg.lookup("new-id").is_some());
+        reg.handle_heartbeat("new-id", 0, HeartbeatCapacity::default())
+            .expect("heartbeat after the restart");
+    }
+
     // ── reads ────────────────────────────────────────────────────────
 
     #[test]
@@ -1482,7 +1580,8 @@ mod tests {
     #[test]
     fn enrolment_outlives_the_node_record() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let reg = NodeRegistry::open(dir.path().join("db"), Duration::from_millis(1)).unwrap();
+        let mut reg = NodeRegistry::open(dir.path().join("db"), Duration::from_millis(1)).unwrap();
+        reg.set_record_ttl(Duration::from_millis(1));
         join(&reg, "node-1", "10.0.0.1:9090", &adm());
         drop(reg);
 
@@ -1495,6 +1594,140 @@ mod tests {
             try_join(&reg, "node-1", &adm()),
             Err(RegistryError::CertificateRequired(_))
         ));
+    }
+
+    #[test]
+    fn a_node_whose_record_expired_may_return() {
+        use crate::scheduler::NodeSource;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut reg = NodeRegistry::open(dir.path().join("db"), Duration::from_millis(1)).unwrap();
+        reg.set_record_ttl(Duration::from_millis(1));
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        drop(reg);
+
+        let reg = reopen(&dir);
+        // Past the node record's TTL.
+        std::thread::sleep(Duration::from_millis(20));
+        reg.restore().unwrap();
+        assert!(NodeSource::snapshot(&reg).is_empty());
+        assert!(reg.may_return("node-1"));
+
+        reg.forget_node("node-1").expect("forget");
+        assert!(!reg.may_return("node-1"));
+
+        join(&reg, "node-2", "10.0.0.2:9090", &adm());
+        reg.revoke_node("node-2", "compromised").expect("revoke");
+        assert!(!reg.may_return("node-2"));
+    }
+
+    /// A registry that called a node stale after 10 ms, stopped for 40 ms and
+    /// came back with `node-1` restored from the store.
+    fn restart_after_an_outage() -> (tempfile::TempDir, NodeRegistry) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = NodeRegistry::open(dir.path().join("db"), Duration::from_millis(5)).unwrap();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        drop(reg);
+        std::thread::sleep(Duration::from_millis(40));
+
+        let reg = reopen(&dir);
+        reg.restore().unwrap();
+        (dir, reg)
+    }
+
+    #[test]
+    fn a_running_node_returns_after_a_long_outage() {
+        let (_dir, reg) = restart_after_an_outage();
+        assert_eq!(reg.snapshot().len(), 1);
+        assert!(reg.healthy_nodes().is_empty());
+
+        reg.handle_heartbeat("node-1", 0, HeartbeatCapacity::default())
+            .expect("heartbeat");
+        assert_eq!(reg.healthy_nodes().len(), 1);
+    }
+
+    #[test]
+    fn a_gone_node_is_restored_unhealthy() {
+        let (_dir, reg) = restart_after_an_outage();
+        assert!(reg.healthy_nodes().is_empty());
+    }
+
+    #[test]
+    fn a_moved_node_is_restored_at_its_new_address() {
+        let (dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        let moved = RegisterAuth::with_cert("node-1");
+        join(&reg, "node-1", "10.0.0.2:9090", &moved);
+        let records = node_records(&reg);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].address, "10.0.0.2:9090");
+        drop(reg);
+
+        let reg = reopen(&dir);
+        reg.restore().unwrap();
+        assert_eq!(reg.lookup("node-1").unwrap().address, "10.0.0.2:9090");
+
+        // Both records still stored: the last written wins, whichever key
+        // sorts first.
+        for (id, address, seen) in [
+            ("node-2", "10.0.1.1:9090", 1),
+            ("node-2", "10.0.1.2:9090", 2),
+            ("node-3", "10.0.2.1:9090", 2),
+            ("node-3", "10.0.2.2:9090", 1),
+        ] {
+            let mut record = NodeRecord::new(id, address);
+            record.last_seen_nanos = Some(seen);
+            reg.persist_node(&record);
+        }
+        drop(reg);
+
+        let reg = reopen(&dir);
+        reg.restore().unwrap();
+        assert_eq!(reg.lookup("node-2").unwrap().address, "10.0.1.2:9090");
+        assert_eq!(reg.lookup("node-3").unwrap().address, "10.0.2.1:9090");
+        assert_eq!(node_records(&reg).len(), 3);
+    }
+
+    #[test]
+    fn a_forgotten_node_does_not_return_through_an_old_record() {
+        use crate::scheduler::NodeSource;
+
+        let (dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        let moved = RegisterAuth::with_cert("node-1");
+        join(&reg, "node-1", "10.0.0.2:9090", &moved);
+        // An old record that outlived the move.
+        reg.persist_node(&NodeRecord::new("node-1", "10.0.0.1:9090"));
+        reg.forget_node("node-1").expect("forget");
+        drop(reg);
+
+        let reg = reopen(&dir);
+        reg.restore().unwrap();
+        assert!(NodeSource::snapshot(&reg).is_empty());
+        assert!(!reg.may_return("node-1"));
+    }
+
+    #[test]
+    fn a_move_keeps_the_record_of_the_node_now_at_the_old_address() {
+        let (dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        join(&reg, "node-2", "10.0.0.1:9090", &adm());
+        let moved = RegisterAuth::with_cert("node-1");
+        join(&reg, "node-1", "10.0.0.2:9090", &moved);
+        drop(reg);
+
+        let reg = reopen(&dir);
+        reg.restore().unwrap();
+        assert!(reg.lookup("node-1").is_some());
+        assert_eq!(reg.lookup("node-2").unwrap().address, "10.0.0.1:9090");
+    }
+
+    #[test]
+    fn a_revoked_node_leaves_no_record() {
+        let (_dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        reg.revoke_node("node-1", "compromised").expect("revoke");
+        assert!(node_records(&reg).is_empty());
     }
 
     #[test]

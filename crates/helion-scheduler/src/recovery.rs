@@ -1,43 +1,28 @@
-//! Crash recovery — mark-lost, and (now that #74's registry and #75's
-//! scheduler exist) the redispatch half too.
+//! Crash recovery: what a restarted coordinator does with the jobs that were
+//! not terminal when it stopped.
 //!
-//! Ported from `internal/cluster/recovery.go`. The Go `RecoveryManager`
-//! depends on a single `Dispatcher` interface that both picks a node
-//! *and* sends the RPC (`recoverOne`'s `dispatcher.Dispatch` call). This
-//! port splits that seam in two: [`crate::scheduler::Scheduler`] (already
-//! ported, #75) does the picking, and [`NodeDispatcher`] here only sends —
-//! mirroring `dispatch.go`'s `NodeDispatcher` interface rather than
-//! `recovery.go`'s combined one, since the picking half already has a
-//! home and duplicating it inside a recovery-only trait would be the
-//! "interface doing real polymorphic work" exception's opposite: an
-//! interface duplicating work a *different* abstraction already does.
-//! [`NodeDispatcher`] has no production implementation yet — the actual
-//! gRPC `Dispatch` RPC (`node_dispatcher.go`) needs a TLS-aware gRPC
-//! client, which belongs to Phase 4 (`helion-api`), not this crate. Tests
-//! inject a fake, same as the Go suite.
+//! Ported from `internal/cluster/recovery.go`, with one difference in
+//! timing. [`recover_non_terminal_jobs`] runs before any node has been
+//! heard from (a restored node is unhealthy until its next heartbeat), so it
+//! picks no node and sends nothing. A pending job is left to the dispatch
+//! loop, which places it by its selector and GPU count; a job that was
+//! scheduled but not yet sent, or waiting on a retry, goes back to pending;
+//! a job that may be on a node keeps its record, and `helion-api`'s dispatch
+//! loop asks that node about it. [`mark_in_flight_jobs_lost`] is kept for
+//! callers that run no dispatch loop.
 //!
-//! [`recover_non_terminal_jobs`] always picks with an empty selector and
-//! `gpus_requested: 0` — [`crate::record::JobRecord`] has no
-//! `node_selector`/`Resources` fields yet (same Phase-4 gap
-//! [`crate::scheduler`] and [`crate::usage`] already call out), so a
-//! recovered GPU or label-constrained job is scheduled as if it were a
-//! plain CPU job with no placement constraints. A Phase-4 follow-up
-//! should thread the job's real selector/GPU request through once
-//! `JobRecord` carries them. [`mark_in_flight_jobs_lost`] is kept
-//! unchanged for callers with no scheduler/dispatcher wired up yet.
+//! A job whose spec names a compute backend (#61) is never sent to a node:
+//! a pending one is left to the dispatch loop, a non-pending one holding a
+//! stored backend handle is left to the dispatch loop's poll task, and a
+//! non-pending one without a handle is marked `Lost`.
 //!
-//! A job whose spec names a compute backend (#61) is never sent to a node
-//! here: a pending one is left to the dispatch loop, a non-pending one
-//! holding a stored backend handle is left to the dispatch loop's poll task,
-//! and a non-pending one without a handle is marked `Lost`.
-
-use std::collections::HashMap;
+//! [`NodeDispatcher`] is the send seam the dispatch loop uses. The gRPC
+//! implementation needs a TLS-aware client and lives in `helion-api`.
 
 use crate::node_record::NodeRecord;
 use crate::record::JobRecord;
-use crate::scheduler::Scheduler;
 use crate::status::JobStatus;
-use crate::store::{JobStore, JobStoreError, Result, TransitionOptions};
+use crate::store::{JobStore, Result};
 
 /// Marks every in-flight job in `store` as `Lost`, recording `reason` as
 /// the loss cause. Returns the number of jobs marked. Intended to run
@@ -76,9 +61,7 @@ impl std::fmt::Display for DispatchError {
 }
 
 /// Sends a job to a specific node. Mirrors `dispatch.go`'s
-/// `NodeDispatcher` interface — the production implementation (dialing
-/// the node's gRPC `NodeService.Dispatch`) belongs to Phase 4, not this
-/// crate. See module doc comment.
+/// `NodeDispatcher` interface. See module doc comment.
 pub trait NodeDispatcher {
     fn dispatch_to_node(
         &self,
@@ -99,127 +82,61 @@ pub trait NodeDispatcher {
     }
 }
 
-/// Outcome counts for [`recover_non_terminal_jobs`]. Mirrors the
-/// `dispatched`/`lost` counters `RecoveryManager.Run` logs.
+/// Outcome counts for [`recover_non_terminal_jobs`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryOutcome {
-    pub dispatched: usize,
+    /// Put back to `Pending` for the dispatch loop to place.
+    pub requeued: usize,
+    /// Left on the node they may be running on.
+    pub adopted: usize,
     pub lost: usize,
 }
 
-/// Attempts to redispatch every non-terminal job in `store` via
-/// `scheduler`/`dispatcher`, falling back to
-/// [`crate::store::JobStore::mark_lost`] when no healthy node is
-/// available or the dispatch RPC fails. Intended to run once, after
-/// [`crate::store::JobStore::restore`] and an operator-controlled grace
-/// period (this function does not wait one itself — callers that want
-/// `RecoveryManager.Run`'s grace-period-before-dispatch behavior should
-/// sleep before calling this). Mirrors `RecoveryManager.Run` +
-/// `recoverOne`.
-pub fn recover_non_terminal_jobs(
-    store: &JobStore,
-    scheduler: &Scheduler,
-    dispatcher: &dyn NodeDispatcher,
-    lost_reason_prefix: &str,
-) -> RecoveryOutcome {
-    let to_recover = store.non_terminal();
+/// Settles every non-terminal job in `store` without contacting a node. Runs
+/// once, after [`crate::store::JobStore::restore`] and before the dispatch
+/// loop starts. See the module doc comment for the rule per job.
+pub fn recover_non_terminal_jobs(store: &JobStore, lost_reason_prefix: &str) -> RecoveryOutcome {
     let mut outcome = RecoveryOutcome::default();
-
-    for job in &to_recover {
-        // Re-fetch — the job might have changed since the snapshot (e.g.
-        // a late report from the original node).
-        let current = match store.get(&job.id) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        if current.status().is_terminal() {
-            continue;
-        }
-
-        recover_one(
-            store,
-            scheduler,
-            dispatcher,
-            &current,
-            lost_reason_prefix,
-            &mut outcome,
-        );
+    for job in &store.non_terminal() {
+        recover_one(store, job, lost_reason_prefix, &mut outcome);
     }
-
     outcome
 }
 
 fn recover_one(
     store: &JobStore,
-    scheduler: &Scheduler,
-    dispatcher: &dyn NodeDispatcher,
     job: &JobRecord,
     lost_reason_prefix: &str,
     outcome: &mut RecoveryOutcome,
 ) {
-    if job.spec.as_ref().is_some_and(|s| !s.backend.is_empty()) {
-        if job.status() != JobStatus::Pending {
-            if !job.backend_handle.is_empty() {
-                // A stored handle: the dispatch loop's poll task owns this job.
-                return;
-            }
-            let _ = store.mark_lost(
-                &job.id,
-                &format!(
-                    "{lost_reason_prefix}: backend job cannot be recovered (no stored handle); it may still be running on the backend"
-                ),
-            );
-            outcome.lost += 1;
-        }
-        return;
-    }
-
-    let node = match scheduler.pick_for_job(&HashMap::new(), 0) {
-        Ok(node) => node,
-        Err(err) => {
-            let _ = store.mark_lost(&job.id, &format!("{lost_reason_prefix}: {err}"));
-            outcome.lost += 1;
-            return;
-        }
-    };
-
-    if let Err(err) = dispatcher.dispatch_to_node(&node, job) {
-        let _ = store.mark_lost(
-            &job.id,
-            &format!("{lost_reason_prefix}: dispatch failed: {err}"),
-        );
+    let mut lose = |why: &str| {
+        let _ = store.mark_lost(&job.id, &format!("{lost_reason_prefix}: {why}"));
         outcome.lost += 1;
+    };
+
+    if job.spec.as_ref().is_some_and(|s| !s.backend.is_empty()) {
+        // With a stored handle the dispatch loop's poll task owns the job.
+        if job.status() != JobStatus::Pending && job.backend_handle.is_empty() {
+            lose("backend job cannot be recovered (no stored handle); it may still be running on the backend");
+        }
         return;
     }
 
-    if job.status() != JobStatus::Pending {
-        if let Err(err) = store.reset_to_pending(&job.id) {
-            let _ = store.mark_lost(
-                &job.id,
-                &format!("{lost_reason_prefix}: reset to pending failed: {err}"),
-            );
-            outcome.lost += 1;
-            return;
+    match job.status() {
+        JobStatus::Scheduled | JobStatus::Retrying => match store.reset_to_pending(&job.id) {
+            Ok(_) => outcome.requeued += 1,
+            Err(err) => lose(&format!("reset to pending failed: {err}")),
+        },
+        JobStatus::Dispatching | JobStatus::Running => {
+            if job.node_id.is_some() {
+                outcome.adopted += 1;
+            } else {
+                lose("no node recorded for the job");
+            }
         }
-    }
-
-    let opts = TransitionOptions {
-        node_id: Some(node.node_id.clone()),
-        ..Default::default()
-    };
-    match store.transition(&job.id, JobStatus::Dispatching, opts) {
-        Ok(_) => outcome.dispatched += 1,
-        Err(JobStoreError::AlreadyTerminal(..)) => {
-            // Raced with something else (e.g. a cancel) between
-            // reset_to_pending and here — not a recovery failure.
-        }
-        Err(err) => {
-            let _ = store.mark_lost(
-                &job.id,
-                &format!("{lost_reason_prefix}: transition to dispatching failed: {err}"),
-            );
-            outcome.lost += 1;
-        }
+        // Pending is already where the dispatch loop looks. No transition
+        // leads to `Unknown`, and `non_terminal` returns no terminal job.
+        _ => {}
     }
 }
 
@@ -322,149 +239,68 @@ mod tests {
 
     // ── recover_non_terminal_jobs ────────────────────────────────────
 
-    struct FakeDispatcher {
-        fail_for: Vec<String>,
-    }
-
-    impl NodeDispatcher for FakeDispatcher {
-        fn dispatch_to_node(
-            &self,
-            _node: &NodeRecord,
-            job: &JobRecord,
-        ) -> std::result::Result<(), String> {
-            if self.fail_for.contains(&job.id) {
-                Err("node rejected job".to_string())
-            } else {
-                Ok(())
-            }
+    /// Submits `id` and walks it through `path`, recording `node_id`.
+    fn seed(store: &JobStore, id: &str, path: &[JobStatus], node_id: Option<&str>) {
+        store.submit(id).unwrap();
+        for status in path {
+            let opts = TransitionOptions {
+                node_id: node_id.map(str::to_string),
+                ..Default::default()
+            };
+            store.transition(id, *status, opts).unwrap();
         }
     }
 
-    fn scheduler_with_nodes(nodes: Vec<NodeRecord>) -> Scheduler {
-        Scheduler::new(
-            std::sync::Arc::new(nodes),
-            Box::new(crate::scheduler::RoundRobinPolicy::new()),
-        )
+    fn counts(requeued: usize, adopted: usize, lost: usize) -> RecoveryOutcome {
+        RecoveryOutcome {
+            requeued,
+            adopted,
+            lost,
+        }
     }
 
     #[test]
-    fn recover_redispatches_in_flight_jobs_to_a_healthy_node() {
+    fn recover_keeps_an_in_flight_job_on_its_node() {
         let (_dir, store) = open_temp();
-        store.submit("job-1").unwrap();
-        store
-            .transition(
-                "job-1",
-                JobStatus::Dispatching,
-                TransitionOptions::default(),
-            )
-            .unwrap();
+        seed(&store, "job-1", &[JobStatus::Dispatching], Some("node-1"));
+        let before = store.get("job-1").unwrap();
+        assert!(before.dispatched_at_nanos.is_some());
 
-        let scheduler = scheduler_with_nodes(vec![NodeRecord::new("node-new", "10.0.0.2:9090")]);
-        let dispatcher = FakeDispatcher { fail_for: vec![] };
-
-        let outcome = recover_non_terminal_jobs(&store, &scheduler, &dispatcher, "crash recovery");
-        assert_eq!(
-            outcome,
-            RecoveryOutcome {
-                dispatched: 1,
-                lost: 0
-            }
-        );
+        let outcome = recover_non_terminal_jobs(&store, "crash recovery");
+        assert_eq!(outcome, counts(0, 1, 0));
 
         let got = store.get("job-1").unwrap();
         assert_eq!(got.status(), JobStatus::Dispatching);
-        assert_eq!(got.node_id.as_deref(), Some("node-new"));
+        assert_eq!(got.node_id.as_deref(), Some("node-1"));
+        assert_eq!(got.dispatched_at_nanos, before.dispatched_at_nanos);
     }
 
     #[test]
-    fn recover_marks_lost_when_no_healthy_nodes() {
+    fn recover_marks_lost_an_in_flight_job_with_no_node() {
         let (_dir, store) = open_temp();
-        store.submit("job-1").unwrap();
-        store
-            .transition(
-                "job-1",
-                JobStatus::Dispatching,
-                TransitionOptions::default(),
-            )
-            .unwrap();
+        seed(&store, "job-1", &[JobStatus::Dispatching], None);
 
-        let scheduler = scheduler_with_nodes(vec![]);
-        let dispatcher = FakeDispatcher { fail_for: vec![] };
-
-        let outcome = recover_non_terminal_jobs(&store, &scheduler, &dispatcher, "crash recovery");
-        assert_eq!(
-            outcome,
-            RecoveryOutcome {
-                dispatched: 0,
-                lost: 1
-            }
-        );
+        let outcome = recover_non_terminal_jobs(&store, "crash recovery");
+        assert_eq!(outcome, counts(0, 0, 1));
         assert_eq!(store.get("job-1").unwrap().status(), JobStatus::Lost);
-    }
-
-    #[test]
-    fn recover_marks_lost_when_dispatch_rpc_fails() {
-        let (_dir, store) = open_temp();
-        store.submit("job-1").unwrap();
-        store
-            .transition(
-                "job-1",
-                JobStatus::Dispatching,
-                TransitionOptions::default(),
-            )
-            .unwrap();
-
-        let scheduler = scheduler_with_nodes(vec![NodeRecord::new("node-new", "10.0.0.2:9090")]);
-        let dispatcher = FakeDispatcher {
-            fail_for: vec!["job-1".to_string()],
-        };
-
-        let outcome = recover_non_terminal_jobs(&store, &scheduler, &dispatcher, "crash recovery");
-        assert_eq!(
-            outcome,
-            RecoveryOutcome {
-                dispatched: 0,
-                lost: 1
-            }
-        );
-        let got = store.get("job-1").unwrap();
-        assert_eq!(got.status(), JobStatus::Lost);
-        assert!(got.error.as_deref().unwrap().contains("dispatch failed"));
     }
 
     #[test]
     fn recover_skips_jobs_already_terminal() {
         let (_dir, store) = open_temp();
-        store.submit("job-done").unwrap();
-        store
-            .transition(
-                "job-done",
+        seed(
+            &store,
+            "job-done",
+            &[
                 JobStatus::Dispatching,
-                TransitionOptions::default(),
-            )
-            .unwrap();
-        store
-            .transition("job-done", JobStatus::Running, TransitionOptions::default())
-            .unwrap();
-        store
-            .transition(
-                "job-done",
+                JobStatus::Running,
                 JobStatus::Completed,
-                TransitionOptions::default(),
-            )
-            .unwrap();
-
-        let scheduler = scheduler_with_nodes(vec![NodeRecord::new("node-new", "10.0.0.2:9090")]);
-        let dispatcher = FakeDispatcher { fail_for: vec![] };
-
-        let outcome = recover_non_terminal_jobs(&store, &scheduler, &dispatcher, "crash recovery");
-        assert_eq!(
-            outcome,
-            RecoveryOutcome {
-                dispatched: 0,
-                lost: 0
-            }
+            ],
+            Some("node-1"),
         );
+
+        let outcome = recover_non_terminal_jobs(&store, "crash recovery");
+        assert_eq!(outcome, counts(0, 0, 0));
         assert_eq!(
             store.get("job-done").unwrap().status(),
             JobStatus::Completed
@@ -472,24 +308,28 @@ mod tests {
     }
 
     #[test]
-    fn recover_pending_job_does_not_reset_before_transition() {
+    fn recover_leaves_a_pending_job_pending() {
         let (_dir, store) = open_temp();
         store.submit("job-pending").unwrap();
 
-        let scheduler = scheduler_with_nodes(vec![NodeRecord::new("node-new", "10.0.0.2:9090")]);
-        let dispatcher = FakeDispatcher { fail_for: vec![] };
-
-        let outcome = recover_non_terminal_jobs(&store, &scheduler, &dispatcher, "crash recovery");
-        assert_eq!(
-            outcome,
-            RecoveryOutcome {
-                dispatched: 1,
-                lost: 0
-            }
-        );
+        let outcome = recover_non_terminal_jobs(&store, "crash recovery");
+        assert_eq!(outcome, counts(0, 0, 0));
         assert_eq!(
             store.get("job-pending").unwrap().status(),
-            JobStatus::Dispatching
+            JobStatus::Pending
         );
+    }
+
+    #[test]
+    fn recover_requeues_a_scheduled_job() {
+        let (_dir, store) = open_temp();
+        seed(&store, "job-1", &[JobStatus::Scheduled], Some("node-1"));
+
+        let outcome = recover_non_terminal_jobs(&store, "crash recovery");
+        assert_eq!(outcome, counts(1, 0, 0));
+
+        let got = store.get("job-1").unwrap();
+        assert_eq!(got.status(), JobStatus::Pending);
+        assert!(got.node_id.is_none());
     }
 }

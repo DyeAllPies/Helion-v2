@@ -21,8 +21,9 @@
 //! Both artifact transfer events are published at the copy steps:
 //! `artifact.downloaded` after a node accepts the job and after backend
 //! stage-in, `artifact.uploaded` after a backend job's outputs are recorded.
-//! The restart re-send in crash recovery publishes none (it runs before the
-//! analytics sink subscribes).
+//! After a restart, `adopt_in_flight` sends each in-flight job to its own node
+//! again, once that node is registered, and publishes `artifact.downloaded` on
+//! an Ok answer.
 //!
 //! Deferred, matching `helion-scheduler`'s lib.rs doc comment for why each
 //! piece isn't ported here:
@@ -224,7 +225,8 @@ impl DispatchLoop {
 
     /// Sets how often a job whose `Dispatch` call broke is sent again
     /// (default 10 s), and how long its node must stay unreachable before the
-    /// job is marked `Lost` (default 10 min).
+    /// job is given up on (default 10 min): marked `Lost`, or put back to
+    /// pending if it was adopted after a restart.
     pub fn with_resend_timing(mut self, delay: Duration, give_up_after: Duration) -> Self {
         self.resend_delay = delay;
         self.resend_give_up_after = give_up_after;
@@ -282,8 +284,11 @@ impl DispatchLoop {
     /// Runs until `shutdown` is set to `true`. Mirrors `Run`: dispatches
     /// immediately on start, then on every tick, plus an event-driven
     /// extra pass on `job.completed`/`job.failed` when an `EventBus` is
-    /// attached (mirrors `Run` spawning `runEventTrigger`).
+    /// attached (mirrors `Run` spawning `runEventTrigger`). Before all of
+    /// that, jobs left in flight by a restart are adopted.
     pub async fn run(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        self.adopt_in_flight();
+
         let mut ticker = tokio::time::interval(self.interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -307,6 +312,57 @@ impl DispatchLoop {
                     self.dispatch_pending().await;
                 }
             }
+        }
+    }
+
+    /// Asks each node job that may be on a node about it again, on its own
+    /// task so no node holds up the loop. The node is the job's own, healthy
+    /// or not, since another node could run the job twice. A node whose record
+    /// is still stored is restored, unhealthy until its next heartbeat, and is
+    /// asked at its stored address at once. A node whose record is gone but
+    /// whose id is enrolled is waited for, until it registers again. Only the
+    /// job of a node that cannot return at startup (forgotten or revoked) goes
+    /// back to pending at once; one removed later runs out the give-up window.
+    fn adopt_in_flight(&self) {
+        for job in self.jobs.non_terminal() {
+            if job.spec.as_ref().is_some_and(|s| !s.backend.is_empty())
+                || !matches!(job.status(), JobStatus::Dispatching | JobStatus::Running)
+            {
+                continue;
+            }
+            let Some(node_id) = job.node_id.clone() else {
+                continue;
+            };
+            if !self.scheduler.node_may_return(&node_id) {
+                tracing::warn!(job_id = %job.id, node_id, "dispatch: the job's node cannot return, requeueing");
+                if let Err(err) = self.jobs.reset_to_pending(&job.id) {
+                    tracing::warn!(job_id = %job.id, %err, "dispatch: requeueing the job failed");
+                }
+                continue;
+            }
+            // Read on every pass: a node that registers again may have a new
+            // address.
+            let scheduler = Arc::clone(&self.scheduler);
+            let wanted = node_id.clone();
+            let lookup = move || {
+                scheduler
+                    .snapshot_all_nodes()
+                    .into_iter()
+                    .find(|n| n.node_id == wanted)
+            };
+            tokio::spawn(watch_node_job(
+                Arc::clone(&self.jobs),
+                Arc::clone(&self.dispatcher),
+                self.event_bus.clone(),
+                self.workflows.clone(),
+                node_id,
+                lookup,
+                job,
+                Duration::ZERO,
+                self.resend_delay,
+                self.resend_give_up_after,
+                OnUnreachable::Requeue,
+            ));
         }
     }
 
@@ -1071,10 +1127,13 @@ impl DispatchLoop {
                         dispatcher,
                         event_bus,
                         workflows,
-                        node,
+                        node.node_id.clone(),
+                        move || Some(node.clone()),
                         job,
                         delay,
+                        delay,
                         give_up_after,
+                        OnUnreachable::Lose,
                     )
                     .await;
                 }
@@ -1262,7 +1321,7 @@ fn send_to_node(
             return true;
         }
         Err(err) => {
-            fail_dispatch(jobs, workflows, node, job, &err);
+            fail_dispatch(jobs, workflows, &node.node_id, job, &err);
             return false;
         }
     }
@@ -1279,11 +1338,11 @@ fn send_to_node(
 fn fail_dispatch(
     jobs: &JobStore,
     workflows: Option<&WorkflowStore>,
-    node: &NodeRecord,
+    node_id: &str,
     job: &helion_scheduler::record::JobRecord,
     err: &DispatchError,
 ) {
-    tracing::warn!(job_id = %job.id, node_id = %node.node_id, %err, "dispatch: send to node failed");
+    tracing::warn!(job_id = %job.id, node_id, %err, "dispatch: send to node failed");
     let msg = format!("dispatch failed: {err}");
     match jobs.fail_backend_submit(&job.id, job.dispatched_at_nanos, msg) {
         Ok(true) => {
@@ -1298,11 +1357,26 @@ fn fail_dispatch(
     }
 }
 
-/// Sends a job whose `Dispatch` call broke to the same `node` again every
-/// `delay`, until the node answers or the attempt ends some other way. It
-/// never picks another node, which could run the job twice. The job is marked
-/// `Lost` only after `POLL_ERROR_GIVE_UP_COUNT` sends in a row never reached
-/// the node, spanning at least `give_up_after`.
+/// What [`watch_node_job`] does with a job once it gives up on the node.
+#[derive(Debug, Clone, Copy)]
+enum OnUnreachable {
+    /// Mark it `Lost`: the node may have taken it a moment ago.
+    Lose,
+    /// Put it back to pending, for the dispatch loop to place by its selector.
+    Requeue,
+}
+
+/// Sends a job to the same node, `node_id`, first after `first_delay` and then
+/// every `delay`, until the node answers or the attempt ends some other way:
+/// after a
+/// `Dispatch` call broke, and for a job adopted after a restart. It never
+/// picks another node while this one may answer, which could run the job
+/// twice. It gives up, as `on_unreachable` says, only after
+/// `POLL_ERROR_GIVE_UP_COUNT` sends in a row never reached the node, spanning
+/// at least `give_up_after`. The record is not written before that.
+///
+/// `lookup` gives the node's record before each send. While it gives `None`
+/// nothing is sent, and the pass counts as one that never reached the node.
 ///
 /// An async task, so that its wait holds no blocking thread and does not hang
 /// runtime shutdown.
@@ -1312,53 +1386,65 @@ async fn watch_node_job(
     dispatcher: Arc<dyn NodeDispatcher + Send + Sync>,
     event_bus: Option<EventBus>,
     workflows: Option<Arc<WorkflowStore>>,
-    node: NodeRecord,
+    node_id: String,
+    lookup: impl Fn() -> Option<NodeRecord> + Send,
     job: helion_scheduler::record::JobRecord,
+    first_delay: Duration,
     delay: Duration,
     give_up_after: Duration,
+    on_unreachable: OnUnreachable,
 ) {
+    let mut wait = first_delay;
     let mut unreachable = PollErrors {
         count: 0,
         first: std::time::Instant::now(),
         last_err: String::new(),
     };
-    loop {
-        tokio::time::sleep(delay).await;
-        let live = jobs.get(&job.id).is_ok_and(|r| {
+    let still_this_attempt = || {
+        jobs.get(&job.id).is_ok_and(|r| {
             matches!(r.status(), JobStatus::Dispatching | JobStatus::Running)
                 && r.dispatched_at_nanos == job.dispatched_at_nanos
-        });
-        if !live {
+        })
+    };
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = delay;
+        if !still_this_attempt() {
             return;
         }
 
-        let sent = {
-            let dispatcher = Arc::clone(&dispatcher);
-            let node = node.clone();
-            let job = job.clone();
-            tokio::task::spawn_blocking(move || dispatcher.try_dispatch(&node, &job)).await
-        };
-        let result = match sent {
-            Ok(result) => result,
-            Err(err) => {
-                tracing::warn!(job_id = %job.id, %err, "dispatch: resend task failed");
-                return;
+        let result = match lookup() {
+            Some(node) => {
+                let dispatcher = Arc::clone(&dispatcher);
+                let to_send = job.clone();
+                match tokio::task::spawn_blocking(move || dispatcher.try_dispatch(&node, &to_send))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(err) => {
+                        tracing::warn!(job_id = %job.id, %err, "dispatch: resend task failed");
+                        return;
+                    }
+                }
             }
+            None => Err(DispatchError::NotSent(
+                "node has not registered since the restart".to_string(),
+            )),
         };
         match result {
             Ok(()) => {
-                tracing::info!(job_id = %job.id, node_id = %node.node_id, "job dispatched on resend");
+                tracing::info!(job_id = %job.id, node_id, "job dispatched on resend");
                 if let Some(bus) = &event_bus {
                     publish_input_downloads(bus, &job);
                 }
                 return;
             }
             Err(err @ DispatchError::Refused(_)) => {
-                fail_dispatch(&jobs, workflows.as_deref(), &node, &job, &err);
+                fail_dispatch(&jobs, workflows.as_deref(), &node_id, &job, &err);
                 return;
             }
             Err(DispatchError::Broken(err)) => {
-                tracing::debug!(job_id = %job.id, node_id = %node.node_id, %err, "dispatch: resend broke");
+                tracing::debug!(job_id = %job.id, node_id, %err, "dispatch: resend broke");
                 unreachable.count = 0;
             }
             Err(DispatchError::NotSent(err)) => {
@@ -1373,9 +1459,23 @@ async fn watch_node_job(
         if unreachable.count >= POLL_ERROR_GIVE_UP_COUNT
             && unreachable.first.elapsed() >= give_up_after
         {
+            if let OnUnreachable::Requeue = on_unreachable {
+                // The send above can block until the dial times out.
+                if !still_this_attempt() {
+                    return;
+                }
+                tracing::warn!(job_id = %job.id, node_id, err = %unreachable.last_err, "dispatch: adopted job's node unreachable, requeueing");
+                match jobs.reset_to_pending(&job.id) {
+                    Ok(_) => return,
+                    Err(err) => {
+                        tracing::warn!(job_id = %job.id, %err, "dispatch: requeueing the job failed");
+                        continue;
+                    }
+                }
+            }
             let reason = format!(
                 "node {} unreachable: {}; the job may still be running there",
-                node.node_id, unreachable.last_err
+                node_id, unreachable.last_err
             );
             // The send above can block until the dial times out, and the job
             // may have finished or been run again meanwhile.
@@ -1683,6 +1783,7 @@ mod tests {
         script: Mutex<std::collections::VecDeque<Result<(), DispatchError>>>,
         then: Result<(), DispatchError>,
         calls: Mutex<Vec<(String, Option<i64>)>>,
+        addresses: Mutex<Vec<String>>,
     }
 
     impl ScriptedDispatcher {
@@ -1701,6 +1802,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((node.node_id.clone(), job.dispatched_at_nanos));
+            self.addresses.lock().unwrap().push(node.address.clone());
             let next = self.script.lock().unwrap().pop_front();
             next.unwrap_or_else(|| self.then.clone())
         }
@@ -1726,6 +1828,7 @@ mod tests {
             script: Mutex::new(script.into()),
             then,
             calls: Mutex::new(Vec::new()),
+            addresses: Mutex::new(Vec::new()),
         });
         let loop_ = DispatchLoop::new(
             jobs.clone(),
@@ -1846,6 +1949,7 @@ mod tests {
             script: Mutex::new(vec![broken()].into()),
             then: Err(DispatchError::NotSent("refused".to_string())),
             calls: Mutex::new(Vec::new()),
+            addresses: Mutex::new(Vec::new()),
         });
         DispatchLoop::new(
             jobs.clone(),
@@ -1890,6 +1994,7 @@ mod tests {
             script: Mutex::new(Default::default()),
             then: Err(DispatchError::Refused("x".to_string())),
             calls: Mutex::new(Vec::new()),
+            addresses: Mutex::new(Vec::new()),
         });
         DispatchLoop::new(
             jobs.clone(),
@@ -1906,6 +2011,247 @@ mod tests {
         })
         .await;
         assert_eq!(jobs.get("wf-1/a").unwrap().status(), JobStatus::Failed);
+    }
+
+    // ── adoption after a restart ────────────────────────────────────
+
+    /// A restored registry: `all` holds the nodes with a record, only some of
+    /// them healthy, and `may_return` the ids still enrolled.
+    struct SplitSource {
+        healthy: Vec<NodeRecord>,
+        all: Mutex<Vec<NodeRecord>>,
+        may_return: HashSet<String>,
+    }
+
+    fn split_source(
+        healthy: Vec<NodeRecord>,
+        all: Vec<NodeRecord>,
+        may_return: &[&str],
+    ) -> Arc<SplitSource> {
+        Arc::new(SplitSource {
+            healthy,
+            all: Mutex::new(all),
+            may_return: may_return.iter().map(|id| id.to_string()).collect(),
+        })
+    }
+
+    impl NodeSource for SplitSource {
+        fn healthy_nodes(&self) -> Vec<NodeRecord> {
+            self.healthy.clone()
+        }
+        fn snapshot(&self) -> Vec<NodeRecord> {
+            self.all.lock().unwrap().clone()
+        }
+        fn may_return(&self, node_id: &str) -> bool {
+            self.may_return.contains(node_id)
+        }
+    }
+
+    /// Leaves `record` as a restart would find it: `Dispatching` on `node_id`.
+    fn seed_in_flight(jobs: &JobStore, record: JobRecord, node_id: &str) {
+        let id = record.id.clone();
+        jobs.submit_record(record).unwrap();
+        let opts = TransitionOptions {
+            node_id: Some(node_id.to_string()),
+            ..Default::default()
+        };
+        jobs.transition(&id, JobStatus::Dispatching, opts).unwrap();
+    }
+
+    fn adopting_loop(
+        jobs: &Arc<JobStore>,
+        source: Arc<SplitSource>,
+        then: Result<(), DispatchError>,
+        give_up_after: Duration,
+    ) -> (DispatchLoop, Arc<ScriptedDispatcher>) {
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let dispatcher = Arc::new(ScriptedDispatcher {
+            script: Mutex::new(Default::default()),
+            then,
+            calls: Mutex::new(Vec::new()),
+            addresses: Mutex::new(Vec::new()),
+        });
+        let loop_ = DispatchLoop::new(
+            jobs.clone(),
+            scheduler,
+            dispatcher.clone() as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        )
+        .with_resend_timing(SHORT, give_up_after);
+        (loop_, dispatcher)
+    }
+
+    #[tokio::test]
+    async fn adopt_asks_the_jobs_own_node() {
+        let jobs = new_store();
+        seed_in_flight(&jobs, JobRecord::new("j1"), "n2");
+        let dispatched_at = jobs.get("j1").unwrap().dispatched_at_nanos;
+        let source = split_source(
+            Vec::new(),
+            vec![node("n1", &[]), node("n2", &[])],
+            &["n1", "n2"],
+        );
+        let (loop_, dispatcher) = adopting_loop(&jobs, source, Ok(()), Duration::ZERO);
+
+        loop_.adopt_in_flight();
+        wait_until("the send", || dispatcher.call_count() >= 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(
+            *dispatcher.calls.lock().unwrap(),
+            vec![("n2".to_string(), dispatched_at)]
+        );
+        assert_eq!(jobs.get("j1").unwrap().status(), JobStatus::Dispatching);
+    }
+
+    #[tokio::test]
+    async fn adopt_requeues_and_respects_the_selector() {
+        let jobs = new_store();
+        let mut record = JobRecord::new("j1");
+        record.spec = Some(helion_scheduler::record::JobSpec {
+            node_selector: HashMap::from([("zone".to_string(), "a".to_string())]),
+            ..Default::default()
+        });
+        seed_in_flight(&jobs, record, "n1");
+        let source = split_source(
+            vec![node("n2", &[])],
+            vec![node("n1", &[("zone", "a")]), node("n2", &[])],
+            &["n1", "n2"],
+        );
+        let not_sent = Err(DispatchError::NotSent("refused".to_string()));
+        let (loop_, dispatcher) = adopting_loop(&jobs, source, not_sent, Duration::ZERO);
+
+        loop_.adopt_in_flight();
+        wait_until("the job to be requeued", || {
+            jobs.get("j1").unwrap().status() == JobStatus::Pending
+        })
+        .await;
+        loop_.dispatch_pending().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(jobs.get("j1").unwrap().status(), JobStatus::Pending);
+        let calls = dispatcher.calls.lock().unwrap();
+        assert!(calls.iter().all(|(n, _)| n == "n1"), "{calls:?}");
+    }
+
+    /// Holds the send of job `adopted` until the test releases it.
+    struct HeldDispatcher {
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        calls: Mutex<Vec<String>>,
+        held_returned: std::sync::atomic::AtomicBool,
+    }
+
+    impl NodeDispatcher for HeldDispatcher {
+        fn dispatch_to_node(&self, _node: &NodeRecord, job: &JobRecord) -> Result<(), String> {
+            self.calls.lock().unwrap().push(job.id.clone());
+            if job.id == "adopted" {
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10));
+                self.held_returned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn adopt_does_not_block_the_first_tick() {
+        let jobs = new_store();
+        seed_in_flight(&jobs, JobRecord::new("adopted"), "n1");
+        jobs.submit_record(JobRecord::new("fresh")).unwrap();
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let (release, held) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(HeldDispatcher {
+            release: Mutex::new(held),
+            calls: Mutex::new(Vec::new()),
+            held_returned: Default::default(),
+        });
+        let loop_ = Arc::new(DispatchLoop::new(
+            jobs.clone(),
+            scheduler,
+            dispatcher.clone() as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        ));
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(loop_.run(shutdown_rx));
+
+        wait_until("both sends", || dispatcher.calls.lock().unwrap().len() >= 2).await;
+        assert!(!dispatcher
+            .held_returned
+            .load(std::sync::atomic::Ordering::SeqCst));
+
+        release.send(()).unwrap();
+        shutdown.send(true).unwrap();
+        run.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adopt_forgotten_node_requeues() {
+        let jobs = new_store();
+        seed_in_flight(&jobs, JobRecord::new("j1"), "gone");
+        let source = split_source(vec![node("n1", &[])], vec![node("n1", &[])], &["n1"]);
+        let (loop_, dispatcher) = adopting_loop(&jobs, source, Ok(()), Duration::ZERO);
+
+        loop_.adopt_in_flight();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let record = jobs.get("j1").unwrap();
+        assert_eq!(record.status(), JobStatus::Pending);
+        assert!(record.node_id.is_none());
+        assert_eq!(dispatcher.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn adopt_waits_for_a_node_that_has_not_registered() {
+        let jobs = new_store();
+        seed_in_flight(&jobs, JobRecord::new("j1"), "n1");
+        let dispatched_at = jobs.get("j1").unwrap().dispatched_at_nanos;
+        let source = split_source(vec![node("n2", &[])], vec![node("n2", &[])], &["n1", "n2"]);
+        let window = Duration::from_secs(60);
+        let (loop_, dispatcher) = adopting_loop(&jobs, Arc::clone(&source), Ok(()), window);
+
+        loop_.adopt_in_flight();
+        // Many passes at `SHORT`, well past the give-up count.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let record = jobs.get("j1").unwrap();
+        assert_eq!(record.status(), JobStatus::Dispatching);
+        assert_eq!(record.node_id.as_deref(), Some("n1"));
+        assert_eq!(record.dispatched_at_nanos, dispatched_at);
+        assert_eq!(dispatcher.call_count(), 0);
+
+        let mut back = node("n1", &[]);
+        back.address = "n1:9999".to_string();
+        source.all.lock().unwrap().push(back);
+        wait_until("the send", || dispatcher.call_count() >= 1).await;
+
+        assert_eq!(
+            *dispatcher.calls.lock().unwrap(),
+            vec![("n1".to_string(), dispatched_at)]
+        );
+        assert_eq!(*dispatcher.addresses.lock().unwrap(), vec!["n1:9999"]);
+    }
+
+    #[tokio::test]
+    async fn adopt_requeues_when_the_node_never_registers() {
+        let jobs = new_store();
+        seed_in_flight(&jobs, JobRecord::new("j1"), "n1");
+        let source = split_source(vec![node("n2", &[])], vec![node("n2", &[])], &["n1", "n2"]);
+        let (loop_, dispatcher) = adopting_loop(&jobs, source, Ok(()), Duration::ZERO);
+
+        loop_.adopt_in_flight();
+        wait_until("the job to be requeued", || {
+            jobs.get("j1").unwrap().status() == JobStatus::Pending
+        })
+        .await;
+
+        assert_eq!(dispatcher.call_count(), 0);
     }
 
     // ── event bus publishing (#111) ─────────────────────────────────

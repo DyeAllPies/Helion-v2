@@ -68,6 +68,14 @@ pub trait NodeSource {
     /// "selector has no match at all" from "selector matches a node that
     /// is currently stale".
     fn snapshot(&self) -> Vec<NodeRecord>;
+
+    /// Whether a node absent from [`NodeSource::snapshot`] can still register
+    /// under `node_id`: a restarted registry lacks a node whose record
+    /// expired, which comes back only by registering again. By default only
+    /// the nodes in the snapshot can.
+    fn may_return(&self, node_id: &str) -> bool {
+        self.snapshot().iter().any(|n| n.node_id == node_id)
+    }
 }
 
 impl NodeSource for crate::registry::NodeRegistry {
@@ -77,6 +85,11 @@ impl NodeSource for crate::registry::NodeRegistry {
 
     fn snapshot(&self) -> Vec<NodeRecord> {
         crate::registry::NodeRegistry::snapshot(self)
+    }
+
+    /// The enrolled set has no TTL, unlike the node records.
+    fn may_return(&self, node_id: &str) -> bool {
+        self.is_enrolled(node_id) && !self.is_revoked(node_id)
     }
 }
 
@@ -283,6 +296,11 @@ impl Scheduler {
     /// stale"). Mirrors callers reaching `Scheduler.source.Snapshot()`.
     pub fn snapshot_all_nodes(&self) -> Vec<NodeRecord> {
         self.source.snapshot()
+    }
+
+    /// [`NodeSource::may_return`] of the configured source.
+    pub fn node_may_return(&self, node_id: &str) -> bool {
+        self.source.may_return(node_id)
     }
 }
 
