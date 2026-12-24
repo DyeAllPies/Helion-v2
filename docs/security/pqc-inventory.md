@@ -94,7 +94,8 @@ store and logged at coordinator start, and a verifier is handed them and
 never reads them from the audit store. Old unsigned roots verify only before
 the first signed root, and `require_signed` rejects them all. A persisted key
 keeps its level until rotated. Sizes (Ed25519 public key 32 bytes, signature
-64, sealed blob 67) and API facts: read from source, not run.
+64, sealed blob 67) are asserted in
+`crates/helion-audit/tests/signed_roots.rs`.
 
 ## 4. Deprecation policy
 
