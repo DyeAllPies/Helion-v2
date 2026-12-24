@@ -85,10 +85,9 @@ struct HeldDir(std::fs::File);
 
 #[cfg(target_os = "linux")]
 impl HeldDir {
-    /// The number can be reused once this value is dropped. A caller dropped
-    /// in mid-operation may leave a queued file call using it after the handle
-    /// closed, so a cancelled `prepare` is the one case the handle does not
-    /// cover.
+    /// The number can be reused once this value is dropped, so a file call made
+    /// on another thread must own a share of it (`in_held`): a dropped caller
+    /// leaves such a call queued.
     fn path(&self) -> PathBuf {
         use std::os::unix::io::AsRawFd;
         PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
@@ -193,6 +192,19 @@ fn reopen_root(resolved: &Path) -> io::Result<HeldDir> {
         return held.below(&parts);
     }
     Err(io::Error::other("it has no parent folder"))
+}
+
+/// Runs `op` on a blocking thread with the path of `dir`. The call owns a share
+/// of `dir`, so the path keeps naming that folder until `op` returns, even when
+/// the caller is dropped while the call is still queued.
+async fn in_held<T: Send + 'static>(
+    dir: &Arc<HeldDir>,
+    op: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let dir = Arc::clone(dir);
+    tokio::task::spawn_blocking(move || op(&dir.path()))
+        .await
+        .map_err(io::Error::other)?
 }
 
 /// The work root as first opened.
@@ -359,11 +371,13 @@ impl Stager {
             };
             let (parents, last) = split_below(&prepared.working_dir, &dest)
                 .ok_or_else(|| other(format!("input {}: local_path names no file", input.name)))?;
-            let parent = prepared
-                .dir
-                .below(&parents)
-                .map_err(|e| other(format!("input {}: mkdir: {e}", input.name)))?;
-            if let Err(e) = self.download(input, &parent.path().join(last)).await {
+            let parent = Arc::new(
+                prepared
+                    .dir
+                    .below(&parents)
+                    .map_err(|e| other(format!("input {}: mkdir: {e}", input.name)))?,
+            );
+            if let Err(e) = self.download(input, &parent, last).await {
                 return Err(other(format!("input {}: {e}", input.name)));
             }
             prepared.env_additions.insert(
@@ -482,23 +496,32 @@ impl Stager {
         }
     }
 
-    /// Pulls `binding.uri` into `dest`. Enforces
+    /// Pulls `binding.uri` into `name` under `dir`. Enforces
     /// [`MAX_INPUT_DOWNLOAD_BYTES`]. When `binding.sha256` is non-empty,
     /// routes through [`helion_artifacts::get_and_verify_to`] so staged
     /// bytes are digest-checked via a tempfile-then-rename before
-    /// landing under `dest` — a mismatch never leaves partial bytes
+    /// landing under `name` — a mismatch never leaves partial bytes
     /// visible. Memory use is O(64 KiB) regardless of artifact size.
-    async fn download(&self, binding: &ArtifactBinding, dest: &Path) -> Result<()> {
+    async fn download(
+        &self,
+        binding: &ArtifactBinding,
+        dir: &Arc<HeldDir>,
+        name: &OsStr,
+    ) -> Result<()> {
         let uri = Uri(binding.uri.clone());
+        let name = name.to_os_string();
 
         if !binding.sha256.is_empty() {
-            let parent = dest.parent().ok_or_else(|| other("dest has no parent"))?;
-            let tmp_path = parent.join(format!(".helion-stage-{}.tmp", uuid_like()));
-            let mut tmp = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .await?;
+            let tmp_name = format!(".helion-stage-{}.tmp", uuid_like());
+            let created = tmp_name.clone();
+            let tmp = in_held(dir, move |d| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(d.join(created))
+            })
+            .await?;
+            let mut tmp = File::from_std(tmp);
             let verify_result = helion_artifacts::get_and_verify_to(
                 self.store.as_ref(),
                 &uri,
@@ -509,29 +532,36 @@ impl Stager {
             .await;
             if let Err(e) = verify_result {
                 let _ = tmp.shutdown().await;
-                let _ = tokio::fs::remove_file(&tmp_path).await;
+                let _ = in_held(dir, move |d| std::fs::remove_file(d.join(tmp_name))).await;
                 return Err(e.into());
             }
             tmp.sync_all().await?;
             tmp.shutdown().await?;
             drop(tmp);
-            tokio::fs::rename(&tmp_path, dest).await?;
+            in_held(dir, move |d| {
+                std::fs::rename(d.join(tmp_name), d.join(name))
+            })
+            .await?;
             return Ok(());
         }
 
-        // Unverified path: no digest committed, stream straight to dest.
+        // Unverified path: no digest committed, stream straight to the file.
         let mut src = self.store.get(&uri).await?;
-        // An earlier input with the same path is replaced; unlinking follows no
-        // link, and `create_new` refuses one planted afterwards.
-        match tokio::fs::remove_file(dest).await {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-        let mut out = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)
-            .await?;
+        let out = in_held(dir, move |d| {
+            let dest = d.join(name);
+            // An earlier input with the same path is replaced; unlinking follows
+            // no link, and `create_new` refuses one planted afterwards.
+            match std::fs::remove_file(&dest) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)
+        })
+        .await?;
+        let mut out = File::from_std(out);
         let written = tokio::io::copy(
             &mut tokio::io::AsyncReadExt::take(&mut src, MAX_INPUT_DOWNLOAD_BYTES + 1),
             &mut out,
@@ -1261,6 +1291,92 @@ mod tests {
         async fn delete(&self, _uri: &Uri) -> helion_artifacts::Result<()> {
             unimplemented!()
         }
+    }
+
+    // --- a queued file call keeps its folder held (#246) -------------------
+
+    /// A store whose object is ready at once, so the only blocking calls
+    /// `prepare` makes are the node's own file calls.
+    #[cfg(target_os = "linux")]
+    struct ReadyStore;
+
+    #[cfg(target_os = "linux")]
+    #[async_trait::async_trait]
+    impl Store for ReadyStore {
+        async fn put(
+            &self,
+            _key: &str,
+            _reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            _size: Option<u64>,
+        ) -> helion_artifacts::Result<Uri> {
+            unimplemented!()
+        }
+        async fn get(
+            &self,
+            _uri: &Uri,
+        ) -> helion_artifacts::Result<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>> {
+            Ok(Box::pin(Cursor::new(b"data".to_vec())))
+        }
+        async fn stat(&self, _uri: &Uri) -> helion_artifacts::Result<helion_artifacts::Metadata> {
+            unimplemented!()
+        }
+        async fn delete(&self, _uri: &Uri) -> helion_artifacts::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    /// Handles this process has open on `dir`, removed or not.
+    #[cfg(target_os = "linux")]
+    fn handles_on(dir: &Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| std::fs::read_link(e.unwrap().path()).ok())
+            .filter(|t| t.to_string_lossy().trim_end_matches(" (deleted)") == dir.to_string_lossy())
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_queued_call_holds_its_folder(sha256: &str) {
+        use std::future::Future;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (_tmp, tmp) = resolved_tempdir();
+        let stager = Stager::new(Arc::new(ReadyStore), tmp.join("root"), false);
+        let folder = tmp.join("root/job-cut/in");
+        runtime.block_on(async {
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            {
+                let inputs = [binding("A", "mem://a", "in/x", sha256)];
+                let mut prepare = std::pin::pin!(stager.prepare("job-cut", "", &inputs, &[]));
+                std::future::poll_fn(|cx| {
+                    assert!(prepare.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            } // the caller is gone; its file call is still queued
+            assert_eq!(handles_on(&folder), 1);
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            // The queue is first in, first out: this returns after the file call.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(handles_on(&folder), 0);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn queued_unverified_input_call_keeps_its_folder_held() {
+        assert_queued_call_holds_its_folder("");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn queued_verified_input_call_keeps_its_folder_held() {
+        assert_queued_call_holds_its_folder("00");
     }
 
     // --- work folders stay put when swapped for links (#242) ---------------
