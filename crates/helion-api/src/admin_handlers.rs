@@ -786,4 +786,123 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 403);
     }
+
+    fn enrol_node_1(registry: &NodeRegistry) {
+        registry
+            .register(
+                "node-1",
+                "10.0.0.1:9000",
+                Default::default(),
+                None,
+                &RegisterAuth::admitted(),
+            )
+            .unwrap();
+    }
+
+    /// POSTs `/admin/nodes/node-1/{action}` as a `role` user; returns the status.
+    async fn post_node_1(
+        state: AdminApiState,
+        tokens: &helion_auth::TokenManager,
+        role: &str,
+        action: &str,
+    ) -> u16 {
+        let token = tokens
+            .generate_token("alice", role, helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        auth_client(&token)
+            .post(format!("http://{addr}/admin/nodes/node-1/{action}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    #[tokio::test]
+    async fn forget_requires_admin() {
+        let (_dir, state, tokens, registry) = open_state();
+        enrol_node_1(&registry);
+        assert_eq!(post_node_1(state, &tokens, "user", "forget").await, 403);
+        assert!(registry.is_enrolled("node-1"));
+    }
+
+    #[tokio::test]
+    async fn forget_lets_a_known_node_enrol_again() {
+        let (_dir, state, tokens, registry) = open_state();
+        enrol_node_1(&registry);
+        let again = || {
+            registry.register(
+                "node-1",
+                "10.0.0.1:9000",
+                Default::default(),
+                None,
+                &RegisterAuth::admitted(),
+            )
+        };
+        assert!(again().is_err());
+        assert_eq!(post_node_1(state, &tokens, "admin", "forget").await, 200);
+        assert!(again().is_ok());
+    }
+
+    #[tokio::test]
+    async fn forget_unknown_id_is_404() {
+        let (_dir, state, tokens, _registry) = open_state();
+        assert_eq!(post_node_1(state, &tokens, "admin", "forget").await, 404);
+    }
+
+    #[tokio::test]
+    async fn forget_revoked_id_is_409() {
+        let (_dir, state, tokens, registry) = open_state();
+        enrol_node_1(&registry);
+        registry.revoke_node("node-1", "compromised").unwrap();
+        assert_eq!(post_node_1(state, &tokens, "admin", "forget").await, 409);
+    }
+
+    #[tokio::test]
+    async fn forget_store_failure_is_500() {
+        let (dir, mut state, tokens, _registry) = open_state();
+        let store = helion_persistence::Store::open(dir.path().join("broken")).unwrap();
+        // An undecodable record makes the nodes/ listing fail.
+        store
+            .put_raw(&helion_persistence::node_key("10.9.9.9:1"), &[0xff; 4])
+            .unwrap();
+        let registry = Arc::new(NodeRegistry::with_persistence(
+            store,
+            Duration::from_secs(30),
+        ));
+        enrol_node_1(&registry);
+        state.registry = Arc::clone(&registry);
+        assert_eq!(post_node_1(state, &tokens, "admin", "forget").await, 500);
+        assert!(registry.is_enrolled("node-1"));
+    }
+
+    #[tokio::test]
+    async fn forget_writes_the_node_forget_audit_row() {
+        let (dir, mut state, tokens, registry) = open_state();
+        enrol_node_1(&registry);
+        let store = Arc::new(helion_persistence::Store::open(dir.path().join("audit")).unwrap());
+        let audit = Arc::new(AuditLogger::new(store, None));
+        state.audit = Some(Arc::clone(&audit));
+        assert_eq!(post_node_1(state, &tokens, "admin", "forget").await, 200);
+
+        let events = audit
+            .query_events(helion_audit::Query {
+                event_type: Some(EventType::NodeForget),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].details["node_id"], "node-1");
+        assert_eq!(EventType::NodeForget.as_str(), "node_forget");
+    }
+
+    #[tokio::test]
+    async fn revoke_save_failure_is_500_and_still_revoked() {
+        let (_dir, state, tokens, registry) = open_state();
+        enrol_node_1(&registry);
+        registry.close_store().unwrap();
+        assert_eq!(post_node_1(state, &tokens, "admin", "revoke").await, 500);
+        assert!(registry.is_revoked("node-1"));
+    }
 }

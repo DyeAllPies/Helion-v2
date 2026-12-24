@@ -1007,4 +1007,11 @@ mod tests {
             helion_auth::DEFAULT_COORDINATOR_IDENTITY
         );
     }
+
+    #[test]
+    fn token_without_ca_certificate_is_refused() {
+        assert!(check_token_needs_tls(true, false).is_err());
+        assert!(check_token_needs_tls(true, true).is_ok());
+        assert!(check_token_needs_tls(false, false).is_ok());
+    }
 }

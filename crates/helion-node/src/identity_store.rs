@@ -99,3 +99,59 @@ fn create_parent(dir: &std::path::Path) -> Result<()> {
         .create(dir)
         .context("create identity file directory")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_file_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IdentityStore::new(dir.path().join("identity.pem"));
+        assert!(store.load().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_identity_round_trips_and_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.pem");
+        let store = IdentityStore::new(&path);
+        store.save(b"cert then key").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            store.load().unwrap().as_deref(),
+            Some(&b"cert then key"[..])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.pem");
+        std::fs::write(&path, b"cert then key").unwrap();
+        set_mode(&path, 0o644);
+        assert!(IdentityStore::new(&path).load().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.pem");
+        std::fs::write(&target, b"cert then key").unwrap();
+        set_mode(&target, 0o600);
+        let link = dir.path().join("identity.pem");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(IdentityStore::new(&link).load().is_err());
+    }
+}
