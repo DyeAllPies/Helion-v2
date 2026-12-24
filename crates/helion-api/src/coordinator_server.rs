@@ -854,16 +854,15 @@ impl CoordinatorService for CoordinatorServer {
     ///
     /// A chunk is accepted only for a job pinned to the certificate's node,
     /// whether or not a store is wired. The job's status is deliberately not
-    /// checked: the node sends logs after `ReportResult`, so a job that is
-    /// not retried is normally terminal, and terminal transitions keep
-    /// `node_id` (only retry, rerun and requeue clear it). A retry unpins
-    /// the job before the report is acked, so a retried attempt's output is
-    /// refused until the job is dispatched again. If the same node gets it
-    /// first, that output is stored under the job's id.
+    /// checked: a node sends output before `ReportResult`, so the job is
+    /// normally still pinned and in flight. Output that arrives after the
+    /// result (an older node, or a send that outlived the node's time limit)
+    /// finds the job finished (terminal transitions keep `node_id`; only
+    /// retry, rerun and requeue clear it) or unpinned.
     ///
-    /// The entry is filed under the run the record names when the chunk
-    /// arrives; a node that sends output after its result can still have a
-    /// retried run's output refused.
+    /// A chunk is filed under the run the record names when it arrives; one
+    /// that arrives after the same node was given the job again is filed under
+    /// the newer run. If another node has the job, the chunk is refused.
     ///
     /// Secrets are scrubbed before the write so no plaintext reaches disk.
     /// A failed write is logged, publishes no event and the stream is still
@@ -907,10 +906,9 @@ impl CoordinatorService for CoordinatorServer {
                         "job is not assigned to this node",
                     ));
                 }
-                // No audit, since this is no violation: a retry unpins the job
-                // before the node's report is acked and the node sends logs
-                // after that ack, so a retried attempt's output is refused
-                // here until the job is dispatched again.
+                // No audit, since this is no violation: a retry unpins the job,
+                // and late output of that attempt is refused here until the
+                // job is dispatched again.
                 None => {
                     tracing::warn!(
                         job_id = %chunk.job_id,

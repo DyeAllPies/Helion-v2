@@ -13,10 +13,12 @@
 // signals the prober to stop via a oneshot channel once the run
 // completes — no orphaned probe loop.
 //
-// ReportResult/StreamLogs (#85) ARE wired here: after a (non-rejected)
-// job finishes, `report_result_and_logs` mirrors `server.go`'s
-// `reportResult` + the stdout/stderr `StreamLogs` call, best-effort —
-// a callback failure is logged and does not change the DispatchAck.
+// ReportResult/StreamLogs (#85) ARE wired here: after a job that reached
+// the runtime finishes, `report_result_and_logs` mirrors `server.go`'s
+// stdout/stderr `StreamLogs` call followed by `reportResult`, best-effort —
+// a callback failure is logged and does not change the DispatchAck. The
+// output goes first (#254): the report may retry the job, which unpins it
+// and gets its output refused.
 //
 // Artifact staging (#84) IS wired here too: a job carrying inputs/
 // outputs/working_dir is staged via `staging::Stager` (mirrors
@@ -54,6 +56,14 @@ use crate::runtime_client::RuntimeClient;
 use crate::runtime_proto::{ResourceLimits as RtResourceLimits, RunRequest, RunResponse};
 use crate::service_probe::probe_service;
 use crate::staging::{Prepared, ResolvedOutput, Stager};
+
+/// Bound on `StreamLogs`. The result waits behind the send and the
+/// coordinator channel has no request timeout, so without it a hung stream
+/// would hold the result for ever.
+#[cfg(not(test))]
+const LOG_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const LOG_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct Server {
@@ -226,18 +236,28 @@ impl Server {
         self.gpus.clone()
     }
 
-    /// Mirrors `server.go`'s `reportResult` + the unconditional
-    /// `StreamLogs` call on the batch-dispatch tail. Best-effort: failures
-    /// are logged, never surfaced to the Dispatch caller. Thin wrapper
-    /// over the free function so the (detached, `'static`) service-job
-    /// background task can call the same logic without borrowing `&self`.
+    /// Mirrors `server.go`'s `StreamLogs` call + `reportResult` on the
+    /// batch-dispatch tail, output first. `claim` is held until the output
+    /// is sent. Best-effort: failures are logged, never surfaced to the
+    /// Dispatch caller. Thin wrapper over the free function so the
+    /// (detached, `'static`) service-job background task can call the same
+    /// logic without borrowing `&self`.
     async fn report_result_and_logs(
         &self,
         job_id: &str,
         result: &RunResponse,
         outputs: &[ResolvedOutput],
+        claim: Option<RunningId>,
     ) {
-        report_result_and_logs_with(&self.coordinator, &self.node_id, job_id, result, outputs).await
+        report_result_and_logs_with(
+            &self.coordinator,
+            &self.node_id,
+            job_id,
+            result,
+            outputs,
+            claim,
+        )
+        .await
     }
 
     /// Reports a job that never reached the runtime (e.g. staging
@@ -250,6 +270,61 @@ impl Server {
 }
 
 async fn report_result_and_logs_with(
+    coordinator: &Option<CoordinatorServiceClient<Channel>>,
+    node_id: &str,
+    job_id: &str,
+    result: &RunResponse,
+    outputs: &[ResolvedOutput],
+    claim: Option<RunningId>,
+) {
+    // The output goes first, since the report may retry the job, which
+    // unpins it. The claim is held over the send so a re-sent Dispatch
+    // starts nothing, and is free before the report, which may bring the
+    // retried job straight back.
+    send_logs_with(coordinator, node_id, job_id, result).await;
+    drop(claim);
+    report_result_with(coordinator, node_id, job_id, result, outputs).await;
+}
+
+/// Sends a run's stdout/stderr, giving up after `LOG_SEND_TIMEOUT`.
+/// Best-effort: a failed send is logged, and the caller still reports.
+async fn send_logs_with(
+    coordinator: &Option<CoordinatorServiceClient<Channel>>,
+    node_id: &str,
+    job_id: &str,
+    result: &RunResponse,
+) {
+    let Some(mut client) = coordinator.clone() else {
+        return;
+    };
+    if result.stdout.is_empty() && result.stderr.is_empty() {
+        return;
+    }
+    let chunks: Vec<LogChunk> = [(&result.stdout, 1u64), (&result.stderr, 2u64)]
+        .into_iter()
+        .filter(|(data, _)| !data.is_empty())
+        .map(|(data, seq)| LogChunk {
+            job_id: job_id.to_string(),
+            node_id: node_id.to_string(),
+            data: data.clone(),
+            seq,
+            sent_at: None,
+        })
+        .collect();
+    let send = client.stream_logs(tokio_stream::iter(chunks));
+    match tokio::time::timeout(LOG_SEND_TIMEOUT, send).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(job_id, error = %e, "StreamLogs failed"),
+        Err(_) => tracing::warn!(
+            job_id,
+            "StreamLogs timed out; reporting the result without it"
+        ),
+    }
+}
+
+/// Sends a run's `ReportResult`. No timeout: cutting it off would lose the
+/// result.
+async fn report_result_with(
     coordinator: &Option<CoordinatorServiceClient<Channel>>,
     node_id: &str,
     job_id: &str,
@@ -291,23 +366,6 @@ async fn report_result_and_logs_with(
         .await
     {
         tracing::warn!(job_id, error = %e, "ReportResult failed");
-    }
-
-    if !result.stdout.is_empty() || !result.stderr.is_empty() {
-        let chunks: Vec<LogChunk> = [(&result.stdout, 1u64), (&result.stderr, 2u64)]
-            .into_iter()
-            .filter(|(data, _)| !data.is_empty())
-            .map(|(data, seq)| LogChunk {
-                job_id: job_id.to_string(),
-                node_id: node_id.to_string(),
-                data: data.clone(),
-                seq,
-                sent_at: None,
-            })
-            .collect();
-        if let Err(e) = client.stream_logs(tokio_stream::iter(chunks)).await {
-            tracing::warn!(job_id, error = %e, "StreamLogs failed");
-        }
     }
 }
 
@@ -395,6 +453,11 @@ async fn run_and_report_service(
             Err(e) => {
                 tracing::error!(job_id = %job_id, error = %e, "staging finalize (service)");
                 drop(gpu_lease);
+                // A failed upload fails the attempt, so its output is kept
+                // like any other's.
+                if let Ok(resp) = &result {
+                    send_logs_with(&coordinator, &node_id, &job_id, resp).await;
+                }
                 drop(claim);
                 report_failure_with(&coordinator, &node_id, &job_id, &e.to_string()).await;
                 return;
@@ -402,10 +465,10 @@ async fn run_and_report_service(
         }
     }
 
-    // Both go before the report: the coordinator may re-send a retried job
-    // as soon as it reads the result.
+    // The device goes before the report, and so does the claim in each arm:
+    // the coordinator may re-send a retried job as soon as it reads the
+    // result.
     drop(gpu_lease);
-    drop(claim);
 
     match result {
         Ok(resp) => {
@@ -415,10 +478,19 @@ async fn run_and_report_service(
                 kill_reason = %resp.kill_reason,
                 "service job finished"
             );
-            report_result_and_logs_with(&coordinator, &node_id, &job_id, &resp, &outputs).await;
+            report_result_and_logs_with(
+                &coordinator,
+                &node_id,
+                &job_id,
+                &resp,
+                &outputs,
+                Some(claim),
+            )
+            .await;
         }
         Err(e) => {
             tracing::error!(job_id = %job_id, error = %format!("{e:#}"), "runtime error (service)");
+            drop(claim);
             report_failure_with(
                 &coordinator,
                 &node_id,
@@ -586,6 +658,11 @@ impl Server {
                     tracing::error!(job_id = %req.job_id, error = %e, "staging finalize");
                     let msg = e.to_string();
                     drop(gpu_lease);
+                    // A failed upload fails the attempt, so its output is
+                    // kept like any other's.
+                    if let Ok(resp) = &result {
+                        send_logs_with(&self.coordinator, &self.node_id, &req.job_id, resp).await;
+                    }
                     drop(claim);
                     self.report_failure(&req.job_id, &msg).await;
                     return reject(&req.job_id, &msg);
@@ -593,14 +670,14 @@ impl Server {
             }
         }
 
-        // Both go before the report: the coordinator may re-send a retried
-        // job as soon as it reads the result.
+        // The device goes before the report, and so does the claim in each
+        // arm: the coordinator may re-send a retried job as soon as it reads
+        // the result.
         drop(gpu_lease);
-        let duplicate_accepted = claim.release();
 
         match result {
             Ok(resp) if resp.error.is_empty() => {
-                self.report_result_and_logs(&req.job_id, &resp, &outputs)
+                self.report_result_and_logs(&req.job_id, &resp, &outputs, Some(claim))
                     .await;
                 DispatchAck {
                     job_id: req.job_id,
@@ -609,11 +686,12 @@ impl Server {
                 }
             }
             Ok(resp) => {
-                self.report_result_and_logs(&req.job_id, &resp, &outputs)
+                self.report_result_and_logs(&req.job_id, &resp, &outputs, Some(claim))
                     .await;
                 reject(&req.job_id, &resp.error)
             }
             Err(e) => {
+                let duplicate_accepted = claim.release();
                 let msg = format!("runtime dispatch failed: {e:#}");
                 // With no caller left to read the ack, the report is the
                 // only way the failure reaches the coordinator. It is also
@@ -1037,6 +1115,11 @@ mod tests {
         log_chunks: std::sync::Mutex<Vec<LogChunk>>,
         /// When set, `report_result` records the result, then waits on it.
         hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        /// How many log chunks had arrived when each result did.
+        chunks_at_report: std::sync::Mutex<Vec<usize>>,
+        /// When set, `stream_logs` reads every chunk, then waits on it.
+        logs_hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        logs_entered: tokio::sync::Notify,
     }
 
     #[tonic::async_trait]
@@ -1067,6 +1150,8 @@ mod tests {
             &self,
             request: Request<JobResult>,
         ) -> Result<Response<Ack>, Status> {
+            let arrived = self.log_chunks.lock().unwrap().len();
+            self.chunks_at_report.lock().unwrap().push(arrived);
             self.results.lock().unwrap().push(request.into_inner());
             let hold = self.hold.lock().unwrap().clone();
             if let Some(hold) = hold {
@@ -1082,6 +1167,11 @@ mod tests {
             let mut stream = request.into_inner();
             while let Some(chunk) = stream.message().await? {
                 self.log_chunks.lock().unwrap().push(chunk);
+            }
+            self.logs_entered.notify_one();
+            let hold = self.logs_hold.lock().unwrap().clone();
+            if let Some(hold) = hold {
+                hold.notified().await;
             }
             Ok(Response::new(Ack { ok: true }))
         }
@@ -1102,6 +1192,9 @@ mod tests {
             results: std::sync::Mutex::new(Vec::new()),
             log_chunks: std::sync::Mutex::new(Vec::new()),
             hold: std::sync::Mutex::new(None),
+            chunks_at_report: std::sync::Mutex::new(Vec::new()),
+            logs_hold: std::sync::Mutex::new(None),
+            logs_entered: tokio::sync::Notify::new(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1137,6 +1230,7 @@ mod tests {
                     usage: None,
                 },
                 &[],
+                None,
             )
             .await;
 
@@ -1171,6 +1265,7 @@ mod tests {
                     usage: None,
                 },
                 &[],
+                None,
             )
             .await;
 
@@ -1178,6 +1273,46 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(!results[0].success);
         assert_eq!(results[0].error, "OOMKilled");
+    }
+
+    fn run_with_stdout() -> RunResponse {
+        RunResponse {
+            job_id: "job-1".into(),
+            stdout: b"hello".to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn output_is_sent_before_the_result() {
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let server = Server::new("/nonexistent.sock", "node-1")
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+
+        server
+            .report_result_and_logs("job-1", &run_with_stdout(), &[], None)
+            .await;
+
+        assert_eq!(*coordinator.chunks_at_report.lock().unwrap(), [1]);
+    }
+
+    #[tokio::test]
+    async fn a_log_stream_that_never_answers_does_not_hold_the_result() {
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        *coordinator.logs_hold.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+        let server = Server::new("/nonexistent.sock", "node-1")
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            server.report_result_and_logs("job-1", &run_with_stdout(), &[], None),
+        )
+        .await
+        .expect("the result waited on the log stream");
+
+        assert_eq!(coordinator.results.lock().unwrap().len(), 1);
     }
 
     #[cfg(unix)]
@@ -1593,5 +1728,124 @@ mod tests {
         let (ack, reported) = second_dispatch_while_run_one_is_held(0).await;
         assert!(ack.accepted, "duplicate refused: {}", ack.error);
         assert_eq!(reported, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_duplicate_sent_while_output_is_sent_starts_nothing() {
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *coordinator.logs_hold.lock().unwrap() = Some(hold.clone());
+        let runtime = holding_runtime();
+        let server = Server::new(runtime.path.to_string_lossy().into_owned(), "node-1")
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            ..Default::default()
+        };
+
+        let first = tokio::spawn({
+            let server = server.clone();
+            let req = req.clone();
+            async move { server.dispatch(Request::new(req)).await }
+        });
+        within("the run to start", runtime.started).await.unwrap();
+        runtime.release.send(true).unwrap();
+        within("the log stream", coordinator.logs_entered.notified()).await;
+
+        let ack = dispatch_ack(&server, req).await;
+        assert!(ack.accepted, "duplicate refused: {}", ack.error);
+        assert_eq!(server.total_jobs.load(Ordering::SeqCst), 1);
+
+        hold.notify_one();
+        let ack = within("the first ack", first)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner();
+        assert!(ack.accepted, "{}", ack.error);
+        let _ = std::fs::remove_file(&runtime.path);
+    }
+
+    /// Runs a job whose declared output is never written, so the upload
+    /// fails, and checks that its stdout still arrives before the result.
+    #[cfg(unix)]
+    async fn output_upload_failure(service: Option<ServiceSpec>) {
+        use crate::staging::Stager;
+        use helion_artifacts::LocalStore;
+
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(artifacts_dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let stager = Stager::new(Arc::new(store), work_dir.path().to_path_buf(), false);
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let runtime = holding_runtime();
+        let server = Server::new(runtime.path.to_string_lossy().into_owned(), "node-1")
+            .with_stager(stager)
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let is_service = service.is_some();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            outputs: vec![helion_proto::ArtifactBinding {
+                name: "MODEL".into(),
+                uri: String::new(),
+                local_path: "out.txt".into(),
+                sha256: String::new(),
+            }],
+            service,
+            ..Default::default()
+        };
+
+        let first = tokio::spawn({
+            let server = server.clone();
+            async move { server.dispatch(Request::new(req)).await }
+        });
+        within("the run to start", runtime.started).await.unwrap();
+        runtime.release.send(true).unwrap();
+        // A service job is acked when it starts, a batch job when it ends.
+        let ack = within("the first ack", first)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner();
+        assert_eq!(ack.accepted, is_service, "{}", ack.error);
+        within("the result", async {
+            while coordinator.results.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        {
+            let chunks = coordinator.log_chunks.lock().unwrap();
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].data, b"done");
+        }
+        assert_eq!(*coordinator.chunks_at_report.lock().unwrap(), [1]);
+        assert!(!coordinator.results.lock().unwrap()[0].success);
+        let _ = std::fs::remove_file(&runtime.path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_is_sent_when_the_output_upload_fails() {
+        output_upload_failure(None).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn service_output_is_sent_when_the_output_upload_fails() {
+        output_upload_failure(Some(ServiceSpec {
+            port: 8080,
+            health_path: "/healthz".into(),
+            health_initial_ms: 60_000,
+        }))
+        .await;
     }
 }
