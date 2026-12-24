@@ -66,13 +66,26 @@ pub struct Server {
     stager: Option<Arc<Stager>>,
     gpus: Arc<GpuAllocator>,
     /// Ids of the jobs running on this node, each held by a `RunningId`.
-    /// The value is set once a duplicate Dispatch was accepted for that id.
-    running_ids: Arc<Mutex<HashMap<String, bool>>>,
+    running_ids: RunningIds,
+}
+
+/// Per job id: the `run_id` of the run that holds it (0 = not given), and
+/// whether a duplicate Dispatch was accepted for it.
+type RunningIds = Arc<Mutex<HashMap<String, (i64, bool)>>>;
+
+/// What `Server::claim` found for a job id.
+enum Claim {
+    /// The id was free and is now held.
+    New(RunningId),
+    /// The same run holds it, or one side gave no `run_id` to tell by.
+    Duplicate,
+    /// A different run of the job holds it.
+    OtherRun,
 }
 
 /// A claim on a job id, given up on drop.
 struct RunningId {
-    ids: Arc<Mutex<HashMap<String, bool>>>,
+    ids: RunningIds,
     /// `None` once `release` has given the claim up.
     id: Option<String>,
 }
@@ -84,7 +97,7 @@ impl RunningId {
             return false;
         };
         let removed = self.ids.lock().unwrap().remove(&id);
-        removed == Some(true)
+        matches!(removed, Some((_, true)))
     }
 }
 
@@ -112,23 +125,32 @@ impl Server {
         }
     }
 
-    /// Claims `job_id` for one run; `None` means it is already running. A
-    /// second run would share the first's GPU release and cancel entry, so
-    /// the caller starts nothing. It still acks `accepted: true`: the
-    /// coordinator sends a job again after a broken call or a restart, a
-    /// refusal would fail a job still `Dispatching`, and the live run's result
-    /// would then be refused. That accepted duplicate is recorded on the id,
-    /// so the run knows to report its failure.
-    fn claim(&self, job_id: &str) -> Option<RunningId> {
+    /// Claims `job_id` for the run `run_id`. A second run would share the
+    /// first's GPU release and cancel entry, so the caller starts nothing
+    /// unless the claim is `New`.
+    ///
+    /// A `Duplicate` is still acked `accepted: true`: the coordinator sends a
+    /// job again after a broken call or a restart, a refusal would fail a job
+    /// still `Dispatching`, and the live run's result would then be refused.
+    /// That accepted duplicate is recorded on the id, so the run knows to
+    /// report its failure.
+    ///
+    /// `OtherRun` is refused: the job was run again while an earlier run is
+    /// still going here (a cancel does not reach the node), and accepting it
+    /// would record the old run's result for the new one.
+    fn claim(&self, job_id: &str, run_id: i64) -> Claim {
         {
             let mut ids = self.running_ids.lock().unwrap();
-            if let Some(duplicate_accepted) = ids.get_mut(job_id) {
+            if let Some((held, duplicate_accepted)) = ids.get_mut(job_id) {
+                if *held != 0 && run_id != 0 && *held != run_id {
+                    return Claim::OtherRun;
+                }
                 *duplicate_accepted = true;
-                return None;
+                return Claim::Duplicate;
             }
-            ids.insert(job_id.to_string(), false);
+            ids.insert(job_id.to_string(), (run_id, false));
         }
-        Some(RunningId {
+        Claim::New(RunningId {
             ids: self.running_ids.clone(),
             id: Some(job_id.to_string()),
         })
@@ -618,13 +640,24 @@ impl NodeService for Server {
             return Err(Status::invalid_argument("job_id required"));
         }
 
-        let Some(claim) = self.claim(&req.job_id) else {
-            tracing::info!(job_id = %req.job_id, "job already running; not started again");
-            return Ok(Response::new(DispatchAck {
-                job_id: req.job_id,
-                accepted: true,
-                error: String::new(),
-            }));
+        let claim = match self.claim(&req.job_id, req.run_id) {
+            Claim::New(claim) => claim,
+            Claim::Duplicate => {
+                tracing::info!(job_id = %req.job_id, "job already running; not started again");
+                return Ok(Response::new(DispatchAck {
+                    job_id: req.job_id,
+                    accepted: true,
+                    error: String::new(),
+                }));
+            }
+            Claim::OtherRun => {
+                tracing::warn!(job_id = %req.job_id, "an earlier run is still going; refused");
+                return Ok(Response::new(reject(
+                    &req.job_id,
+                    "an earlier run of this job is still going on this node; \
+                     run it again once that run has ended",
+                )));
+            }
         };
 
         self.running_jobs.fetch_add(1, Ordering::SeqCst);
@@ -1501,5 +1534,64 @@ mod tests {
         assert_eq!(server.total_jobs.load(Ordering::SeqCst), 1);
         runtime.release.send(true).unwrap();
         let _ = std::fs::remove_file(&runtime.path);
+    }
+
+    /// Holds run 1 of `j1`, dispatches `run_id` for the same job, then fails
+    /// the held run. Returns the second ack and the failures reported, which
+    /// is one only if the second call was accepted as a duplicate.
+    #[cfg(unix)]
+    async fn second_dispatch_while_run_one_is_held(run_id: i64) -> (DispatchAck, usize) {
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let runtime = holding_runtime();
+        let server = Server::new(runtime.path.to_string_lossy().into_owned(), "node-1")
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            run_id: 1,
+            ..Default::default()
+        };
+
+        let first = tokio::spawn({
+            let server = server.clone();
+            let req = req.clone();
+            async move { server.dispatch(Request::new(req)).await }
+        });
+        within("the run to start", runtime.started).await.unwrap();
+        let second = dispatch_ack(&server, DispatchRequest { run_id, ..req }).await;
+        assert_eq!(server.running_jobs.load(Ordering::SeqCst), 1);
+        assert_eq!(server.total_jobs.load(Ordering::SeqCst), 1);
+
+        runtime.release.send(false).unwrap();
+        within("the first ack", first).await.unwrap().unwrap();
+        let reported = coordinator.results.lock().unwrap().len();
+        let _ = std::fs::remove_file(&runtime.path);
+        (second, reported)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatch_run_id_other_run_is_refused() {
+        let (ack, reported) = second_dispatch_while_run_one_is_held(2).await;
+        assert!(!ack.accepted);
+        assert!(ack.error.contains("earlier run"), "{}", ack.error);
+        assert_eq!(reported, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatch_run_id_same_run_is_accepted() {
+        let (ack, reported) = second_dispatch_while_run_one_is_held(1).await;
+        assert!(ack.accepted, "duplicate refused: {}", ack.error);
+        assert_eq!(reported, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatch_run_id_zero_is_accepted() {
+        let (ack, reported) = second_dispatch_while_run_one_is_held(0).await;
+        assert!(ack.accepted, "duplicate refused: {}", ack.error);
+        assert_eq!(reported, 1);
     }
 }

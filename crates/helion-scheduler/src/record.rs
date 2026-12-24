@@ -437,6 +437,13 @@ pub struct JobRecord {
     /// for other jobs and for records written before this field existed.
     #[prost(message, optional, tag = "20")]
     pub stage_dir: Option<StageDirRecord>,
+    /// Identifies one attempt of the job to the node it is sent to, which
+    /// refuses another attempt while it still runs one. A re-send and a
+    /// coordinator requeue keep it, since the node may hold the same run; a
+    /// re-run and a retry get a new one. `None` until the job is first
+    /// `Dispatching`; an older record gets one at its next `Dispatching`.
+    #[prost(int64, optional, tag = "21")]
+    pub run_id: Option<i64>,
 }
 
 impl JobRecord {
@@ -475,6 +482,7 @@ impl JobRecord {
             cpu_time_us: None,
             backend_finished: false,
             stage_dir: None,
+            run_id: None,
         }
     }
 

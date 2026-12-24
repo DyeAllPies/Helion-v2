@@ -799,3 +799,44 @@ func TestDispatch_CallWithDeadline_StopsJob(t *testing.T) {
 	rt.open()
 	receive(t, done, "the call")
 }
+
+func TestDispatch_RunID(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		second    int64
+		wantError string
+	}{
+		{name: "other run is refused", second: 2, wantError: "an earlier run of this job is still going on this node; run it again once that run has ended"},
+		{name: "same run is accepted", second: 1},
+		{name: "zero is accepted", second: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := newGated(t)
+			srv := newServer(rt)
+
+			first := dispatchAsync(context.Background(), srv, &pb.DispatchRequest{JobId: "j1", Command: "cmd", RunId: 1})
+			receive(t, rt.started, "the first run")
+
+			ack := receive(t, dispatchAsync(context.Background(), srv,
+				&pb.DispatchRequest{JobId: "j1", Command: "cmd", RunId: tc.second}), "the second ack")
+			if ack.GetAccepted() != (tc.wantError == "") || ack.GetError() != tc.wantError {
+				t.Errorf("second ack: accepted=%v error=%q", ack.GetAccepted(), ack.GetError())
+			}
+			if got := srv.totalJobs.Load(); got != 1 {
+				t.Errorf("totalJobs: got %d want 1", got)
+			}
+			if got := srv.RunningJobs(); got != 1 {
+				t.Errorf("running jobs: got %d want 1", got)
+			}
+
+			rt.open()
+			done := receive(t, first, "the first call")
+			if !done.GetAccepted() || done.GetError() != "" {
+				t.Errorf("first ack: accepted=%v error=%q", done.GetAccepted(), done.GetError())
+			}
+			if got := rt.runs.Load(); got != 1 {
+				t.Errorf("runs: got %d want 1", got)
+			}
+		})
+	}
+}

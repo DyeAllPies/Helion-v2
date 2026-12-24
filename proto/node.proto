@@ -60,6 +60,12 @@ message DispatchRequest {
   // runs the job without timeout enforcement and instead health-
   // probes the bound port every 5 s. Absent on batch jobs.
   ServiceSpec                  service       = 12;
+
+  // Identifies one attempt of the job: a re-send and a coordinator requeue
+  // keep it, a re-run and a retry get a new one. A node still running another
+  // attempt of the job refuses the request, so that run's result is not
+  // recorded for this one. 0 = not given.
+  int64                        run_id        = 13;
 }
 
 // ServiceSpec turns a job into a long-running inference service.

@@ -150,6 +150,12 @@ mod dispatch;
 mod dispatch_tls_tests;
 pub use dispatch::DispatchLoop;
 
+/// The attempt's id on the wire, 0 = none. A job already in flight when the
+/// coordinator was upgraded has no `run_id`; its dispatch time stands in.
+fn run_id(job: &JobRecord) -> i64 {
+    job.run_id.or(job.dispatched_at_nanos).unwrap_or(0)
+}
+
 /// Maps `job`'s `spec` (if any) onto the wire `DispatchRequest` the node's
 /// `NodeService::Dispatch` RPC expects. Mirrors `node_dispatcher.go`'s
 /// request construction. A job with no `spec` (legacy/test record) sends a
@@ -158,6 +164,7 @@ fn build_dispatch_request(job: &JobRecord) -> DispatchRequest {
     let Some(spec) = &job.spec else {
         return DispatchRequest {
             job_id: job.id.clone(),
+            run_id: run_id(job),
             ..Default::default()
         };
     };
@@ -182,6 +189,7 @@ fn build_dispatch_request(job: &JobRecord) -> DispatchRequest {
             health_path: s.health_path.clone(),
             health_initial_ms: s.health_initial_ms,
         }),
+        run_id: run_id(job),
     }
 }
 
@@ -571,5 +579,20 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn dispatch_run_id_is_the_attempt_mark() {
+        for spec in [None, Some(Default::default())] {
+            let mut job = JobRecord::new("job-1");
+            job.spec = spec;
+            assert_eq!(build_dispatch_request(&job).run_id, 0);
+
+            job.dispatched_at_nanos = Some(7);
+            assert_eq!(build_dispatch_request(&job).run_id, 7);
+
+            job.run_id = Some(5);
+            assert_eq!(build_dispatch_request(&job).run_id, 5);
+        }
     }
 }

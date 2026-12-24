@@ -641,6 +641,7 @@ impl JobStore {
             }
         }
         job.dispatched_at_nanos = None;
+        job.run_id = None;
         job.peak_memory_bytes = None;
         job.cpu_time_us = None;
         job.finished_at_nanos = None;
@@ -708,6 +709,7 @@ impl JobStore {
             }
         }
         job.dispatched_at_nanos = None;
+        job.run_id = None;
         job.peak_memory_bytes = None;
         job.cpu_time_us = None;
         job.finished_at_nanos = None;
@@ -823,6 +825,10 @@ impl JobStore {
                 s.resolved_outputs.clear();
             }
         }
+        // The same attempt, so the run id stays: the node may still be
+        // running it. A record with no `run_id` is sent under its dispatch
+        // time, so that is kept before it is cleared.
+        job.run_id = job.run_id.or(job.dispatched_at_nanos);
         job.dispatched_at_nanos = None;
         job.peak_memory_bytes = None;
         job.cpu_time_us = None;
@@ -1133,6 +1139,7 @@ fn apply_transition_fields(job: &mut JobRecord, to: JobStatus, opts: &Transition
     match to {
         JobStatus::Dispatching => {
             job.dispatched_at_nanos = Some(now);
+            job.run_id.get_or_insert(now);
             if let Some(node_id) = &opts.node_id {
                 job.node_id = Some(node_id.clone());
             }
@@ -2432,5 +2439,98 @@ mod tests {
         let store = JobStore::open(&db_path).unwrap();
         store.restore().unwrap();
         assert_eq!(resolved_outputs_of(&store, "j"), outputs());
+    }
+
+    // ── run_id ───────────────────────────────────────────────────────
+
+    /// Moves the clock on, then moves `id` to `Dispatching`.
+    fn dispatch_later(store: &JobStore, id: &str) -> JobRecord {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store
+            .transition(id, JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap()
+    }
+
+    #[test]
+    fn run_id_is_set_once_and_kept_by_a_requeue() {
+        let (_dir, store) = open_temp();
+        store.submit("j1").unwrap();
+        assert_eq!(store.get("j1").unwrap().run_id, None);
+
+        let first = dispatch_later(&store, "j1");
+        assert!(first.run_id.is_some());
+        assert_eq!(first.run_id, first.dispatched_at_nanos);
+
+        let requeued = store.reset_to_pending("j1").unwrap();
+        assert_eq!(requeued.run_id, first.run_id);
+
+        let second = dispatch_later(&store, "j1");
+        assert_eq!(second.run_id, first.run_id);
+        assert_ne!(second.dispatched_at_nanos, first.dispatched_at_nanos);
+    }
+
+    #[test]
+    fn run_id_of_an_older_record_is_its_dispatch_time_after_a_requeue() {
+        let (_dir, store) = open_temp();
+        store.submit("j1").unwrap();
+        let first = dispatch_later(&store, "j1");
+        store.jobs.write().unwrap().get_mut("j1").unwrap().run_id = None;
+
+        store.reset_to_pending("j1").unwrap();
+
+        assert_eq!(
+            dispatch_later(&store, "j1").run_id,
+            first.dispatched_at_nanos
+        );
+    }
+
+    #[test]
+    fn run_id_changes_on_rerun_and_retry() {
+        let (_dir, store) = open_temp();
+
+        store.submit("rerun").unwrap();
+        let first = dispatch_later(&store, "rerun");
+        store.cancel_job("rerun", "test").unwrap();
+        assert_eq!(store.reset_for_rerun("rerun").unwrap().run_id, None);
+        assert_ne!(dispatch_later(&store, "rerun").run_id, first.run_id);
+
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            ..Default::default()
+        };
+        submit_with_policy(&store, "retry", policy);
+        let first = dispatch_later(&store, "retry");
+        store
+            .transition(
+                "retry",
+                JobStatus::Failed,
+                TransitionOptions {
+                    exit_code: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(store.retry_if_eligible("retry", 0.0));
+        assert_eq!(store.get("retry").unwrap().run_id, None);
+        assert_ne!(dispatch_later(&store, "retry").run_id, first.run_id);
+    }
+
+    #[test]
+    fn run_id_survives_a_reopened_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let sent = {
+            let store = JobStore::open(&db_path).unwrap();
+            store.submit("j1").unwrap();
+            let sent = dispatch_later(&store, "j1").run_id;
+            store.reset_to_pending("j1").unwrap();
+            sent
+        };
+        assert!(sent.is_some());
+
+        let store = JobStore::open(&db_path).unwrap();
+        store.restore().unwrap();
+
+        assert_eq!(store.get("j1").unwrap().run_id, sent);
     }
 }

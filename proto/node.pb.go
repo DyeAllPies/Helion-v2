@@ -187,7 +187,12 @@ type DispatchRequest struct {
 	// Feature 17 — long-running service spec. When set, the node
 	// runs the job without timeout enforcement and instead health-
 	// probes the bound port every 5 s. Absent on batch jobs.
-	Service       *ServiceSpec `protobuf:"bytes,12,opt,name=service,proto3" json:"service,omitempty"`
+	Service *ServiceSpec `protobuf:"bytes,12,opt,name=service,proto3" json:"service,omitempty"`
+	// Identifies one attempt of the job: a re-send and a coordinator requeue
+	// keep it, a re-run and a retry get a new one. A node still running another
+	// attempt of the job refuses the request, so that run's result is not
+	// recorded for this one. 0 = not given.
+	RunId         int64 `protobuf:"varint,13,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -304,6 +309,13 @@ func (x *DispatchRequest) GetService() *ServiceSpec {
 		return x.Service
 	}
 	return nil
+}
+
+func (x *DispatchRequest) GetRunId() int64 {
+	if x != nil {
+		return x.RunId
+	}
+	return 0
 }
 
 // ServiceSpec turns a job into a long-running inference service.
@@ -617,7 +629,7 @@ const file_node_proto_rawDesc = "" +
 	"\x03uri\x18\x02 \x01(\tR\x03uri\x12\x1d\n" +
 	"\n" +
 	"local_path\x18\x03 \x01(\tR\tlocalPath\x12\x16\n" +
-	"\x06sha256\x18\x04 \x01(\tR\x06sha256\"\xf4\x04\n" +
+	"\x06sha256\x18\x04 \x01(\tR\x06sha256\"\x8b\x05\n" +
 	"\x0fDispatchRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x18\n" +
 	"\acommand\x18\x02 \x01(\tR\acommand\x12\x12\n" +
@@ -632,7 +644,8 @@ const file_node_proto_rawDesc = "" +
 	"\rnode_selector\x18\n" +
 	" \x03(\v2).helion.DispatchRequest.NodeSelectorEntryR\fnodeSelector\x12\x12\n" +
 	"\x04gpus\x18\v \x01(\rR\x04gpus\x12-\n" +
-	"\aservice\x18\f \x01(\v2\x13.helion.ServiceSpecR\aservice\x1a6\n" +
+	"\aservice\x18\f \x01(\v2\x13.helion.ServiceSpecR\aservice\x12\x15\n" +
+	"\x06run_id\x18\r \x01(\x03R\x05runId\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a?\n" +

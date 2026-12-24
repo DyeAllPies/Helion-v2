@@ -39,28 +39,41 @@ type Server struct {
 	log         *slog.Logger
 
 	claimsMu sync.Mutex
-	claims   map[string]struct{} // ids of the jobs this node is handling
+	claims   map[string]int64 // job id -> run id of each job this node is handling
 }
 
-// claim marks jobID as being handled. It reports false if it already is.
-// release gives the claim up. Only its first call does anything, so a deferred
-// second call cannot drop the claim a retry has taken since.
-func (s *Server) claim(jobID string) (release func(), ok bool) {
+// claimResult is what claim found for a job id.
+type claimResult int
+
+const (
+	claimNew       claimResult = iota // the id was free and is now held
+	claimDuplicate                    // the same run holds it, or one side gave no run id
+	claimOtherRun                     // a different run of the job holds it
+)
+
+// claim marks jobID as being handled by the run runID (0 = not given).
+// release is set only for claimNew and gives the claim up. Only its first call
+// does anything, so a deferred second call cannot drop the claim a retry has
+// taken since.
+func (s *Server) claim(jobID string, runID int64) (release func(), result claimResult) {
 	s.claimsMu.Lock()
 	defer s.claimsMu.Unlock()
-	if _, held := s.claims[jobID]; held {
-		return nil, false
+	if held, ok := s.claims[jobID]; ok {
+		if held != 0 && runID != 0 && held != runID {
+			return nil, claimOtherRun
+		}
+		return nil, claimDuplicate
 	}
 	if s.claims == nil {
-		s.claims = make(map[string]struct{})
+		s.claims = make(map[string]int64)
 	}
-	s.claims[jobID] = struct{}{}
+	s.claims[jobID] = runID
 	release = sync.OnceFunc(func() {
 		s.claimsMu.Lock()
 		defer s.claimsMu.Unlock()
 		delete(s.claims, jobID)
 	})
-	return release, true
+	return release, claimNew
 }
 
 // SetAdvertiseAddress attaches the node's externally-reachable
@@ -94,9 +107,16 @@ func (s *Server) Dispatch(ctx context.Context, req *pb.DispatchRequest) (*pb.Dis
 	}
 
 	// The Rust coordinator sends a job again when its call breaks. Accept
-	// the duplicate: a refusal would fail a job that is running.
-	release, claimed := s.claim(req.JobId)
-	if !claimed {
+	// the duplicate: a refusal would fail a job that is running. Another run
+	// of the job is refused: accepting it would record the old run's result
+	// for the new one.
+	release, claimed := s.claim(req.JobId, req.RunId)
+	switch claimed {
+	case claimOtherRun:
+		msg := "an earlier run of this job is still going on this node; run it again once that run has ended"
+		s.log.Warn(msg, slog.String("job_id", req.JobId))
+		return &pb.DispatchAck{JobId: req.JobId, Accepted: false, Error: msg}, nil
+	case claimDuplicate:
 		s.log.Info("duplicate dispatch ignored", slog.String("job_id", req.JobId))
 		return &pb.DispatchAck{JobId: req.JobId, Accepted: true}, nil
 	}
