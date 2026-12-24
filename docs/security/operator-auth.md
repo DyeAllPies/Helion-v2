@@ -44,7 +44,9 @@ silently weaken security below the default.
   admin-only, rate-limited 1 / 10 s, audit-before-response fail-closed on
   audit-sink failure. Mints a fresh ECDSA P-256 client cert + PKCS#12
   bundle encrypted with an operator-supplied password. Every issuance
-  writes `operator_cert_issued` with CN + serial + fingerprint.
+  writes `operator_cert_issued` with CN + serial + fingerprint. The Rust
+  coordinator mounts the route only when `HELION_REST_CLIENT_CERT_REQUIRED`
+  is `warn` or `on` (its REST listener is TLS only then).
 - **The CLI `helion-issue-op-cert`** wraps that HTTP path for operator
   convenience.
 - **`operator_cn` stamped on audit events.** When a verified client cert

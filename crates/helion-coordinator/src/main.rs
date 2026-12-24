@@ -97,15 +97,15 @@ use anyhow::{Context, Result};
 use config::Config;
 use helion_api::{
     admin_router, analytics_router, artifact_router, build_webauthn, cluster_router,
-    federation_enrollment_router, groups_router, job_router, log_router, registry_router,
-    revocation_router, secret_policy_router, secretstore_admin_router, service_router,
-    shares_router, webauthn_router, webhook_router, workflow_router, ws_router, AdminApiState,
-    AnalyticsApiState, ArtifactApiState, ArtifactBackend, ClusterApiState, CoordinatorServer,
-    DispatchLoop, EnrolledClusters, FederationClusterStore, FederationEnrollmentApiState,
-    GroupsApiState, GrpcNodeDispatcher, JobApiState, LogApiState, NodeDialConfig, RateLimiter,
-    RegistryApiState, RevocationApiState, SecretPolicyApiState, SecretStoreAdminApiState,
-    ServiceApiState, SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState,
-    WsApiState, GLOBAL_BURST, GLOBAL_RATE,
+    federation_enrollment_router, groups_router, job_router, log_router, operator_cert_router,
+    registry_router, revocation_router, secret_policy_router, secretstore_admin_router,
+    service_router, shares_router, webauthn_router, webhook_router, workflow_router, ws_router,
+    AdminApiState, AnalyticsApiState, ArtifactApiState, ArtifactBackend, ClusterApiState,
+    CoordinatorServer, DispatchLoop, EnrolledClusters, FederationClusterStore,
+    FederationEnrollmentApiState, GroupsApiState, GrpcNodeDispatcher, JobApiState, LogApiState,
+    NodeDialConfig, OperatorCertApiState, RateLimiter, RegistryApiState, RevocationApiState,
+    SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState, SharesApiState,
+    WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState, GLOBAL_BURST, GLOBAL_RATE,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -970,6 +970,20 @@ async fn main() -> Result<()> {
             webauthn_tier: cfg.webauthn_tier,
         };
         app = app.merge(secretstore_admin_router(secretstore_admin_state));
+    }
+
+    // Operator-cert issuance. The reply carries a private key and its P12
+    // password came in the request, so, like Go, the route exists only when
+    // the REST listener is TLS.
+    if cfg.client_cert_tier != helion_api::ClientCertTier::Off {
+        app = app.merge(operator_cert_router(OperatorCertApiState {
+            ca: bundle.ca.clone(),
+            auth: auth_state.clone(),
+            audit: Some(audit.clone()),
+            webauthn_tier: cfg.webauthn_tier,
+            // Go's issueOpCertRate/issueOpCertBurst: 1 per 10 s, burst 3.
+            limiter: Arc::new(RateLimiter::new(0.1, 3.0)),
+        }));
     }
 
     // Federation cluster enrollment routes (#196) — keyring-only for the

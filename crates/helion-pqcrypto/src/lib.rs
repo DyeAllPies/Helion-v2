@@ -8,6 +8,7 @@ pub mod error;
 pub mod mldsa;
 pub mod node_tls;
 pub mod outbound;
+pub mod p12;
 pub mod paramset;
 pub mod renewal;
 pub mod revocation;

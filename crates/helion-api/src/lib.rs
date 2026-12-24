@@ -88,6 +88,7 @@ mod grpc_listener;
 mod job_handlers;
 mod log_handlers;
 mod mtls;
+mod operator_cert_handlers;
 mod rate_limit;
 mod registry_handlers;
 mod revocation_handlers;
@@ -120,6 +121,7 @@ pub use mtls::{
     enforce_client_cert_tier, ClientCertTier, InvalidClientCertTier, MaybeVerifiedPeerCert,
     RevocationCheck, VerifiedPeerCert,
 };
+pub use operator_cert_handlers::{router as operator_cert_router, OperatorCertApiState};
 pub use rate_limit::RateLimiter;
 pub use registry_handlers::{router as registry_router, RegistryApiState};
 pub use revocation_handlers::{router as revocation_router, RevocationApiState};
