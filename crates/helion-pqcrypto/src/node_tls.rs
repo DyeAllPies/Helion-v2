@@ -223,9 +223,7 @@ impl ServerCertVerifier for NodeServerVerifier {
             return Err(app_failure());
         };
         match leaf_names(end_entity.as_ref()) {
-            Ok((cns, _)) if cns.len() == 1 && cns[0].eq_ignore_ascii_case(dns.as_ref()) => {
-                Ok(verified)
-            }
+            Ok((cns, _)) if cns.len() == 1 && cns[0] == dns.as_ref() => Ok(verified),
             _ => Err(app_failure()),
         }
     }
@@ -255,10 +253,11 @@ impl ServerCertVerifier for NodeServerVerifier {
 
 /// A TLS 1.3-only client config for the coordinator dialling a node. The
 /// server certificate must chain to `ca_pem`, match the dialled name, and have
-/// that name as its single Subject CN; the caller passes the node's id as the
-/// server name. Its ML-DSA co-signature must satisfy `policy` under the key
-/// `ca_pem` declares. `cert_pem`/`key_pem` are the coordinator's own identity.
-/// ALPN is left to the caller.
+/// that name, exactly, case included, as its single Subject CN; the caller
+/// passes the node's id as the server name. Its ML-DSA co-signature must
+/// satisfy `policy` under the key `ca_pem` declares. `cert_pem`/`key_pem` are
+/// the coordinator's own identity. Sessions are never resumed, so every dial
+/// checks the node's certificate. ALPN is left to the caller.
 pub fn coordinator_dial_config(
     ca_pem: &str,
     cert_pem: &str,
@@ -270,9 +269,12 @@ pub fn coordinator_dial_config(
     let inner: Arc<dyn ServerCertVerifier> =
         rustls::client::WebPkiServerVerifier::builder(roots_from(ca_pem)?).build()?;
     let inner = cosign_tls::wrap_server_verifier(inner, anchor, policy.clone())?;
-    let cfg = rustls::ClientConfig::builder_with_protocol_versions(crate::ca::TLS13_ONLY)
+    let mut cfg = rustls::ClientConfig::builder_with_protocol_versions(crate::ca::TLS13_ONLY)
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NodeServerVerifier { inner }))
         .with_client_auth_cert(parse_chain(cert_pem)?, parse_key(key_pem)?)?;
+    // A resumed session skips the certificate check, and the session store
+    // ignores the server name's case.
+    cfg.resumption = rustls::client::Resumption::disabled();
     Ok(cfg)
 }
