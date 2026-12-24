@@ -41,7 +41,7 @@ operator guides:
 |---|---|
 | Rogue node connecting to coordinator | A new node id is admitted only with `HELION_NODE_JOIN_TOKEN` (or `HELION_ALLOW_OPEN_REGISTRATION=1`, development only); after the first Register every coordinator RPC needs a client certificate whose CN equals the node id in the message, and a known id registers again only with its own certificate. Rust coordinator only; the Go build still trusts `req.NodeId` (#224). See [node-enrolment.md](node-enrolment.md). |
 | Rogue client dispatching jobs to a node | The Go node agent's listener accepts only the coordinator's CA-signed certificate. |
-| Job reading the node's key or the coordinator's root token | The Rust runtime's Landlock sandbox, on by default. It has not been built or run yet, and it is absent under `HELION_RUNTIME=go`. See [runtime.md § 6](runtime.md#6-job-filesystem-sandbox-225). |
+| Job reading the node's key or the coordinator's root token | The Rust runtime's Landlock sandbox, on by default. The tests for its filesystem refusals have run in the Debian 12 container; the signal and socket refusal has not been run. It is absent under `HELION_RUNTIME=go`. See [runtime.md § 6](runtime.md#6-job-filesystem-sandbox-225). |
 | Intercepted coordinator↔node traffic (today) | TLS 1.3 with X25519 key exchange. |
 | Intercepted traffic decrypted by future quantum computer | Hybrid ML-KEM (Kyber-768) key exchange. |
 | Tampered node certificate | ML-DSA co-signature embedded in the certificate, verified in every Rust TLS handshake and at registration. |

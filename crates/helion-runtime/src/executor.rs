@@ -1189,6 +1189,80 @@ mod tests {
         ));
     }
 
+    /// The test process stands for the runtime (the job's parent), and a
+    /// process it spawns for another job or the node. Below Landlock ABI 6
+    /// both signals get through: that is the documented gap.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_job_cannot_signal_processes_outside_its_sandbox() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+
+        let abi = crate::sandbox::abi_version().expect("Landlock ABI");
+        // Written past libtest's capture, so a passing run still shows it.
+        let _ = std::io::stderr().write_all(format!("\nLandlock ABI {abi}\n").as_bytes());
+        let wd = crate::seccomp_filter::ordinary_job_dir("scope", 0);
+        let run = |job_id: &str, script: &str, pid: u32| {
+            run_script_in(job_id, &wd, script, std::path::Path::new(&pid.to_string()))
+        };
+        let own_pid = std::process::id();
+        // Control: a job may signal its own child.
+        let control = run(
+            "test-scope-control",
+            "sleep 5 & p=$!; kill \"$p\" && echo ok",
+            own_pid,
+        );
+        // Signal 0 only: a real signal would kill the test if the scope were
+        // missing.
+        let runtime = run("test-scope-runtime", "kill -0 \"$1\"", own_pid);
+        let mut victim = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn victim");
+        let sibling = run("test-scope-sibling", "kill -KILL \"$1\"", victim.id());
+        // Read the victim before the clean-up kill, which also sends signal 9.
+        let state = if abi >= 6 {
+            victim.try_wait()
+        } else {
+            victim.wait().map(Some)
+        };
+        let _ = victim.kill();
+        let _ = victim.wait();
+        let _ = std::fs::remove_dir_all(&wd);
+
+        for resp in [&control, &runtime, &sibling] {
+            assert!(
+                resp.error.is_empty() && resp.kill_reason.is_empty(),
+                "error {:?}, kill_reason {:?}, stderr: {}",
+                resp.error,
+                resp.kill_reason,
+                String::from_utf8_lossy(&resp.stderr)
+            );
+        }
+        assert_eq!(
+            control.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+        assert_eq!(control.stdout, b"ok\n");
+        for resp in [&runtime, &sibling] {
+            let stderr = String::from_utf8_lossy(&resp.stderr);
+            if abi >= 6 {
+                assert_ne!(resp.exit_code, 0, "signal sent, stderr: {stderr}");
+                assert!(stderr.contains("not permitted"), "stderr: {stderr}");
+            } else {
+                assert_eq!(resp.exit_code, 0, "ABI {abi}, stderr: {stderr}");
+            }
+        }
+        let state = state.expect("wait for victim");
+        if abi >= 6 {
+            assert_eq!(state, None, "the job's signal reached the victim");
+        } else {
+            assert_eq!(state.and_then(|s| s.signal()), Some(9), "ABI {abi}");
+        }
+    }
+
     /// Jobs against a plain directory standing in for the cgroup mount.
     #[cfg(target_os = "linux")]
     mod limits {

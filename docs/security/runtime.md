@@ -219,8 +219,8 @@ New backend events surfaced to the dashboard:
 
 A job runs as the node's user, so without a sandbox it can read the node's
 identity file, the coordinator's root token and the runtime socket. The Rust
-runtime now confines each job with Landlock. None of this has been built or
-run on a kernel yet: what follows is what the code is written to do.
+runtime now confines each job with Landlock. The runtime's unit tests for the
+filesystem refusals have run in the Debian 12 Rust container.
 
 **What is stopped.** A job cannot read or write:
 
@@ -271,7 +271,10 @@ enabled; set HELION_RUNTIME_SANDBOX=off to run jobs without the sandbox): ...`.
 A kernel with Landlock below ABI 6 (Linux 5.13 to 6.11) still runs jobs, with
 the filesystem sandbox only. There signals and abstract unix sockets stay
 open, and a job can kill the node or the runtime. The runtime neither logs nor
-refuses for this. The two scopes have not been built or run here.
+refuses for this. The tests for the two scopes check the refusal on a kernel
+with ABI 6 or later, check below it that the job runs and the signal or connect
+succeeds, and print the ABI they ran on. The refusal itself has not been run,
+because the container the tests ran in has Landlock ABI 1.
 
 **Placement rules.** The identity file and the socket must not sit under
 `/tmp`, `/var/tmp`, `/dev`, `/dev/shm`, `/proc`, `/sys` or any path listed in

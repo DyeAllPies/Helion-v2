@@ -8,9 +8,6 @@
 // landlock or nix crate). The ruleset is built on the parent side before fork
 // (allocation is fine there); the child only calls `restrict_self`, which is
 // async-signal-safe (prctl + one syscall, no allocation, no logging).
-//
-// Not run or tested in the sitting that wrote this file (fast mode): the first
-// reading is CI.
 
 use std::ffi::CString;
 use std::io;
@@ -456,5 +453,74 @@ mod tests {
                 "error: {e}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn scopes_start_at_abi_6() {
+        for abi in 1..=5 {
+            assert_eq!(scoped_for(abi), 0, "ABI {abi}");
+        }
+        assert_eq!(scoped_for(6), 3);
+        assert_eq!(scoped_for(7), 3);
+    }
+
+    /// An older kernel refuses a longer attr whose extra bytes are not zero.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_attr_size_follows_the_abi() {
+        for (abi, size) in [(1, 8), (2, 8), (3, 8), (4, 16), (5, 16), (6, 24), (9, 24)] {
+            assert_eq!(attr_size_for(abi), size, "ABI {abi}");
+        }
+        assert_eq!(std::mem::size_of::<RulesetAttr>(), 24);
+    }
+
+    /// The listener belongs to the test process, which is outside the job's
+    /// domain. Below ABI 6 the connect succeeds: that is the documented gap.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_job_cannot_reach_an_abstract_socket_made_outside() {
+        use std::io::Write;
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+        use std::os::unix::process::CommandExt;
+
+        /// Connect to `addr` in a child, sandboxed when a ruleset is given.
+        /// The exit code is 0 or the connect's errno.
+        fn connect_in_child(addr: &SocketAddr, ruleset: Option<RawFd>) -> Option<i32> {
+            let addr = addr.clone();
+            let mut cmd = std::process::Command::new("/bin/true");
+            // SAFETY: runs after fork in the child; only syscalls.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if let Some(fd) = ruleset {
+                        restrict_self(fd)?;
+                    }
+                    let code = match UnixStream::connect_addr(&addr) {
+                        Ok(_) => 0,
+                        Err(e) => e.raw_os_error().unwrap_or(255),
+                    };
+                    libc::_exit(code)
+                });
+            }
+            cmd.status().expect("spawn child").code()
+        }
+
+        let abi = abi_version().expect("Landlock ABI");
+        // Written past libtest's capture, so a passing run still shows it.
+        let _ = std::io::stderr().write_all(format!("\nLandlock ABI {abi}\n").as_bytes());
+        let name = format!("helion-rt-scope-{}", std::process::id());
+        let addr = SocketAddr::from_abstract_name(name).expect("abstract address");
+        let _listener = UnixListener::bind_addr(&addr).expect("bind abstract socket");
+
+        // Control: without the sandbox the connect succeeds.
+        assert_eq!(connect_in_child(&addr, None), Some(0));
+        let ruleset = build_ruleset("").expect("build ruleset");
+        let expected = if abi >= 6 { libc::EPERM } else { 0 };
+        assert_eq!(
+            connect_in_child(&addr, Some(ruleset.raw())),
+            Some(expected),
+            "Landlock ABI {abi}"
+        );
     }
 }

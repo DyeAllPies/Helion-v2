@@ -4,7 +4,7 @@
 
 # Node enrolment and identity
 
-This describes the Rust coordinator. Nothing in it has been built or run.
+This describes the Rust coordinator.
 
 **Who may join.** A new node id is admitted only with
 `HELION_NODE_JOIN_TOKEN`, or with `HELION_ALLOW_OPEN_REGISTRATION=1`
@@ -60,7 +60,8 @@ user. The Rust runtime's job sandbox
 ([runtime.md § 6](runtime.md#6-job-filesystem-sandbox-225)) is what keeps the
 identity file and the coordinator's root token from it. With
 `HELION_RUNTIME_SANDBOX=off`, or with `HELION_RUNTIME=go`, a job can read the
-node's key. The sandbox has not been built or run yet.
+node's key. The tests for the sandbox's filesystem refusals have run in the
+Debian 12 container; the signal and socket refusal has not been run.
 
 **Go build.** It has the same gap: `internal/grpcserver/handlers.go` trusts
 `req.NodeId`, and `RequireAnyClientCert` in `internal/pqcrypto/ca.go` verifies
