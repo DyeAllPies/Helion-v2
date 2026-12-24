@@ -281,7 +281,20 @@ impl CA {
             .map_err(|e| Error::InvalidInput(format!("CA cert not_before: {e}")))?;
         let not_after = OffsetDateTime::from_unix_timestamp(validity.not_after.timestamp())
             .map_err(|e| Error::InvalidInput(format!("CA cert not_after: {e}")))?;
-        let params = root_params(not_before, not_after)?;
+        let mut params = root_params(not_before, not_after)?;
+        // Leaf and CRL Authority Key Identifiers must name the SKI of the cert
+        // actually served, however it was derived, so take it from that cert.
+        let ski = cert
+            .iter_extensions()
+            .find_map(|ext| match ext.parsed_extension() {
+                x509_parser::extensions::ParsedExtension::SubjectKeyIdentifier(id) => {
+                    Some(id.0.to_vec())
+                }
+                _ => None,
+            });
+        if let Some(ski) = ski {
+            params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(ski);
+        }
 
         // Compare SubjectPublicKeyInfo DER on both sides: re-sign a probe with
         // the key and compare its SPKI to the persisted cert's, independent of
@@ -436,12 +449,14 @@ impl CA {
     /// verify is never returned.
     fn sign_with_cosign(
         &self,
-        params: CertificateParams,
+        mut params: CertificateParams,
         key: &KeyPair,
         issuer: &Issuer<'_, &KeyPair>,
     ) -> Result<rcgen::Certificate> {
         use x509_parser::prelude::FromDer;
 
+        // Strict verifiers (Python 3.13's default) refuse a leaf without one.
+        params.use_authority_key_identifier_extension = true;
         let held = self.mldsa.read().expect("mldsa lock").as_ref().cloned();
         let Some(kp) = held else {
             return Ok(params.signed_by(key, issuer)?);
@@ -636,7 +651,7 @@ impl CA {
             crl_number: fresh_serial().into(),
             issuing_distribution_point: None,
             revoked_certs,
-            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+            key_identifier_method: self.params.key_identifier_method.clone(),
         };
         let crl = crl_params.signed_by(&issuer)?;
         Ok(crl.pem()?)
@@ -976,5 +991,99 @@ mod tests {
         let a = CA::new(None).unwrap();
         assert!(CA::from_cert_pem(a.cert_pem()).unwrap().key_pem().is_none());
         assert!(a.key_pem().unwrap().contains("PRIVATE KEY"));
+    }
+
+    /// (Subject Key Identifier, Authority Key Identifier keyIdentifier) of a cert.
+    fn key_ids(der: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        use x509_parser::extensions::ParsedExtension;
+        use x509_parser::prelude::FromDer;
+
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der).unwrap();
+        let (mut ski, mut aki) = (None, None);
+        for ext in cert.iter_extensions() {
+            match ext.parsed_extension() {
+                ParsedExtension::SubjectKeyIdentifier(id) => ski = Some(id.0.to_vec()),
+                ParsedExtension::AuthorityKeyIdentifier(id) => {
+                    aki = id.key_identifier.as_ref().map(|k| k.0.to_vec())
+                }
+                _ => {}
+            }
+        }
+        (ski, aki)
+    }
+
+    fn pem_der(pem_str: &str) -> Vec<u8> {
+        pem::parse(pem_str).unwrap().contents().to_vec()
+    }
+
+    #[test]
+    fn issued_certs_carry_the_cas_key_identifier() {
+        let kp = || Arc::new(MlDsaKeyPair::generate_for(PqcDsa::MlDsa65).unwrap());
+        let plain = CA::new(None).unwrap();
+        let pq = CA::new_with_mldsa(None, PqcDsa::MlDsa65).unwrap();
+        let (plain_key, pq_key) = (plain.key_pem().unwrap(), pq.key_pem().unwrap());
+        let restored = CA::from_pem(plain.cert_pem(), &plain_key).unwrap();
+        let restored_pq =
+            CA::from_pem_with_mldsa(pq.cert_pem(), &pq_key, pq.mldsa_keypair().unwrap()).unwrap();
+        let reissued = CA::reissue_with_mldsa(plain.cert_pem(), &plain_key, kp()).unwrap();
+
+        let plain_ski = key_ids(plain.cert_der()).0;
+        let pq_ski = key_ids(pq.cert_der()).0;
+        for (name, ca, original_ski) in [
+            ("new", &plain, &plain_ski),
+            ("new_with_mldsa", &pq, &pq_ski),
+            ("from_pem", &restored, &plain_ski),
+            ("from_pem_with_mldsa", &restored_pq, &pq_ski),
+            ("reissue_with_mldsa", &reissued, &plain_ski),
+        ] {
+            let ski = key_ids(ca.cert_der()).0;
+            assert!(ski.is_some(), "{name}: CA has no SKI");
+            assert_eq!(&ski, original_ski, "{name}: CA SKI changed");
+            let node = ca.issue_node_cert("node-1", &[]).unwrap();
+            let op = ca.issue_operator_cert("alice", None).unwrap();
+            for issued in [node, op] {
+                assert_eq!(key_ids(&pem_der(&issued.cert_pem)).1, ski, "{name}");
+                ca.check_issued_pem(&issued.cert_pem).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn restored_ca_keeps_its_own_key_identifier() {
+        use x509_parser::prelude::FromDer;
+
+        let own = vec![7u8; 20];
+        let key = KeyPair::generate().unwrap();
+        let now = OffsetDateTime::now_utc();
+        let mut params = root_params(now, now + TimeDuration::days(1)).unwrap();
+        params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(own.clone());
+        let root = params.self_signed(&key).unwrap();
+
+        let ca = CA::from_pem(&root.pem(), &key.serialize_pem()).unwrap();
+        let node = ca.issue_node_cert("node-1", &[]).unwrap();
+        assert_eq!(key_ids(&pem_der(&node.cert_pem)).1, Some(own.clone()));
+
+        let crl_pem = ca
+            .create_crl_pem(&[], OffsetDateTime::now_utc() + TimeDuration::hours(1))
+            .unwrap();
+        let crl_der = pem_der(&crl_pem);
+        let (_, crl) =
+            x509_parser::revocation_list::CertificateRevocationList::from_der(&crl_der).unwrap();
+        let crl_aki = crl
+            .extensions()
+            .iter()
+            .find_map(|ext| match ext.parsed_extension() {
+                x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(id) => {
+                    id.key_identifier.as_ref().map(|k| k.0.to_vec())
+                }
+                _ => None,
+            });
+        assert_eq!(crl_aki, Some(own.clone()));
+
+        let kp = Arc::new(MlDsaKeyPair::generate_for(PqcDsa::MlDsa65).unwrap());
+        let reissued = CA::reissue_with_mldsa(&root.pem(), &key.serialize_pem(), kp).unwrap();
+        assert_eq!(key_ids(reissued.cert_der()).0, Some(own.clone()));
+        let leaf = reissued.issue_node_cert("node-1", &[]).unwrap();
+        assert_eq!(key_ids(&pem_der(&leaf.cert_pem)).1, Some(own));
     }
 }
