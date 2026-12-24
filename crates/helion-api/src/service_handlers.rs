@@ -1,4 +1,5 @@
-//! Live inference-service lookup — ports `internal/api/handlers_services.go`'s
+//! Live inference-service lookup and list — ports
+//! `internal/api/handlers_services.go`'s `GET /api/services` and
 //! `GET /api/services/{job_id}` to `helion-api`. Issue #109, unblocked once
 //! `ServiceRegistry` (#104) and `ServiceEndpoint::owner_principal` (#107)
 //! landed.
@@ -8,21 +9,10 @@
 //! ([`crate::coordinator_server`]), so a compromised HTTP surface cannot
 //! forge upstream URLs.
 //!
-//! ## Narrower than the Go original
-//!
-//! `GET /api/services` (list, feature 37's per-row filter) isn't ported —
-//! issue #109 scopes this to the single-job lookup only; list is a separate
-//! follow-up if/when needed.
-//!
-//! `updated_at` is reported as raw Unix nanoseconds rather than an RFC3339
-//! string, matching `cluster_handlers`'s `NodeInfo` precedent — this crate
-//! has no `chrono` dependency and adding one for a single timestamp field
-//! isn't worth it for this slice.
-//!
-//! The route uses a trailing wildcard (`/services/{*job_id}`, mirroring
-//! Go's `{job_id...}`) rather than a single path segment: a workflow-leaf
-//! service job's ID is `"<workflowID>/<jobName>"` (issue #39), which a
-//! single-segment match would never match.
+//! The lookup route uses a trailing wildcard (`/api/services/{*job_id}`,
+//! mirroring Go's `{job_id...}`) rather than a single path segment: a
+//! workflow-leaf service job's ID is `"<workflowID>/<jobName>"` (issue #39),
+//! which a single-segment match would never match.
 
 use std::sync::Arc;
 
@@ -36,6 +26,7 @@ use helion_scheduler::service_registry::{ServiceEndpoint, ServiceRegistry};
 use serde::Serialize;
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::cluster_handlers::rfc3339_from_nanos;
 
 #[derive(Clone)]
 pub struct ServiceApiState {
@@ -54,7 +45,8 @@ impl FromRef<ServiceApiState> for AuthState {
 
 pub fn router(state: ServiceApiState) -> Router {
     Router::new()
-        .route("/services/{*job_id}", get(get_service))
+        .route("/api/services", get(list_services))
+        .route("/api/services/{*job_id}", get(get_service))
         .with_state(state)
 }
 
@@ -67,7 +59,13 @@ struct ServiceEndpointResponse {
     health_path: String,
     ready: bool,
     upstream_url: String,
-    updated_at_nanos: i64,
+    updated_at: String,
+}
+
+#[derive(Serialize)]
+struct ServiceListResponse {
+    services: Vec<ServiceEndpointResponse>,
+    total: usize,
 }
 
 #[derive(Serialize)]
@@ -85,16 +83,46 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> axum::respo
         .into_response()
 }
 
+fn not_configured() -> axum::response::Response {
+    error_response(
+        StatusCode::NOT_FOUND,
+        "service registry is not configured on this coordinator",
+    )
+}
+
+/// Every live endpoint the caller may read. Filtering uses
+/// `helion_authz::allow` rather than `authz_check`: a row left out is not a
+/// denied request, so it must write no `authz_deny` audit event.
+async fn list_services(
+    State(state): State<ServiceApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+) -> axum::response::Response {
+    let Some(services) = &state.services else {
+        return not_configured();
+    };
+    let rows: Vec<ServiceEndpointResponse> = services
+        .snapshot()
+        .iter()
+        .filter(|ep| {
+            let res = Resource::service(ep.job_id.clone(), ep.owner_principal.clone());
+            helion_authz::allow(&principal, Action::Read, &res).is_ok()
+        })
+        .map(to_response)
+        .collect();
+    Json(ServiceListResponse {
+        total: rows.len(),
+        services: rows,
+    })
+    .into_response()
+}
+
 async fn get_service(
     State(state): State<ServiceApiState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
     Path(job_id): Path<String>,
 ) -> axum::response::Response {
     let Some(services) = &state.services else {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "service registry is not configured on this coordinator",
-        );
+        return not_configured();
     };
     if job_id.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "job_id is required");
@@ -116,7 +144,7 @@ async fn get_service(
 }
 
 fn to_response(ep: &ServiceEndpoint) -> ServiceEndpointResponse {
-    let updated_at_nanos = ep
+    let nanos = ep
         .updated_at
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
@@ -129,7 +157,7 @@ fn to_response(ep: &ServiceEndpoint) -> ServiceEndpointResponse {
         health_path: ep.health_path.clone(),
         ready: ep.ready,
         upstream_url: build_upstream_url(ep),
-        updated_at_nanos,
+        updated_at: rfc3339_from_nanos(nanos - nanos.rem_euclid(1_000_000)),
     }
 }
 
@@ -274,11 +302,18 @@ mod tests {
         let addr = spawn(state).await;
 
         let resp = auth_client(&token)
-            .get(format!("http://{addr}/services/job-1"))
+            .get(format!("http://{addr}/api/services/job-1"))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), 404);
+        // A wrong path also answers 404, so the message is what shows the
+        // handler ran.
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["error"],
+            "service registry is not configured on this coordinator"
+        );
     }
 
     #[tokio::test]
@@ -291,11 +326,13 @@ mod tests {
         let addr = spawn(state).await;
 
         let resp = auth_client(&token)
-            .get(format!("http://{addr}/services/job-1"))
+            .get(format!("http://{addr}/api/services/job-1"))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), 404);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "no live service for this job");
     }
 
     #[tokio::test]
@@ -309,7 +346,7 @@ mod tests {
         let addr = spawn(state).await;
 
         let resp = auth_client(&token)
-            .get(format!("http://{addr}/services/job-1"))
+            .get(format!("http://{addr}/api/services/job-1"))
             .send()
             .await
             .unwrap();
@@ -327,7 +364,7 @@ mod tests {
         let addr = spawn(state).await;
 
         let resp = auth_client(&token)
-            .get(format!("http://{addr}/services/job-1"))
+            .get(format!("http://{addr}/api/services/job-1"))
             .send()
             .await
             .unwrap();
@@ -348,7 +385,7 @@ mod tests {
         let addr = spawn(state).await;
 
         let resp = auth_client(&token)
-            .get(format!("http://{addr}/services/wf-1/leaf"))
+            .get(format!("http://{addr}/api/services/wf-1/leaf"))
             .send()
             .await
             .unwrap();
@@ -365,10 +402,88 @@ mod tests {
         let addr = spawn(state).await;
 
         let resp = reqwest::Client::new()
-            .get(format!("http://{addr}/services/job-1"))
+            .get(format!("http://{addr}/api/services/job-1"))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), 401);
+    }
+
+    /// Lists as `subject` with `role` against a registry holding `job-a`
+    /// (owned by alice) and `job-b` (owned by bob).
+    async fn list_two_owners(subject: &str, role: &str) -> serde_json::Value {
+        let registry = Arc::new(ServiceRegistry::new());
+        registry.upsert(endpoint("job-a", "10.0.0.5:9090", "user:alice"));
+        registry.upsert(endpoint("job-b", "10.0.0.6:9090", "user:bob"));
+        let (_dir, state, tokens) = open_state(Some(registry));
+        let token = tokens
+            .generate_token(subject, role, helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/api/services"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_services_returns_only_readable_rows() {
+        let body = list_two_owners("alice", "user").await;
+        assert_eq!(body["total"], 1);
+        let rows = body["services"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["job_id"], "job-a");
+    }
+
+    #[tokio::test]
+    async fn list_services_shows_admin_every_row() {
+        let body = list_two_owners("root", "admin").await;
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["services"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_services_is_empty_or_404() {
+        for (services, status, want) in [
+            (
+                Some(Arc::new(ServiceRegistry::new())),
+                200_u16,
+                serde_json::json!({"services": [], "total": 0}),
+            ),
+            (
+                None,
+                404,
+                serde_json::json!({
+                    "error": "service registry is not configured on this coordinator"
+                }),
+            ),
+        ] {
+            let (_dir, state, tokens) = open_state(services);
+            let token = tokens
+                .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+                .unwrap();
+            let addr = spawn(state).await;
+
+            let resp = auth_client(&token)
+                .get(format!("http://{addr}/api/services"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), status);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body, want);
+        }
+    }
+
+    #[test]
+    fn updated_at_is_rfc3339_with_millis() {
+        let mut ep = endpoint("job-1", "10.0.0.5:9090", "");
+        ep.updated_at =
+            SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
+        assert_eq!(to_response(&ep).updated_at, "2023-11-14T22:13:20.123Z");
     }
 }

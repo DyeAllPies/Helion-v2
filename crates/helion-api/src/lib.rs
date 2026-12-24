@@ -28,10 +28,9 @@
 //! not just `job_id` (#77).
 //!
 //! [`service_router`]/[`ServiceApiState`] (#109) covers the read-only
-//! `GET /api/services/{job_id}` lookup against the `ServiceRegistry` writes
-//! land in via `ReportServiceEvent` (#104/#107) — see `service_handlers`'s
-//! module doc comment for what's narrower than the Go original (no list
-//! route in this slice).
+//! `GET /api/services` list and `GET /api/services/{job_id}` lookup against
+//! the `ServiceRegistry` writes land in via `ReportServiceEvent`
+//! (#104/#107) — see `service_handlers`'s module doc comment.
 //!
 //! [`ws_router`]/[`WsApiState`] (#90) covers the WebSocket surface:
 //! `/ws/events` (live fan-out off the [`helion_events::EventBus`] #110/#111
