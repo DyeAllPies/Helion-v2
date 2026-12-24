@@ -129,9 +129,9 @@ a real shared filesystem or cluster.
   missing or unsafe output (symlink, link count over one, not a regular file,
   over 2 GiB) fails the job at once. A store error is retried on
   every poll (10 s) until errors have gone on for ten minutes, then the job
-  fails. A job whose upload cannot start because
-  the stage directory is gone after a restart retries in the same window, then
-  fails.
+  fails. A coordinator restarted without
+  `HELION_SLURM_STAGE_DIR` retries for the same ten minutes, whether the job
+  had finished before the restart or finishes after it, then fails it.
 - No credential, URL or presigned value is put in the script, the job comment
   or the environment; every check runs in the coordinator.
 - Every `local_path` must stay inside the job directory (no `..`, no absolute

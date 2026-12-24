@@ -768,7 +768,8 @@ impl DispatchLoop {
 
     /// A backend reported Succeeded for a job with outputs: the job stays
     /// Running, is marked finished, and its outputs are uploaded before it
-    /// can be Completed. Without a stager or staging directory the job fails.
+    /// can be Completed. Without a stager or staging directory the job waits
+    /// the same give-up window as one finished before the restart.
     fn begin_output_upload(&self, record: &helion_scheduler::record::JobRecord, handle: &str) {
         let id = record.id.as_str();
         if record.status() == JobStatus::Dispatching {
@@ -779,32 +780,6 @@ impl DispatchLoop {
                 tracing::debug!(job_id = id, %err, "poll: running transition refused");
                 return;
             }
-        }
-        let name = record
-            .spec
-            .as_ref()
-            .map(|s| s.backend.as_str())
-            .unwrap_or("");
-        let can_stage = self.stager.is_some()
-            && self
-                .backends
-                .as_ref()
-                .and_then(|r| r.get(name))
-                .and_then(|b| b.stage_dirs())
-                .is_some();
-        if !can_stage {
-            let opts = TransitionOptions {
-                exit_code: 1,
-                err_msg: Some("outputs cannot be uploaded: the backend does not stage".to_string()),
-                ..Default::default()
-            };
-            match self.jobs.transition(id, JobStatus::Failed, opts) {
-                Ok(_) => finish_job(&self.jobs, self.workflows.as_deref(), id, JobStatus::Failed),
-                Err(err) => {
-                    tracing::debug!(job_id = id, %err, "poll: failing the job did not apply")
-                }
-            }
-            return;
         }
         match self.jobs.mark_backend_finished(id, handle) {
             Ok(true) => match self.jobs.get(id) {
@@ -1521,8 +1496,10 @@ fn classify_unschedulable(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helion_scheduler::record::JobRecord;
+    use helion_artifacts::{ArtifactError, LocalStore, Store, Uri};
+    use helion_scheduler::record::{ArtifactBindingRecord, JobRecord};
     use helion_scheduler::scheduler::{NodeSource, RoundRobinPolicy};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tempfile::tempdir;
 
@@ -2513,7 +2490,7 @@ mod tests {
         backend: &str,
         resolved: Vec<helion_scheduler::record::ArtifactOutputRecord>,
     ) -> (tempfile::TempDir, Arc<WorkflowStore>) {
-        use helion_scheduler::record::{ArtifactBindingRecord, JobSpec};
+        use helion_scheduler::record::JobSpec;
         use helion_scheduler::workflow::{Workflow, WorkflowJob};
 
         let a = WorkflowJob::new("a").with_spec(JobSpec {
@@ -2662,8 +2639,6 @@ mod tests {
 
     #[tokio::test]
     async fn from_input_is_staged_for_a_backend_job() {
-        use helion_artifacts::Store as _;
-
         let jobs = new_store();
         let root = tempdir().unwrap();
         let artifacts = tempdir().unwrap();
@@ -2844,5 +2819,505 @@ mod tests {
             workflows.get("wf-1").unwrap().status(),
             helion_scheduler::workflow::WorkflowStatus::Failed
         );
+    }
+
+    // ── backend output upload (#233) ─────────────────────────────────
+
+    /// Submits, and keeps the trait's default of no stage directory.
+    struct PlainBackend;
+
+    impl helion_scheduler::backend::ComputeBackend for PlainBackend {
+        fn submit(&self, _job: &JobRecord) -> Result<String, String> {
+            Ok("h1".to_string())
+        }
+        fn poll(&self, _handle: &str) -> Result<BackendStatus, String> {
+            Ok(BackendStatus::Running)
+        }
+        fn cancel(&self, _handle: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Stages, counts its calls and reports every run as running.
+    struct CountingBackend {
+        dirs: helion_scheduler::backend::StageDirs,
+        submits: AtomicUsize,
+        polls: AtomicUsize,
+    }
+
+    impl CountingBackend {
+        fn new(root: &std::path::Path) -> Self {
+            Self {
+                dirs: stage_dirs_at(root),
+                submits: AtomicUsize::new(0),
+                polls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl helion_scheduler::backend::ComputeBackend for CountingBackend {
+        fn submit(&self, _job: &JobRecord) -> Result<String, String> {
+            self.submits.fetch_add(1, Ordering::SeqCst);
+            Ok("h1".to_string())
+        }
+        fn poll(&self, _handle: &str) -> Result<BackendStatus, String> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Ok(BackendStatus::Running)
+        }
+        fn cancel(&self, _handle: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn stage_dirs(&self) -> Option<helion_scheduler::backend::StageDirs> {
+            Some(self.dirs.clone())
+        }
+    }
+
+    /// Stages and reports every run as succeeded.
+    struct SucceededBackend {
+        dirs: helion_scheduler::backend::StageDirs,
+    }
+
+    impl helion_scheduler::backend::ComputeBackend for SucceededBackend {
+        fn submit(&self, _job: &JobRecord) -> Result<String, String> {
+            Ok("h1".to_string())
+        }
+        fn poll(&self, _handle: &str) -> Result<BackendStatus, String> {
+            Ok(BackendStatus::Succeeded)
+        }
+        fn cancel(&self, _handle: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn stage_dirs(&self) -> Option<helion_scheduler::backend::StageDirs> {
+            Some(self.dirs.clone())
+        }
+    }
+
+    /// A store whose first `put` fails.
+    struct FlakyStore {
+        inner: LocalStore,
+        failed: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for FlakyStore {
+        async fn put(
+            &self,
+            key: &str,
+            reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            size: Option<u64>,
+        ) -> helion_artifacts::Result<Uri> {
+            if !self.failed.swap(true, Ordering::SeqCst) {
+                return Err(ArtifactError::Other("store is down".to_string()));
+            }
+            self.inner.put(key, reader, size).await
+        }
+        async fn get(
+            &self,
+            uri: &Uri,
+        ) -> helion_artifacts::Result<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>> {
+            self.inner.get(uri).await
+        }
+        async fn stat(&self, uri: &Uri) -> helion_artifacts::Result<helion_artifacts::Metadata> {
+            self.inner.stat(uri).await
+        }
+        async fn delete(&self, uri: &Uri) -> helion_artifacts::Result<()> {
+            self.inner.delete(uri).await
+        }
+    }
+
+    /// A store whose `put` waits for a permit of `gate`.
+    struct GatedStore {
+        inner: LocalStore,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for GatedStore {
+        async fn put(
+            &self,
+            key: &str,
+            reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            size: Option<u64>,
+        ) -> helion_artifacts::Result<Uri> {
+            let _permit = self.gate.acquire().await.unwrap();
+            self.inner.put(key, reader, size).await
+        }
+        async fn get(
+            &self,
+            uri: &Uri,
+        ) -> helion_artifacts::Result<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>> {
+            self.inner.get(uri).await
+        }
+        async fn stat(&self, uri: &Uri) -> helion_artifacts::Result<helion_artifacts::Metadata> {
+            self.inner.stat(uri).await
+        }
+        async fn delete(&self, uri: &Uri) -> helion_artifacts::Result<()> {
+            self.inner.delete(uri).await
+        }
+    }
+
+    fn stage_dirs_at(root: &std::path::Path) -> helion_scheduler::backend::StageDirs {
+        helion_scheduler::backend::StageDirs {
+            coordinator: root.to_path_buf(),
+            backend: root.to_path_buf(),
+        }
+    }
+
+    async fn local_store(dir: &std::path::Path) -> LocalStore {
+        LocalStore::new(dir.to_str().unwrap()).await.unwrap()
+    }
+
+    fn submit_backend_job(
+        jobs: &JobStore,
+        id: &str,
+        inputs: Vec<ArtifactBindingRecord>,
+        outputs: Vec<ArtifactBindingRecord>,
+    ) {
+        let mut record = JobRecord::new(id);
+        record.spec = Some(helion_scheduler::record::JobSpec {
+            backend: "fake".to_string(),
+            inputs,
+            outputs,
+            ..Default::default()
+        });
+        jobs.submit_record(record).unwrap();
+    }
+
+    fn model_output() -> Vec<ArtifactBindingRecord> {
+        vec![ArtifactBindingRecord {
+            name: "MODEL".to_string(),
+            local_path: Some("out/model.bin".to_string()),
+            ..Default::default()
+        }]
+    }
+
+    /// A loop whose one backend is `fake`. A second one over the same `jobs`
+    /// stands for a restarted coordinator.
+    fn backend_loop(
+        jobs: &Arc<JobStore>,
+        backend: Arc<dyn helion_scheduler::backend::ComputeBackend>,
+        store: Arc<dyn Store>,
+    ) -> DispatchLoop {
+        let mut backends = BackendRegistry::new();
+        backends.register("fake", backend);
+        let source = Arc::new(FakeSource { nodes: vec![] });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        DispatchLoop::new(
+            Arc::clone(jobs),
+            scheduler,
+            Arc::new(RecordingDispatcher::default()) as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        )
+        .with_artifact_store(store)
+        .with_backends(Arc::new(backends))
+    }
+
+    /// Dispatches what is pending and waits until job `id` holds its handle.
+    async fn submit_and_wait(loop_: &DispatchLoop, id: &str) {
+        loop_.dispatch_pending().await;
+        wait_until("the backend handle", || {
+            !loop_.jobs.get(id).unwrap().backend_handle.is_empty()
+        })
+        .await;
+    }
+
+    fn write_model(root: &std::path::Path, jobs: &JobStore, id: &str) {
+        let out = root
+            .join(backend_stage::job_dir_name(&jobs.get(id).unwrap()))
+            .join("out/model.bin");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, b"model").unwrap();
+    }
+
+    fn status_of(jobs: &JobStore, id: &str) -> JobStatus {
+        jobs.get(id).unwrap().status()
+    }
+
+    fn upload_error_count(loop_: &DispatchLoop, id: &str, handle: &str) -> Option<u32> {
+        let map = loop_.upload_errors.lock().unwrap();
+        map.get(&(id.to_string(), handle.to_string()))
+            .map(|e| e.count)
+    }
+
+    /// One error short of giving up, the first of them `age` old.
+    fn seed_upload_errors(loop_: &DispatchLoop, id: &str, handle: &str, age: Duration) {
+        let first = std::time::Instant::now()
+            .checked_sub(age)
+            .expect("monotonic clock younger than the age");
+        loop_.upload_errors.lock().unwrap().insert(
+            (id.to_string(), handle.to_string()),
+            PollErrors {
+                count: 9,
+                first,
+                last_err: String::new(),
+            },
+        );
+    }
+
+    /// An age at which the give-up window has passed.
+    const PAST_WINDOW: Duration = POLL_ERROR_GIVE_UP_AFTER.saturating_add(Duration::from_secs(1));
+
+    /// Job `j1`, submitted by one loop, then a loop over the same records
+    /// whose backend has no stage directory.
+    async fn restarted_without_stage_dir() -> (DispatchLoop, [tempfile::TempDir; 2]) {
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        submit_backend_job(&jobs, "j1", vec![], model_output());
+        let first = backend_loop(
+            &jobs,
+            Arc::new(StagingBackend {
+                dirs: stage_dirs_at(root.path()),
+            }),
+            Arc::new(local_store(artifacts.path()).await),
+        );
+        submit_and_wait(&first, "j1").await;
+        let second = backend_loop(
+            &jobs,
+            Arc::new(PlainBackend),
+            Arc::new(local_store(artifacts.path()).await),
+        );
+        (second, [root, artifacts])
+    }
+
+    #[tokio::test]
+    async fn finished_job_without_stage_dir_after_restart_stays_running() {
+        let (loop_, _dirs) = restarted_without_stage_dir().await;
+
+        loop_.apply_backend_status("j1", "h1", BackendStatus::Succeeded);
+
+        let job = loop_.jobs.get("j1").unwrap();
+        assert_eq!(job.status(), JobStatus::Running);
+        assert!(job.backend_finished);
+        assert_eq!(upload_error_count(&loop_, "j1", "h1"), Some(1));
+    }
+
+    #[tokio::test]
+    async fn finished_job_without_stage_dir_fails_after_window() {
+        let (loop_, _dirs) = restarted_without_stage_dir().await;
+        seed_upload_errors(&loop_, "j1", "h1", PAST_WINDOW);
+
+        loop_.apply_backend_status("j1", "h1", BackendStatus::Succeeded);
+
+        let job = loop_.jobs.get("j1").unwrap();
+        assert_eq!(job.status(), JobStatus::Failed);
+        let error = job.error.unwrap_or_default();
+        assert!(error.contains("outputs not uploaded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn finished_job_without_stage_dir_stays_running_inside_the_window() {
+        let (loop_, _dirs) = restarted_without_stage_dir().await;
+        seed_upload_errors(&loop_, "j1", "h1", Duration::ZERO);
+
+        loop_.apply_backend_status("j1", "h1", BackendStatus::Succeeded);
+
+        assert_eq!(status_of(&loop_.jobs, "j1"), JobStatus::Running);
+        assert_eq!(upload_error_count(&loop_, "j1", "h1"), Some(10));
+    }
+
+    #[tokio::test]
+    async fn upload_error_count_is_per_backend_handle() {
+        let (loop_, _dirs) = restarted_without_stage_dir().await;
+        seed_upload_errors(&loop_, "j1", "h0", PAST_WINDOW);
+
+        loop_.apply_backend_status("j1", "h1", BackendStatus::Succeeded);
+
+        assert_eq!(status_of(&loop_.jobs, "j1"), JobStatus::Running);
+        assert_eq!(upload_error_count(&loop_, "j1", "h1"), Some(1));
+    }
+
+    #[tokio::test]
+    async fn stage_in_failure_fails_job_without_submit() {
+        use helion_artifacts::KeyUrier as _;
+
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        let store = local_store(artifacts.path()).await;
+        let missing = store.uri_for_key("jobs/none/x").unwrap();
+        let input = ArtifactBindingRecord {
+            name: "IN".to_string(),
+            uri: Some(missing.0),
+            local_path: Some("in/x".to_string()),
+            ..Default::default()
+        };
+        submit_backend_job(&jobs, "j1", vec![input], vec![]);
+        let backend = Arc::new(CountingBackend::new(root.path()));
+        let loop_ = backend_loop(&jobs, backend.clone(), Arc::new(store));
+
+        loop_.dispatch_pending().await;
+        wait_until("the job to fail", || {
+            status_of(&jobs, "j1") == JobStatus::Failed
+        })
+        .await;
+
+        let error = jobs.get("j1").unwrap().error.unwrap_or_default();
+        assert!(error.contains("stage-in failed"), "{error}");
+        assert_eq!(backend.submits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn job_with_missing_output_fails_and_is_never_completed() {
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        submit_backend_job(&jobs, "j1", vec![], model_output());
+        let loop_ = backend_loop(
+            &jobs,
+            Arc::new(StagingBackend {
+                dirs: stage_dirs_at(root.path()),
+            }),
+            Arc::new(local_store(artifacts.path()).await),
+        );
+        submit_and_wait(&loop_, "j1").await;
+
+        loop_.apply_backend_status("j1", "h1", BackendStatus::Succeeded);
+        wait_until("the job to end", || status_of(&jobs, "j1").is_terminal()).await;
+
+        let job = jobs.get("j1").unwrap();
+        assert_eq!(job.status(), JobStatus::Failed);
+        let error = job.error.unwrap_or_default();
+        assert!(error.contains("outputs not uploaded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn success_with_outputs_records_them_then_completes() {
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        submit_backend_job(&jobs, "j1", vec![], model_output());
+        let loop_ = backend_loop(
+            &jobs,
+            Arc::new(StagingBackend {
+                dirs: stage_dirs_at(root.path()),
+            }),
+            Arc::new(local_store(artifacts.path()).await),
+        );
+        submit_and_wait(&loop_, "j1").await;
+        write_model(root.path(), &jobs, "j1");
+
+        loop_.apply_backend_status("j1", "h1", BackendStatus::Succeeded);
+        wait_until("the job to complete", || {
+            status_of(&jobs, "j1") == JobStatus::Completed
+        })
+        .await;
+
+        let outputs = jobs.get("j1").unwrap().spec.unwrap().resolved_outputs;
+        assert_eq!(outputs.len(), 1);
+        assert!(
+            outputs[0].uri.ends_with("jobs/j1/out/model.bin"),
+            "{}",
+            outputs[0].uri
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_after_success_retries_upload_without_polling() {
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        submit_backend_job(&jobs, "j1", vec![], model_output());
+        let first = backend_loop(
+            &jobs,
+            Arc::new(StagingBackend {
+                dirs: stage_dirs_at(root.path()),
+            }),
+            Arc::new(local_store(artifacts.path()).await),
+        );
+        submit_and_wait(&first, "j1").await;
+        write_model(root.path(), &jobs, "j1");
+        jobs.transition("j1", JobStatus::Running, TransitionOptions::default())
+            .unwrap();
+        assert!(jobs.mark_backend_finished("j1", "h1").unwrap());
+
+        let backend = Arc::new(CountingBackend::new(root.path()));
+        let second = backend_loop(
+            &jobs,
+            backend.clone(),
+            Arc::new(local_store(artifacts.path()).await),
+        );
+        second.poll_backends(&mut HashMap::new()).await;
+        wait_until("the job to complete", || {
+            status_of(&jobs, "j1") == JobStatus::Completed
+        })
+        .await;
+
+        assert_eq!(backend.polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn transient_upload_error_is_retried() {
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        submit_backend_job(&jobs, "j1", vec![], model_output());
+        let store = FlakyStore {
+            inner: local_store(artifacts.path()).await,
+            failed: AtomicBool::new(false),
+        };
+        let loop_ = backend_loop(
+            &jobs,
+            Arc::new(StagingBackend {
+                dirs: stage_dirs_at(root.path()),
+            }),
+            Arc::new(store),
+        );
+        submit_and_wait(&loop_, "j1").await;
+        write_model(root.path(), &jobs, "j1");
+
+        loop_.apply_backend_status("j1", "h1", BackendStatus::Succeeded);
+        // A second upload is ignored until the first one's guard has dropped.
+        wait_until("the upload error to be counted", || {
+            upload_error_count(&loop_, "j1", "h1").is_some()
+                && loop_.finalizing.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(status_of(&jobs, "j1"), JobStatus::Running);
+
+        loop_.poll_backends(&mut HashMap::new()).await;
+        wait_until("the job to complete", || {
+            status_of(&jobs, "j1") == JobStatus::Completed
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_upload_does_not_hold_other_polls() {
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        submit_backend_job(&jobs, "a", vec![], model_output());
+        submit_backend_job(&jobs, "b", vec![], vec![]);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let store = GatedStore {
+            inner: local_store(artifacts.path()).await,
+            gate: Arc::clone(&gate),
+        };
+        let loop_ = backend_loop(
+            &jobs,
+            Arc::new(SucceededBackend {
+                dirs: stage_dirs_at(root.path()),
+            }),
+            Arc::new(store),
+        );
+        submit_and_wait(&loop_, "a").await;
+        submit_and_wait(&loop_, "b").await;
+        write_model(root.path(), &jobs, "a");
+
+        // Opens the gate even if the upload runs inline, so this cannot hang.
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            gate.add_permits(16);
+        });
+        loop_.poll_backends(&mut HashMap::new()).await;
+        assert_eq!(status_of(&jobs, "b"), JobStatus::Completed);
+        assert_ne!(status_of(&jobs, "a"), JobStatus::Completed);
+
+        wait_until("job a to complete", || {
+            status_of(&jobs, "a") == JobStatus::Completed
+        })
+        .await;
+        opener.join().unwrap();
     }
 }
