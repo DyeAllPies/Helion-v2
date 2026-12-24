@@ -94,11 +94,15 @@ below.
 2. **Export environment.**
 
    ```bash
-   export HELION_API_URL=http://127.0.0.1:8080
+   export HELION_API_URL=https://127.0.0.1:8080
+   mkdir -p state
+   docker exec helion-coordinator cat /app/state/ca.pem > state/ca.pem
+   export HELION_CA_FILE="$PWD/state/ca.pem"   # submit.py checks the certificate against this
+   export CURL_CA_BUNDLE="$HELION_CA_FILE"     # so do the curl commands below
    # Jobs running inside the cluster reach the coordinator via the
    # internal DNS name, not 127.0.0.1 — submit.py injects this into
    # every job's env block so register.py can call back.
-   export HELION_JOB_API_URL=http://coordinator:8080
+   export HELION_JOB_API_URL=https://helion-coordinator:8080
    export HELION_TOKEN=$(docker exec helion-coordinator cat /app/state/root-token)
    ```
 

@@ -54,7 +54,7 @@ async function ensureWorkflow(token: string): Promise<void> {
   // train ‖ baseline fork (feature 42) and workflow-level tags
   // (feature 40b).
   const jobEnv = {
-    HELION_API_URL: 'https://coordinator:8080',
+    HELION_API_URL: 'https://helion-coordinator:8080',
     HELION_CA_FILE: '/app/state/ca.pem',
     HELION_TOKEN:   token,
   };

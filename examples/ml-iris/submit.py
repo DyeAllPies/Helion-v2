@@ -8,7 +8,7 @@ one folder, one-command run.
 
 Usage
 -----
-    HELION_COORDINATOR=http://127.0.0.1:8080 \
+    HELION_COORDINATOR=https://127.0.0.1:8080 \
     HELION_TOKEN=<bearer> \
         python submit.py workflow.yaml
 
@@ -278,7 +278,7 @@ def main() -> int:
     # to the coordinator. Defaults to HELION_API_URL (host-visible)
     # but for docker-compose demos the submitter runs on the host
     # and the jobs run in-cluster, so the container-visible URL
-    # (e.g. http://coordinator:8080) needs to be different.
+    # (e.g. https://helion-coordinator:8080) needs to be different.
     job_api_url = os.environ.get("HELION_JOB_API_URL") or base
 
     # Security: mint a workflow-scoped `job`-role token for the jobs

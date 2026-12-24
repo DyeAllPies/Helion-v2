@@ -47,15 +47,15 @@ log. Design invariant: never updated, never deleted in normal operation.
 ```bash
 # Paginated events
 curl -H "Authorization: Bearer $ROOT_TOKEN" \
-  "https://coordinator:8443/audit?page=1&size=50"
+  "https://helion-coordinator:8443/audit?page=1&size=50"
 
 # Filter by type
 curl -H "Authorization: Bearer $ROOT_TOKEN" \
-  "https://coordinator:8443/audit?type=job_submit"
+  "https://helion-coordinator:8443/audit?type=job_submit"
 
 # Count by type
 curl -H "Authorization: Bearer $ROOT_TOKEN" \
-  "https://coordinator:8443/audit" | jq '.events[] | .type' | sort | uniq -c
+  "https://helion-coordinator:8443/audit" | jq '.events[] | .type' | sort | uniq -c
 ```
 
 Response:

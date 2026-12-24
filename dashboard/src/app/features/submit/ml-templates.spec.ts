@@ -55,6 +55,15 @@ describe('ML workflow templates', () => {
     }
   });
 
+  it('every job calls the coordinator over TLS by a certificate name', () => {
+    // register.py calls back from inside the cluster: the host has to be a
+    // name the coordinator's certificate carries, checked against its CA.
+    for (const job of [...IRIS_TEMPLATE.jobs, ...MNIST_TEMPLATE.jobs]) {
+      expect(job.env?.['HELION_API_URL']).toBe('https://helion-coordinator:8080');
+      expect(job.env?.['HELION_CA_FILE']).toBe('/app/state/ca.pem');
+    }
+  });
+
   it('every mnist job carries PATH in env (Rust runtime env_clears)', () => {
     // Regression guard for the bug we hit shipping feature 21:
     // the Rust runtime env_clear()s before spawn, so PATH has to

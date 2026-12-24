@@ -41,14 +41,14 @@ Use the root token to issue short-lived, role-scoped tokens for operators or ser
 
 ```bash
 # Issue an admin token valid for 8 hours (default)
-curl -s -X POST https://coordinator:8443/admin/tokens \
+curl -s -X POST https://helion-coordinator:8443/admin/tokens \
   -H "Authorization: Bearer $ROOT_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"subject":"alice","role":"admin","ttl_hours":8}' \
   | jq -r .token
 
 # Issue a node-role token valid for 1 hour
-curl -s -X POST https://coordinator:8443/admin/tokens \
+curl -s -X POST https://helion-coordinator:8443/admin/tokens \
   -H "Authorization: Bearer $ROOT_TOKEN" \
   -d '{"subject":"ci-runner","role":"node","ttl_hours":1}' \
   | jq -r .token
@@ -63,13 +63,13 @@ Maximum TTL: 720 hours (30 days).
 
 ```bash
 # REST API
-curl -H "Authorization: Bearer $ROOT_TOKEN" https://coordinator:8443/jobs
+curl -H "Authorization: Bearer $ROOT_TOKEN" https://helion-coordinator:8443/jobs
 
 # WebSocket (first-message auth — token sent as first frame after connect)
 # The client sends {"type":"auth","token":"<jwt>"} immediately after the
 # WebSocket handshake completes. The server validates and replies with
 # {"type":"auth_ok"} before streaming data. Tokens never appear in URLs.
-wscat -c "wss://coordinator:8443/ws/metrics"
+wscat -c "wss://helion-coordinator:8443/ws/metrics"
 # then send: {"type":"auth","token":"$ROOT_TOKEN"}
 ```
 
@@ -85,7 +85,7 @@ for JTI presence on every call — if the record is absent the token is rejected
 JTI=$(echo $TOKEN | cut -d. -f2 | base64 -d 2>/dev/null | jq -r .jti)
 
 # Revoke immediately via the API (admin role required)
-curl -s -X DELETE https://coordinator:8443/admin/tokens/$JTI \
+curl -s -X DELETE https://helion-coordinator:8443/admin/tokens/$JTI \
   -H "Authorization: Bearer $ROOT_TOKEN"
 ```
 
@@ -94,7 +94,7 @@ curl -s -X DELETE https://coordinator:8443/admin/tokens/$JTI \
 ```bash
 START=$(date +%s%3N)
 # revoke ...
-curl -H "Authorization: Bearer $TOKEN" https://coordinator:8443/jobs
+curl -H "Authorization: Bearer $TOKEN" https://helion-coordinator:8443/jobs
 END=$(date +%s%3N)
 echo "Rejection latency: $((END - START)) ms"
 # Expected: < 1000 ms

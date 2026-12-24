@@ -109,7 +109,7 @@ wait
 # First ~10 jobs succeed (burst); sustained rate limited to 10 jobs/s.
 # Check audit:
 curl -H "Authorization: Bearer $ROOT_TOKEN" \
-  "https://coordinator:8443/audit?type=rate_limit_hit"
+  "https://helion-coordinator:8443/audit?type=rate_limit_hit"
 ```
 
 ## 3. REST API surface

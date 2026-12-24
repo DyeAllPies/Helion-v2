@@ -165,14 +165,6 @@ func main() {
 	}
 
 	// ── coordinator registration ───────────────────────────────────────────────
-	coordinatorName := "coordinator"
-	client, err := grpcclient.New(coordinatorAddr, coordinatorName, bundle)
-	if err != nil {
-		log.Error("dial coordinator", slog.Any("err", err))
-		os.Exit(1)
-	}
-	defer client.Close()
-
 	regCtx, regCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer regCancel()
 	nodeLabels := gatherNodeLabels()
@@ -181,23 +173,15 @@ func main() {
 			slog.Int("count", len(nodeLabels)),
 			slog.Any("labels", nodeLabels))
 	}
-	regResp, err := client.RegisterWithLabels(regCtx, nodeID, nodeAddr, nodeLabels)
+	// joinCoordinator also puts the signed certificate into bundle, which
+	// the node's own listener reads below.
+	client, err := joinCoordinator(regCtx, coordinatorAddr, bundle, nodeID, nodeAddr, nodeLabels, log)
 	if err != nil {
-		log.Error("register with coordinator", slog.Any("err", err))
+		log.Error("join coordinator", slog.Any("err", err))
 		os.Exit(1)
 	}
-
-	// AUDIT 2026-04-12-01/H1: if the coordinator returned a signed certificate,
-	// use it for the node's gRPC server so the coordinator can verify the
-	// node's cert during dispatch (proper CA chain verification).
-	if payload := regResp.GetSignedCertificate(); len(payload) > 0 {
-		certPEM, keyPEM := splitCertKeyPEM(payload)
-		if len(certPEM) > 0 && len(keyPEM) > 0 {
-			bundle.CertPEM = certPEM
-			bundle.KeyPEM = keyPEM
-			log.Info("using coordinator-signed certificate for gRPC server")
-		}
-	}
+	// Deferred after the join so it closes the client in use.
+	defer client.Close()
 
 	// Heartbeat interval is fixed at 10 s; full negotiation is a Phase 5 item
 	// (certificate rotation / coordinator-driven config).

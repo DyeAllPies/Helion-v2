@@ -27,7 +27,8 @@ import { SubmitWorkflowRequest } from '../../shared/models';
 // operators must pre-populate the env themselves). PATH is
 // needed because the Rust runtime env_clear()s.
 const JOB_ENV_BASE = {
-  HELION_API_URL: 'http://coordinator:8080',
+  HELION_API_URL: 'https://helion-coordinator:8080',
+  HELION_CA_FILE: '/app/state/ca.pem',
   PATH: '/usr/local/bin:/usr/bin:/bin',
 } as const;
 

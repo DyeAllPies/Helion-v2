@@ -100,7 +100,7 @@ function buildMnistWorkflowBody(token: string): {
     // register.py trust the CA pinned via HELION_CA_FILE (see
     // ssl._ssl_context() in each). No system trust store, no
     // insecure skip.
-    HELION_API_URL: 'https://coordinator:8080',
+    HELION_API_URL: 'https://helion-coordinator:8080',
     HELION_CA_FILE: '/app/state/ca.pem',
     HELION_TOKEN:   token,
     // Rust runtime env_clear()s before spawn; python resolves

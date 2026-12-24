@@ -110,8 +110,12 @@ COMPOSE_PROFILES=analytics,ml docker compose \
 
 # 2. Submit. submit.py injects a workflow-scoped `job`-role token
 #    (not the root admin token) into each job's env.
-export HELION_API_URL=http://127.0.0.1:8080
-export HELION_JOB_API_URL=http://coordinator:8080
+export HELION_API_URL=https://127.0.0.1:8080
+mkdir -p state
+docker exec helion-coordinator cat /app/state/ca.pem > state/ca.pem
+export HELION_CA_FILE="$PWD/state/ca.pem"   # submit.py checks the certificate against this
+export CURL_CA_BUNDLE="$HELION_CA_FILE"     # so do the curl commands below
+export HELION_JOB_API_URL=https://helion-coordinator:8080
 export HELION_TOKEN=$(docker exec helion-coordinator cat /app/state/root-token)
 cd examples/ml-iris
 python submit.py workflow.yaml
@@ -282,7 +286,8 @@ register / delete.
 ```bash
 curl -X POST -H "Authorization: Bearer $HELION_TOKEN" \
   -H "Content-Type: application/json" \
-  http://coordinator:8080/api/datasets -d '{
+  --cacert "$HELION_CA_FILE" \
+  "$HELION_API_URL/api/datasets" -d '{
   "name":    "iris",
   "version": "v1",
   "uri":     "s3://helion/jobs/iris-wf-1/ingest/raw.csv",
@@ -297,7 +302,8 @@ curl -X POST -H "Authorization: Bearer $HELION_TOKEN" \
 ```bash
 curl -X POST -H "Authorization: Bearer $HELION_TOKEN" \
   -H "Content-Type: application/json" \
-  http://coordinator:8080/api/models -d '{
+  --cacert "$HELION_CA_FILE" \
+  "$HELION_API_URL/api/models" -d '{
   "name":         "iris-logreg",
   "version":      "v1",
   "uri":          "s3://helion/jobs/iris-wf-1/train/model.joblib",

@@ -66,8 +66,12 @@ node overlay — it also covers MNIST.
 
 ```bash
 # 2. Export environment
-export HELION_API_URL=http://127.0.0.1:8080
-export HELION_JOB_API_URL=http://coordinator:8080
+export HELION_API_URL=https://127.0.0.1:8080
+mkdir -p state
+docker exec helion-coordinator cat /app/state/ca.pem > state/ca.pem
+export HELION_CA_FILE="$PWD/state/ca.pem"   # submit.py checks the certificate against this
+export CURL_CA_BUNDLE="$HELION_CA_FILE"     # so do the curl commands below
+export HELION_JOB_API_URL=https://helion-coordinator:8080
 export HELION_TOKEN=$(docker exec helion-coordinator cat /app/state/root-token)
 
 # 3. Submit the workflow

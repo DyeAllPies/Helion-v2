@@ -9,8 +9,8 @@ to /workflows.
 
 Usage
 -----
-    HELION_API_URL=http://127.0.0.1:8080            # submitter's own use
-    HELION_JOB_API_URL=http://coordinator:8080      # injected into job env
+    HELION_API_URL=https://127.0.0.1:8080           # submitter's own use
+    HELION_JOB_API_URL=https://helion-coordinator:8080  # injected into job env
     HELION_TOKEN=<bearer>                           # operator's admin token
         python submit.py workflow.yaml
 
@@ -54,7 +54,7 @@ def _ssl_context() -> "ssl.SSLContext | None":
     """Build a strict SSL context pinned to HELION_CA_FILE.
 
     Feature 39 flipped the coordinator REST listener to TLS-on; the
-    E2E + iris overlays run `https://coordinator:8080`, and plain-HTTP
+    E2E + iris overlays run `https://helion-coordinator:8080`, and plain-HTTP
     requests against the same port return 400. Returns None when
     HELION_CA_FILE is unset or missing so local dev against a
     publicly-trusted CA still works via the system trust store. Kept

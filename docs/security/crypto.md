@@ -249,7 +249,7 @@ curl -X POST \
   -H "Authorization: Bearer $ROOT_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"reason": "security incident"}' \
-  https://coordinator:8443/admin/nodes/{nodeID}/revoke
+  https://helion-coordinator:8443/admin/nodes/{nodeID}/revoke
 
 # Expected: {"success": true, "message": "node revoked"}
 ```

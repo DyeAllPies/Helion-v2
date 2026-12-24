@@ -16,7 +16,7 @@ pointer that makes `GET /workflows/{id}/lineage` light up the DAG.
 
 Environment
 -----------
-HELION_COORDINATOR           Coordinator REST base URL (e.g. http://coordinator:8080).
+HELION_COORDINATOR           Coordinator REST base URL (e.g. https://helion-coordinator:8080).
 HELION_TOKEN                 JWT bearer for the authenticated API calls.
 HELION_WORKFLOW_ID           The parent workflow's ID. Set in the workflow
                              YAML's `env:` block for this job; register.py
@@ -52,7 +52,7 @@ def _ssl_context() -> ssl.SSLContext | None:
     """Build a strict SSL context pinned to HELION_CA_FILE.
 
     Feature 39 flipped the coordinator REST listener to TLS-on; the
-    E2E / iris overlays now run `https://coordinator:8080`, and
+    E2E / iris overlays now run `https://helion-coordinator:8080`, and
     plain-HTTP requests to the same port return 400. Scripts running
     inside node containers read the self-signed CA from
     /app/state/ca.pem (the shared state volume). Returning None when
@@ -169,10 +169,10 @@ def _api_base() -> str | None:
     """Resolve the coordinator HTTP URL.
 
     HELION_API_URL is preferred; it's an explicit HTTP URL
-    (e.g. http://coordinator:8080). Falls back to
+    (e.g. https://helion-coordinator:8080). Falls back to
     HELION_COORDINATOR only when that value already looks like
     a URL (from the host side of the demo, where operators set
-    it to http://127.0.0.1:8080). Inside the node container
+    it to https://127.0.0.1:8080). Inside the node container
     HELION_COORDINATOR is a gRPC host:port and can't be used
     as an HTTP base — HELION_API_URL is the supported split.
     """

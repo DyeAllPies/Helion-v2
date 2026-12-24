@@ -54,7 +54,7 @@ the exact section that owns the feature.
 | `HELION_NODE_CERT_TTL_HOURS` | Coordinator | `24` | Node certificate lifetime (renewed on each Register). |
 | `HELION_NODE_PINS` | Coordinator | _(unset)_ | Pre-configured cert pins `nodeID:sha256hex,…`; applies to a certificate a Register carries. |
 | `HELION_CA_FILE` | All | _(unset)_ | Path to the coordinator CA PEM for in-cluster TLS. |
-| `HELION_EXTRA_SANS` | Coordinator | _(unset)_ | Comma-separated extra SANs added to the coordinator's REST cert. |
+| `HELION_EXTRA_SANS` | Coordinator | _(unset)_ | Go coordinator only. Comma-separated extra names added to its certificate. The Rust coordinator refuses to start when it is set: its certificate carries `helion-coordinator` (or `HELION_COORDINATOR_IDENTITY`), `localhost`, `127.0.0.1` and `::1`, and clients must use one of those names. |
 | `HELION_ALLOW_PLAINTEXT_DISPATCH` | Coordinator, Node | `0` | Development only. `1` allows plaintext `http://` node addresses on dispatch (coordinator) and dispatch without a node certificate (node); logs a warning. `HELION_PQC_REQUIRED` wins over it. |
 | `HELION_NODE_JOIN_TOKEN` | Coordinator, Node | _(unset)_ | Secret a new node id needs to enrol; 32 or more visible ASCII characters, sent only over TLS. Generate with `openssl rand -hex 32`. |
 | `HELION_ALLOW_OPEN_REGISTRATION` | Coordinator | `0` | Development only. `1` admits new node ids with no token; the coordinator refuses to start with it and a token both set. |

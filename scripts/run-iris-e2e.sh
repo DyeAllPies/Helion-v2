@@ -120,7 +120,7 @@ log "[2/6] Submitting iris workflow..."
 SUBMIT_OUTPUT=$(cd "$ROOT_DIR/examples/ml-iris" && \
   HELION_API_URL="$API_URL" \
   HELION_CA_FILE="$CA_PEM" \
-  HELION_JOB_API_URL=https://coordinator:8080 \
+  HELION_JOB_API_URL=https://helion-coordinator:8080 \
   HELION_TOKEN="$TOKEN" \
   python submit.py workflow.yaml 2>&1 || true)
 if echo "$SUBMIT_OUTPUT" | grep -q "submitted: id=iris-wf-1"; then

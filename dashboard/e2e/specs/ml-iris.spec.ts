@@ -123,7 +123,7 @@ async function getWorkflow(token: string): Promise<WorkflowResp | null> {
 }
 
 /**
- * POST the iris workflow. Uses HELION_API_URL=http://coordinator:8080
+ * POST the iris workflow. Uses HELION_API_URL=https://helion-coordinator:8080
  * in each job's env so register.py can call back from inside the
  * cluster. Hardcoded to match examples/ml-iris/workflow.yaml; if
  * that file changes, re-sync this fixture.
@@ -134,7 +134,7 @@ async function submitIrisWorkflow(token: string): Promise<void> {
   // caller pin the self-signed CA via HELION_CA_FILE (mirrors
   // examples/ml-mnist/register.py).
   const jobEnv = {
-    HELION_API_URL: 'https://coordinator:8080',
+    HELION_API_URL: 'https://helion-coordinator:8080',
     HELION_CA_FILE: '/app/state/ca.pem',
     HELION_TOKEN: token,
   };
