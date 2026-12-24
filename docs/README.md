@@ -128,7 +128,8 @@ the build.
   isolation, suitable for local development.
 - **Resource limits enforced only by the Rust runtime.** `memory_bytes` and
   `cpu_quota_us` are honoured by `HELION_RUNTIME=rust`. The Go runtime
-  ignores them.
+  refuses a job that asks for them unless `HELION_RUNTIME_LIMITS=best-effort`,
+  and then runs it without them.
 
 ## Where audits and feature specs live
 

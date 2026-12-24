@@ -2,8 +2,9 @@
 //
 // GoRuntime is the default Runtime implementation. It executes jobs as plain
 // OS subprocesses with no namespace isolation, cgroup limits, or seccomp
-// filtering. Use it in development or when the Rust runtime binary is not
-// available.
+// filtering. A job that asks for resource limits is therefore refused unless
+// HELION_RUNTIME_LIMITS=best-effort. Use it in development or when the Rust
+// runtime binary is not available.
 
 package runtime
 
@@ -40,6 +41,11 @@ type GoRuntime struct {
 	// Populated from HELION_ALLOWED_COMMANDS at construction time.
 	allowedCommands map[string]struct{}
 
+	// limitsBestEffort is the operator's HELION_RUNTIME_LIMITS=best-effort.
+	// This runtime applies no resource limits, so without it Run refuses a
+	// job that asks for one.
+	limitsBestEffort bool
+
 	// gpus tracks which whole-GPU device indices are currently claimed
 	// by a running job on this node. nil means "GPU scheduling disabled"
 	// (e.g. CPU-only node, or pre-GPU-slice binary) — a job that
@@ -48,8 +54,9 @@ type GoRuntime struct {
 }
 
 // NewGoRuntime returns a GoRuntime ready to execute jobs. It reads
-// HELION_DEFAULT_TIMEOUT_SEC and HELION_ALLOWED_COMMANDS from the environment
-// once at construction; subsequent env changes do not affect the instance.
+// HELION_DEFAULT_TIMEOUT_SEC, HELION_ALLOWED_COMMANDS and
+// HELION_RUNTIME_LIMITS from the environment once at construction; subsequent
+// env changes do not affect the instance.
 // GPU scheduling is disabled (no allocator). Use NewGoRuntimeWithGPUs for
 // nodes that will run GPU jobs.
 func NewGoRuntime() *GoRuntime {
@@ -62,10 +69,11 @@ func NewGoRuntime() *GoRuntime {
 // which matches the scheduler's filterByGPU contract).
 func NewGoRuntimeWithGPUs(totalGPUs uint32) *GoRuntime {
 	return &GoRuntime{
-		running:         make(map[string]context.CancelFunc),
-		defaultTimeout:  readDefaultTimeout(),
-		allowedCommands: readAllowedCommands(),
-		gpus:            NewGPUAllocator(totalGPUs),
+		running:          make(map[string]context.CancelFunc),
+		defaultTimeout:   readDefaultTimeout(),
+		allowedCommands:  readAllowedCommands(),
+		limitsBestEffort: readLimitsBestEffort(),
+		gpus:             NewGPUAllocator(totalGPUs),
 	}
 }
 
@@ -106,6 +114,22 @@ func readAllowedCommands() map[string]struct{} {
 	return allowed
 }
 
+// readLimitsBestEffort parses HELION_RUNTIME_LIMITS. Only best-effort lifts
+// the refusal of a job that asks for limits: an unknown value is warned about
+// and refuses, so that a typo never lifts it.
+func readLimitsBestEffort() bool {
+	v := os.Getenv("HELION_RUNTIME_LIMITS")
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "best-effort":
+		return true
+	case "", "required":
+	default:
+		slog.Warn("runtime: unknown HELION_RUNTIME_LIMITS (accepted: required, best-effort); jobs that ask for limits stay refused",
+			slog.String("value", v))
+	}
+	return false
+}
+
 // Run executes the job and blocks until it completes or ctx is cancelled.
 func (r *GoRuntime) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	// AUDIT C5: enforce the command allowlist before spawning anything.
@@ -116,6 +140,21 @@ func (r *GoRuntime) Run(ctx context.Context, req RunRequest) (RunResult, error) 
 				Error:    fmt.Sprintf("command %q is not in HELION_ALLOWED_COMMANDS", req.Command),
 			}, nil
 		}
+	}
+
+	// The subprocess gets no cgroup, so a limit asked for is a limit not
+	// applied. A period alone asks for none, as in the Rust runtime.
+	if req.Limits.MemoryBytes > 0 || req.Limits.CPUQuotaUS > 0 {
+		if !r.limitsBestEffort {
+			slog.Warn("runtime: job refused, the Go runtime applies no resource limits",
+				slog.String("job_id", req.JobID))
+			return RunResult{
+				ExitCode: -1,
+				Error:    "resource limits could not be applied, job not started: the Go runtime applies none (set HELION_RUNTIME_LIMITS=best-effort to run such jobs without limits)",
+			}, nil
+		}
+		slog.Warn("runtime: job runs WITHOUT its resource limits, the Go runtime applies none",
+			slog.String("job_id", req.JobID))
 	}
 
 	timeout := time.Duration(req.TimeoutSeconds) * time.Second

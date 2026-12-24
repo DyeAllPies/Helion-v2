@@ -225,7 +225,7 @@ HELION_RUNTIME_SOCKET=/tmp/helion-runtime.sock \
 The executor compiles on macOS/Windows so `cargo test` runs in CI on
 every platform. cgroup + seccomp paths are gated behind
 `#[cfg(target_os = "linux")]`; on other platforms the runtime falls back
-to plain subprocess execution (equivalent to GoRuntime), except that a job
+to plain subprocess execution (equivalent to GoRuntime): as there, a job
 that asks for limits (section 4.1) is refused unless
 `HELION_RUNTIME_LIMITS=best-effort`. Do not ship the
 Rust runtime to non-Linux production nodes — the isolation guarantees
