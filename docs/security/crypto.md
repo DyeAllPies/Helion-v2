@@ -64,8 +64,9 @@ same outcome as its heartbeat channel; #193 is deferred). Coordinator and
 node certificates live 24 h; each side replaces its own at half of the
 remaining life, for new connections in both directions, with no restart and
 no open connection dropped. A node renews by registering again, so a revoked
-node cannot. A failed renewal retries every 60 s on the old certificate. No
-test covers the renewal loops, and they have not been run live.
+node cannot. A failed renewal retries every 60 s on the old certificate. Tests
+for them are in `crates/helion-node/src/renewal_tests.rs` and
+`crates/helion-coordinator/src/renewal_tests.rs`; they have not been run live.
 
 Status: `crates/helion-pqcrypto/tests/tls13_only.rs` handshakes the two
 dispatch configs in memory, and `strict_mode.rs` checks that strict mode

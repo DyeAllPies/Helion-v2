@@ -13,6 +13,8 @@ mod capacity;
 mod gpu;
 mod identity_store;
 mod labels;
+#[cfg(test)]
+mod renewal_tests;
 mod runtime_client;
 mod runtime_proto;
 mod server;

@@ -86,6 +86,8 @@
 mod config;
 mod maintenance;
 mod mtls;
+#[cfg(test)]
+mod renewal_tests;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -188,6 +190,69 @@ fn renew_coordinator_identity(
         rest.reload_from_config(cfg);
     }
     Ok(issued.cert_pem)
+}
+
+/// Renews the coordinator certificate for the life of the process: at half of
+/// the current certificate's remaining life it calls
+/// [`renew_coordinator_identity`]. A function of its own so a test can run it
+/// against real listeners. Never returns.
+async fn coordinator_renewal_loop(
+    ca: Arc<helion_pqcrypto::CA>,
+    identity: String,
+    pqc_required: bool,
+    node_dial: NodeDialConfig,
+    grpc_tx: tokio::sync::watch::Sender<Arc<rustls::ServerConfig>>,
+    rest_tls: Option<axum_server::tls_rustls::RustlsConfig>,
+    mut current_cert: String,
+) {
+    use helion_pqcrypto::renewal;
+    let mut due: Option<std::time::SystemTime> = None;
+    loop {
+        let at = match due {
+            Some(at) => at,
+            None => match renewal::renew_at(&current_cert) {
+                Ok(at) => {
+                    due = Some(at);
+                    at
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "coordinator certificate expiry unreadable — retrying");
+                    tokio::time::sleep(renewal::RENEWAL_RETRY).await;
+                    continue;
+                }
+            },
+        };
+        // Short steps on the wall clock: a tokio sleep does not advance
+        // while the host is suspended, so a long sleep could overshoot.
+        let now = std::time::SystemTime::now();
+        if now < at {
+            let wait = at.duration_since(now).unwrap_or_default();
+            tokio::time::sleep(wait.min(Duration::from_secs(300))).await;
+            continue;
+        }
+        match renew_coordinator_identity(
+            &ca,
+            &identity,
+            pqc_required,
+            &node_dial,
+            &grpc_tx,
+            rest_tls.as_ref(),
+        ) {
+            Ok(cert_pem) => {
+                let expires = renewal::not_after(&cert_pem)
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                tracing::info!(expires_unix = ?expires, "coordinator certificate renewed");
+                current_cert = cert_pem;
+                due = None;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "coordinator certificate renewal failed — keeping the current one");
+                tokio::time::sleep(renewal::RENEWAL_RETRY).await;
+            }
+        }
+    }
 }
 
 const AUDIT_RETENTION: Duration = Duration::from_secs(90 * 24 * 3600);
@@ -1112,62 +1177,15 @@ async fn main() -> Result<()> {
     // Replaces the coordinator's certificate at half of its remaining life, for
     // the gRPC and REST listeners and the node dialler. Open connections are not
     // dropped; a failed renewal keeps the old certificate and retries.
-    let renewal_task = {
-        let ca = bundle.ca.clone();
-        let identity = cfg.coordinator_identity.clone();
-        let mut current_cert = bundle.cert_pem.clone();
-        let node_dial = node_dial.clone();
-        tokio::spawn(async move {
-            use helion_pqcrypto::renewal;
-            let mut due: Option<std::time::SystemTime> = None;
-            loop {
-                let at = match due {
-                    Some(at) => at,
-                    None => match renewal::renew_at(&current_cert) {
-                        Ok(at) => {
-                            due = Some(at);
-                            at
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "coordinator certificate expiry unreadable — retrying");
-                            tokio::time::sleep(renewal::RENEWAL_RETRY).await;
-                            continue;
-                        }
-                    },
-                };
-                // Short steps on the wall clock: a tokio sleep does not advance
-                // while the host is suspended, so a long sleep could overshoot.
-                let now = std::time::SystemTime::now();
-                if now < at {
-                    let wait = at.duration_since(now).unwrap_or_default();
-                    tokio::time::sleep(wait.min(Duration::from_secs(300))).await;
-                    continue;
-                }
-                match renew_coordinator_identity(
-                    &ca,
-                    &identity,
-                    pqc_required,
-                    &node_dial,
-                    &grpc_cfg_tx,
-                    rest_tls_for_renewal.as_ref(),
-                ) {
-                    Ok(cert_pem) => {
-                        let expires = renewal::not_after(&cert_pem)
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs());
-                        tracing::info!(expires_unix = ?expires, "coordinator certificate renewed");
-                        current_cert = cert_pem;
-                        due = None;
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "coordinator certificate renewal failed — keeping the current one");
-                        tokio::time::sleep(renewal::RENEWAL_RETRY).await;
-                    }
-                }
-            }
-        })
-    };
+    let renewal_task = tokio::spawn(coordinator_renewal_loop(
+        bundle.ca.clone(),
+        cfg.coordinator_identity.clone(),
+        pqc_required,
+        node_dial.clone(),
+        grpc_cfg_tx,
+        rest_tls_for_renewal,
+        bundle.cert_pem.clone(),
+    ));
 
     // ── Wait for shutdown signal ─────────────────────────────────────────
     wait_for_shutdown_signal().await;

@@ -62,6 +62,13 @@ pub const DEFAULT_NODE_TTL_HOURS: i64 = 24;
 /// Default operator certificate lifetime, mirroring `HELION_OPERATOR_CERT_TTL_DAYS`'s Go default.
 pub const DEFAULT_OPERATOR_TTL_DAYS: i64 = 90;
 
+/// The starting value of [`CA`]'s node certificate lifetime.
+fn default_node_ttl() -> RwLock<std::time::Duration> {
+    RwLock::new(std::time::Duration::from_secs(
+        DEFAULT_NODE_TTL_HOURS as u64 * 3600,
+    ))
+}
+
 /// A freshly issued certificate and its private key, PEM-encoded.
 pub struct IssuedCert {
     pub cert_pem: String,
@@ -84,6 +91,9 @@ pub struct CA {
     /// once by the binary from `HELION_PQC_REQUIRED`; every TLS config this CA
     /// builds and Register read it.
     cosign_policy: RwLock<CosignPolicy>,
+    /// Lifetime of the node and coordinator certificates this CA issues. A
+    /// field so tests can watch renewal and expiry without waiting a day.
+    node_ttl: RwLock<std::time::Duration>,
 }
 
 /// What [`CA::from_pem`]'s checks recover from a persisted CA cert and key.
@@ -115,6 +125,7 @@ impl CA {
             mldsa: RwLock::new(None),
             anchor_mldsa: None,
             cosign_policy: RwLock::new(CosignPolicy::default()),
+            node_ttl: default_node_ttl(),
         })
     }
 
@@ -144,6 +155,7 @@ impl CA {
             mldsa: RwLock::new(Some(Arc::new(kp))),
             anchor_mldsa: Some(public),
             cosign_policy: RwLock::new(CosignPolicy::default()),
+            node_ttl: default_node_ttl(),
         })
     }
 
@@ -162,6 +174,7 @@ impl CA {
             mldsa: RwLock::new(None),
             anchor_mldsa,
             cosign_policy: RwLock::new(CosignPolicy::default()),
+            node_ttl: default_node_ttl(),
         })
     }
 
@@ -181,6 +194,7 @@ impl CA {
             mldsa: RwLock::new(None),
             anchor_mldsa: r.anchor,
             cosign_policy: RwLock::new(CosignPolicy::default()),
+            node_ttl: default_node_ttl(),
         })
     }
 
@@ -219,6 +233,7 @@ impl CA {
             mldsa: RwLock::new(Some(mldsa)),
             anchor_mldsa: Some(public),
             cosign_policy: RwLock::new(CosignPolicy::default()),
+            node_ttl: default_node_ttl(),
         })
     }
 
@@ -248,6 +263,7 @@ impl CA {
             mldsa: RwLock::new(Some(mldsa)),
             anchor_mldsa: Some(public),
             cosign_policy: RwLock::new(CosignPolicy::default()),
+            node_ttl: default_node_ttl(),
         })
     }
 
@@ -310,6 +326,12 @@ impl CA {
         &self.cert_der
     }
 
+    /// Sets the lifetime of the node and coordinator certificates issued from now on.
+    /// The default is [`DEFAULT_NODE_TTL_HOURS`]; tests shorten it to see renewal and expiry.
+    pub fn set_node_cert_ttl(&self, ttl: std::time::Duration) {
+        *self.node_ttl.write().expect("node ttl lock") = ttl;
+    }
+
     fn issuer(&self) -> Result<Issuer<'_, &KeyPair>> {
         let key = self.key.as_ref().ok_or(Error::CaReadOnly)?;
         Ok(Issuer::new(self.params.clone(), key))
@@ -340,7 +362,7 @@ impl CA {
         let serial = fresh_serial();
         params.serial_number = Some(serial.into());
         params.not_before = OffsetDateTime::now_utc();
-        params.not_after = params.not_before + TimeDuration::hours(DEFAULT_NODE_TTL_HOURS);
+        params.not_after = params.not_before + *self.node_ttl.read().expect("node ttl lock");
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ClientAuth,
