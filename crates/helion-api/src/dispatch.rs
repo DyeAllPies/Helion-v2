@@ -420,12 +420,26 @@ impl DispatchLoop {
                     Some(format!("backend {name} stage-in failed: {e}"))
                 }
                 Ok(submit_job) => {
-                    let submitted = match backend.submit(&submit_job) {
+                    // Recorded before `submit`, so no run exists whose job
+                    // directory a restarted coordinator cannot identify.
+                    let recorded = match &submit_job.stage_dir {
+                        Some(dir) => {
+                            match jobs.set_backend_stage_dir(&job.id, dir.clone(), dispatched_at) {
+                                Ok(true) => Ok(()),
+                                Ok(false) => Err("stage directory not recorded: \
+                                                  the job left Dispatching"
+                                    .to_string()),
+                                Err(e) => Err(format!("stage directory not recorded: {e}")),
+                            }
+                        }
+                        None => Ok(()),
+                    };
+                    let submitted = recorded.and_then(|()| match backend.submit(&submit_job) {
                         Ok(handle) if handle.is_empty() => {
                             Err("backend returned an empty handle".to_string())
                         }
                         other => other,
-                    };
+                    });
                     let failure = match submitted {
                         Ok(handle) => {
                             match jobs.set_backend_handle(&job.id, &handle, dispatched_at) {
@@ -457,7 +471,7 @@ impl DispatchLoop {
                     };
                     if failure.is_some() && has_bindings {
                         if let Some(d) = &dirs {
-                            backend_stage::remove_job_dir(d, &job);
+                            backend_stage::remove_job_dir(d, &submit_job);
                         }
                     }
                     failure
@@ -1583,6 +1597,87 @@ mod tests {
         assert_eq!(
             classify_unschedulable(&[node("n1", &[("gpu", "v100")])], &selector),
             REASON_NO_MATCHING_LABEL,
+        );
+    }
+
+    /// Stages through a directory on this machine and reports every run as
+    /// running.
+    struct StagingBackend {
+        dirs: helion_scheduler::backend::StageDirs,
+    }
+
+    impl helion_scheduler::backend::ComputeBackend for StagingBackend {
+        fn submit(&self, _job: &JobRecord) -> Result<String, String> {
+            Ok("h1".to_string())
+        }
+        fn poll(&self, _handle: &str) -> Result<BackendStatus, String> {
+            Ok(BackendStatus::Running)
+        }
+        fn cancel(&self, _handle: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn stage_dirs(&self) -> Option<helion_scheduler::backend::StageDirs> {
+            Some(self.dirs.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_dispatch_records_the_stage_directory() {
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        let mut record = JobRecord::new("j1");
+        record.spec = Some(helion_scheduler::record::JobSpec {
+            backend: "fake".to_string(),
+            outputs: vec![helion_scheduler::record::ArtifactBindingRecord {
+                name: "MODEL".to_string(),
+                local_path: Some("out/model.bin".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        jobs.submit_record(record).unwrap();
+
+        let mut backends = BackendRegistry::new();
+        backends.register(
+            "fake",
+            Arc::new(StagingBackend {
+                dirs: helion_scheduler::backend::StageDirs {
+                    coordinator: root.path().to_path_buf(),
+                    backend: root.path().to_path_buf(),
+                },
+            }),
+        );
+        let store = helion_artifacts::LocalStore::new(artifacts.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let source = Arc::new(FakeSource { nodes: vec![] });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let loop_ = DispatchLoop::new(
+            Arc::clone(&jobs),
+            scheduler,
+            Arc::new(RecordingDispatcher::default()) as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        )
+        .with_artifact_store(Arc::new(store))
+        .with_backends(Arc::new(backends));
+
+        loop_.dispatch_pending().await;
+        // Stage-in and submit run on a spawned blocking task.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while jobs.get("j1").unwrap().backend_handle.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the backend handle was never stored");
+
+        let job = jobs.get("j1").unwrap();
+        let job_dir = root.path().join(backend_stage::job_dir_name(&job));
+        let (dev, ino) = helion_artifacts::nofollow::dir_id(&job_dir).unwrap();
+        assert_eq!(
+            job.stage_dir,
+            Some(helion_scheduler::record::StageDirRecord { dev, ino })
         );
     }
 }

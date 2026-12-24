@@ -22,6 +22,7 @@
 
 pub mod config;
 pub mod local;
+pub mod nofollow;
 pub mod s3;
 pub mod store;
 

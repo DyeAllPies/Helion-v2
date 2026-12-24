@@ -9,9 +9,10 @@
 //! coordinator, and no credential or artifact URL is ever given to the
 //! cluster: the job's environment carries paths only.
 //!
-//! The rules are ported from the node agent's stager (`helion-node`'s
-//! `staging.rs`); that crate is a binary, so the logic is copied here rather
-//! than depended on.
+//! The no-follow walk that opens an output is shared with the node agent
+//! ([`helion_artifacts::nofollow`]). The other rules are ported from the node
+//! agent's stager (`helion-node`'s `staging.rs`); that crate is a binary, so
+//! that logic is copied here rather than depended on.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -19,9 +20,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use helion_artifacts::nofollow::{dir_id, open_nofollow, DirId, FolderReplaced};
 use helion_artifacts::{Store, Uri};
 use helion_scheduler::backend::StageDirs;
-use helion_scheduler::record::{ArtifactBindingRecord, ArtifactOutputRecord, JobRecord};
+use helion_scheduler::record::{
+    ArtifactBindingRecord, ArtifactOutputRecord, JobRecord, StageDirRecord,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Caps one input copy so a misconfigured artifact cannot fill the shared
@@ -79,7 +83,9 @@ impl BackendStager {
     }
 
     /// Prepares the per-job directory and returns a copy of `job` to submit:
-    /// its `spec.working_dir` is the directory as the backend sees it, and
+    /// its `stage_dir` is the identity of the directory made (the caller
+    /// persists it before submit), its `spec.working_dir` is the directory as
+    /// the backend sees it, and
     /// its `spec.env` also holds `HELION_INPUT_<NAME>` and
     /// `HELION_OUTPUT_<NAME>` (backend-side paths only, never a uri, token or
     /// URL; these win over a user key of the same name).
@@ -117,6 +123,14 @@ impl BackendStager {
         let backend_str = path_str(&backend_dir)?;
 
         make_dir(&job_dir, false).map_err(|e| format!("create job directory: {e}"))?;
+        let id = match dir_id(&job_dir) {
+            Ok(id) => id,
+            Err(e) => {
+                // Still empty, so `remove_dir` cannot take anything with it.
+                let _ = std::fs::remove_dir(&job_dir);
+                return Err(format!("identify job directory: {e}"));
+            }
+        };
 
         match self
             .fill_job_dir(
@@ -129,6 +143,10 @@ impl BackendStager {
         {
             Ok(env_additions) => {
                 let mut staged = job.clone();
+                staged.stage_dir = Some(StageDirRecord {
+                    dev: id.0,
+                    ino: id.1,
+                });
                 if let Some(s) = staged.spec.as_mut() {
                     s.working_dir = backend_str;
                     for (k, v) in env_additions {
@@ -138,11 +156,7 @@ impl BackendStager {
                 Ok(staged)
             }
             Err(e) => {
-                if let Err(rm) = std::fs::remove_dir_all(&job_dir) {
-                    if rm.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(path = %job_dir.display(), error = %rm, "stage: remove job directory");
-                    }
-                }
+                remove_stage_dir(&dirs.coordinator, &name, Some(id));
                 Err(e)
             }
         }
@@ -279,6 +293,12 @@ impl BackendStager {
     /// one hard link, on the opened handle. It is stored under
     /// `jobs/<job id>/<local_path>`, the key a node uses. The first failure
     /// returns and nothing is partially recorded.
+    ///
+    /// On Unix the job directory must still be the one `job.stage_dir` names,
+    /// so a swapped parent folder is refused; a job with outputs and no
+    /// record is refused too. Both are `Permanent`. At most the size read
+    /// from the handle is uploaded, so a file that grows after the size check
+    /// cannot pass the cap.
     pub async fn upload_outputs(
         &self,
         dirs: &StageDirs,
@@ -302,8 +322,13 @@ impl BackendStager {
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect();
 
+            let Some(recorded) = job.stage_dir.as_ref() else {
+                return Err(permanent("job has no recorded stage directory"));
+            };
+            let expected = (recorded.dev, recorded.ino);
+
             let wd = job_dir.clone();
-            let opened = tokio::task::spawn_blocking(move || open_output_nofollow(&wd, &parts))
+            let opened = tokio::task::spawn_blocking(move || open_nofollow(&wd, expected, &parts))
                 .await
                 .map_err(|e| transient(format!("open task: {e}")))?;
             let std_file = opened.map_err(|e| map_open_error(&e, local))?;
@@ -329,7 +354,7 @@ impl BackendStager {
                 )));
             }
 
-            let mut file = tokio::fs::File::from_std(std_file);
+            let mut file = tokio::fs::File::from_std(std_file).take(metadata.len());
             let key = format!("jobs/{}/{}", job.id, local.replace('\\', "/"));
             let uri = self
                 .store
@@ -365,13 +390,53 @@ pub fn job_dir_name(job: &JobRecord) -> String {
 }
 
 /// Removes `job`'s directory under the stage root. A missing one is ignored;
-/// any other error is logged and dropped.
+/// any other error is logged and dropped. When `job.stage_dir` is set, a
+/// directory at that path that is not the recorded one is left in place and
+/// logged.
 pub fn remove_job_dir(dirs: &StageDirs, job: &JobRecord) {
-    let path = dirs.coordinator.join(job_dir_name(job));
-    if let Err(e) = std::fs::remove_dir_all(&path) {
+    let expected = job.stage_dir.as_ref().map(|d| (d.dev, d.ino));
+    remove_stage_dir(&dirs.coordinator, &job_dir_name(job), expected);
+}
+
+/// Removes `<root>/<name>`, only if it has the identity `expected` when one
+/// is given. A job that can rename the stage root or a folder above it could
+/// otherwise send `remove_dir_all` to another directory. On Linux the check
+/// and the removal both go through one open handle on `root`, so swapping the
+/// root or a folder above it between them cannot redirect the removal;
+/// elsewhere they go by path.
+fn remove_stage_dir(root: &Path, name: &str, expected: Option<DirId>) {
+    let shown = root.join(name);
+    let failed = |e: std::io::Error| {
         if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(path = %path.display(), error = %e, "stage: remove job directory");
+            tracing::warn!(path = %shown.display(), error = %e, "stage: remove job directory");
         }
+    };
+
+    #[cfg(target_os = "linux")]
+    let held = match std::fs::File::open(root) {
+        Ok(f) => f,
+        Err(e) => return failed(e),
+    };
+    #[cfg(target_os = "linux")]
+    let path = {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}/{name}", held.as_raw_fd()))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let path = shown.clone();
+
+    if let Some(expected) = expected {
+        match dir_id(&path) {
+            Ok(id) if id == expected => {}
+            Ok(_) => {
+                tracing::warn!(path = %shown.display(), "stage: not the recorded job directory, left in place");
+                return;
+            }
+            Err(e) => return failed(e),
+        }
+    }
+    if let Err(e) = std::fs::remove_dir_all(&path) {
+        failed(e);
     }
 }
 
@@ -512,87 +577,19 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, &'static str> {
     Ok(full)
 }
 
-/// Opens `<workdir>/<parts...>` read-only, walking with `openat` and
-/// `O_NOFOLLOW` on the workdir's last component and on every part, so a
-/// symlink in any of them fails (ELOOP on Linux) instead of being followed.
-/// The last part is opened `O_NONBLOCK` so a FIFO returns at once; the
-/// caller's type check then refuses it.
-#[cfg(unix)]
-fn open_output_nofollow(workdir: &Path, parts: &[String]) -> std::io::Result<std::fs::File> {
-    use std::ffi::CString;
-    use std::io::{Error, ErrorKind};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
-
-    fn cstr(bytes: &[u8]) -> std::io::Result<CString> {
-        CString::new(bytes).map_err(|e| Error::new(ErrorKind::InvalidInput, e))
-    }
-
-    let (last, dirs) = parts
-        .split_last()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "empty output path"))?;
-    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-
-    let root = cstr(workdir.as_os_str().as_bytes())?;
-    // SAFETY: `root` is a valid NUL-terminated string; the result is checked.
-    let fd = unsafe { libc::open(root.as_ptr(), dir_flags) };
-    if fd < 0 {
-        return Err(Error::last_os_error());
-    }
-    // SAFETY: `fd` is a freshly opened descriptor we own.
-    let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
-
-    for part in dirs {
-        let name = cstr(part.as_bytes())?;
-        // SAFETY: `dir` is a live descriptor, `name` a valid C string.
-        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), dir_flags) };
-        if fd < 0 {
-            return Err(Error::last_os_error());
-        }
-        // SAFETY: `fd` is a freshly opened descriptor we own.
-        dir = unsafe { OwnedFd::from_raw_fd(fd) };
-    }
-
-    let name = cstr(last.as_bytes())?;
-    let file_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    // SAFETY: `dir` is a live descriptor, `name` a valid C string.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), file_flags) };
-    if fd < 0 {
-        return Err(Error::last_os_error());
-    }
-    // SAFETY: `fd` is a freshly opened descriptor we own.
-    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
-}
-
-/// Non-Unix fallback: `symlink_metadata` on each prefix, then a plain open.
-/// It does NOT stop a swap between the check and the open and may miss
-/// Windows junctions; the real guarantee is Unix only.
-#[cfg(not(unix))]
-fn open_output_nofollow(workdir: &Path, parts: &[String]) -> std::io::Result<std::fs::File> {
-    let mut cur = workdir.to_path_buf();
-    let check = |p: &Path| -> std::io::Result<()> {
-        if std::fs::symlink_metadata(p)?.is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "path contains a symlink",
-            ));
-        }
-        Ok(())
-    };
-    check(&cur)?;
-    for part in parts {
-        cur.push(part);
-        check(&cur)?;
-    }
-    std::fs::File::open(&cur)
-}
-
-/// Maps an error from [`open_output_nofollow`]: a missing file, a symlink or
-/// a non-directory in the path is the job's doing (`Permanent`); any other
-/// error may pass (`Transient`).
+/// Maps an error from [`open_nofollow`]: a missing file, a symlink or a
+/// non-directory in the path, or a job directory that was replaced, is the
+/// job's doing (`Permanent`); any other error may pass (`Transient`).
 fn map_open_error(e: &std::io::Error, local_path: &str) -> StageError {
     if e.kind() == std::io::ErrorKind::NotFound {
         return permanent(format!("output file missing: {local_path}"));
+    }
+    if e.get_ref()
+        .is_some_and(|inner| inner.is::<FolderReplaced>())
+    {
+        return permanent(format!(
+            "output {local_path:?}: its job directory was replaced"
+        ));
     }
     #[cfg(unix)]
     match e.raw_os_error() {
@@ -622,4 +619,193 @@ fn unique_suffix() -> String {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     format!("{nanos:x}-{:x}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use helion_artifacts::LocalStore;
+    use helion_scheduler::record::JobSpec;
+
+    const MODEL: &str = "out/model.bin";
+
+    struct Fixture {
+        tmp: tempfile::TempDir,
+        artifacts: tempfile::TempDir,
+        dirs: StageDirs,
+        stager: BackendStager,
+    }
+
+    async fn fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let artifacts = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let dirs = StageDirs {
+            coordinator: root.clone(),
+            backend: root,
+        };
+        let store = LocalStore::new(artifacts.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let stager = BackendStager::new(Arc::new(store));
+        Fixture {
+            tmp,
+            artifacts,
+            dirs,
+            stager,
+        }
+    }
+
+    fn output_job() -> JobRecord {
+        let mut job = JobRecord::new("j1");
+        job.spec = Some(JobSpec {
+            backend: "fake".to_string(),
+            outputs: vec![ArtifactBindingRecord {
+                name: "MODEL".to_string(),
+                local_path: Some(MODEL.to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        job
+    }
+
+    /// Stages [`output_job`] and writes its output as the run would.
+    async fn finished_job(f: &Fixture) -> (JobRecord, PathBuf) {
+        let job = f.stager.stage_in(&f.dirs, &output_job()).await.unwrap();
+        let job_dir = f.dirs.coordinator.join(job_dir_name(&job));
+        std::fs::write(job_dir.join(MODEL), b"weights").unwrap();
+        (job, job_dir)
+    }
+
+    /// Moves the stage root aside and puts another real directory at its
+    /// path, holding a job directory of the same name with `file` in it.
+    fn swap_root(f: &Fixture, job: &JobRecord, file: &str) -> PathBuf {
+        std::fs::rename(&f.dirs.coordinator, f.tmp.path().join("moved")).unwrap();
+        let decoy = f.dirs.coordinator.join(job_dir_name(job)).join(file);
+        std::fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+        std::fs::write(&decoy, b"coordinator-secret").unwrap();
+        decoy
+    }
+
+    fn holds_regular_file(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|entry| {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            kind.is_file() || (kind.is_dir() && holds_regular_file(&entry.path()))
+        })
+    }
+
+    async fn assert_refused(f: &Fixture, job: &JobRecord, needle: &str) {
+        let err = f.stager.upload_outputs(&f.dirs, job).await.unwrap_err();
+        assert!(
+            matches!(&err, StageError::Permanent(m) if m.contains(needle)),
+            "unexpected error: {err}"
+        );
+        assert!(!holds_regular_file(f.artifacts.path()));
+    }
+
+    #[tokio::test]
+    async fn stage_in_records_its_job_directory() {
+        let f = fixture().await;
+        let (job, job_dir) = finished_job(&f).await;
+
+        let (dev, ino) = dir_id(&job_dir).unwrap();
+        assert_eq!(job.stage_dir, Some(StageDirRecord { dev, ino }));
+        let uploaded = f.stager.upload_outputs(&f.dirs, &job).await.unwrap();
+        assert_eq!(uploaded[0].size, 7);
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_a_swapped_stage_root() {
+        let f = fixture().await;
+        let (job, _job_dir) = finished_job(&f).await;
+        swap_root(&f, &job, MODEL);
+
+        assert_refused(&f, &job, "replaced").await;
+    }
+
+    #[tokio::test]
+    async fn upload_without_a_recorded_directory_is_refused() {
+        let f = fixture().await;
+        let (mut job, _job_dir) = finished_job(&f).await;
+        job.stage_dir = None;
+
+        assert_refused(&f, &job, "no recorded").await;
+    }
+
+    /// Appends to the output file between the size check and the read.
+    struct GrowingStore {
+        inner: LocalStore,
+        output: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for GrowingStore {
+        async fn put(
+            &self,
+            key: &str,
+            reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            size: Option<u64>,
+        ) -> helion_artifacts::Result<Uri> {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.output)
+                .unwrap();
+            std::io::Write::write_all(&mut file, b"appended-later").unwrap();
+            self.inner.put(key, reader, size).await
+        }
+        async fn get(
+            &self,
+            uri: &Uri,
+        ) -> helion_artifacts::Result<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>> {
+            self.inner.get(uri).await
+        }
+        async fn stat(&self, uri: &Uri) -> helion_artifacts::Result<helion_artifacts::Metadata> {
+            self.inner.stat(uri).await
+        }
+        async fn delete(&self, uri: &Uri) -> helion_artifacts::Result<()> {
+            self.inner.delete(uri).await
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_reads_at_most_the_checked_size() {
+        let f = fixture().await;
+        let (job, job_dir) = finished_job(&f).await;
+        let store = GrowingStore {
+            inner: LocalStore::new(f.artifacts.path().to_str().unwrap())
+                .await
+                .unwrap(),
+            output: job_dir.join(MODEL),
+        };
+
+        let uploaded = BackendStager::new(Arc::new(store))
+            .upload_outputs(&f.dirs, &job)
+            .await
+            .unwrap();
+        assert_eq!(uploaded[0].size, 7);
+    }
+
+    #[tokio::test]
+    async fn remove_job_dir_leaves_a_directory_that_is_not_the_jobs() {
+        let f = fixture().await;
+        let (job, _job_dir) = finished_job(&f).await;
+        let keep = swap_root(&f, &job, "keep");
+
+        remove_job_dir(&f.dirs, &job);
+
+        assert!(keep.exists());
+    }
+
+    #[tokio::test]
+    async fn remove_job_dir_removes_the_jobs_directory() {
+        let f = fixture().await;
+        let (job, job_dir) = finished_job(&f).await;
+
+        remove_job_dir(&f.dirs, &job);
+
+        assert!(!job_dir.exists());
+    }
 }

@@ -1727,6 +1727,7 @@ name = "helion-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum 0.8.9",
  "base64 0.22.1",
  "futures-util",
@@ -1781,6 +1782,7 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-s3",
+ "libc",
  "rand 0.8.8",
  "rcgen",
  "rustls 0.23.45",

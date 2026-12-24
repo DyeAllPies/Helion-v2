@@ -61,7 +61,7 @@ use helion_persistence::Store as PersistenceStore;
 use helion_secretstore::KeyRing;
 use serde_json::json;
 
-use crate::record::{ArtifactBindingRecord, ArtifactOutputRecord, JobRecord};
+use crate::record::{ArtifactBindingRecord, ArtifactOutputRecord, JobRecord, StageDirRecord};
 use crate::retry::{self, RetryContext};
 use crate::secret_env;
 use crate::status::{self, JobStatus};
@@ -804,6 +804,39 @@ impl JobStore {
 
         // The handle text stays out of the audit line on purpose.
         self.append_audit("job.backend_handle", id, "stored");
+        Ok(true)
+    }
+
+    /// Stores the identity of the job directory stage-in made, before the job
+    /// is submitted. Returns `Ok(false)` without writing unless the job is
+    /// still `Dispatching` with this attempt's `dispatched_at` (see
+    /// [`JobStore::set_backend_handle`]), so the identity of an old attempt
+    /// never lands on a newer one and the caller must not submit.
+    pub fn set_backend_stage_dir(
+        &self,
+        id: &str,
+        dir: StageDirRecord,
+        dispatched_at: Option<i64>,
+    ) -> Result<bool> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        if job.status() != JobStatus::Dispatching || job.dispatched_at_nanos != dispatched_at {
+            return Ok(false);
+        }
+
+        let previous = job.stage_dir.replace(dir);
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persist_job(&key, job) {
+            job.stage_dir = previous;
+            return Err(err);
+        }
+        drop(jobs);
+
+        self.append_audit("job.backend_stage_dir", id, "recorded");
         Ok(true)
     }
 
@@ -1993,6 +2026,48 @@ mod tests {
 
         assert_eq!(store.get("job-a").unwrap().status(), JobStatus::Pending);
         assert_eq!(store.get("job-b").unwrap().status(), JobStatus::Dispatching);
+    }
+
+    // ── backend stage directory ──────────────────────────────────────
+
+    /// Puts job `id` in `Dispatching` and returns that attempt's mark.
+    fn dispatching(store: &JobStore, id: &str) -> Option<i64> {
+        store.submit(id).unwrap();
+        store
+            .transition(id, JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap()
+            .dispatched_at_nanos
+    }
+
+    #[test]
+    fn backend_stage_dir_is_refused_for_another_attempt() {
+        let (_dir, store) = open_temp();
+        let at = dispatching(&store, "j");
+
+        let wrote = store
+            .set_backend_stage_dir("j", StageDirRecord { dev: 1, ino: 2 }, at.map(|n| n + 1))
+            .unwrap();
+
+        assert!(!wrote);
+        assert_eq!(store.get("j").unwrap().stage_dir, None);
+    }
+
+    #[test]
+    fn backend_stage_dir_survives_a_restore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("db");
+        let recorded = StageDirRecord { dev: 1, ino: 2 };
+        {
+            let store = JobStore::open(&db_path).unwrap();
+            let at = dispatching(&store, "j");
+            assert!(store
+                .set_backend_stage_dir("j", recorded.clone(), at)
+                .unwrap());
+        }
+
+        let store = JobStore::open(&db_path).unwrap();
+        store.restore().unwrap();
+        assert_eq!(store.get("j").unwrap().stage_dir, Some(recorded));
     }
 
     // ── rewrap_all (feature 30, #149) ────────────────────────────────

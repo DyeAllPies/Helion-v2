@@ -137,10 +137,22 @@ a real shared filesystem or cluster.
 - Every `local_path` must stay inside the job directory (no `..`, no absolute
   path), and a symlink the job leaves behind is never followed.
 - `working_dir` cannot be combined with bindings.
+- On Unix the coordinator records the job directory's device and inode before
+  submit, and refuses to upload from a different directory at that path, so a
+  swapped parent folder is refused. At most the size checked on the opened
+  file is uploaded.
+- The link count is read after the file is opened, so the hard-link refusal
+  assumes `fs.protected_hardlinks=1` on every host that can write the stage
+  directory.
+- A job waiting for upload also fails if the shared filesystem's device number
+  changes (possible after a remount), or if it was dispatched before this
+  record existed.
 - A directory is removed at once after its outputs are uploaded or its submit
-  fails. A sweep takes the rest, such as those of failed jobs and of jobs with
-  inputs only: it touches only directories that carry the coordinator's marker
-  file and are older than an hour. The stage dir should hold nothing else.
+  fails. That removal leaves a directory that is not the recorded one. A sweep
+  takes the rest, such as those of failed jobs and of jobs with inputs only: it
+  touches only directories that carry the coordinator's marker file and are
+  older than an hour. The stage dir should hold nothing else. The sweep and
+  input staging still work by path.
 
 Why a shared directory and not presigned URLs: the store offers `presign_put`
 only, a URL in a script shows to other cluster users, and the checks would

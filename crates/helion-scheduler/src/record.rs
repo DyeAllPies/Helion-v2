@@ -346,6 +346,18 @@ pub struct ResourceLimitsRecord {
     pub cpu_period_us: u64,
 }
 
+/// Identity (device and inode) of the directory the coordinator made for a
+/// compute-backend job's inputs and outputs. Persisted so that an upload
+/// retried after a restart can still tell that directory from another one at
+/// the same path.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StageDirRecord {
+    #[prost(uint64, tag = "1")]
+    pub dev: u64,
+    #[prost(uint64, tag = "2")]
+    pub ino: u64,
+}
+
 /// The persisted/in-memory-index shape of a job: [`JobData`]'s fields plus
 /// the runtime-checked [`JobStatus`] tag and the retry bookkeeping
 /// (`attempt`, `retry_policy`) that `job.rs`'s typestate has no slot for
@@ -421,6 +433,10 @@ pub struct JobRecord {
     /// to Pending.
     #[prost(bool, tag = "19")]
     pub backend_finished: bool,
+    /// The job directory of the latest attempt that staged bindings; `None`
+    /// for other jobs and for records written before this field existed.
+    #[prost(message, optional, tag = "20")]
+    pub stage_dir: Option<StageDirRecord>,
 }
 
 impl JobRecord {
@@ -458,6 +474,7 @@ impl JobRecord {
             peak_memory_bytes: None,
             cpu_time_us: None,
             backend_finished: false,
+            stage_dir: None,
         }
     }
 

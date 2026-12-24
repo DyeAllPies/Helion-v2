@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use helion_artifacts::nofollow::{open_nofollow, DirId};
 use helion_artifacts::{ArtifactError, Store, Uri};
 use helion_proto::ArtifactBinding;
 use thiserror::Error;
@@ -70,9 +71,6 @@ pub enum StagingError {
 }
 
 type Result<T> = std::result::Result<T, StagingError>;
-
-/// Device and inode of a directory, which name it however its path changes.
-type DirId = (u64, u64);
 
 fn other(msg: impl Into<String>) -> StagingError {
     StagingError::Other(msg.into())
@@ -574,8 +572,7 @@ impl Stager {
             .collect();
 
         let wd = workdir.to_path_buf();
-        let joined =
-            tokio::task::spawn_blocking(move || open_output_nofollow(&wd, workdir_id, &parts));
+        let joined = tokio::task::spawn_blocking(move || open_nofollow(&wd, workdir_id, &parts));
         let opened = joined.await.map_err(|e| other(format!("open task: {e}")))?;
         let std_file = opened.map_err(|e| map_open_error(&e, &binding.local_path))?;
 
@@ -701,98 +698,7 @@ fn create_workdir(root: &HeldDir, name: &str) -> io::Result<(HeldDir, DirId)> {
     Ok((HeldDir(child), (0, 0)))
 }
 
-/// Opens `<workdir>/<parts...>` read-only, walking with `openat` and
-/// `O_NOFOLLOW` on the workdir's last component and on every part, so a
-/// symlink in any of them fails (ELOOP on Linux) instead of being followed.
-/// A symlinked work root above the workdir still works. The last part is
-/// opened `O_NONBLOCK` so a FIFO returns at once; the caller's type check
-/// then refuses it. The opened workdir must have the identity `expected`,
-/// which also refuses a swapped parent of the workdir.
-#[cfg(unix)]
-fn open_output_nofollow(
-    workdir: &Path,
-    expected: DirId,
-    parts: &[String],
-) -> std::io::Result<std::fs::File> {
-    use std::ffi::CString;
-    use std::io::{Error, ErrorKind};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
-
-    fn cstr(bytes: &[u8]) -> std::io::Result<CString> {
-        CString::new(bytes).map_err(|e| Error::new(ErrorKind::InvalidInput, e))
-    }
-
-    let (last, dirs) = parts
-        .split_last()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "empty output path"))?;
-    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-
-    let root = cstr(workdir.as_os_str().as_bytes())?;
-    // SAFETY: `root` is a valid NUL-terminated string; the result is checked.
-    let fd = unsafe { libc::open(root.as_ptr(), dir_flags) };
-    if fd < 0 {
-        return Err(Error::last_os_error());
-    }
-    // SAFETY: `fd` is a freshly opened descriptor we own.
-    let root_dir = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    let metadata = root_dir.metadata()?;
-    if (metadata.dev(), metadata.ino()) != expected {
-        return Err(Error::other("working directory was replaced"));
-    }
-    let mut dir = OwnedFd::from(root_dir);
-
-    for part in dirs {
-        let name = cstr(part.as_bytes())?;
-        // SAFETY: `dir` is a live descriptor, `name` a valid C string.
-        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), dir_flags) };
-        if fd < 0 {
-            return Err(Error::last_os_error());
-        }
-        // SAFETY: `fd` is a freshly opened descriptor we own.
-        dir = unsafe { OwnedFd::from_raw_fd(fd) };
-    }
-
-    let name = cstr(last.as_bytes())?;
-    let file_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    // SAFETY: `dir` is a live descriptor, `name` a valid C string.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), file_flags) };
-    if fd < 0 {
-        return Err(Error::last_os_error());
-    }
-    // SAFETY: `fd` is a freshly opened descriptor we own.
-    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
-}
-
-/// Non-Unix fallback: `symlink_metadata` on each prefix, then a plain
-/// open. It does NOT stop a swap between the check and the open and may
-/// miss Windows junctions; the real guarantee is Unix only.
-#[cfg(not(unix))]
-fn open_output_nofollow(
-    workdir: &Path,
-    _expected: DirId,
-    parts: &[String],
-) -> std::io::Result<std::fs::File> {
-    let mut cur = workdir.to_path_buf();
-    let check = |p: &Path| -> std::io::Result<()> {
-        if std::fs::symlink_metadata(p)?.is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "path contains a symlink",
-            ));
-        }
-        Ok(())
-    };
-    check(&cur)?;
-    for part in parts {
-        cur.push(part);
-        check(&cur)?;
-    }
-    std::fs::File::open(&cur)
-}
-
-/// Maps an error from [`open_output_nofollow`] to a staging error.
+/// Maps an error from [`open_nofollow`] to a staging error.
 fn map_open_error(e: &std::io::Error, local_path: &str) -> StagingError {
     if e.kind() == std::io::ErrorKind::NotFound {
         return other(format!("output file missing: {local_path}"));
