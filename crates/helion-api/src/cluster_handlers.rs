@@ -1129,4 +1129,57 @@ mod tests {
             .unwrap();
         assert_eq!(correct_header.status(), 200);
     }
+
+    #[tokio::test]
+    async fn prometheus_metrics_exports_the_duration_histogram_for_a_finished_job() {
+        let dir = tempdir().unwrap();
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, _token, jobs) = auth_state_with_jobs(registry);
+        jobs.submit("job-1").unwrap();
+        for status in [
+            JobStatus::Dispatching,
+            JobStatus::Running,
+            JobStatus::Completed,
+        ] {
+            jobs.transition("job-1", status, Default::default())
+                .unwrap();
+        }
+        let addr = spawn(state).await;
+
+        let resp = reqwest::get(format!("http://{addr}/metrics/prometheus"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.lines()
+                .any(|l| l == "helion_job_duration_seconds_count 1"),
+            "duration histogram missing: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prometheus_metrics_omits_the_duration_histogram_with_only_a_pending_job() {
+        let dir = tempdir().unwrap();
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, _token, jobs) = auth_state_with_jobs(registry);
+        jobs.submit("job-1").unwrap();
+        let addr = spawn(state).await;
+
+        let resp = reqwest::get(format!("http://{addr}/metrics/prometheus"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.lines().any(|l| l == "helion_pending_jobs 1"),
+            "scrape did not see the job: {body}"
+        );
+        assert!(
+            !body.contains("helion_job_duration_seconds"),
+            "unexpected duration histogram: {body}"
+        );
+    }
 }
