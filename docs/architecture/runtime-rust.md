@@ -158,13 +158,13 @@ the Debian 12 dev container:
 - `gettid`: the caller's own thread id (`python3`). No new access.
 - `sysinfo`: host uptime, load, memory, swap and process count (`python3`).
   The sandbox already lets a job read `/proc`.
-- `statfs`: filesystem type, size and free space behind any path the job can
-  name (`ls -l`, `cp`, `mkdir`). Landlock does not govern it, so denied paths
-  are included. This is new information about the host's disks.
-- `getxattr`, `lgetxattr`: the value of a named extended attribute on any path
-  that file permissions allow (`ls -l`), including paths Landlock refuses to
-  open, as Landlock has no xattr right. `listxattr` is not allowed. Helion
-  sets no extended attributes.
+- `statfs`: the filter lists it, and a second filter makes it return
+  `EOPNOTSUPP`, so the call gives the job no space figures and does not kill
+  it. A job that calls `statvfs` (`df`, Python's `shutil.disk_usage`) gets
+  that error. `/proc` and `/sys` stay readable, device sizes included.
+- `getxattr`, `lgetxattr`: listed, and made to return `EOPNOTSUPP` by the same
+  second filter, so the job reads no attribute values and is not killed.
+  `listxattr` is not allowed.
 - `fadvise64`: an advisory page-cache hint on a file the job already has open
   (`cat`, `cp`). It can also evict that file's cached pages.
 

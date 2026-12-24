@@ -313,11 +313,21 @@ root and parent, the refused default link and the followed configured link are
 tested on Linux. Elsewhere the node works by path, and the Go node has none of
 this.
 
+**File-system space and extended attributes (#241).** Landlock has no right
+for `statfs`, `getxattr` or `lgetxattr`, so they would answer for paths it
+refuses to open. A second seccomp filter makes the three return `EOPNOTSUPP`.
+They return an error rather than kill the job because `ls -l`, `cp` and
+`mkdir` make them. The cost falls on jobs that call `statvfs` (`df`, Python's
+`shutil.disk_usage`), which get that error. The filter is off under
+`HELION_RUNTIME_SECCOMP=off`.
+
 **Not covered.**
 
 - Signals and abstract unix sockets on kernels below Linux 6.12 (Landlock
   ABI 6): see above.
 - Sibling jobs' files under `/tmp`, `/var/tmp` and `/dev/shm`, which every job
   may touch.
+- `stat`: by the kernel's Landlock documentation it is not governed, so a job
+  can still read the size, owner and times of a path it may not open.
 - `HELION_RUNTIME=go`: the Go runtime runs jobs with no sandbox, so a node's
   key there is only as safe as the jobs it runs.

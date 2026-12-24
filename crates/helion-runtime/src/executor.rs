@@ -163,7 +163,7 @@ impl Executor {
                     v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("disabled")
                 })
                 .unwrap_or(false);
-            match seccomp_program(disabled, crate::seccomp_filter::build_allowlist) {
+            match seccomp_program(disabled, crate::seccomp_filter::build_job_filters) {
                 Ok(p) => p,
                 Err(e) => {
                     return RunResponse {
@@ -233,7 +233,7 @@ impl Executor {
                                 crate::sandbox::restrict_self(fd)?;
                             }
                             if let Some(prog) = &prog {
-                                crate::seccomp_filter::apply(prog)?;
+                                crate::seccomp_filter::apply_job_filters(prog)?;
                             }
                             Ok(())
                         });
@@ -524,8 +524,8 @@ pub fn usage_to_proto(usage: Option<CgroupUsage>) -> Option<crate::proto::JobUsa
 #[cfg(target_os = "linux")]
 fn seccomp_program(
     disabled: bool,
-    build: impl FnOnce() -> anyhow::Result<seccompiler::BpfProgram>,
-) -> Result<Option<seccompiler::BpfProgram>, String> {
+    build: impl FnOnce() -> anyhow::Result<[seccompiler::BpfProgram; 2]>,
+) -> Result<Option<[seccompiler::BpfProgram; 2]>, String> {
     if disabled {
         tracing::warn!(
             "seccomp filter disabled via HELION_RUNTIME_SECCOMP={} (opt-in; reduces isolation)",
@@ -841,7 +841,52 @@ mod tests {
                 resp.error,
                 String::from_utf8_lossy(&resp.stderr)
             );
+            // A tool that warns about a refused call may still exit 0.
+            assert!(
+                resp.stderr.is_empty(),
+                "{script}: stderr: {}",
+                String::from_utf8_lossy(&resp.stderr)
+            );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_job_cannot_read_file_system_space() {
+        let dir = crate::seccomp_filter::ordinary_job_dir("statfs", 0);
+        let exec = Executor::new();
+        let run = |job_id: &str, script: &str| {
+            exec.run(RunRequest {
+                job_id: job_id.into(),
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                env: Default::default(),
+                timeout_seconds: 10,
+                limits: None,
+                working_dir: dir.to_string_lossy().into_owned(),
+                is_service: false,
+            })
+        };
+        // Control: `stat` of the same directory works.
+        let plain = run("test-stat", "stat .");
+        let space = run("test-statfs", "stat -f .");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            plain.exit_code,
+            0,
+            "error {:?}, stderr: {}",
+            plain.error,
+            String::from_utf8_lossy(&plain.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&space.stderr);
+        assert_ne!(space.exit_code, 0, "stat -f succeeded");
+        assert!(
+            space.kill_reason.is_empty(),
+            "kill_reason {:?}",
+            space.kill_reason
+        );
+        assert!(stderr.contains("not supported"), "stderr: {stderr}");
     }
 
     /// When `working_dir` is set, the child process must be cd'd into it

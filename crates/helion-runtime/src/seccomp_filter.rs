@@ -1,9 +1,10 @@
 // src/seccomp_filter.rs — seccomp-bpf allowlist for job processes.
 //
 // Builds a BPF program that allows a conservative set of syscalls and
-// kills the process (SIGSYS) for everything else.  The filter is installed in the child
-// process via pre_exec (after fork, before exec) so it does not restrict
-// the runtime process itself.
+// kills the process (SIGSYS) for everything else.  A second filter, stacked on
+// it, makes a few listed calls return an error instead.  Both are installed in
+// the child process via pre_exec (after fork, before exec) so they do not
+// restrict the runtime process itself.
 //
 // Syscall numbers are architecture-specific; this file targets x86-64.
 // The seccompiler crate is used because it does not require libseccomp to
@@ -53,6 +54,46 @@ fn build_with(default: SeccompAction) -> Result<BpfProgram> {
     )?;
 
     Ok(filter.try_into()?)
+}
+
+/// Compile the filter that makes `statfs`, `getxattr` and `lgetxattr` return
+/// EOPNOTSUPP and allows every other call.
+///
+/// Landlock governs none of the three, so they would answer for paths it
+/// refuses to open. It is a filter of its own because a seccompiler filter has
+/// one action for all its rules.
+fn build_refusals() -> Result<BpfProgram> {
+    let rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> =
+        [libc::SYS_statfs, libc::SYS_getxattr, libc::SYS_lgetxattr]
+            .into_iter()
+            .map(|nr| (nr, vec![]))
+            .collect();
+
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EOPNOTSUPP as u32),
+        TargetArch::x86_64,
+    )?;
+
+    Ok(filter.try_into()?)
+}
+
+/// Compile the filters a job runs under. The kernel runs every installed
+/// filter and takes the strictest result, so a call the allowlist does not
+/// name still kills.
+pub fn build_job_filters() -> Result<[BpfProgram; 2]> {
+    Ok([build_refusals()?, build_allowlist()?])
+}
+
+/// Apply the job filters to the calling process.
+///
+/// Call this inside the `pre_exec` hook. It does not allocate on success.
+pub fn apply_job_filters(filters: &[BpfProgram; 2]) -> std::io::Result<()> {
+    for program in filters {
+        apply(program)?;
+    }
+    Ok(())
 }
 
 /// Apply a pre-compiled BPF program to the calling process.
@@ -132,9 +173,9 @@ fn allowed_syscalls() -> Vec<i64> {
         libc::SYS_stat,
         libc::SYS_lstat,
         libc::SYS_statx,
-        libc::SYS_statfs, // `ls -l`, `cp`, `mkdir`: filesystem type and space, any path
-        libc::SYS_getxattr, // `ls -l`: read an attribute, even where Landlock denies open
-        libc::SYS_lgetxattr, // the same, without following a final symlink
+        libc::SYS_statfs, // returns EOPNOTSUPP (second filter): Landlock does not govern it
+        libc::SYS_getxattr, // the same; listed because `ls -l`, `cp`, `mkdir` must not be killed
+        libc::SYS_lgetxattr, // the same: Landlock governs none of these three
         libc::SYS_fadvise64, // `cat`, `cp`: page-cache hint on an open fd
         libc::SYS_newfstatat,
         libc::SYS_access,
@@ -301,6 +342,8 @@ mod tests {
     /// unlisted syscalls to this thread instead of killing. Returns their
     /// numbers and the top shell's exit code (None if a signal ended it).
     fn unlisted_syscalls(script: &str, dir: &str) -> (BTreeSet<i64>, Option<i32>) {
+        // The errors send programs down fallback paths, so those are traced too.
+        let refusals = build_refusals().expect("build refusal filter");
         let program = build_with(SeccompAction::Trace(0)).expect("build trace filter");
         let ruleset = crate::sandbox::build_ruleset(dir).expect("build ruleset");
         let fd = ruleset.raw();
@@ -321,6 +364,7 @@ mod tests {
                     return Err(std::io::Error::last_os_error());
                 }
                 crate::sandbox::restrict_self(fd)?;
+                apply(&refusals)?;
                 apply(&program)
             });
         }
@@ -404,16 +448,16 @@ mod tests {
         );
     }
 
-    /// Make syscall `nr` in a child under the production filter. The child
+    /// Make syscall `nr` in a child under the job filters. The child
     /// then exits 0 without exec, so no later syscall but that exit runs.
     fn probe_syscall(nr: libc::c_long) -> std::process::ExitStatus {
-        let program = build_allowlist().expect("build_allowlist");
+        let filters = build_job_filters().expect("build_job_filters");
         let mut cmd = Command::new("/bin/true");
         // SAFETY: runs after fork in the child; only syscalls. The -1
         // arguments make the call fail harmlessly if it is allowed.
         unsafe {
             cmd.pre_exec(move || {
-                apply(&program)?;
+                apply_job_filters(&filters)?;
                 let bad: libc::c_long = -1;
                 libc::syscall(nr, bad, bad, bad, bad, bad);
                 libc::_exit(0)
@@ -433,6 +477,38 @@ mod tests {
                 Some(libc::SIGSYS),
                 "syscall {nr} did not kill the process"
             );
+        }
+    }
+
+    /// Make syscall `nr` in a child under the job filters. The child exits 0
+    /// if the call returned EOPNOTSUPP and 1 otherwise.
+    fn probe_unsupported(nr: libc::c_long) -> std::process::ExitStatus {
+        let filters = build_job_filters().expect("build_job_filters");
+        let mut cmd = Command::new("/bin/true");
+        // SAFETY: runs after fork in the child; only syscalls and a read of
+        // errno. The -1 arguments make the call fail harmlessly if it is
+        // allowed.
+        unsafe {
+            cmd.pre_exec(move || {
+                apply_job_filters(&filters)?;
+                let bad: libc::c_long = -1;
+                let ret = libc::syscall(nr, bad, bad, bad, bad, bad);
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                let unsupported = ret == -1 && errno == Some(libc::EOPNOTSUPP);
+                libc::_exit(if unsupported { 0 } else { 1 })
+            });
+        }
+        cmd.status().expect("spawn probe child")
+    }
+
+    #[test]
+    fn file_system_reads_return_an_error() {
+        // Positive control: a call that succeeds makes the child exit 1.
+        let status = probe_unsupported(libc::SYS_getpid);
+        assert_eq!(status.code(), Some(1), "getpid probe: {status:?}");
+        for nr in [libc::SYS_statfs, libc::SYS_getxattr, libc::SYS_lgetxattr] {
+            let status = probe_unsupported(nr);
+            assert_eq!(status.code(), Some(0), "syscall {nr}: {status:?}");
         }
     }
 
