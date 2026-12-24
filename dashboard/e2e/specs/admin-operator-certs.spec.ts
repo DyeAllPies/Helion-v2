@@ -1,18 +1,11 @@
 // e2e/specs/admin-operator-certs.spec.ts
 //
-// Feature 32 — operator-cert admin page. Covers everything the page
-// can assert WITHOUT the POST /admin/operator-certs route, which is
-// only registered when the REST listener runs on TLS (see
-// cmd/helion-coordinator/main.go — SetOperatorCA is gated by the
-// TLS branch because issuing a cert bundle + password over a
-// plaintext wire is itself a security incident).
+// Feature 32 — operator-cert admin page.
 //
-// The current E2E overlay runs plain HTTP (HELION_REST_TLS=off —
-// tracked for removal, see feature 39 on the Helion project board:
-// https://github.com/users/DyeAllPies/projects/4). The full issue →
-// download → revoke round-trip will
-// unskip itself automatically once feature 39 lands and the
-// overlay flips to HTTPS. Today we verify:
+// The E2E overlay (docker-compose.e2e.yml) serves the REST listener
+// over HTTPS with HELION_REST_CLIENT_CERT_REQUIRED=warn, and
+// POST /admin/operator-certs is mounted there. The spec depends on
+// it: a 404 from that route fails the spec. We verify:
 //
 //   - Sidebar link is visible to admins (isAdmin$ wiring).
 //   - Route loads the component + renders its three panels.
@@ -21,42 +14,17 @@
 //   - Form-field validators fire on bad input (client-side mirror
 //     of the server validator — stops obvious typos before round-
 //     tripping).
-//   - Server-side admin gate: non-admin POST is either 403 (route
-//     registered, adminMiddleware refuses) OR 404 (route not
-//     registered). Either is a safe outcome — what we guard
-//     against is 200/201 on a non-admin token.
+//   - Server-side admin gate: a non-admin POST is refused with 403.
+//   - Issue → download-ack → revoke round-trip through the UI.
 //
 // Related features validated in passing:
 //   - Feature 35 — isAdmin$ observable derives from the JWT role
 //     claim (operator-certs nav link only renders when true).
-//   - Feature 37 — adminMiddleware / mux 404 both refuse a
-//     non-admin POST.
-//   - Feature 39 — this spec's skipped tests are the canonical
-//     regression set for the TLS flip.
+//   - Feature 37 — the server's admin check refuses a non-admin POST.
+//   - Feature 39 — the round-trip needs the overlay's HTTPS listener.
 
 import { test, expect } from '../fixtures/auth.fixture';
 import { getRootToken, API_URL } from '../fixtures/cluster.fixture';
-
-/**
- * The issue/revoke round-trip requires POST /admin/operator-certs
- * to be registered, which only happens under TLS. Detect once at
- * file scope so each skipped test has a clear, uniform reason.
- */
-async function issuanceEndpointAvailable(): Promise<boolean> {
-  // HEAD won't help (handler is POST-only), but a POST with a
-  // deliberately bad body returns 400 when the route exists and
-  // 404 when it doesn't. That's enough to distinguish the two
-  // states without minting anything.
-  const probe = await fetch(`${API_URL}/admin/operator-certs`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${getRootToken()}`,
-      'Content-Type': 'application/json',
-    },
-    body: '{bad json',
-  });
-  return probe.status !== 404;
-}
 
 test.describe('Operator Certs admin page (feature 32)', () => {
 
@@ -145,31 +113,16 @@ test.describe('Operator Certs admin page (feature 32)', () => {
         p12_password: 'correcthorsebatterystaple',
       }),
     });
-    // Two safe outcomes:
-    //   - 403: TLS-on, route registered, adminMiddleware refuses.
-    //   - 404: TLS-off (current E2E), route not registered; any
-    //     caller including admins gets 404, which denies the
-    //     non-admin by absence rather than by authz decision.
-    // The invariant we guard is: NEVER 200 or 201 on a non-admin
-    // token, because that would mean the feature-32 issuance ran.
-    expect([403, 404]).toContain(denyResp.status);
-    expect(denyResp.status).not.toBe(200);
-    expect(denyResp.status).not.toBe(201);
+    expect(denyResp.status).toBe(403);
   });
 
-  // ── TLS-gated round-trip tests ──────────────────────────────
+  // ── Round-trip test ─────────────────────────────────────────
   //
-  // These tests exercise the full UI issue → download-ack → revoke
-  // flow. They require POST /admin/operator-certs to be registered,
-  // which is gated by the TLS branch of cmd/helion-coordinator/main
-  // .go. They'll skip cleanly on a plain-HTTP E2E overlay and run
-  // once feature 39 flips the overlay to HTTPS.
+  // Exercises the full UI issue → download-ack → revoke flow against
+  // POST /admin/operator-certs, which the E2E overlay mounts (HTTPS,
+  // tier `warn`). A 404 from the route fails the spec.
 
   test('issue → download → revoke round-trip for a synthesised CN', async ({ authedPage: page }) => {
-    test.skip(
-      !(await issuanceEndpointAvailable()),
-      'POST /admin/operator-certs requires TLS (see feature 39 on the Helion project board)',
-    );
     test.setTimeout(60_000);
 
     await page.click('a.nav-link:has(.nav-link__label:text-is("Operator Certs"))');
