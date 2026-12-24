@@ -22,7 +22,8 @@ use crate::cosign::{self, LeafCosign};
 use crate::error::{Error, Result};
 use crate::mldsa::MlDsaPublicKey;
 
-/// Most distinct `at/serial` keys a deduplicating policy remembers. Past it a
+/// Most distinct keys (`at/serial`, or an anchor digest) a deduplicating
+/// policy remembers. Past it a
 /// new key is neither stored nor reported, so the set never grows without
 /// bound under a flood of fresh serials.
 const SEEN_CAP: usize = 4096;
@@ -84,6 +85,8 @@ pub struct CosignPolicy {
     required: bool,
     sink: Sink,
     seen: Option<Arc<Mutex<HashSet<String>>>>,
+    /// Digest naming the trust anchor, set by [`CosignPolicy::for_anchor`].
+    anchor_id: Option<String>,
 }
 
 impl Default for CosignPolicy {
@@ -108,12 +111,14 @@ impl CosignPolicy {
             required,
             sink: Arc::new(sink),
             seen: None,
+            anchor_id: None,
         }
     }
 
     /// Like [`Self::new`], but a `ClassicalAccepted` event is sent only the
     /// first time its `at/serial` is seen: a node reconnecting every few
-    /// seconds must not fill the log.
+    /// seconds must not fill the log. An `AnchorWithoutMlDsaKey` event is
+    /// limited the same way under [`Self::for_anchor`].
     pub fn deduplicating(
         required: bool,
         log: impl Fn(&CosignEvent) + Send + Sync + 'static,
@@ -122,6 +127,18 @@ impl CosignPolicy {
             required,
             sink: Arc::new(log),
             seen: Some(Arc::new(Mutex::new(HashSet::new()))),
+            anchor_id: None,
+        }
+    }
+
+    /// This policy for a verifier over the trust anchor `anchor`, so a
+    /// deduplicating one reports that anchor's missing key once however often
+    /// the verifier is rebuilt. The memory of what was reported is shared.
+    pub(crate) fn for_anchor(&self, anchor: &[u8]) -> Self {
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, anchor);
+        CosignPolicy {
+            anchor_id: Some(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()),
+            ..self.clone()
         }
     }
 
@@ -131,9 +148,16 @@ impl CosignPolicy {
     }
 
     fn emit(&self, event: &CosignEvent) {
-        if let (CosignEvent::ClassicalAccepted { at, serial, .. }, Some(seen)) = (event, &self.seen)
-        {
-            let key = format!("{at}/{serial}");
+        let key = match (event, &self.anchor_id) {
+            (CosignEvent::ClassicalAccepted { at, serial, .. }, _) => {
+                Some(format!("{at}/{serial}"))
+            }
+            (CosignEvent::AnchorWithoutMlDsaKey { at }, Some(id)) => {
+                Some(format!("{at}/anchor/{id}"))
+            }
+            _ => None,
+        };
+        if let (Some(key), Some(seen)) = (key, &self.seen) {
             // A poisoned lock falls through and sends the event rather than hiding it.
             if let Ok(mut set) = seen.lock() {
                 if set.contains(&key) || set.len() >= SEEN_CAP {

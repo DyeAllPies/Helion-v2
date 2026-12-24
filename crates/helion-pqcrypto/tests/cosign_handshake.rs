@@ -9,6 +9,7 @@ use helion_pqcrypto::cosign_tls::{
 };
 use helion_pqcrypto::mldsa::MlDsaKeyPair;
 use helion_pqcrypto::node_tls::{coordinator_dial_config, node_listener_config};
+use helion_pqcrypto::outbound::client_config_for_ca;
 use helion_pqcrypto::paramset::PqcDsa;
 use helion_pqcrypto::Error;
 use rcgen::{
@@ -347,6 +348,23 @@ fn anchor_without_key_required_refuses_build() {
     reported("tls client cert");
     coordinator_dial_config(ca_pem, &cert.cert_pem, &cert.key_pem, &optional).unwrap();
     reported("tls server cert");
+}
+
+/// The client of a CA given by PEM is rebuilt per connection, so its missing
+/// ML-DSA key is reported once for each CA and not once for each build.
+#[test]
+fn a_rebuilt_client_reports_each_keyless_anchor_once() {
+    let first = CA::new(None).unwrap();
+    let second = CA::new(None).unwrap();
+    let (policy, events) = recording(false);
+    for ca in [&first, &first, &second, &first, &second] {
+        client_config_for_ca(false, ca.cert_pem(), &policy).unwrap();
+    }
+    let at = "tls server cert";
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![CosignEvent::AnchorWithoutMlDsaKey { at }; 2]
+    );
 }
 
 #[test]

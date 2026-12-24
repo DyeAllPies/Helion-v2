@@ -5,8 +5,9 @@
 //! ## Route map
 //!
 //!   GET    /admin/federation/clusters         -> {clusters: [summary...], total}
-//!   POST   /admin/federation/clusters         {name, base_url, bearer_token} -> 201 summary
-//!   PUT    /admin/federation/clusters/{name}  {bearer_token, base_url?} -> 200 summary (rotation)
+//!   POST   /admin/federation/clusters         {name, base_url, bearer_token, ca_cert?} -> 201 summary
+//!   PUT    /admin/federation/clusters/{name}  {bearer_token, base_url?, ca_cert?} -> 200 summary (rotation;
+//!                                             an absent ca_cert keeps the stored one, "" clears it)
 //!   DELETE /admin/federation/clusters/{name}  -> 204
 //!
 //! Every route requires `Action::Admin` against `Resource::system()` plus
@@ -85,6 +86,10 @@ struct ClusterRecord {
     updated_at_nanos: i64,
     #[prost(string, tag = "7")]
     updated_by: String,
+    /// The CA certificate the peer's TLS chain is verified against, in place
+    /// of the public roots. Empty = none. Public, so not sealed.
+    #[prost(string, tag = "8")]
+    ca_cert_pem: String,
 }
 
 fn now_nanos() -> i64 {
@@ -150,7 +155,8 @@ pub enum FederationClusterError {
     /// change or a restart.
     #[error("federation: change saved but live cluster list not refreshed: {source}")]
     SavedNotLive {
-        summary: ClusterSummary,
+        /// Boxed to keep every `Result` of this module small.
+        summary: Box<ClusterSummary>,
         source: Box<FederationClusterError>,
     },
 }
@@ -166,6 +172,8 @@ pub struct ClusterSummary {
     pub created_by: String,
     pub updated_at_nanos: i64,
     pub updated_by: String,
+    /// Empty = the public roots.
+    pub ca_cert_pem: String,
 }
 
 fn record_to_summary(r: &ClusterRecord) -> ClusterSummary {
@@ -176,6 +184,7 @@ fn record_to_summary(r: &ClusterRecord) -> ClusterSummary {
         created_by: r.created_by.clone(),
         updated_at_nanos: r.updated_at_nanos,
         updated_by: r.updated_by.clone(),
+        ca_cert_pem: r.ca_cert_pem.clone(),
     }
 }
 
@@ -257,6 +266,14 @@ fn validate_token(token: &str) -> Result<()> {
     Ok(())
 }
 
+/// The canonical PEM of the one CA certificate in `raw`. The reason is fixed
+/// text, so a private key pasted here is never echoed or audited.
+fn validate_ca_cert(raw: &str) -> Result<String> {
+    helion_pqcrypto::outbound::canonical_ca_pem(raw).map_err(|_| {
+        FederationClusterError::Validation("ca_cert must be one PEM CA certificate".into())
+    })
+}
+
 /// The redb-backed enrollment store. Every mutation runs under
 /// `write_lock` and ends with [`Self::reload`], so the shared
 /// [`EnrolledClusters`] matches what is on disk unless that reload fails
@@ -325,6 +342,7 @@ impl FederationClusterStore {
                     name: record.name,
                     base_url: record.base_url,
                     bearer_token,
+                    ca_cert_pem: (!record.ca_cert_pem.is_empty()).then_some(record.ca_cert_pem),
                 }),
                 Err(e) => {
                     tracing::error!(
@@ -349,7 +367,7 @@ impl FederationClusterStore {
         match self.reload() {
             Ok(()) => Ok(summary),
             Err(e) => Err(FederationClusterError::SavedNotLive {
-                summary,
+                summary: Box::new(summary),
                 source: Box::new(e),
             }),
         }
@@ -365,7 +383,8 @@ impl FederationClusterStore {
         Ok(records.iter().map(record_to_summary).collect())
     }
 
-    /// Enrolls a new cluster, sealing `bearer_token` under the active KEK.
+    /// Enrolls a new cluster read through the public roots, sealing
+    /// `bearer_token` under the active KEK.
     pub fn enroll(
         &self,
         name: &str,
@@ -373,9 +392,26 @@ impl FederationClusterStore {
         bearer_token: &str,
         actor: &str,
     ) -> Result<ClusterSummary> {
+        self.enroll_with_ca(name, base_url, bearer_token, None, actor)
+    }
+
+    /// [`Self::enroll`] with the peer's CA certificate; `None` or `""` means
+    /// the public roots.
+    pub fn enroll_with_ca(
+        &self,
+        name: &str,
+        base_url: &str,
+        bearer_token: &str,
+        ca_cert: Option<&str>,
+        actor: &str,
+    ) -> Result<ClusterSummary> {
         validate_name(name)?;
         validate_base_url(base_url)?;
         validate_token(bearer_token)?;
+        let ca_cert_pem = match ca_cert {
+            None | Some("") => String::new(),
+            Some(pem) => validate_ca_cert(pem)?,
+        };
         let _guard = self.lock();
         match self.load(name) {
             Ok(_) => return Err(FederationClusterError::AlreadyEnrolled),
@@ -391,13 +427,14 @@ impl FederationClusterStore {
             created_by: actor.to_string(),
             updated_at_nanos: now,
             updated_by: actor.to_string(),
+            ca_cert_pem,
         };
         self.persistence.put(&cluster_key(name), &record)?;
         self.reload_after_commit(record_to_summary(&record))
     }
 
     /// Replaces an enrolled cluster's token (and its URL when given),
-    /// sealing the new token under the active KEK.
+    /// sealing the new token under the active KEK. The stored CA stays.
     pub fn rotate(
         &self,
         name: &str,
@@ -405,16 +442,38 @@ impl FederationClusterStore {
         bearer_token: &str,
         actor: &str,
     ) -> Result<ClusterSummary> {
+        self.rotate_with_ca(name, base_url, bearer_token, None, actor)
+    }
+
+    /// [`Self::rotate`] that can also change the CA certificate: `None` keeps
+    /// the stored one, so a token rotation cannot drop it by omission, `""`
+    /// clears it, and a PEM replaces it.
+    pub fn rotate_with_ca(
+        &self,
+        name: &str,
+        base_url: Option<&str>,
+        bearer_token: &str,
+        ca_cert: Option<&str>,
+        actor: &str,
+    ) -> Result<ClusterSummary> {
         validate_name(name)?;
         if let Some(url) = base_url {
             validate_base_url(url)?;
         }
         validate_token(bearer_token)?;
+        let new_ca = match ca_cert {
+            None => None,
+            Some("") => Some(String::new()),
+            Some(pem) => Some(validate_ca_cert(pem)?),
+        };
         let _guard = self.lock();
         let mut record = self.load(name)?;
         record.token = Some(self.ring.encrypt(bearer_token.as_bytes())?);
         if let Some(url) = base_url {
             record.base_url = url.to_string();
+        }
+        if let Some(pem) = new_ca {
+            record.ca_cert_pem = pem;
         }
         record.updated_at_nanos = now_nanos();
         record.updated_by = actor.to_string();
@@ -613,6 +672,9 @@ struct ClusterResponse {
     created_by: String,
     updated_at: String,
     updated_by: String,
+    /// A certificate is public, so it is shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca_cert: Option<String>,
 }
 
 fn summary_to_response(s: &ClusterSummary) -> ClusterResponse {
@@ -623,6 +685,7 @@ fn summary_to_response(s: &ClusterSummary) -> ClusterResponse {
         created_by: s.created_by.clone(),
         updated_at: iso8601(s.updated_at_nanos),
         updated_by: s.updated_by.clone(),
+        ca_cert: (!s.ca_cert_pem.is_empty()).then(|| s.ca_cert_pem.clone()),
     }
 }
 
@@ -639,6 +702,8 @@ struct EnrollRequest {
     name: String,
     base_url: String,
     bearer_token: String,
+    #[serde(default)]
+    ca_cert: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -646,9 +711,12 @@ struct RotateRequest {
     bearer_token: String,
     #[serde(default)]
     base_url: Option<String>,
+    #[serde(default)]
+    ca_cert: Option<String>,
 }
 
-/// Audits a successful mutation with the cluster's name and URL only. An
+/// Audits a successful mutation with the cluster's name, URL and whether it
+/// has its own CA, never the PEM. An
 /// audit write failure is logged and the success still returned, as the
 /// secretstore admin routes do: the mutation has already happened.
 fn audit_change(
@@ -661,7 +729,11 @@ fn audit_change(
         if let Err(err) = audit.log(
             event,
             &principal.id(),
-            json!({"name": summary.name, "base_url": summary.base_url}),
+            json!({
+                "name": summary.name,
+                "base_url": summary.base_url,
+                "custom_ca": !summary.ca_cert_pem.is_empty(),
+            }),
             Some(principal),
         ) {
             tracing::error!(error = %err, "audit log federation cluster change failed");
@@ -762,9 +834,13 @@ async fn enroll_cluster(
     {
         return resp;
     }
-    let result = state
-        .store
-        .enroll(&req.name, &req.base_url, &req.bearer_token, &principal.id());
+    let result = state.store.enroll_with_ca(
+        &req.name,
+        &req.base_url,
+        &req.bearer_token,
+        req.ca_cert.as_deref(),
+        &principal.id(),
+    );
     if let Some(reason) = refusal_reason(&result) {
         audit_refusal(&state, &principal, "enroll", &req.name, &reason);
     }
@@ -800,10 +876,11 @@ async fn rotate_cluster(
     {
         return resp;
     }
-    let result = state.store.rotate(
+    let result = state.store.rotate_with_ca(
         &name,
         req.base_url.as_deref(),
         &req.bearer_token,
+        req.ca_cert.as_deref(),
         &principal.id(),
     );
     if let Some(reason) = refusal_reason(&result) {
@@ -1350,6 +1427,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_enroll_with_ca_cert_audits_the_flag_and_not_the_pem() {
+        let (_dir, state, tokens, audit) = open_state_with_audit();
+        let token = tokens
+            .generate_token("alice", "admin", std::time::Duration::from_secs(60))
+            .unwrap();
+        let addr = spawn(state).await;
+        let base = format!("http://{addr}/admin/federation/clusters");
+
+        let resp = auth_client(&token)
+            .post(&base)
+            .json(
+                &json!({"name": "a", "base_url": URL_A, "bearer_token": TOK, "ca_cert": ca_pem()}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 201);
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EventType::FederationClusterEnrolled);
+        assert_eq!(events[0].details["custom_ca"], true);
+        let raw = serde_json::to_string(&events[0]).unwrap();
+        assert!(!raw.contains("BEGIN CERTIFICATE"), "{raw}");
+    }
+
+    #[tokio::test]
     async fn http_refused_enroll_is_audited_without_token_or_address() {
         let (_dir, state, tokens, audit) = open_state_with_audit();
         let token = tokens
@@ -1499,5 +1603,131 @@ mod tests {
         assert_eq!(events[0].details["reason"], "cluster not enrolled");
         let raw = serde_json::to_string(&events[0]).unwrap();
         assert!(!raw.contains(TOK), "{raw}");
+    }
+
+    fn ca_pem() -> String {
+        let ca = helion_pqcrypto::ca::CA::new(None).unwrap();
+        helion_pqcrypto::outbound::canonical_ca_pem(ca.cert_pem()).unwrap()
+    }
+
+    #[test]
+    fn store_keeps_replaces_and_clears_the_ca() {
+        let (_dir, store, live, ring, path) = open_store();
+        let (first, second) = (ca_pem(), ca_pem());
+        let live_ca = |live: &EnrolledClusters| live.snapshot()[0].ca_cert_pem.clone();
+
+        let s = store
+            .enroll_with_ca("a", URL_A, TOK, Some(&first), "alice")
+            .unwrap();
+        assert_eq!(s.ca_cert_pem, first);
+        assert_eq!(live_ca(&live), Some(first.clone()));
+
+        drop(store);
+        let live = Arc::new(EnrolledClusters::empty());
+        let store = FederationClusterStore::open(&path, ring, live.clone()).unwrap();
+        assert_eq!(live_ca(&live), Some(first.clone()));
+
+        store
+            .rotate_with_ca("a", None, "tok-2", None, "bob")
+            .unwrap();
+        assert_eq!(live_ca(&live), Some(first));
+
+        store
+            .rotate_with_ca("a", None, "tok-3", Some(&second), "bob")
+            .unwrap();
+        assert_eq!(live_ca(&live), Some(second));
+
+        let s = store
+            .rotate_with_ca("a", None, "tok-4", Some(""), "bob")
+            .unwrap();
+        assert_eq!(s.ca_cert_pem, "");
+        assert_eq!(live_ca(&live), None);
+    }
+
+    /// The record as it was stored before `ca_cert_pem` existed.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct RecordWithoutCa {
+        #[prost(string, tag = "1")]
+        name: String,
+        #[prost(string, tag = "2")]
+        base_url: String,
+        #[prost(message, optional, tag = "3")]
+        token: Option<helion_secretstore::EncryptedEnvValue>,
+        #[prost(int64, tag = "4")]
+        created_at_nanos: i64,
+        #[prost(string, tag = "5")]
+        created_by: String,
+        #[prost(int64, tag = "6")]
+        updated_at_nanos: i64,
+        #[prost(string, tag = "7")]
+        updated_by: String,
+    }
+
+    #[test]
+    fn a_record_stored_before_ca_cert_still_loads() {
+        let (_dir, store, live, ring, _path) = open_store();
+        let record = RecordWithoutCa {
+            name: "a".into(),
+            base_url: URL_A.into(),
+            token: Some(ring.encrypt(TOK.as_bytes()).unwrap()),
+            created_at_nanos: 1,
+            created_by: "alice".into(),
+            updated_at_nanos: 1,
+            updated_by: "alice".into(),
+        };
+        store.persistence.put(&cluster_key("a"), &record).unwrap();
+        store.reload().unwrap();
+        let snap = live.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].ca_cert_pem, None);
+        assert_eq!(snap[0].bearer_token, TOK);
+    }
+
+    #[tokio::test]
+    async fn http_enroll_with_ca_cert_returns_it_and_refuses_a_key() {
+        let (_dir, state, tokens, live) = open_state();
+        let admin = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let c = auth_client(&admin);
+        let base = format!("http://{addr}/admin/federation/clusters");
+        let pem = ca_pem();
+        let key = helion_pqcrypto::ca::CA::new(None)
+            .unwrap()
+            .key_pem()
+            .unwrap();
+
+        let resp = c
+            .post(&base)
+            .json(&json!({"name": "k", "base_url": URL_A, "bearer_token": TOK, "ca_cert": key}))
+            .send()
+            .await
+            .unwrap();
+        let (status, body) = body_of(resp).await;
+        assert_eq!(status, 400, "{body}");
+        let secret_line = key.lines().nth(1).unwrap();
+        assert!(!body.contains(secret_line), "{body}");
+
+        let resp = c
+            .post(&base)
+            .json(&json!({"name": "a", "base_url": URL_A, "bearer_token": TOK, "ca_cert": pem}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["ca_cert"], pem.as_str());
+
+        let resp = c
+            .put(format!("{base}/a"))
+            .json(&json!({"bearer_token": "new-tok", "ca_cert": ""}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body.get("ca_cert").is_none(), "{body}");
+        assert_eq!(live.snapshot()[0].ca_cert_pem, None);
     }
 }

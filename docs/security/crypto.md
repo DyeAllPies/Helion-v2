@@ -180,7 +180,7 @@ itself). The ECDSA signature covers the whole TBS. The level comes from
 verifier. ML-DSA is checked by a wrapper around that verifier
 (`crates/helion-pqcrypto/src/cosign_tls.rs`), in the same handshake and on
 both ends, so a certificate cannot pass one check without the other. The
-wrapper sits on six configurations:
+wrapper sits on seven configurations:
 
 - the coordinator's gRPC listener and its REST listener (client certificate;
   REST verifies a client certificate only if one is given, so a connection
@@ -188,6 +188,8 @@ wrapper sits on six configurations:
 - the node's channel to the coordinator (server certificate);
 - the node's dispatch listener and the coordinator's dispatch dial (both
   directions, TLS 1.3);
+- the federation client of a cluster enrolled with its own CA (server
+  certificate);
 - `Register` (`CA::verify_node_cert_mldsa_der`), only when the request
   carries a certificate. It checks the request's certificate field, not the
   peer certificate of the connection; the peer-certificate identity is #218.

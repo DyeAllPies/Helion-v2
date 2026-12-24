@@ -29,6 +29,7 @@ use axum::routing::get;
 use axum::Router;
 use helion_audit::{EventType, Logger as AuditLogger};
 use helion_authz::{Action, Principal, Resource};
+use helion_pqcrypto::cosign_tls::CosignPolicy;
 use serde::Serialize;
 use serde_json::json;
 use sqlx::{FromRow, PgPool};
@@ -67,9 +68,8 @@ pub struct AnalyticsApiState {
     /// 501 rather than querying nothing, same "unwired 501s" convention as
     /// `audit: None` above.
     pub clusters: Arc<crate::federation_enrollment::EnrolledClusters>,
-    /// Shared outbound client for `federation_aggregate`'s per-cluster
-    /// fan-out.
-    pub http: reqwest::Client,
+    /// Outbound clients for `federation_aggregate`'s per-cluster fan-out.
+    pub(crate) http: FederationHttp,
 }
 
 /// Per-request timeout for the federation fan-out; matches the webhook
@@ -77,22 +77,85 @@ pub struct AnalyticsApiState {
 /// cluster cannot hold an admin request open.
 const FEDERATION_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Federation fan-out client with an explicit rustls config, so the result
-/// does not depend on whether a process default provider is installed yet.
-/// Redirects are never followed: the SSRF guard in `fetch_cluster_json`
-/// checks only the first URL, so a 3xx must surface as an HTTP error.
-fn federation_http_client(pqc_required: bool) -> reqwest::Client {
+/// The one place a federation client is assembled, so every `tls` gets the
+/// same guards. It is explicit, so the result does not depend on whether a
+/// process default provider is installed yet. Redirects are never followed:
+/// the SSRF guard in `fetch_cluster_json` checks only the first URL, so a 3xx
+/// must surface as an HTTP error.
+fn federation_client_builder(tls: rustls::ClientConfig) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .use_preconfigured_tls(
-            helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"),
-        )
+        .use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(std::sync::Arc::new(
             helion_webhooks::BlockedTargetFilterResolver,
         ))
         .timeout(FEDERATION_REQUEST_TIMEOUT)
-        .build()
-        .expect("build federation http client")
+}
+
+/// The fan-out client for clusters read through the public roots.
+fn federation_http_client(pqc_required: bool) -> reqwest::Client {
+    federation_client_builder(
+        helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"),
+    )
+    .build()
+    .expect("build federation http client")
+}
+
+/// Picks the outbound client for a cluster: the shared one, or one that
+/// trusts only the CA given at the cluster's enrolment.
+#[derive(Clone)]
+pub(crate) struct FederationHttp {
+    pqc_required: bool,
+    public: reqwest::Client,
+    cosign: CosignPolicy,
+    /// A test peer's name and loopback address. A `.resolve()` override is
+    /// consulted before the blocking resolver, so no shipped build has one.
+    #[cfg(test)]
+    pin: Option<(String, std::net::SocketAddr)>,
+}
+
+impl FederationHttp {
+    fn new(pqc_required: bool) -> Self {
+        Self {
+            pqc_required,
+            public: federation_http_client(pqc_required),
+            cosign: CosignPolicy::deduplicating(pqc_required, |event| tracing::warn!("{event}")),
+            #[cfg(test)]
+            pin: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn pinned(pqc_required: bool, name: &str, addr: std::net::SocketAddr) -> Self {
+        let mut http = Self::new(pqc_required);
+        http.pin = Some((name.to_string(), addr));
+        http.public = http.build(
+            helion_pqcrypto::outbound::client_config(pqc_required).expect("outbound TLS config"),
+        );
+        http
+    }
+
+    fn build(&self, tls: rustls::ClientConfig) -> reqwest::Client {
+        let builder = federation_client_builder(tls);
+        #[cfg(test)]
+        let builder = match &self.pin {
+            Some((name, addr)) => builder.no_proxy().resolve(name, *addr),
+            None => builder,
+        };
+        builder.build().expect("build federation http client")
+    }
+
+    /// The client that reads `cluster`. One with its own CA is built per
+    /// fetch, so a rotated or cleared CA takes effect on the next request.
+    fn client_for(&self, cluster: &ClusterConfig) -> Result<reqwest::Client, String> {
+        let Some(pem) = cluster.ca_cert_pem.as_deref() else {
+            return Ok(self.public.clone());
+        };
+        let tls =
+            helion_pqcrypto::outbound::client_config_for_ca(self.pqc_required, pem, &self.cosign)
+                .map_err(|e| format!("cluster ca_cert cannot be used: {e}"))?;
+        Ok(self.build(tls))
+    }
 }
 
 impl AnalyticsApiState {
@@ -110,7 +173,7 @@ impl AnalyticsApiState {
                 ANALYTICS_QUERY_BURST,
             )),
             clusters: Arc::new(crate::federation_enrollment::EnrolledClusters::empty()),
-            http: federation_http_client(false),
+            http: FederationHttp::new(false),
         }
     }
 
@@ -129,7 +192,7 @@ impl AnalyticsApiState {
     /// given strictness. The coordinator passes `HELION_PQC_REQUIRED` here;
     /// `false` keeps the classical fallback.
     pub fn with_pqc_required(mut self, pqc_required: bool) -> Self {
-        self.http = federation_http_client(pqc_required);
+        self.http = FederationHttp::new(pqc_required);
         self
     }
 
@@ -1422,6 +1485,8 @@ pub struct ClusterConfig {
     pub name: String,
     pub base_url: String,
     pub bearer_token: String,
+    /// The peer's own CA; `None` = the public roots.
+    pub ca_cert_pem: Option<String>,
 }
 
 /// A [`FederationExportRow`] tagged with the cluster it came from. #42's
@@ -1453,7 +1518,7 @@ struct FederationAggregateResponse {
 /// and by [`fetch_cluster_rows`] below, so the SSRF guard and error shaping
 /// live in exactly one place.
 async fn fetch_cluster_json<T: serde::de::DeserializeOwned>(
-    http: &reqwest::Client,
+    http: &FederationHttp,
     cluster: &ClusterConfig,
     path: &str,
     query: &[(&str, String)],
@@ -1477,6 +1542,7 @@ async fn fetch_cluster_json<T: serde::de::DeserializeOwned>(
         }
     }
     let resp = http
+        .client_for(cluster)?
         .get(format!("{}{path}", cluster.base_url.trim_end_matches('/')))
         .bearer_auth(&cluster.bearer_token)
         .query(query)
@@ -1495,7 +1561,7 @@ async fn fetch_cluster_json<T: serde::de::DeserializeOwned>(
 /// here so [`merge_cluster_rows`] — the part with actual logic — stays a
 /// pure, unit-testable function with no HTTP/tokio in the test path.
 async fn fetch_cluster_rows(
-    http: &reqwest::Client,
+    http: &FederationHttp,
     cluster: &ClusterConfig,
     limit: i64,
     cursor: Option<&str>,
@@ -2156,11 +2222,12 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_to_localhost_fails_with_fixed_message_and_no_url_or_token() {
-        let http = federation_http_client(false);
+        let http = FederationHttp::new(false);
         let cluster = ClusterConfig {
             name: "c".into(),
             base_url: "https://localhost:1".into(),
             bearer_token: "tok-secret-176".into(),
+            ca_cert_pem: None,
         };
         let err = fetch_cluster_json::<serde_json::Value>(&http, &cluster, "/x", &[])
             .await
@@ -2171,12 +2238,13 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_refuses_a_stored_http_row() {
-        let http = federation_http_client(false);
+        let http = FederationHttp::new(false);
         // A hostname, so the literal-address check passes it.
         let cluster = ClusterConfig {
             name: "c".into(),
             base_url: "http://cluster.invalid".into(),
             bearer_token: "tok-secret-176".into(),
+            ca_cert_pem: None,
         };
         let err = fetch_cluster_json::<serde_json::Value>(&http, &cluster, "/x", &[])
             .await
@@ -2222,6 +2290,98 @@ mod tests {
 
         assert_eq!(resp.status().as_u16(), 302);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// A TLS peer on loopback whose certificate, issued by `ca`, names
+    /// `peer.test`; it answers any request with `{"ok":true}`.
+    async fn tls_peer(ca: &helion_pqcrypto::ca::CA) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let leaf = ca.issue_node_cert("peer.test", &[]).unwrap();
+        let config = ca
+            .server_tls_config_with_client_auth(&leaf.cert_pem, &leaf.key_pem, false)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                // A client that refuses the certificate ends the handshake.
+                let Ok(mut tls) = acceptor.accept(sock).await else {
+                    continue;
+                };
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut buf).await {
+                        Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = tls
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
+                    )
+                    .await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    /// Fetches from a fresh [`tls_peer`] of `server`, trusting `trusted`.
+    async fn fetch_from_peer(
+        server: &helion_pqcrypto::ca::CA,
+        trusted: Option<&helion_pqcrypto::ca::CA>,
+    ) -> Result<serde_json::Value, String> {
+        let addr = tls_peer(server).await;
+        let http = FederationHttp::pinned(false, "peer.test", addr);
+        let cluster = ClusterConfig {
+            name: "c".into(),
+            base_url: format!("https://peer.test:{}", addr.port()),
+            bearer_token: "t".into(),
+            ca_cert_pem: trusted.map(|ca| ca.cert_pem().to_string()),
+        };
+        fetch_cluster_json(&http, &cluster, "/x", &[]).await
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_read_with_its_enrolled_ca() {
+        let ca = helion_pqcrypto::ca::CA::new(None).unwrap();
+        let body = fetch_from_peer(&ca, Some(&ca)).await.unwrap();
+        assert_eq!(body, json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_refused_with_another_ca() {
+        let ca = helion_pqcrypto::ca::CA::new(None).unwrap();
+        let other = helion_pqcrypto::ca::CA::new(None).unwrap();
+        let err = fetch_from_peer(&ca, Some(&other)).await.unwrap_err();
+        assert!(err.contains("certificate"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_refused_with_no_ca() {
+        let ca = helion_pqcrypto::ca::CA::new(None).unwrap();
+        let err = fetch_from_peer(&ca, None).await.unwrap_err();
+        assert!(err.contains("certificate"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_cluster_with_a_ca_still_refuses_a_blocked_name() {
+        let ca = helion_pqcrypto::ca::CA::new(None).unwrap();
+        let http = FederationHttp::new(false);
+        let cluster = ClusterConfig {
+            name: "c".into(),
+            base_url: "https://localhost:1".into(),
+            bearer_token: "t".into(),
+            ca_cert_pem: Some(ca.cert_pem().to_string()),
+        };
+        let err = fetch_cluster_json::<serde_json::Value>(&http, &cluster, "/x", &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err, helion_webhooks::BLOCKED_TARGET_MSG);
     }
 
     #[tokio::test]
@@ -2407,7 +2567,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_cluster_rows_rejects_loopback_and_private_targets() {
-        let http = reqwest::Client::new();
+        let http = FederationHttp::new(false);
         for base_url in [
             "http://127.0.0.1:9999",
             "http://169.254.169.254",
@@ -2418,6 +2578,7 @@ mod tests {
                 name: "evil".into(),
                 base_url: base_url.into(),
                 bearer_token: "t".into(),
+                ca_cert_pem: None,
             };
             let err = match fetch_cluster_rows(&http, &cluster, 10, None).await {
                 Ok(_) => panic!("{base_url}: expected blocked-target error, got Ok"),

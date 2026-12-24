@@ -89,7 +89,7 @@ alongside this doc update; that implementation is described under
 **Implementation (#196).** `crates/helion-api/src/federation_enrollment.rs`
 keeps one record per cluster in a redb store at `db_root/federation`
 (key `federation/clusters/<name>`). The record holds `name`, `base_url`,
-created/updated stamps and the token as a `KeyRing` `EncryptedEnvValue`
+an optional CA certificate, created/updated stamps and the token as a `KeyRing` `EncryptedEnvValue`
 sealed under the active KEK; the plaintext token is never written to disk.
 There is no plaintext fallback: without `HELION_SECRETSTORE_KEK` the store
 is not opened, the enrollment routes are not mounted, and the cluster list
@@ -97,8 +97,8 @@ stays empty. Operators manage entries over admin REST (`Action::Admin` on
 `Resource::system()` plus the WebAuthn tier check):
 
 - `GET /admin/federation/clusters` — list (no token field exists in the response).
-- `POST /admin/federation/clusters` `{name, base_url, bearer_token}` — enroll; 409 if the name exists.
-- `PUT /admin/federation/clusters/{name}` `{bearer_token, base_url?}` — rotate the token (and optionally the URL).
+- `POST /admin/federation/clusters` `{name, base_url, bearer_token, ca_cert?}` — enroll; 409 if the name exists.
+- `PUT /admin/federation/clusters/{name}` `{bearer_token, base_url?, ca_cert?}` — rotate the token (and optionally the URL). An absent `ca_cert` keeps the stored certificate; `""` clears it.
 - `DELETE /admin/federation/clusters/{name}` — remove.
 
 Inputs are validated before anything is sealed: names are 1-64 characters
@@ -108,8 +108,9 @@ fetch, and the token must be 1-4096 bytes of visible ASCII. Every mutation
 re-reads the store and swaps the unsealed list the federation routes read,
 so a change is live on the next request without a restart. Each successful
 mutation emits `federation.cluster_enrolled`, `federation.cluster_rotated`
-or `federation.cluster_removed`, with details carrying `name` and
-`base_url` only. Tokens appear in no response, error message, log line or
+or `federation.cluster_removed`, with details carrying `name`,
+`base_url` and `custom_ca` (whether a CA certificate is stored, never the
+certificate) only. Tokens appear in no response, error message, log line or
 audit detail.
 
 The `POST /admin/secretstore/rotate` sweep also rewraps every cluster token
@@ -119,6 +120,34 @@ reloads the live list, and counts each in `rewrapped_envelopes` and
 error log naming the cluster and KEK version. A record that cannot be unsealed at load is
 skipped with an error log naming the cluster and KEK version, left on
 disk, and the coordinator still boots.
+
+## What a peer needs
+
+For the `federation/*` routes to read a peer, the peer needs:
+
+- an `https` URL whose host does not resolve to a private, loopback,
+  link-local or CGNAT address (finding F4 below; peers on one LAN still
+  cannot federate);
+- a certificate from a public CA, or one that chains to the CA given as
+  `ca_cert` at enrollment (then ONLY that CA is trusted, for that cluster
+  only);
+- the URL's host name in that certificate. A Helion coordinator's certificate
+  names `HELION_COORDINATOR_IDENTITY` (default `helion-coordinator`),
+  `localhost`, `127.0.0.1` and `::1`, so the peer sets that variable to its
+  host name, and its nodes use the same value;
+- TLS on REST: `HELION_REST_CLIENT_CERT_REQUIRED=warn`. `off`, the default,
+  is plain HTTP; `on` refuses a caller that has only a bearer token.
+- behind an `https://` system proxy, a cluster with its own CA is read only if
+  the proxy's certificate chains to that CA too, because the client uses one
+  trust store for both (reqwest 0.12). `http://` proxies are unaffected.
+
+For a Helion peer, the `ca_cert` to give is the content of its
+`HELION_CA_FILE`. A peer with no `HELION_SECRETSTORE_KEK` does not persist its
+CA and mints a new one at each start, so the new CA must be given after each
+restart. Under `HELION_PQC_REQUIRED=1`, a CA with no ML-DSA key is accepted at
+enrollment and refused at fetch.
+
+A fetch between two running coordinators has not been run.
 
 ## Cluster enrollment review (#176)
 
