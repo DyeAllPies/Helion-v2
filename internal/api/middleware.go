@@ -126,15 +126,13 @@ const (
 //     issuance + node revocation).
 //   - "node"  — currently used by node-side callbacks
 //     (ReportResult, Heartbeat); distinct from admin.
-//   - "job"   — (feature 19) short-lived credentials minted by
-//     the workflow submitter for in-workflow scripts that need
-//     to call back into the coordinator (e.g. register.py
-//     POSTing to /api/datasets + /api/models). adminMiddleware
-//     rejects this role at 403, so a leaked job token cannot
-//     mint more tokens or revoke nodes. Resource-scoped
-//     permissions (per-endpoint allowlist) is a future
-//     enhancement; today the role bounds blast radius to the
-//     non-admin REST surface + token TTL.
+//   - "job"   — (feature 19) minted on request for a workflow's
+//     scripts. adminMiddleware rejects this role at 403, so a
+//     leaked job token cannot mint more tokens or revoke nodes.
+//     Where a handler checks authz, the role may only read and
+//     list its own workflow's jobs; it cannot write registry
+//     entries, so the example submitters mint "admin" instead.
+//     Handlers that check only the token still accept it.
 var validRoles = map[string]bool{"admin": true, "node": true, "job": true}
 
 // devAdminPrincipal is the synthetic Principal stamped on every

@@ -96,10 +96,10 @@ const (
 	// string. Their authority is scoped by service name.
 	KindService Kind = "service"
 
-	// KindJob is the workflow-scoped token minted by submit.py
-	// per workflow (feature 19 and related). JobRole tokens
-	// are short-lived and can only act on jobs belonging to
-	// the same workflow.
+	// KindJob is a token with role=job, minted on request via
+	// POST /admin/tokens; the example submit.py scripts mint
+	// admin tokens instead. Where authz is checked, it may only
+	// read and list jobs of the workflow its subject names.
 	KindJob Kind = "job"
 
 	// KindAnonymous is the dev-mode fallback when auth is
@@ -211,8 +211,8 @@ func Service(name string) *Principal {
 }
 
 // Job creates a KindJob principal for a workflow-scoped token.
-// subject is the JWT subject (typically the workflow ID, per
-// submit.py's minting convention).
+// subject is the JWT subject; authz compares it with the workflow ID
+// of the job being read.
 func Job(subject string) *Principal {
 	return &Principal{
 		ID:          prefix[KindJob] + subject,

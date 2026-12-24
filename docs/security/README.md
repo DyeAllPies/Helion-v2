@@ -61,8 +61,8 @@ operator guides:
 | Privilege escalation via token sharing | Scoped tokens issued per-user via `POST /admin/tokens`; admin role required. |
 | API abuse / DoS from a single node | Per-node token-bucket rate limiter with `GarbageCollect` to bound memory. |
 | ML-pipeline DoS via oversize artifact metadata | `http.MaxBytesReader` at 1 MiB on `POST /api/datasets` and `POST /api/models`. Rate-limited per-subject via `registryQueryAllow` (2 rps burst 30). |
-| Leaked workflow token escalates to admin (mints more tokens, revokes nodes) | `submit.py` mints a `job`-role token per workflow (subject `workflow:<id>`, TTL 1 h); `adminMiddleware` returns 403 for `/admin/*` on the `job` role. Feature 37's policy engine confines `job`-role reads to the owning workflow. |
-| Leaked workflow token persists after the pipeline finishes | 1-hour TTL; operator can `DELETE /admin/tokens/{jti}` to invalidate immediately. |
+| Leaked workflow token escalates to admin (mints more tokens, revokes nodes) | **Accepted, unmitigated beyond the TTL and manual revocation.** The example `submit.py` scripts mint an `admin`-role token (subject `workflow:<id>`, TTL 1 h) and put it in the env of every job of the workflow (the submitter's own token if the mint is refused). It can use `/admin/*`, including minting tokens of up to 720 h. |
+| Leaked workflow token persists after the pipeline finishes | **Accepted, unmitigated beyond the TTL and manual revocation.** It is not revoked when the workflow ends: it works until its 1-hour TTL or `DELETE /admin/tokens/{jti}`, and a token minted with it stays valid after that. |
 | Compromised node forges a `node:<id>`-role JWT with `role=admin` | **Feature 35 + 37.** `Principal.IsAdmin()` returns false for `KindNode` regardless of the `Role` field. Feature 37's policy engine denies `KindNode` on every REST action. |
 | Legacy records (pre-feature-36) loaded without an owner field | **Feature 36.** Load-time backfill stamps `SubmittedBy`-derived owner or `legacy:` sentinel. Feature 37 treats `legacy:`-owned resources as admin-only. |
 

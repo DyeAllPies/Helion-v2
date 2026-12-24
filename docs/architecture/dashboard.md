@@ -243,9 +243,9 @@ in-memory, route guards, 401-triggered logout). Two feature-19
 additions worth noting:
 
 - **Workflow-scoped tokens** — `examples/ml-iris/submit.py`
-  mints a short-lived `job`-role JWT per workflow via
-  `POST /admin/tokens` and injects it into each job's env,
-  rather than leaking the operator's root admin token. The
+  mints an `admin`-role JWT per workflow (TTL 1 h) via
+  `POST /admin/tokens` and injects it into every job's env. It
+  carries full admin rights; only its subject is per-workflow. The
   dashboard itself doesn't interact with this flow, but the
   `/events` + `/audit` pages surface `workflow:<id>` as the
   actor on register / delete rows emitted by in-workflow

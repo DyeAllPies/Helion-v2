@@ -92,10 +92,10 @@ export class AuthService implements OnDestroy {
 
   /**
    * Decode a JWT payload without verifying the signature
-   * (browser-only read). The `role` claim is optional — some
-   * feature-19 scoped tokens carry `role: "job"`, others
-   * `role: "admin"`, and older tokens minted before feature
-   * 27 may omit it entirely. Callers treat an absent role
+   * (browser-only read). The `role` claim is optional — tokens
+   * minted on request may carry `role: "job"`, the example
+   * submitters mint `role: "admin"`, and older tokens minted
+   * before feature 27 may omit it entirely. Callers treat an absent role
    * as "non-admin" (safe default).
    */
   private _decodePayload(jwt: string): { exp: number; role?: string } | null {

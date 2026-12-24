@@ -102,36 +102,33 @@ def _read_yaml(path: str) -> "dict[str, Any]":
 
 def _mint_workflow_token(api_url: str, admin_token: str, wf_id: str,
                          ttl_hours: int = 1) -> str:
-    """Mint a short-lived admin-role token scoped to this workflow.
+    """Mint a short-lived admin-role token for this workflow.
 
     Posted by the submitter against POST /admin/tokens using the
     operator's admin token. The returned token:
 
       - Has `role: admin` — register.py needs to GET /workflows/{id}
         (read lineage) and POST /api/datasets + /api/models (write
-        registry entries). Feature 37's authz policy confines job-role
-        tokens to reading JOB resources only (see internal/authz/authz.go
-        KindJob rule), so a job-role token returns 403 on all three
-        calls. Admin-role is the simplest role the registry handlers
-        accept for writes today; narrower scope (e.g. a per-workflow
-        "creator" role that can only POST to /api/datasets and
-        /api/models for entries whose source_job_id belongs to the
-        scoping workflow) is the proper long-term fix but out of scope
-        for a demo submitter.
-      - Has `subject: workflow:<id>` — audit-log entries stamp the
-        workflow ID directly in the actor column, so compliance
-        queries can group by workflow without joining on JTI. A leaked
-        token's damage is still narrowed by the subject tag: operators
-        can grep audit for workflow-scoped actions and revoke quickly.
-      - Expires in `ttl_hours` hours — bounds the damage window if a
-        job's env is ever dumped. One hour is enough headroom for the
-        iris pipeline (typically <2 min end-to-end) plus any operator-
-        driven retries.
+        registry entries). The `job` role exists, and /admin/tokens
+        accepts it, but the authorization policy refuses it registry
+        writes, /admin/* refuses it too, and it may read jobs only
+        within its own workflow (see the KindJob rule in
+        internal/authz/authz.go). Endpoints that check only that a
+        token is valid (/audit, /nodes, the analytics events and the
+        dataset upload URL among them) still accept it.
+      - Has `subject: workflow:<id>` — audit-log entries name the
+        workflow in the actor column. The subject confines nothing:
+        the token can do what an admin can, /admin/* included (mint
+        further tokens of up to 720 h, revoke nodes).
+      - Expires in `ttl_hours` hours. It is not revoked when the
+        workflow ends: it works until that TTL or
+        DELETE /admin/tokens/{jti}, and a token minted with it stays
+        valid after that.
 
-    Falls back to the root admin token if the cluster's coordinator
-    rejects /admin/tokens (older build without tokenManager wired,
-    etc.). The fallback logs a warning so the operator sees the
-    downgrade.
+    It is injected into the env of every job of the workflow (see
+    _inject_api_env). If /admin/tokens refuses the mint, the
+    submitter's own token is returned instead and a warning is logged
+    so the operator sees it.
     """
     body = {
         "subject": f"workflow:{wf_id}",
@@ -167,20 +164,12 @@ def _inject_api_env(spec: dict, api_url: str, token: str) -> None:
     doesn't exist and register.py's `_ssl_context()` gracefully
     falls back to the system trust store.
 
-    The injected token is typically a workflow-scoped `job`-role
-    token minted via _mint_workflow_token, NOT the operator's root
-    admin token. Scoping properties:
-
-      - role=job → adminMiddleware returns 403 for /admin/*
-      - subject=workflow:<id> → audit trail names the workflow
-      - ttl=1h → bounded damage window if the env is exposed
-
-    The remaining blast radius is "anything authMiddleware-only":
-    the token can register more datasets/models, submit jobs, read
-    workflow state. Resource-scoped permissions (e.g. restrict to
-    specific name/version writes) are a future enhancement;
-    documenting the residual surface here so a future reader
-    knows what the token CAN still do.
+    The injected token is typically the admin-role token minted via
+    _mint_workflow_token (subject `workflow:<id>`, TTL 1 h), not the
+    operator's own token. It goes into every job of the workflow, so
+    each job can do what an admin can, /admin/* included: mint further
+    tokens (up to 720 h) and revoke nodes. Nothing confines it to its
+    workflow; the Feature 37 job-role rule does not apply to it.
     """
     jobs = spec.get("jobs", [])
     for job in jobs:
@@ -281,11 +270,10 @@ def main() -> int:
     # (e.g. https://helion-coordinator:8080) needs to be different.
     job_api_url = os.environ.get("HELION_JOB_API_URL") or base
 
-    # Security: mint a workflow-scoped `job`-role token for the jobs
-    # rather than leaking the operator's root admin token into each
-    # env block. adminMiddleware rejects the scoped token at 403 for
-    # /admin/*, and the 1-hour TTL bounds the damage window if a
-    # job's env is ever captured from a crash log or audit entry.
+    # Security: every job's env gets a token minted for this workflow
+    # (role admin, TTL 1 h) rather than the operator's own token. It
+    # carries full admin rights, /admin/* included, and is not revoked
+    # when the workflow ends.
     raw_id = spec.get("id")
     wf_id = str(raw_id) if isinstance(raw_id, str) and raw_id else "unnamed-workflow"
     job_token = _mint_workflow_token(base, token, wf_id)

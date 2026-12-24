@@ -480,10 +480,9 @@ and the next node-side probe tick re-populates within ~5 s.
 Persisting would risk surfacing stale entries pointing at gone
 nodes — worse than a brief empty state.
 
-**Workflow-scoped tokens.** The iris `submit.py` mints a
-short-lived `job`-role JWT via `POST /admin/tokens` and injects
-it into each job's env — in-workflow scripts that need to call
-back into the registry use that scoped token instead of the
-operator's root admin. `adminMiddleware` rejects the `job` role
-at 403 so a leaked token cannot mint more tokens or revoke
-nodes. See [ml-pipelines.md § 9](../guides/ml-pipelines.md#9-security-model--token-scoping-and-attestation).
+**Workflow-scoped tokens.** The iris `submit.py` mints an
+`admin`-role JWT (subject `workflow:<id>`, TTL 1 h) via
+`POST /admin/tokens` and injects it into every job's env, for the
+in-workflow scripts that call back into the registry. It is scoped
+by name only: each job holds full admin rights, `/admin/*`
+included. See [ml-pipelines.md § 9](../guides/ml-pipelines.md#9-security-model--token-scoping-and-attestation).

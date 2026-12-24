@@ -1,11 +1,11 @@
 """submit.py — workflow submitter for the MNIST-784 demo.
 
 Mirrors examples/ml-iris/submit.py exactly: converts the YAML
-workflow spec to the coordinator's JSON format, mints a
-workflow-scoped `job`-role token via POST /admin/tokens (so the
-register step's env doesn't carry the root admin token), injects
-HELION_API_URL + HELION_TOKEN into every job's env, and POSTs
-to /workflows.
+workflow spec to the coordinator's JSON format, mints a 1-hour
+`admin`-role token (subject `workflow:<id>`) via POST /admin/tokens,
+injects HELION_API_URL + HELION_TOKEN into every job's env, and
+POSTs to /workflows. Every job therefore holds full admin rights;
+see _mint_workflow_token.
 
 Usage
 -----
@@ -102,21 +102,25 @@ def _read_yaml(path: str) -> "dict[str, Any]":
 
 def _mint_workflow_token(api_url: str, admin_token: str, wf_id: str,
                          ttl_hours: int = 1) -> str:
-    """Mint a short-lived admin-role token scoped to this workflow.
+    """Mint a short-lived admin-role token for this workflow.
 
     compare.py (the MNIST equivalent of iris's register.py) needs to
     GET /workflows/{id} for lineage AND POST /api/models to write the
-    winner + runner-up entries. Feature 37's authz policy confines
-    job-role tokens to reading JOB resources only, so a job-role token
-    returns 403 on all of those calls. Admin-role is the simplest role
-    the registry handlers accept for writes today; a narrower per-
-    workflow creator role is the proper long-term fix but out of scope
-    for a demo submitter.
+    winner + runner-up entries. The `job` role exists, and
+    /admin/tokens accepts it, but the authorization policy refuses it
+    registry writes, /admin/* refuses it too, and it may read jobs
+    only within its own workflow. Endpoints that check only that a
+    token is valid (/audit, /nodes, the analytics events and the
+    dataset upload URL among them) still accept it.
 
-    The scope-down is still real: subject is `workflow:<id>` (so audit
-    entries stamp the workflow), and TTL is 1h (bounded blast radius
-    if the env is dumped). Falls back to the caller's admin token if
-    /admin/tokens rejects (older coordinator without tokenManager).
+    The token is injected into the env of every job of the workflow,
+    and each job can do with it what an admin can, /admin/* included
+    (mint further tokens of up to 720 h, revoke nodes). The subject
+    `workflow:<id>` names the workflow in audit entries but confines
+    nothing. The token is not revoked when the workflow ends: it works
+    until its 1 h TTL or DELETE /admin/tokens/{jti}, and a token
+    minted with it stays valid after that. If /admin/tokens refuses
+    the mint, the submitter's own token is injected instead.
     """
     body = {
         "subject": f"workflow:{wf_id}",

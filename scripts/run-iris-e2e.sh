@@ -23,8 +23,10 @@
 #
 # Exit codes:
 #   0  all six checkpoints passed
-#   non-zero  — a specific checkpoint failed; cluster logs are
-#              dumped before teardown so CI surface them.
+#   non-zero  — a checkpoint failed (1), or a command failed under
+#              `set -e` (its own status, or 1 if that was 0);
+#              cluster logs are dumped before teardown so CI
+#              surfaces them.
 #
 # Rust runtime: feature 19 currently targets the Go runtime only.
 # The Rust runtime (Dockerfile.node-rust) uses cgroup v2 + seccomp
@@ -38,7 +40,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 COMPOSE_FILES="-f $ROOT_DIR/docker-compose.yml -f $ROOT_DIR/docker-compose.e2e.yml -f $ROOT_DIR/docker-compose.iris.yml"
-EXIT_CODE=0
+PASSED=0
 
 # Feature 39 — the E2E coordinator listens on HTTPS. Every curl
 # pins the self-signed CA exported to $CA_PEM (copied out of the
@@ -46,17 +48,25 @@ EXIT_CODE=0
 # HELION_CA_FILE. Using ${API_URL} everywhere keeps the script
 # host-only; all REST traffic goes through TLS + CA validation
 # with no --insecure / -k escape.
-API_URL="https://127.0.0.1:8080"
+API_URL="https://localhost:8080"
 CA_PEM="$ROOT_DIR/state/ca.pem"
+CURL_TLS=(--cacert "$CA_PEM")
+# Windows curl uses Schannel, which cannot fetch a revocation list for
+# a private CA and so fails the handshake. The flag skips only that
+# unavailable check; the certificate is still verified against $CA_PEM.
+case "$(curl -V)" in *Schannel*) CURL_TLS+=(--ssl-revoke-best-effort) ;; esac
+api_curl() { curl "${CURL_TLS[@]}" "$@"; }
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 log()  { echo "==> $*"; }
 ok()   { echo "    ✓ $*"; }
-fail() { echo "    ✗ $*" >&2; EXIT_CODE=1; }
+fail() { echo "    ✗ $*" >&2; }
 
 cleanup() {
-  if [ "$EXIT_CODE" -ne 0 ]; then
+  local status=$?
+  if [ "$PASSED" -ne 1 ] && [ "$status" -eq 0 ]; then status=1; fi
+  if [ "$status" -ne 0 ]; then
     log "Dumping cluster logs for post-mortem..."
     COMPOSE_PROFILES=analytics,ml docker compose $COMPOSE_FILES logs --no-color 2>&1 | tail -200 || true
   fi
@@ -68,7 +78,7 @@ cleanup() {
     COMPOSE_PROFILES=analytics,ml docker compose $COMPOSE_FILES down -v 2>/dev/null || true
     rm -rf "$ROOT_DIR/state" "$ROOT_DIR/logs" 2>/dev/null || true
   fi
-  exit $EXIT_CODE
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -89,7 +99,7 @@ if [ ! -s "$CA_PEM" ]; then fail "could not export coordinator CA"; exit; fi
 
 log "    waiting for coordinator /healthz (max 60s)..."
 for i in $(seq 1 30); do
-  if curl -sf --cacert "$CA_PEM" "$API_URL/healthz" >/dev/null 2>&1; then
+  if api_curl -sf "$API_URL/healthz" >/dev/null 2>&1; then
     ok "coordinator healthy"
     break
   fi
@@ -104,7 +114,7 @@ if [ -z "$TOKEN" ]; then fail "empty root token"; exit; fi
 
 log "    waiting for both nodes to register as healthy (max 30s)..."
 for i in $(seq 1 15); do
-  HEALTHY=$(curl -sf --cacert "$CA_PEM" -H "Authorization: Bearer $TOKEN" "$API_URL/nodes" 2>/dev/null \
+  HEALTHY=$(api_curl -sf -H "Authorization: Bearer $TOKEN" "$API_URL/nodes" 2>/dev/null \
     | python -c "import sys,json; d=json.load(sys.stdin); print(sum(1 for n in d.get('nodes',[]) if n.get('health')=='healthy'))" 2>/dev/null || echo 0)
   if [ "$HEALTHY" -ge 2 ]; then
     ok "$HEALTHY healthy nodes registered"
@@ -135,7 +145,7 @@ fi
 
 log "[3/6] Polling workflow status (max 180s)..."
 for i in $(seq 1 60); do
-  STATUS=$(curl -sf --cacert "$CA_PEM" -H "Authorization: Bearer $TOKEN" \
+  STATUS=$(api_curl -sf -H "Authorization: Bearer $TOKEN" \
     "$API_URL/workflows/iris-wf-1" 2>/dev/null \
     | python -c "import sys,json; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || echo "")
   case "$STATUS" in
@@ -146,17 +156,11 @@ for i in $(seq 1 60); do
   sleep 3
 done
 
-RESOLVE_FAILED=$(curl -sf --cacert "$CA_PEM" -H "Authorization: Bearer $TOKEN" \
-  "$API_URL/api/analytics/events?limit=500" 2>/dev/null \
-  | python -c "
-import sys, json
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    print(0); sys.exit(0)
-evs = d.get('events', []) if isinstance(d, dict) else []
-print(sum(1 for e in evs if 'resolve' in str(e.get('event_type', ''))))
-" 2>/dev/null || echo 0)
+# Both coordinators answer {..., "data": [...]}; an empty Go result is
+# `"data": null`. A request or parse failure stops the script.
+RESOLVE_FAILED=$(api_curl -sf -H "Authorization: Bearer $TOKEN" \
+  "$API_URL/api/analytics/events?type=ml.resolve_failed&limit=500" \
+  | python -c "import sys,json; print(len(json.load(sys.stdin)['data'] or []))")
 if [ "$RESOLVE_FAILED" -eq 0 ]; then
   ok "zero ml.resolve_failed events on the analytics feed"
 else
@@ -167,7 +171,7 @@ fi
 # ── Checkpoint 4: registry has iris/v1 + iris-logreg/v1 with lineage ────────
 
 log "[4/6] Checking /api/datasets + /api/models..."
-DATASET_OK=$(curl -sf --cacert "$CA_PEM" -H "Authorization: Bearer $TOKEN" $API_URL/api/datasets \
+DATASET_OK=$(api_curl -sf -H "Authorization: Bearer $TOKEN" $API_URL/api/datasets \
   | python -c "
 import sys, json
 d = json.load(sys.stdin)
@@ -179,7 +183,7 @@ print('missing')
 if [ "$DATASET_OK" != "ok" ]; then fail "iris/v1 not found in /api/datasets"; exit; fi
 ok "iris/v1 registered"
 
-MODEL_INFO=$(curl -sf --cacert "$CA_PEM" -H "Authorization: Bearer $TOKEN" $API_URL/api/models \
+MODEL_INFO=$(api_curl -sf -H "Authorization: Bearer $TOKEN" $API_URL/api/models \
   | python -c "
 import sys, json
 d = json.load(sys.stdin)
@@ -203,7 +207,7 @@ ok "iris-logreg/v1 registered (accuracy=$ACC, source_job_id=$SRC)"
 # ── Checkpoint 5: lineage endpoint returns DAG with s3:// edges ──────────────
 
 log "[5/6] Checking /workflows/iris-wf-1/lineage..."
-MODEL_URI=$(curl -sf --cacert "$CA_PEM" -H "Authorization: Bearer $TOKEN" \
+MODEL_URI=$(api_curl -sf -H "Authorization: Bearer $TOKEN" \
   $API_URL/workflows/iris-wf-1/lineage \
   | python -c "
 import sys, json
@@ -229,7 +233,7 @@ esac
 # ── Checkpoint 6: serve submit → ready → /predict correct ────────────────────
 
 log "[6/6] Submitting serve job + testing /predict..."
-SERVE_RESP=$(cat <<JSON | curl -sf --cacert "$CA_PEM" -X POST -H "Authorization: Bearer $TOKEN" \
+SERVE_RESP=$(cat <<JSON | api_curl -sf -X POST -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" $API_URL/jobs -d @-
 {
   "id": "iris-serve-1",
@@ -251,7 +255,7 @@ ok "serve job submitted"
 log "    waiting for /api/services to report iris-serve-1 ready (max 30s)..."
 NODE_ADDR=""
 for i in $(seq 1 15); do
-  READY=$(curl -sf --cacert "$CA_PEM" -H "Authorization: Bearer $TOKEN" $API_URL/api/services \
+  READY=$(api_curl -sf -H "Authorization: Bearer $TOKEN" $API_URL/api/services \
     | python -c "
 import sys, json
 d = json.load(sys.stdin)
@@ -272,11 +276,12 @@ print('')
   sleep 2
 done
 
-log "    testing POST /predict via coordinator container (helion-net)..."
-PREDICTION=$(MSYS_NO_PATHCONV=1 docker exec helion-coordinator \
-  wget -qO- --header='Content-Type: application/json' \
-       --post-data='{"features":[[5.1,3.5,1.4,0.2]]}' \
-       "http://$NODE_ADDR/predict" 2>&1 || true)
+log "    testing POST /predict via helion-node-1 container (helion-net)..."
+PREDICTION=$(MSYS_NO_PATHCONV=1 docker exec helion-node-1 python -c '
+import sys, urllib.request
+req = urllib.request.Request(sys.argv[1], data=sys.argv[2].encode(), headers={"Content-Type": "application/json"})
+print(urllib.request.urlopen(req, timeout=10).read().decode())
+' "http://$NODE_ADDR/predict" '{"features":[[5.1,3.5,1.4,0.2]]}' 2>&1 || true)
 case "$PREDICTION" in
   '{"predictions":[0]}')
     ok "setosa row returns class 0 (expected)"
@@ -288,3 +293,4 @@ case "$PREDICTION" in
 esac
 
 log "ALL 6 CHECKPOINTS PASSED"
+PASSED=1

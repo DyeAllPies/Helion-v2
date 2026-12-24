@@ -36,6 +36,6 @@ ENV HELION_RUNTIME_SOCKET=/run/helion/runtime.sock
 ENV RUST_LOG=info
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-  CMD nc -z localhost 9100 || exit 1
+  CMD nc -z localhost "${PORT:-8080}" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

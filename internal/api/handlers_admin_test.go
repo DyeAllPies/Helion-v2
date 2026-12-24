@@ -246,10 +246,9 @@ func TestIssueToken_NonAdminRole_Returns403(t *testing.T) {
 	}
 }
 
-// TestIssueToken_JobRole_Accepted pins the feature-19 workflow-scoped
-// token role. submit.py uses this to mint a short-lived credential
-// for in-workflow scripts (register.py) instead of leaking the
-// operator's root admin token into every job's env.
+// TestIssueToken_JobRole_Accepted pins that POST /admin/tokens mints
+// the feature-19 `job` role on request. The example submit.py scripts
+// mint "admin" instead, because their jobs write registry entries.
 func TestIssueToken_JobRole_Accepted(t *testing.T) {
 	srv, tm := newAuthServer(t)
 	atk := adminToken(t, tm)
@@ -268,13 +267,9 @@ func TestIssueToken_JobRole_Accepted(t *testing.T) {
 	}
 }
 
-// TestJobRoleToken_CanNotMintMoreTokens is the load-bearing
-// alarm for feature 19's token-scoping safety: the scoped `job`
-// token must be rejected by adminMiddleware when a compromised
-// in-workflow script tries to call POST /admin/tokens to
-// escalate to an unbounded admin token. Without this, leaking
-// the iris pipeline's register-step env would let an attacker
-// mint an admin token from inside the cluster.
+// TestJobRoleToken_CanNotMintMoreTokens pins that adminMiddleware
+// refuses a `job` token on POST /admin/tokens, so whoever holds one
+// cannot mint an admin token with it.
 func TestJobRoleToken_CanNotMintMoreTokens(t *testing.T) {
 	srv, tm := newAuthServer(t)
 	jobTok, err := tm.GenerateToken(context.Background(),

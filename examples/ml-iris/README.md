@@ -199,12 +199,13 @@ from the host:
 UPSTREAM=$(curl -s -H "Authorization: Bearer $HELION_TOKEN" \
   "$HELION_API_URL/api/services/iris-serve-1" \
   | python -c "import sys,json; print(json.load(sys.stdin)['upstream_url'].rsplit('/',1)[0])")
-# UPSTREAM is now "http://<node-container-id>:8000"; exec into the
-# coordinator container (or any on helion-net) to reach it:
-docker exec helion-coordinator \
-  wget -qO- --header='Content-Type: application/json' \
-       --post-data='{"features":[[5.1,3.5,1.4,0.2]]}' \
-       "$UPSTREAM/predict"
+# UPSTREAM is now "http://<node-container-id>:8000"; exec into a
+# node container (on helion-net, with Python) to reach it:
+docker exec helion-node-1 python -c '
+import sys, urllib.request
+req = urllib.request.Request(sys.argv[1], data=sys.argv[2].encode(), headers={"Content-Type": "application/json"})
+print(urllib.request.urlopen(req, timeout=10).read().decode())
+' "$UPSTREAM/predict" '{"features":[[5.1,3.5,1.4,0.2]]}'
 # → {"predictions":[0]}
 ```
 
@@ -270,30 +271,28 @@ future enhancement; CI would gate it on `uname -s = Linux`.
 
 ## Token scoping
 
-`submit.py` mints a short-lived `job`-role token for the workflow
-and injects THAT into each job's env, rather than leaking the
-operator's root admin token. Key properties of the scoped token:
+`submit.py` mints an `admin`-role token for the workflow (subject
+`workflow:<id>`, TTL 1 h) and writes it as `HELION_TOKEN` into the
+env of **every job** of the workflow. What that means:
 
-- **`role: job`** — `adminMiddleware` rejects it at 403 for
-  `/admin/*`, so a leaked token from a compromised in-workflow
-  script cannot mint more tokens or revoke nodes.
-- **`subject: workflow:<id>`** — audit trail stamps the workflow
-  ID directly in the actor column; compliance queries can group by
-  workflow without joining on JTI.
-- **`ttl_hours: 1`** — auto-expires shortly after the pipeline
-  finishes (typically <2 min end-to-end), bounding the damage window
-  if a job's env is ever captured from a crash log or audit entry.
+- **Full admin rights.** Each job can do what an admin can,
+  `/admin/*` included: mint further tokens (up to 720 h) and revoke
+  nodes. Nothing confines the token to its workflow.
+- **`subject: workflow:<id>`** — the audit actor names the workflow.
+- **Not revoked when the workflow ends.** It works until its TTL or
+  `DELETE /admin/tokens/{jti}`, and a token minted with it stays
+  valid after that.
 
-Residual surface (documented): the `job` token can still call the
-non-admin authenticated REST surface — submitting more jobs,
-registering more datasets/models, reading workflow state. Resource-
-scoped permissions (per-endpoint allowlists) would close this; it's
-a future enhancement tracked as a deferred item.
+The `job` role exists (`/admin/tokens` accepts it). The
+authorization policy refuses it registry writes, `/admin/*` refuses
+it too, and it may read jobs only within its own workflow; endpoints
+that check only that a token is valid (`/audit`, `/nodes`, the
+analytics events and the dataset upload URL among them) still accept
+it. This script does not use it because `register.py` needs to write
+registry entries.
 
-Falls back to the root admin token if `/admin/tokens` rejects the
-request (older coordinator build without the `job` role, or a
-deployment without `tokenManager` wired). The fallback logs a
-warning so the operator sees the downgrade.
+If `/admin/tokens` refuses the mint, the submitter's own token is
+injected instead, and a warning is logged.
 
 ## File reference
 

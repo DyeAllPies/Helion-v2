@@ -108,8 +108,8 @@ COMPOSE_PROFILES=analytics,ml docker compose \
   -f docker-compose.iris.yml \
   up -d --build
 
-# 2. Submit. submit.py injects a workflow-scoped `job`-role token
-#    (not the root admin token) into each job's env.
+# 2. Submit. submit.py injects a 1-hour `admin`-role token (not the
+#    root token itself) into each job's env; see section 9.
 export HELION_API_URL=https://127.0.0.1:8080
 mkdir -p state
 docker exec helion-coordinator cat /app/state/ca.pem > state/ca.pem
@@ -541,27 +541,30 @@ walkthrough of all four views.
 
 ### Workflow-scoped tokens
 
-`submit.py` mints a workflow-scoped `job`-role token via
-`POST /admin/tokens` and injects THAT into each job's env
-(`HELION_TOKEN=<scoped>`), not the operator's root admin token.
-Properties:
+`submit.py` mints an `admin`-role token via `POST /admin/tokens`
+(subject `workflow:<id>`, TTL 1 h) and writes it as `HELION_TOKEN`
+into the env of **every job** of the workflow. Properties:
 
-- **`role: job`** — `adminMiddleware` rejects it at 403 for
-  `/admin/*` endpoints, so a leaked token from a compromised
-  in-workflow script cannot mint more tokens or revoke nodes.
-- **`subject: workflow:<id>`** — the audit trail stamps the
-  workflow ID directly in the actor column; compliance queries
-  group by workflow without JTI joins.
-- **`ttl_hours: 1`** — auto-expires shortly after the pipeline
-  finishes (typically < 2 min end-to-end), bounding the damage
-  window if the env is captured from a crash log.
-- **Revocable** — operator can `DELETE /admin/tokens/{jti}` to
-  invalidate mid-run.
+- **Full admin rights** — each job can do what an admin can,
+  `/admin/*` included: mint further tokens (up to 720 h) and revoke
+  nodes. Nothing confines the token to its workflow; the Feature 37
+  job-role rule does not apply to it.
+- **`subject: workflow:<id>`** — the audit actor names the
+  workflow.
+- **Not revoked when the workflow ends** — it works until its TTL or
+  `DELETE /admin/tokens/{jti}`, and a token minted with it stays
+  valid after that.
 
-Residual surface: the `job` token can still call the non-admin
-authenticated REST surface (submit more jobs, register more
-datasets/models, read workflow state). Resource-scoped
-permissions (per-endpoint allowlists) are a future enhancement.
+If `/admin/tokens` refuses the mint, the submitter's own token is
+injected instead.
+
+The `job` role exists (`/admin/tokens` accepts it). The
+authorization policy refuses it registry writes, `/admin/*` refuses
+it too, and it may read jobs only within its own workflow; endpoints
+that check only that a token is valid (`/audit`, `/nodes`, the
+analytics events and the dataset upload URL among them) still accept
+it. The example scripts do not use it because register/compare need
+to write registry entries.
 
 ### Output attestation (coordinator-side)
 
@@ -641,7 +644,7 @@ Probe hasn't fired a `ready` event yet. Check:
   you see `service.unhealthy` the app is up but the health path
   is 4xx/5xx.
 - Health path works inside the container — `docker exec helion-node-1
-  wget -qO- http://127.0.0.1:<port><health_path>`.
+  python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:<port><health_path>').status)"`.
 
 ### "GPU job stays pending with `no_matching_label`"
 
@@ -657,10 +660,9 @@ The `job.unschedulable` event's `reason` field distinguishes:
 
 ### "`submit.py` fails minting the scoped token"
 
-Pre-feature-19 coordinator builds don't know the `job` role.
-`submit.py` falls back to the root admin token with a stderr
-warning. Upgrade the coordinator or live with the downgraded
-security posture.
+If `/admin/tokens` refuses the mint, `submit.py` prints a warning
+to stderr and injects the submitter's own token into the jobs
+instead. The warning carries the status and body of the refusal.
 
 ### "Workflow is stuck in `running` after register completes"
 

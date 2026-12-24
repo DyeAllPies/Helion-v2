@@ -179,7 +179,7 @@ features 36–38 evaluate against.
 | `operator` | `operator:<cert_cn>` | `clientCertMiddleware` after verifying a client certificate (feature 27). Wins over JWT resolution — cert is strictly stronger. |
 | `node` | `node:<node_id>` | gRPC handlers after the node ID is known (`Register`, `Heartbeat` on first message, `ReportResult`, `ReportServiceEvent`). mTLS handshake verified the cert. |
 | `service` | `service:<name>` | Coordinator-internal loops (`dispatcher`, `workflow_runner`, `retry_loop`, `log_ingester`, `retention`, `log_reconciler`, `coordinator`). Audit helpers default-stamp `service:coordinator`. |
-| `job` | `job:<jwt_subject>` | JWT with `role=job` — workflow-scoped tokens minted by `submit.py`. |
+| `job` | `job:<jwt_subject>` | JWT with `role=job` — workflow-scoped tokens, minted on request via `POST /admin/tokens`. The example `submit.py` scripts mint `role=admin`, not this. |
 | `anonymous` | `anonymous` | Dev-mode when `Server.DisableAuth` is set. Feature 37 denies non-trivial actions on anonymous. |
 
 ### Safety properties

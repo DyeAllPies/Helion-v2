@@ -383,8 +383,8 @@ func Allow(p *principal.Principal, action Action, res *Resource) error {
 
 	case principal.KindJob:
 		// Rule 5 — workflow-scoped tokens can act on jobs in
-		// the same workflow. The token's suffix IS the
-		// workflow ID (by submit.py convention).
+		// the same workflow. The token's subject must be the
+		// workflow ID.
 		if res.Kind != ResourceKindJob {
 			return denyf(DenyCodeJobScopeMismatch, action, p, res,
 				"job-scoped token cannot act on %q resources", res.Kind)

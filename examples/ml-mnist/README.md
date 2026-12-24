@@ -133,10 +133,11 @@ UPSTREAM=$(curl -s -H "Authorization: Bearer $HELION_TOKEN" \
   "$HELION_API_URL/api/services/mnist-serve-1" \
   | python -c "import sys,json; d=json.load(sys.stdin); \
       print(d['upstream_url'].rsplit('/',1)[0])")
-docker exec helion-coordinator \
-  wget -qO- --header='Content-Type: application/json' \
-       --post-data="{\"features\":$(python -c 'import json; print(json.dumps([[0.0]*784]))')}" \
-       "$UPSTREAM/predict"
+docker exec helion-node-1 python -c '
+import sys, urllib.request
+req = urllib.request.Request(sys.argv[1], data=sys.argv[2].encode(), headers={"Content-Type": "application/json"})
+print(urllib.request.urlopen(req, timeout=10).read().decode())
+' "$UPSTREAM/predict" "{\"features\":$(python -c 'import json; print(json.dumps([[0.0]*784]))')}"
 # → {"predictions":[N]}  (N is whichever digit the model thinks
 #                         "all black" looks most like)
 ```

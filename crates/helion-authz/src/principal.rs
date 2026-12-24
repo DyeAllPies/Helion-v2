@@ -25,8 +25,8 @@ pub enum PrincipalKind {
     /// loop, log ingester, retention cron, ...). Authority is scoped by
     /// name in `helion-authz`'s rules table.
     Service { name: String },
-    /// A workflow-scoped token minted per workflow. Can only act on jobs
-    /// belonging to the same workflow.
+    /// A token with role `job`, minted on request. Where authz is checked, it
+    /// can only act on jobs of the workflow its subject names.
     Job { workflow_id: String },
     /// The dev-mode fallback when auth is disabled. Denied on every
     /// non-trivial action by [`crate::allow`].
