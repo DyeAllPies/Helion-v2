@@ -1,9 +1,12 @@
 // src/executor.rs — job execution engine for the Rust runtime.
 //
 // Executor::run() forks a child process for each job:
-//   1. (Linux) Creates a cgroup v2 scope with memory + CPU limits.
-//   2. (Linux) Installs a seccomp-bpf allowlist in the child via pre_exec.
-//   3. Spawns the child and adds its PID to the cgroup.
+//   1. (Linux) Creates a cgroup v2 scope with memory + CPU limits. A job that
+//      asks for limits is refused when they cannot be applied, unless the
+//      operator set HELION_RUNTIME_LIMITS=best-effort.
+//   2. (Linux) In pre_exec the child joins the cgroup, then installs the
+//      Landlock ruleset and the seccomp-bpf allowlist.
+//   3. Spawns the child; once it exits, kills what it left in the cgroup.
 //   4. Waits for the child; enforces a wall-clock timeout via a kill thread.
 //   5. Returns a RunResponse with exit code, stdout, stderr, and kill reason.
 //
@@ -21,12 +24,32 @@ type CancelMap = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
 
 pub struct Executor {
     cancels: CancelMap,
+    /// The cgroup v2 mount job scopes are created under.
+    #[cfg(target_os = "linux")]
+    cgroup_root: std::path::PathBuf,
+    /// The operator's `HELION_RUNTIME_LIMITS=best-effort`, read once.
+    limits_best_effort: bool,
 }
 
 impl Executor {
     pub fn new() -> Self {
+        let limits =
+            std::env::var_os("HELION_RUNTIME_LIMITS").map(|v| v.to_string_lossy().into_owned());
         Executor {
+            limits_best_effort: limits_best_effort(limits.as_deref()),
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(target_os = "linux")]
+            cgroup_root: "/sys/fs/cgroup".into(),
+        }
+    }
+
+    /// An executor whose job scopes live under a stand-in for the mount.
+    #[cfg(all(test, target_os = "linux"))]
+    fn with_cgroup_root(root: std::path::PathBuf) -> Self {
+        Executor {
+            cgroup_root: root,
+            limits_best_effort: false,
+            ..Executor::new()
         }
     }
 
@@ -72,6 +95,18 @@ impl Executor {
             Some(1800) // 30-minute safety default
         };
 
+        // A job that asked for limits never runs without them, unless the
+        // operator switched that off. For a job that asks for none, cgroups are
+        // best-effort: they only feed the usage report.
+        let must_apply = asks_for_limits(req) && !self.limits_best_effort;
+        #[cfg(not(target_os = "linux"))]
+        if asks_for_limits(req) {
+            let detail = "this runtime applies limits only on Linux";
+            if let Some(refused) = limits_not_applied(req, must_apply, detail) {
+                return refused;
+            }
+        }
+
         // ── Linux: cgroup v2 setup ────────────────────────────────────────────
         #[cfg(target_os = "linux")]
         // Every job gets a cgroup, limits or not, so peak memory and CPU
@@ -82,18 +117,34 @@ impl Executor {
                 .as_ref()
                 .map(|l| (l.memory_bytes, l.cpu_quota_us, l.cpu_period_us))
                 .unwrap_or((0, 0, 0));
-            match crate::cgroups::CgroupHandle::create(&req.job_id, mem, quota, period) {
+            match crate::cgroups::CgroupHandle::create_in(
+                &self.cgroup_root,
+                &req.job_id,
+                mem,
+                quota,
+                period,
+            ) {
                 Ok(cg) => Some(cg),
                 Err(e) => {
-                    if req.limits.is_some() {
-                        tracing::warn!("cgroup setup failed: {}", e);
-                    } else {
-                        // No limits were asked for; accounting is best-effort.
-                        tracing::debug!("cgroup setup failed (no limits requested): {}", e);
+                    if let Some(refused) = limits_not_applied(req, must_apply, &format!("{e:#}")) {
+                        return refused;
                     }
                     None
                 }
             }
+        };
+
+        // Opened here, written by the child (see `join_self`).
+        #[cfg(target_os = "linux")]
+        let procs = match cgroup.as_ref().map(|cg| cg.open_procs()) {
+            Some(Ok(f)) => Some(f),
+            Some(Err(e)) => {
+                if let Some(refused) = limits_not_applied(req, must_apply, &format!("{e:#}")) {
+                    return refused;
+                }
+                None
+            }
+            None => None,
         };
 
         // ── Linux: compile seccomp filter ─────────────────────────────────────
@@ -153,47 +204,61 @@ impl Executor {
             }
         };
 
-        // ── build Command ─────────────────────────────────────────────────────
-        let mut cmd = std::process::Command::new(&req.command);
-        cmd.args(&req.args);
-        cmd.env_clear();
-        for (k, v) in &req.env {
-            cmd.env(k, v);
-        }
-        // Working directory: populated by the Go staging layer
-        // (internal/staging) with a per-job path so each job sees only its
-        // own inputs. Empty means "inherit the agent's cwd" — legacy
-        // behaviour for jobs submitted without artifact staging.
-        if !req.working_dir.is_empty() {
-            cmd.current_dir(&req.working_dir);
-        }
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
-        // ── Linux: install Landlock, then seccomp, in child via pre_exec ──────
-        // A failure here makes spawn return Err: the job does not run.
-        #[cfg(target_os = "linux")]
-        if sandbox_ruleset.is_some() || seccomp_prog.is_some() {
-            use std::os::unix::process::CommandExt;
-            let sandbox_fd = sandbox_ruleset.as_ref().map(|r| r.raw());
-            // SAFETY: runs after fork in child process; only async-signal-safe
-            // operations (prctl, the landlock_restrict_self syscall) are
-            // performed, on values built before fork.
-            unsafe {
-                cmd.pre_exec(move || {
-                    if let Some(fd) = sandbox_fd {
-                        crate::sandbox::restrict_self(fd)?;
-                    }
-                    if let Some(prog) = &seccomp_prog {
-                        crate::seccomp_filter::apply(prog)?;
-                    }
-                    Ok(())
-                });
-            }
-        }
-
         // ── spawn ─────────────────────────────────────────────────────────────
-        let spawned = cmd.spawn();
+        // In the child: join the cgroup, then Landlock, then seccomp. A failure
+        // of any of them makes spawn return Err: the job does not run. One
+        // exception: when the job need not apply limits (it asks for none, or
+        // best-effort), a failed cgroup join is retried without the cgroup and
+        // the job runs.
+        #[cfg(target_os = "linux")]
+        let (spawned, in_cgroup) = {
+            use std::os::fd::{AsRawFd, RawFd};
+            use std::os::unix::process::CommandExt;
+
+            let sandbox_fd = sandbox_ruleset.as_ref().map(|r| r.raw());
+            let spawn = |procs_fd: Option<RawFd>| {
+                let mut cmd = build_command(req);
+                let prog = seccomp_prog.clone();
+                if procs_fd.is_some() || sandbox_fd.is_some() || prog.is_some() {
+                    // SAFETY: runs after fork in child process; only
+                    // async-signal-safe operations (write, prctl, the
+                    // landlock_restrict_self syscall) are performed, on values
+                    // built before fork.
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            if let Some(fd) = procs_fd {
+                                crate::cgroups::join_self(fd)?;
+                            }
+                            if let Some(fd) = sandbox_fd {
+                                crate::sandbox::restrict_self(fd)?;
+                            }
+                            if let Some(prog) = &prog {
+                                crate::seccomp_filter::apply(prog)?;
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                cmd.spawn()
+            };
+
+            let fd = procs.as_ref().map(|f| f.as_raw_fd());
+            // `in_cgroup` is true only when the process was really placed
+            // there; otherwise the cgroup is empty and reads as zero usage.
+            let mut in_cgroup = fd.is_some();
+            let mut spawned = spawn(fd);
+            if matches!(&spawned, Err(e) if e.raw_os_error() == Some(crate::cgroups::JOIN_FAILED)) {
+                let detail = "the job could not join its cgroup";
+                if let Some(refused) = limits_not_applied(req, must_apply, detail) {
+                    return refused;
+                }
+                in_cgroup = false;
+                spawned = spawn(None);
+            }
+            (spawned, in_cgroup)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let spawned = build_command(req).spawn();
         // The ruleset fd is only needed until the child has been forked.
         #[cfg(target_os = "linux")]
         drop(sandbox_ruleset);
@@ -211,25 +276,18 @@ impl Executor {
 
         let pid = child.id();
 
-        // ── Linux: move child into cgroup ─────────────────────────────────────
-        // `in_cgroup` is true only when the process was really placed there;
-        // otherwise the cgroup is empty and its counters would read as zero.
+        // ── Linux: end leftover processes ─────────────────────────────────────
+        // A descendant that outlives the job holds stdout/stderr open, which
+        // would block the wait below, so it is killed as soon as the job's main
+        // process exits.
         #[cfg(target_os = "linux")]
-        let mut in_cgroup = false;
-        #[cfg(target_os = "linux")]
-        if let Some(ref cg) = cgroup {
-            match cg.add_pid(pid) {
-                Ok(()) => in_cgroup = true,
-                Err(e) => {
-                    if req.limits.is_some() {
-                        tracing::warn!("add_pid to cgroup: {}", e);
-                    } else {
-                        // No limits were asked for; accounting is best-effort.
-                        tracing::debug!("add_pid to cgroup (no limits requested): {}", e);
-                    }
-                }
-            }
-        }
+        let watcher = cgroup.as_ref().filter(|_| in_cgroup).map(|cg| {
+            let dir = cg.path().to_path_buf();
+            std::thread::spawn(move || {
+                wait_for_exit(pid);
+                crate::cgroups::kill_all(&dir);
+            })
+        });
 
         // ── timeout thread ────────────────────────────────────────────────────
         // Races against process completion via a channel. Service jobs pass
@@ -263,7 +321,17 @@ impl Executor {
         });
 
         // ── wait for child output ─────────────────────────────────────────────
-        let output = match child.wait_with_output() {
+        let waited = child.wait_with_output();
+        if waited.is_ok() {
+            let _ = done_tx.send(()); // signal killer that process exited
+        }
+        // Before the cgroup is dropped. After a failed wait the job may still
+        // be running, so the timeout stays armed until the watcher returns.
+        #[cfg(target_os = "linux")]
+        if let Some(w) = watcher {
+            let _ = w.join();
+        }
+        let output = match waited {
             Ok(o) => o,
             Err(e) => {
                 let _ = done_tx.send(());
@@ -275,7 +343,6 @@ impl Executor {
                 };
             }
         };
-        let _ = done_tx.send(()); // signal killer that process exited
         let timed_out = killer.join().unwrap_or(false);
 
         // ── determine kill reason (before cgroup is dropped) ─────────────────
@@ -301,7 +368,7 @@ impl Executor {
         #[cfg(not(target_os = "linux"))]
         let usage: Option<CgroupUsage> = None;
 
-        // Drop cgroup now (removes /sys/fs/cgroup/helion/<escaped job id>/).
+        // Drop cgroup now (removes the job's directory under helion/).
         #[cfg(target_os = "linux")]
         drop(cgroup);
 
@@ -321,6 +388,106 @@ impl Executor {
             error: String::new(),
             kill_reason,
             usage: usage_to_proto(usage),
+        }
+    }
+}
+
+/// Whether the request sets a limit the runtime has to enforce. An all-zero
+/// `ResourceLimits`, or a period alone, sets none.
+fn asks_for_limits(req: &RunRequest) -> bool {
+    req.limits
+        .as_ref()
+        .is_some_and(|l| l.memory_bytes > 0 || l.cpu_quota_us > 0)
+}
+
+/// Whether the operator's `HELION_RUNTIME_LIMITS` value lets a job run without
+/// the limits it asked for. Only `best-effort` does: an unknown value is warned
+/// about and refuses, so that a typo never lifts the refusal.
+fn limits_best_effort(value: Option<&str>) -> bool {
+    let value = value.unwrap_or_default().trim();
+    if value.eq_ignore_ascii_case("best-effort") {
+        return true;
+    }
+    if !value.is_empty() && !value.eq_ignore_ascii_case("required") {
+        tracing::warn!(
+            "unknown HELION_RUNTIME_LIMITS={value:?} (accepted: required, best-effort); \
+             jobs whose limits cannot be applied stay refused"
+        );
+    }
+    false
+}
+
+/// The job's cgroup step failed. Returns the refusal when the job `must_apply`
+/// its limits; otherwise logs and returns `None`, and the job carries on.
+fn limits_not_applied(req: &RunRequest, must_apply: bool, detail: &str) -> Option<RunResponse> {
+    if must_apply {
+        return Some(limits_refused(&req.job_id, detail));
+    }
+    if asks_for_limits(req) {
+        tracing::warn!(
+            "job {} runs WITHOUT its resource limits, they could not be applied: {detail}",
+            req.job_id
+        );
+    } else {
+        tracing::debug!(
+            "cgroup not used for job {} (no limits requested): {detail}",
+            req.job_id
+        );
+    }
+    None
+}
+
+/// The answer to a job whose limits cannot be applied: it is not started.
+fn limits_refused(job_id: &str, detail: &str) -> RunResponse {
+    tracing::warn!("job {job_id} refused, resource limits could not be applied: {detail}");
+    RunResponse {
+        job_id: job_id.to_string(),
+        exit_code: -1,
+        error: format!(
+            "resource limits could not be applied, job not started (set HELION_RUNTIME_LIMITS=best-effort to run such jobs without limits): {detail}"
+        ),
+        ..Default::default()
+    }
+}
+
+/// The job's command, without the Linux child-side setup.
+fn build_command(req: &RunRequest) -> std::process::Command {
+    let mut cmd = std::process::Command::new(&req.command);
+    cmd.args(&req.args);
+    cmd.env_clear();
+    for (k, v) in &req.env {
+        cmd.env(k, v);
+    }
+    // Working directory: populated by the Go staging layer
+    // (internal/staging) with a per-job path so each job sees only its
+    // own inputs. Empty means "inherit the agent's cwd" — legacy
+    // behaviour for jobs submitted without artifact staging.
+    if !req.working_dir.is_empty() {
+        cmd.current_dir(&req.working_dir);
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd
+}
+
+/// Block until the child `pid` has exited, without reaping it: the zombie is
+/// left for `wait_with_output`. Any error but EINTR (ECHILD when it was
+/// reaped already) also returns.
+#[cfg(target_os = "linux")]
+fn wait_for_exit(pid: u32) {
+    loop {
+        // SAFETY: siginfo_t is plain data, and `info` outlives the call.
+        let r = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
         }
     }
 }
@@ -750,5 +917,256 @@ mod tests {
 
         let resp = handle.join().unwrap();
         assert_ne!(resp.exit_code, 0, "cancelled job should have non-zero exit");
+    }
+
+    /// Jobs against a plain directory standing in for the cgroup mount.
+    #[cfg(target_os = "linux")]
+    mod limits {
+        use super::*;
+        use crate::proto::ResourceLimits;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+
+        /// A fresh stand-in root; `v2` gives it `cgroup.controllers`.
+        fn fake_root(tag: &str, v2: bool) -> PathBuf {
+            let root = std::env::temp_dir().join(format!("helion-ex-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            if v2 {
+                fs::write(root.join("cgroup.controllers"), "").unwrap();
+            }
+            root
+        }
+
+        /// The job's scope directory, with these empty interface files.
+        fn fake_scope(root: &Path, job_id: &str, files: &[&str]) -> PathBuf {
+            let dir = root.join("helion").join(job_id);
+            fs::create_dir_all(&dir).unwrap();
+            for f in files {
+                fs::write(dir.join(f), "").unwrap();
+            }
+            dir
+        }
+
+        fn some_limits() -> Option<ResourceLimits> {
+            Some(ResourceLimits {
+                memory_bytes: 64 << 20,
+                cpu_quota_us: 50_000,
+                cpu_period_us: 100_000,
+            })
+        }
+
+        fn run_in(
+            root: &Path,
+            job_id: &str,
+            limits: Option<ResourceLimits>,
+            script: &str,
+        ) -> RunResponse {
+            let exec = Executor::with_cgroup_root(root.to_path_buf());
+            run_with(&exec, job_id, limits, script)
+        }
+
+        /// An executor on `root` with `HELION_RUNTIME_LIMITS=best-effort`.
+        fn best_effort_in(root: &Path) -> Executor {
+            let mut exec = Executor::with_cgroup_root(root.to_path_buf());
+            exec.limits_best_effort = true;
+            exec
+        }
+
+        fn run_with(
+            exec: &Executor,
+            job_id: &str,
+            limits: Option<ResourceLimits>,
+            script: &str,
+        ) -> RunResponse {
+            exec.run(RunRequest {
+                job_id: job_id.into(),
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                env: [("PATH".to_string(), "/usr/bin:/bin".to_string())]
+                    .into_iter()
+                    .collect(),
+                timeout_seconds: 60,
+                limits,
+                working_dir: String::new(),
+                is_service: false,
+            })
+        }
+
+        fn assert_refused(resp: &RunResponse, marker: &Path) {
+            assert!(
+                resp.error.contains("resource limits could not be applied"),
+                "error: {:?}",
+                resp.error
+            );
+            assert_eq!(resp.exit_code, -1);
+            assert!(!marker.exists(), "the refused job ran");
+        }
+
+        fn assert_ran(resp: &RunResponse) {
+            assert_eq!(resp.error, "");
+            assert_eq!(
+                resp.exit_code,
+                0,
+                "kill_reason {:?}, stderr: {}",
+                resp.kill_reason,
+                String::from_utf8_lossy(&resp.stderr)
+            );
+        }
+
+        #[test]
+        fn limits_are_refused_without_cgroup2() {
+            let root = fake_root("v1", false);
+            let marker = root.join("ran");
+            let script = format!(": > {}", marker.display());
+            let resp = run_in(&root, "refused-v1", some_limits(), &script);
+            assert_refused(&resp, &marker);
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn job_with_zero_limits_runs_without_cgroup2() {
+            let root = fake_root("zero", false);
+            let period_only = ResourceLimits {
+                cpu_period_us: 100_000,
+                ..Default::default()
+            };
+            for limits in [ResourceLimits::default(), period_only] {
+                assert_ran(&run_in(&root, "zero-limits", Some(limits), "exit 0"));
+            }
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn job_joins_its_cgroup_before_exec() {
+            let root = fake_root("join", true);
+            let dir = fake_scope(
+                &root,
+                "joins",
+                &["cgroup.procs", "cgroup.kill", "memory.swap.max"],
+            );
+            let script = format!("cat {}", dir.join("cgroup.procs").display());
+            let resp = run_in(&root, "joins", some_limits(), &script);
+            assert_ran(&resp);
+            assert_eq!(String::from_utf8_lossy(&resp.stdout).trim(), "0");
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        /// A scope whose `cgroup.procs` opens but cannot be written.
+        fn unjoinable_scope(root: &Path, job_id: &str) {
+            let dir = fake_scope(root, job_id, &["cgroup.kill", "memory.swap.max"]);
+            std::os::unix::fs::symlink("/dev/full", dir.join("cgroup.procs")).unwrap();
+        }
+
+        #[test]
+        fn limited_job_is_refused_when_it_cannot_join() {
+            let root = fake_root("full", true);
+            unjoinable_scope(&root, "full-limited");
+            let marker = root.join("ran");
+            let script = format!(": > {}", marker.display());
+            let resp = run_in(&root, "full-limited", some_limits(), &script);
+            assert_refused(&resp, &marker);
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn unlimited_job_runs_when_it_cannot_join() {
+            let root = fake_root("fullfree", true);
+            unjoinable_scope(&root, "full-unlimited");
+            let resp = run_in(&root, "full-unlimited", None, "exit 0");
+            assert_ran(&resp);
+            assert!(resp.usage.is_none());
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn leftover_process_is_ended_with_the_job() {
+            let root = fake_root("left", true);
+            // No cgroup.kill: the runtime signals the listed pids itself.
+            let dir = fake_scope(&root, "leftover", &["cgroup.procs", "memory.swap.max"]);
+            let script = format!(
+                "sleep 30 & echo $! > {}",
+                dir.join("cgroup.procs").display()
+            );
+            let start = std::time::Instant::now();
+            let resp = run_in(&root, "leftover", some_limits(), &script);
+            assert_ran(&resp);
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "waited {:?} for the leftover",
+                start.elapsed()
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn best_effort_runs_a_limited_job_without_cgroup2() {
+            let root = fake_root("be-v1", false);
+            let marker = root.join("ran");
+            let script = format!(": > {}", marker.display());
+            let exec = best_effort_in(&root);
+            assert_ran(&run_with(&exec, "be-v1", some_limits(), &script));
+            assert!(marker.exists(), "the job did not run");
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn best_effort_runs_a_limited_job_that_cannot_join() {
+            let root = fake_root("be-full", true);
+            unjoinable_scope(&root, "be-full");
+            let exec = best_effort_in(&root);
+            let resp = run_with(&exec, "be-full", some_limits(), "exit 0");
+            assert_ran(&resp);
+            assert!(resp.usage.is_none());
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn best_effort_still_applies_limits_that_can_be_applied() {
+            let root = fake_root("be-apply", true);
+            let dir = fake_scope(
+                &root,
+                "be-applies",
+                &["cgroup.procs", "cgroup.kill", "memory.swap.max"],
+            );
+            let script = format!("cat {}", dir.join("memory.max").display());
+            let exec = best_effort_in(&root);
+            let resp = run_with(&exec, "be-applies", some_limits(), &script);
+            assert_ran(&resp);
+            assert_eq!(String::from_utf8_lossy(&resp.stdout).trim(), "67108864");
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn limited_job_has_its_swap_capped() {
+            let root = fake_root("swapcap", true);
+            let dir = fake_scope(
+                &root,
+                "swap-capped",
+                &["cgroup.procs", "cgroup.kill", "memory.swap.max"],
+            );
+            let script = format!("cat {}", dir.join("memory.swap.max").display());
+            let resp = run_in(&root, "swap-capped", some_limits(), &script);
+            assert_ran(&resp);
+            assert_eq!(String::from_utf8_lossy(&resp.stdout).trim(), "0");
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn only_best_effort_lifts_the_refusal() {
+            for (value, lifts) in [
+                (None, false),
+                (Some(""), false),
+                (Some("required"), false),
+                (Some("off"), false),
+                (Some("0"), false),
+                (Some("besteffort"), false),
+                (Some("best-effort"), true),
+                (Some("Best-Effort"), true),
+                (Some(" best-effort\n"), true),
+            ] {
+                assert_eq!(limits_best_effort(value), lifts, "value {value:?}");
+            }
+        }
     }
 }

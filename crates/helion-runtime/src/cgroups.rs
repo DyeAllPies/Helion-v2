@@ -1,21 +1,111 @@
 // src/cgroups.rs — cgroup v2 resource limits for job processes.
 //
 // Creates a per-job cgroup under /sys/fs/cgroup/helion/, one flat directory
-// named by the escaped job id (see `dir_name`), writes memory.max and cpu.max
-// limits, then adds the child PID to cgroup.procs.  The cgroup is removed when
-// CgroupHandle is dropped.
+// named by the escaped job id (see `dir_name`; a second live run of one id gets
+// its own, see `Reservation`), and writes the memory.max, memory.swap.max and
+// cpu.max limits. The child writes itself into
+// cgroup.procs before exec (`join_self`), so it never runs outside its limits.
+// Dropping the CgroupHandle kills whatever is still inside and removes the
+// directory.
 //
 // Only compiled on Linux (guarded by #[cfg(target_os = "linux")] in
 // executor.rs).  On other platforms a no-op stub is used instead.
 
 use crate::executor::CgroupUsage;
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// Longest directory name the kernel accepts.
 const NAME_MAX: usize = 255;
+
+/// Room `dir_name` leaves under `NAME_MAX` for a `~N` suffix (`~` and the ten
+/// digits of a u32).
+const SUFFIX_ROOM: usize = 11;
+
+/// Longest name `dir_name` gives.
+const DIR_NAME_MAX: usize = NAME_MAX - SUFFIX_ROOM;
+
+/// The errno `join_self` reports. exec never gives it, so the parent can tell
+/// a failed join from a failed exec.
+pub const JOIN_FAILED: i32 = libc::ENOTRECOVERABLE;
+
+/// Move the calling process into the cgroup whose `cgroup.procs` is `fd`
+/// (writing `0` moves the writer). Called between fork and exec, so it is
+/// async-signal-safe: one syscall, no allocation, no logging.
+pub fn join_self(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: the buffer is a static of the length passed.
+    let n = unsafe { libc::write(fd, b"0\n".as_ptr().cast(), 2) };
+    if n != 2 {
+        return Err(std::io::Error::from_raw_os_error(JOIN_FAILED));
+    }
+    Ok(())
+}
+
+/// Forbid the group to swap, so `memory.max` cannot be dodged. Without
+/// `memory.swap.max` that is only safe on a host that has no swap; `swaps` is
+/// the content of `/proc/swaps`.
+fn cap_swap(dir: &Path, swaps: std::io::Result<String>) -> Result<()> {
+    let max = dir.join("memory.swap.max");
+    if max.exists() {
+        return fs::write(&max, "0\n").context("write memory.swap.max");
+    }
+    let swaps = swaps.context("no memory.swap.max, and /proc/swaps is unreadable")?;
+    if host_has_swap(&swaps) {
+        anyhow::bail!("the host has swap and the cgroup has no memory.swap.max");
+    }
+    Ok(())
+}
+
+/// Whether `/proc/swaps` lists a device after its header line.
+fn host_has_swap(swaps: &str) -> bool {
+    swaps.lines().skip(1).any(|l| !l.trim().is_empty())
+}
+
+/// The pids in a `cgroup.procs` listing that may be signalled. 0 would signal
+/// the runtime's own process group, and 1 and the runtime itself are never
+/// part of a job.
+fn pids_to_kill(s: &str) -> Vec<i32> {
+    s.lines()
+        .filter_map(|l| l.trim().parse::<i32>().ok())
+        .filter(|&pid| pid > 1 && pid as u32 != std::process::id())
+        .collect()
+}
+
+/// SIGKILL every process in the cgroup at `dir`.
+pub fn kill_all(dir: &Path) {
+    let kill = dir.join("cgroup.kill");
+    if kill.exists() && fs::write(&kill, "1").is_ok() {
+        return;
+    }
+    // Kernels before 5.14 have no cgroup.kill. Repeat, since a process may
+    // fork while the list is being worked through.
+    for _ in 0..10 {
+        let mut procs = String::new();
+        let read = fs::File::open(dir.join("cgroup.procs"))
+            .and_then(|f| f.take(1 << 20).read_to_string(&mut procs));
+        if read.is_err() {
+            return;
+        }
+        let pids = pids_to_kill(&procs);
+        if pids.is_empty() {
+            return;
+        }
+        for pid in pids {
+            // SAFETY: plain syscall with integer arguments.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// The job's one directory name under `helion/`. Ids hold `/` (workflow jobs)
 /// and are only checked non-empty at submit, so every byte outside
@@ -29,29 +119,72 @@ fn dir_name(job_id: &str) -> String {
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
-    if out.len() <= NAME_MAX {
+    if out.len() <= DIR_NAME_MAX {
         return out;
     }
     // Too long for one directory: keep a prefix and add a hash of the whole id.
     // `~` is always escaped above, so this cannot equal a short id's name.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     job_id.hash(&mut hasher);
-    out.truncate(NAME_MAX - 17);
+    out.truncate(DIR_NAME_MAX - 17);
     format!("{out}~{:016x}", hasher.finish())
+}
+
+/// The scope paths that live handles hold.
+static IN_USE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn in_use() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    // Each holder makes one insert or remove, so a poisoned set is still whole.
+    IN_USE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A scope path held for one handle, and given back when dropped. Two runs of
+/// one job id can overlap (a dispatch may be sent again while the first still
+/// runs), and in a shared scope the first to end would kill the other.
+struct Reservation(PathBuf);
+
+impl Reservation {
+    /// Take the first name for `job_id` under `parent` that is free:
+    /// `dir_name`, then that name with `~2`, `~3` and so on. `~` is always
+    /// escaped in an id, so no id is named like a suffixed scope; a hashed name
+    /// has 16 digits after its `~`, more than a suffix can have.
+    fn take(parent: &Path, job_id: &str) -> Self {
+        let name = dir_name(job_id);
+        let mut held = in_use();
+        let mut path = parent.join(&name);
+        let mut n: u32 = 1;
+        while held.contains(&path) {
+            n += 1;
+            path = parent.join(format!("{name}~{n}"));
+        }
+        held.insert(path.clone());
+        Reservation(path)
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        in_use().remove(&self.0);
+    }
 }
 
 /// A cgroup v2 scope created for one job.  Cleaned up on drop.
 pub struct CgroupHandle {
     path: PathBuf,
+    /// Fields are dropped after `Drop::drop`, so the name is given back only
+    /// once the directory has been dealt with.
+    _reservation: Reservation,
 }
 
 impl CgroupHandle {
-    /// Create a cgroup at /sys/fs/cgroup/helion/<escaped job id> and apply
-    /// limits. The directory is removed again if a limit cannot be written.
+    /// Create a cgroup at /sys/fs/cgroup/helion/<escaped job id> (suffixed
+    /// while another handle holds that name) and apply limits. The directory
+    /// is removed again if a limit cannot be written.
     ///
     /// `memory_bytes` — 0 means no limit.
     /// `cpu_quota_us` — microseconds of CPU per `cpu_period_us`; 0 = no limit.
     /// `cpu_period_us` — accounting period; 0 defaults to 100 000 µs (100 ms).
+    #[cfg(test)]
     pub fn create(
         job_id: &str,
         memory_bytes: u64,
@@ -87,7 +220,8 @@ impl CgroupHandle {
             anyhow::bail!("{:?} is not a cgroup v2 mount", root);
         }
         let parent = root.join("helion");
-        let path = parent.join(dir_name(job_id));
+        let reservation = Reservation::take(&parent, job_id);
+        let path = reservation.0.clone();
         fs::create_dir_all(&path).with_context(|| format!("create cgroup dir {:?}", path))?;
 
         // Ensure the subtree controller delegation for memory and cpu is
@@ -97,17 +231,22 @@ impl CgroupHandle {
 
         // The handle exists before the limits are written, so a failed write
         // drops it and removes the directory.
-        let handle = CgroupHandle { path };
+        let handle = CgroupHandle {
+            path,
+            _reservation: reservation,
+        };
         handle.write_limits(memory_bytes, cpu_quota_us, cpu_period_us)?;
         Ok(handle)
     }
 
-    /// Write memory.max and cpu.max. A zero value writes no limit file.
+    /// Write memory.max, memory.swap.max and cpu.max. A zero value writes no
+    /// limit file.
     fn write_limits(&self, memory_bytes: u64, cpu_quota_us: u64, cpu_period_us: u64) -> Result<()> {
         let path = &self.path;
         if memory_bytes > 0 {
             fs::write(path.join("memory.max"), format!("{}\n", memory_bytes))
                 .context("write memory.max")?;
+            cap_swap(path, fs::read_to_string("/proc/swaps"))?;
             // Enable OOM kill so the kernel kills the process (not the whole
             // cgroup) and we can detect it via the exit status.
             let _ = fs::write(path.join("memory.oom.group"), "0\n");
@@ -130,10 +269,14 @@ impl CgroupHandle {
         Ok(())
     }
 
-    /// Add `pid` to cgroup.procs, moving the process into this cgroup.
-    pub fn add_pid(&self, pid: u32) -> Result<()> {
-        fs::write(self.path.join("cgroup.procs"), format!("{}\n", pid))
-            .with_context(|| format!("add pid {} to cgroup", pid))
+    /// Open cgroup.procs for `join_self`. Opened before fork (std sets
+    /// CLOEXEC), so the child needs no path access of its own.
+    pub fn open_procs(&self) -> Result<fs::File> {
+        let path = self.path.join("cgroup.procs");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("open {:?}", path))
     }
 
     /// Check whether an OOM kill occurred in this cgroup by reading
@@ -172,7 +315,6 @@ impl CgroupHandle {
         }
     }
 
-    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -192,10 +334,19 @@ pub(crate) fn parse_cpu_stat_usage_usec(s: &str) -> Option<u64> {
 
 impl Drop for CgroupHandle {
     fn drop(&mut self) {
-        // Remove the cgroup directory.  This will fail if there are still
-        // processes inside it, but by the time we drop the handle the job
-        // process should already have exited.
-        let _ = fs::remove_dir(&self.path);
+        // A directory with processes in it cannot be removed, and a killed
+        // process takes a moment to leave: retry while the kernel says busy,
+        // for at most about a second.
+        kill_all(&self.path);
+        let mut tries = 0;
+        while let Err(e) = fs::remove_dir(&self.path) {
+            if e.raw_os_error() != Some(libc::EBUSY) || tries == 100 {
+                tracing::warn!("cgroup {:?} not removed: {}", self.path, e);
+                break;
+            }
+            tries += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // The parent /sys/fs/cgroup/helion stays: jobs share it, and removing
         // it could fail a job that is starting at this moment.
     }
@@ -251,6 +402,62 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A temporary root that passes for a cgroup v2 mount.
+    fn v2_root(tag: &str) -> PathBuf {
+        let root = temp_root(tag);
+        fs::write(root.join("cgroup.controllers"), "").unwrap();
+        root
+    }
+
+    fn scope(root: &Path, job_id: &str) -> CgroupHandle {
+        CgroupHandle::create_in(root, job_id, 0, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn one_job_id_never_shares_a_live_scope() {
+        let root = v2_root("twice");
+        let first = scope(&root, "twice");
+        let second = scope(&root, "twice");
+        assert_ne!(first.path(), second.path());
+        let kept = second.path().join("cgroup.procs");
+        fs::write(&kept, "").unwrap();
+        drop(first);
+        assert!(kept.exists(), "the second scope lost its files");
+        drop(second);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_ended_or_failed_scope_frees_its_name() {
+        let root = v2_root("free");
+        let plain = |id: &str| root.join("helion").join(id);
+
+        drop(scope(&root, "ended"));
+        assert_eq!(scope(&root, "ended").path(), plain("ended"));
+
+        // memory.max as a directory: the limit write fails.
+        fs::create_dir_all(plain("nowrite").join("memory.max")).unwrap();
+        assert!(CgroupHandle::create_in(&root, "nowrite", 1 << 20, 0, 0).is_err());
+        assert_eq!(scope(&root, "nowrite").path(), plain("nowrite"));
+
+        // A file where the directory goes: the mkdir fails.
+        fs::write(plain("nodir"), "").unwrap();
+        assert!(CgroupHandle::create_in(&root, "nodir", 0, 0, 0).is_err());
+        fs::remove_file(plain("nodir")).unwrap();
+        assert_eq!(scope(&root, "nodir").path(), plain("nodir"));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn longest_job_id_leaves_room_for_the_suffix() {
+        let suffix = format!("~{}", u32::MAX).len();
+        for len in [244, 245, 255, 400] {
+            let name = dir_name(&"x".repeat(len));
+            assert!(name.len() + suffix <= 255, "id of {len}: {}", name.len());
+        }
+    }
+
     // The real_cgroup tests write to /sys/fs/cgroup. Run them as root on cgroup
     // v2 with the memory and cpu controllers delegated:
     //
@@ -259,8 +466,6 @@ mod tests {
     //
     // SECCOMP=off: these tests have not been run with the filter on.
     // SANDBOX=off: a kernel without Landlock would otherwise refuse the jobs.
-    // Swap must be off (docker: --memory-swap equal to --memory), or the OOM
-    // test's job swaps instead of being killed.
 
     fn run_shell(job_id: &str, memory_bytes: u64, script: &str) -> RunResponse {
         Executor::new().run(RunRequest {
@@ -298,12 +503,11 @@ mod tests {
             let h = CgroupHandle::create("peakprobe238", 0, 0, 0).unwrap();
             h.path().join("memory.peak").exists()
         };
-        // The sleeps let the runtime move the shell into the cgroup first.
         let resp = run_shell(
             "wf-238/step",
             256 << 20,
-            "sleep 0.5; d=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup); \
-             cat $d/memory.max $d/cpu.max; sleep 0.5",
+            "d=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup); \
+             cat $d/memory.max $d/memory.swap.max $d/cpu.max; sleep 0.5",
         );
         assert_eq!(
             resp.exit_code,
@@ -313,7 +517,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8_lossy(&resp.stdout),
-            "268435456\n50000 100000\n"
+            "268435456\n0\n50000 100000\n"
         );
         let usage = resp.usage.expect("usage reported");
         assert!(usage.cpu_reported);
@@ -330,9 +534,72 @@ mod tests {
         let resp = run_shell(
             "wf-238/hog",
             64 << 20,
-            "sleep 0.5; head -c 400M /dev/zero | tail >/dev/null",
+            "head -c 400M /dev/zero | tail >/dev/null",
         );
         assert_eq!(resp.kill_reason, "OOMKilled");
+        assert_no_job_directory_left();
+    }
+
+    #[test]
+    fn swap_file_is_set_to_zero() {
+        let dir = temp_root("swapfile");
+        fs::write(dir.join("memory.swap.max"), "").unwrap();
+        cap_swap(&dir, Ok(String::new())).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.swap.max")).unwrap(),
+            "0\n"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const SWAPS_HEADER: &str = "Filename\tType\tSize\tUsed\tPriority\n";
+
+    #[test]
+    fn missing_swap_file_is_refused_when_the_host_has_swap() {
+        let dir = temp_root("swapon");
+        let swaps = format!("{SWAPS_HEADER}/dev/sda2 partition 1024 0 -2\n");
+        assert!(cap_swap(&dir, Ok(swaps)).is_err());
+        assert!(cap_swap(&dir, Err(std::io::ErrorKind::NotFound.into())).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_swap_file_is_accepted_without_swap() {
+        let dir = temp_root("swapoff");
+        cap_swap(&dir, Ok(SWAPS_HEADER.to_string())).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn kill_list_skips_special_and_own_pids() {
+        let listing = format!("0\n1\n{}\n4242\n", std::process::id());
+        assert_eq!(pids_to_kill(&listing), vec![4242]);
+    }
+
+    #[test]
+    #[ignore = "needs a delegated cgroup v2 hierarchy"]
+    fn real_cgroup_job_is_inside_its_cgroup_at_start() {
+        let resp = run_shell("wf-239/start", 64 << 20, "cat /proc/self/cgroup");
+        let out = String::from_utf8_lossy(&resp.stdout);
+        assert!(out.contains("helion/"), "cgroup: {out:?}");
+        assert_no_job_directory_left();
+    }
+
+    #[test]
+    #[ignore = "needs a delegated cgroup v2 hierarchy"]
+    fn real_cgroup_detached_descendant_is_ended() {
+        let start = std::time::Instant::now();
+        let resp = run_shell("wf-239/detached", 64 << 20, "setsid sleep 60 & echo $!");
+        assert!(start.elapsed() < Duration::from_secs(30));
+        let pid: u32 = String::from_utf8_lossy(&resp.stdout)
+            .trim()
+            .parse()
+            .expect("pid of the descendant");
+        // Gone, or a zombie waiting for its new parent to reap it.
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            let state = stat.rsplit(')').next().unwrap().trim_start();
+            assert!(state.starts_with('Z'), "still alive: {stat}");
+        }
         assert_no_job_directory_left();
     }
 

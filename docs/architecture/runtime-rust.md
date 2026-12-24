@@ -105,13 +105,38 @@ Free-form string, one of:
 Per-job scope at `/sys/fs/cgroup/helion/<escaped job id>/`, one flat
 directory per job: every byte of the id outside `[A-Za-z0-9_-]` is written
 `%XX` (`/` is `%2F`), and an id too long for one name is cut and given a hash.
-Sets `memory.max` and `cpu.max` before adding the child PID. Scope directory is
-removed when the `CgroupHandle` is dropped after the child exits.
+A run of an id that is still running gets a scope of its own, the same name
+with `~2`, `~3` and so on.
+Sets `memory.max`, `memory.swap.max=0` and `cpu.max`; the child writes itself
+into `cgroup.procs` before exec, so no instruction of the job runs outside the
+limits. When the job's main process exits, processes it left in the scope are
+killed (service jobs too). The scope directory is removed when the
+`CgroupHandle` is dropped.
 
-Requires a host on cgroup v2 unified hierarchy. Scope creation is
-best-effort: failures are logged, and the job still runs (without limits)
-so that a misconfigured host degrades to the GoRuntime experience rather
-than dropping jobs outright.
+A job **asks for limits** when `memory_bytes > 0` or `cpu_quota_us > 0`. Such a
+job is refused (`error` set, exit code -1, not started) when the scope cannot be
+created, a limit cannot be written or the child cannot join. That happens on:
+
+- a cgroup v1 host;
+- a `/sys/fs/cgroup/helion` the runtime cannot write (read-only, or not
+  delegated to its user), as in an unprivileged container, which includes the
+  shipped Rust-runtime node images (all `USER helion`);
+- a memory or cpu controller that is not enabled for it;
+- a host with swap whose scope has no `memory.swap.max`.
+
+A job that asks for no limits still runs: its scope is best-effort and only
+feeds the usage report. None of this has been run on a real cgroup v2 host.
+
+An operator can switch the refusal off with `HELION_RUNTIME_LIMITS` on the
+runtime's environment, read once at startup:
+
+- unset, empty or `required` (the default): the job is refused as above;
+- `best-effort`: the limits are applied when every one the job asks for can be;
+  if any one cannot, the job runs with none of them, and only the runtime log
+  says so (a warning naming the job);
+- any other value refuses like `required` and logs a warning.
+
+Both named values ignore ASCII case and surrounding whitespace.
 
 ### 4.2 seccomp-bpf (`seccomp_filter.rs`)
 
@@ -200,7 +225,9 @@ HELION_RUNTIME_SOCKET=/tmp/helion-runtime.sock \
 The executor compiles on macOS/Windows so `cargo test` runs in CI on
 every platform. cgroup + seccomp paths are gated behind
 `#[cfg(target_os = "linux")]`; on other platforms the runtime falls back
-to plain subprocess execution (equivalent to GoRuntime). Do not ship the
+to plain subprocess execution (equivalent to GoRuntime), except that a job
+that asks for limits (section 4.1) is refused unless
+`HELION_RUNTIME_LIMITS=best-effort`. Do not ship the
 Rust runtime to non-Linux production nodes — the isolation guarantees
 simply aren't there.
 
