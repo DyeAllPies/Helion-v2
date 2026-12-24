@@ -861,6 +861,10 @@ impl CoordinatorService for CoordinatorServer {
     /// refused until the job is dispatched again. If the same node gets it
     /// first, that output is stored under the job's id.
     ///
+    /// The entry is filed under the run the record names when the chunk
+    /// arrives; a node that sends output after its result can still have a
+    /// retried run's output refused.
+    ///
     /// Secrets are scrubbed before the write so no plaintext reaches disk.
     /// A failed write is logged, publishes no event and the stream is still
     /// acked. The event's copy of the text has NUL replaced; the stored one
@@ -950,6 +954,7 @@ impl CoordinatorService for CoordinatorServer {
                 seq: chunk.seq,
                 data,
                 timestamp,
+                run_id: crate::run_id(&job),
             });
             if let Some((bus, data)) = published.filter(|_| stored.is_ok()) {
                 bus.publish(helion_events::Event::new(
@@ -1931,6 +1936,7 @@ mod tests {
         let logs = Arc::new(helion_logstore::MemLogStore::default());
         let server = CoordinatorServer::new(jobs.clone()).with_log_store(logs.clone());
         let mut client = serve_heartbeat(server).await;
+        let run_id = crate::run_id(&jobs.get("job-1").unwrap()).to_string();
 
         let chunks = vec![chunk("job-1", 1, b"out"), chunk("job-1", 2, b"err")];
         let resp = client
@@ -1940,8 +1946,27 @@ mod tests {
             .into_inner();
         assert!(resp.ok);
 
+        let (url, token) = serve_logs(dir.path(), jobs, logs).await;
+
+        let body = get_json(&url, &token).await;
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["entries"][0]["seq"], 1);
+        assert_eq!(body["entries"][0]["data"], "out");
+        assert_eq!(body["entries"][1]["seq"], 2);
+        assert_eq!(body["entries"][1]["data"], "err");
+        assert_eq!(body["run_id"], serde_json::Value::String(run_id));
+        assert_eq!(body["runs"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// Serves `GET /jobs/{id}/logs` over `jobs` and `logs`. Returns the URL of
+    /// `job-1`'s output and an admin token for it.
+    async fn serve_logs(
+        dir: &std::path::Path,
+        jobs: Arc<JobStore>,
+        logs: Arc<helion_logstore::MemLogStore>,
+    ) -> (String, String) {
         let auth_store =
-            Arc::new(helion_persistence::Store::open(dir.path().join("auth-db")).expect("open"));
+            Arc::new(helion_persistence::Store::open(dir.join("auth-db")).expect("open"));
         let tokens = Arc::new(helion_auth::TokenManager::new(auth_store, None).unwrap());
         let token = tokens
             .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
@@ -1957,21 +1982,179 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/jobs/job-1/logs"), token)
+    }
 
-        let body: serde_json::Value = reqwest::Client::new()
-            .get(format!("http://{addr}/jobs/job-1/logs"))
+    async fn get_json(url: &str, token: &str) -> serde_json::Value {
+        reqwest::Client::new()
+            .get(url)
             .bearer_auth(token)
             .send()
             .await
             .unwrap()
             .json()
             .await
+            .unwrap()
+    }
+
+    fn texts(body: &serde_json::Value) -> Vec<&str> {
+        body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["data"].as_str().unwrap())
+            .collect()
+    }
+
+    /// Runs `job-1` twice: the first run prints "one" and "two" and fails, the
+    /// second prints `second` and completes. Returns the URL and token of
+    /// [`serve_logs`], and the two run ids.
+    async fn serve_two_runs(
+        second: Vec<LogChunk>,
+    ) -> (tempfile::TempDir, String, String, [String; 2]) {
+        let (dir, jobs) = open_store();
+        submit_retryable(&jobs);
+        let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let server = CoordinatorServer::new(jobs.clone()).with_log_store(logs.clone());
+        let mut client = serve_heartbeat(server).await;
+        let run_id = || crate::run_id(&jobs.get("job-1").unwrap()).to_string();
+
+        let first_id = run_id();
+        let first = vec![chunk("job-1", 1, b"one"), chunk("job-1", 2, b"two")];
+        client.stream_logs(tokio_stream::iter(first)).await.unwrap();
+        for status in [Status_::Running, Status_::Failed] {
+            jobs.transition("job-1", status, TransitionOptions::default())
+                .unwrap();
+        }
+        assert!(jobs.retry_if_eligible("job-1", 0.0));
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        dispatch_to_node_1(&jobs);
+        let second_id = run_id();
+        client
+            .stream_logs(tokio_stream::iter(second))
+            .await
             .unwrap();
-        assert_eq!(body["total"], 2);
-        assert_eq!(body["entries"][0]["seq"], 1);
-        assert_eq!(body["entries"][0]["data"], "out");
-        assert_eq!(body["entries"][1]["seq"], 2);
-        assert_eq!(body["entries"][1]["data"], "err");
+        for status in [Status_::Running, Status_::Completed] {
+            jobs.transition("job-1", status, TransitionOptions::default())
+                .unwrap();
+        }
+
+        let (url, token) = serve_logs(dir.path(), jobs, logs).await;
+        (dir, url, token, [first_id, second_id])
+    }
+
+    #[tokio::test]
+    async fn get_job_logs_shows_the_current_run_and_takes_run_id() {
+        let (_dir, url, token, [first, second]) =
+            serve_two_runs(vec![chunk("job-1", 1, b"again")]).await;
+
+        for query in ["", "?run_id=junk"] {
+            let body = get_json(&format!("{url}{query}"), &token).await;
+            assert_eq!(texts(&body), ["again"], "query {query:?}");
+            assert_eq!(body["run_id"], serde_json::json!(second));
+            assert_eq!(body["runs"], serde_json::json!([first, second]));
+        }
+
+        let body = get_json(&format!("{url}?run_id={first}"), &token).await;
+        assert_eq!(texts(&body), ["one", "two"]);
+        assert_eq!(body["run_id"], serde_json::json!(first));
+
+        let body = get_json(&format!("{url}?tail=1&run_id={first}"), &token).await;
+        assert_eq!(texts(&body), ["two"]);
+    }
+
+    #[tokio::test]
+    async fn get_job_logs_shows_nothing_for_an_ended_run_that_printed_nothing() {
+        let (_dir, url, token, [first, second]) = serve_two_runs(Vec::new()).await;
+
+        let body = get_json(&url, &token).await;
+        assert!(texts(&body).is_empty());
+        assert_eq!(body["total"], 0);
+        assert_eq!(body["run_id"], serde_json::json!(second));
+        assert_eq!(body["runs"], serde_json::json!([first]));
+    }
+
+    /// Submits `job-1` with retries left and dispatches it to `node-1`.
+    fn submit_retryable(jobs: &JobStore) {
+        let mut record = helion_scheduler::record::JobRecord::new("job-1");
+        record.retry_policy = Some(
+            helion_scheduler::retry::RetryPolicy {
+                max_attempts: 3,
+                ..Default::default()
+            }
+            .into(),
+        );
+        jobs.submit_record(record).unwrap();
+        dispatch_to_node_1(jobs);
+    }
+
+    fn dispatch_to_node_1(jobs: &JobStore) {
+        jobs.transition(
+            "job-1",
+            Status_::Dispatching,
+            TransitionOptions {
+                node_id: Some("node-1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    /// Streams two chunks from the first run, ends it with `end_and_requeue`,
+    /// dispatches the job again and streams one chunk from the second run.
+    async fn assert_runs_kept_apart(end_and_requeue: impl FnOnce(&JobStore)) {
+        let (_dir, jobs) = open_store();
+        submit_retryable(&jobs);
+        let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let server = CoordinatorServer::new(jobs.clone()).with_log_store(logs.clone());
+        let mut client = serve_heartbeat(server).await;
+
+        let first = vec![chunk("job-1", 1, b"one"), chunk("job-1", 2, b"two")];
+        client.stream_logs(tokio_stream::iter(first)).await.unwrap();
+        end_and_requeue(&jobs);
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        dispatch_to_node_1(&jobs);
+        client
+            .stream_logs(tokio_stream::iter(vec![chunk("job-1", 1, b"again")]))
+            .await
+            .unwrap();
+
+        let entries = logs.get("job-1").unwrap();
+        assert_eq!(entries.len(), 3);
+        let current = crate::run_id(&jobs.get("job-1").unwrap());
+        let shown = helion_logstore::select_run(entries, Some(current), true, None);
+        assert_eq!(shown.runs.len(), 2);
+        assert_eq!(shown.entries.len(), 1);
+        assert_eq!(shown.entries[0].data, "again");
+    }
+
+    #[tokio::test]
+    async fn stored_output_of_a_retried_run_is_kept_apart() {
+        assert_runs_kept_apart(|jobs| {
+            for status in [Status_::Running, Status_::Failed] {
+                jobs.transition(
+                    "job-1",
+                    status,
+                    TransitionOptions {
+                        exit_code: 1,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            assert!(jobs.retry_if_eligible("job-1", 0.0));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stored_output_of_a_rerun_is_kept_apart() {
+        assert_runs_kept_apart(|jobs| {
+            jobs.cancel_job("job-1", "test").unwrap();
+            jobs.reset_for_rerun("job-1").unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -89,7 +89,7 @@ To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order i
 | `HELION_ANALYTICS_FLUSH_MS` | Coordinator | `1000` | Sink batch-flush interval. E2E cluster pins this to `200` for snappy assertions. |
 | `HELION_ANALYTICS_PII_MODE` | Coordinator | _(unset)_ | `hash_actor` hashes JWT subjects in analytics actor columns. See [security/data-plane.md § 6](../security/data-plane.md#6-analytics-pii-mode-feature-28). |
 | `HELION_ANALYTICS_RETENTION_DAYS` | Coordinator | `0` | Retention cron over feature-28 tables (excluding `job_log_entries`). `0` disables. |
-| `HELION_LOGSTORE_RECONCILE` | Coordinator | _(unset)_ | Opt-in to the PG-confirm-then-delete Badger log reconciler. |
+| `HELION_LOGSTORE_RECONCILE` | Coordinator | _(unset)_ | Opt-in to the PG-confirm-then-delete Badger log reconciler. The Rust coordinator's frees only older chunks with no run recorded. |
 | `HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN` | Coordinator | `5` | MinAge safety margin on the reconciler. |
 
 ### Secret storage (feature 30)

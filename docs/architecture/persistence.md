@@ -130,7 +130,7 @@ difference between a clean forensic trail and a support escalation.
 |---|---|---|---|---|
 | **Audit log**   | BadgerDB (`audit/` prefix) | **forever** (append-only) | Accountability. Compliance. Security incident response. | Per-key lookup; `Scan(prefix)` range walk. |
 | **Analytics (non-log)** | PostgreSQL (feature 09 + 28) | **indefinite by default**; opt-in retention via `HELION_ANALYTICS_RETENTION_DAYS` | Dashboards. Capacity planning. Trend graphs. | `GROUP BY date_trunc` aggregation + percentiles. |
-| **Log store**   | PostgreSQL (`job_log_entries`) — **authoritative long-term home**; BadgerDB (`log:` prefix) — **short-term cache freed once PG has the chunk** | PG: indefinite (NEVER pruned by the retention cron); Badger: default 7 d TTL, or freed sooner by the reconciler when PG confirms | Per-job stdout/stderr. | `GET /jobs/{id}/logs` (Badger, fast live-tail); `GET /api/analytics/job-logs?job_id=…` (PG, full history). |
+| **Log store**   | PostgreSQL (`job_log_entries`) — **authoritative long-term home**; BadgerDB (`log:` prefix) — **short-term cache** | PG: indefinite (NEVER pruned by the retention cron); Badger: default 7 d TTL, or freed sooner by the reconciler when PG confirms (Rust coordinator: only older chunks, with no run recorded) | Per-job stdout/stderr. | `GET /jobs/{id}/logs` (Badger, fast live-tail); `GET /api/analytics/job-logs?job_id=…` (PG, long-term; of a job run more than once, the first text per `seq`). |
 
 ### Why PG is the log long-term store, not Badger
 
@@ -157,9 +157,15 @@ feature-28 reconciler flips the natural deletion direction:
    and deletes the Badger copy when the answer is yes AND the
    entry is at least `MinAge` old.
 
-After the reconciler catches up, **PG is the only durable copy**.
-That's the intended steady state: PG stores every chunk forever,
-Badger keeps only the last few minutes for live-tail speed.
+For a job that ran once, **PG is then the only durable copy** of what the
+reconciler freed. A job that was retried or re-run is different: PG keeps one
+text per (job, `seq`), the first it receives, and does not record the run, so
+a later run's output may exist only in the cache.
+
+- The Go coordinator's reconciler, when on, asks by (job, `seq`) alone. It can
+  free a later run's chunk that PG does not hold, and that output is lost.
+- The Rust coordinator's frees only older chunks with no run recorded, where
+  the same can happen. All newer output stays until the TTL.
 
 ### Invariants
 
@@ -172,7 +178,7 @@ Badger keeps only the last few minutes for live-tail speed.
 - **Badger log entries are deleted only when PG confirms them.**
   The reconciler runs a `SELECT 1 FROM job_log_entries WHERE
   job_id = $1 AND seq = $2` for each candidate; a miss means
-  "don't delete". A PG outage never causes data loss — the next
+  "don't delete". A hit does not name the run (see above). A PG outage never causes data loss — the next
   tick retries.
 - **Safety-margin MinAge (default 5 min)** keeps just-landed
   chunks from racing the sink's batched flush. Entries younger
@@ -195,9 +201,9 @@ Badger keeps only the last few minutes for live-tail speed.
   log cache** via `/jobs/{id}/logs`. Fast live-tail.
 - "Show me the stdout of job X from 2 months ago." → **PG
   `job_log_entries`** via `/api/analytics/job-logs?job_id=X`, by an admin
-  (job output is admin-only there; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL, or sooner with `HELION_LOGSTORE_RECONCILE`)). The
-  reconciler has long since deleted Badger's copy, but PG has
-  everything.
+  (job output is admin-only there; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that in the Go coordinator)). The
+  cached copy is long gone, but PG has the job's output (of a job run more
+  than once, the first text per `seq`).
 - "Who logged in during the breach window?" → **audit log** for
   accountability AND **analytics** `auth_events` for the
   time-series form. Both stores are authoritative, both are
@@ -234,7 +240,8 @@ in as their deployment grows.
   (documented, not automated).
 - `HELION_LOGSTORE_RECONCILE` — set to any non-empty value to
   enable the Badger→PG reconciler. Default: disabled (Badger's
-  7 d TTL is the only log cleanup).
+  7 d TTL is the only log cleanup). The Rust coordinator's frees only older
+  chunks with no run recorded.
 - `HELION_LOGSTORE_RECONCILE_INTERVAL_MIN` — minutes between
   reconciler sweeps. Default 10.
 - `HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN` — minimum age an entry

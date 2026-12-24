@@ -221,11 +221,15 @@ Per-job stdout/stderr lives in two stores with well-defined roles:
   still queryable by an admin via `GET /api/analytics/job-logs?job_id=…`.
   Job output is admin-only there, on `/api/analytics/events` and on
   `/ws/events`; owners read their own through `GET /jobs/{id}/logs` while the
-  log cache still holds it (its TTL, or sooner with
-  `HELION_LOGSTORE_RECONCILE`).
+  log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens
+  that in the Go coordinator).
+  PostgreSQL keeps one text per (job, `seq`), the first it receives. A retried or
+  re-run job counts `seq` from 1 again, so a later run's output may exist
+  only in the cache, until its TTL.
 - **BadgerDB `log:` prefix** — short-term live-tail cache. 7 d TTL by
   default; individual entries freed sooner by the reconciler once PG
-  confirms them. In the Rust coordinator the cache is the `redb` store in
+  confirms them (Rust coordinator: only older chunks, with no run recorded).
+  In the Rust coordinator the cache is the `redb` store in
   `$HELION_DB_PATH/logs`: a chunk expires 7 days after it is written and is
   no longer returned from then, and a sweep that runs at start and hourly
   removes it. The freed space is reused by later writes; the file is not
@@ -237,14 +241,17 @@ Per-job stdout/stderr lives in two stores with well-defined roles:
 ### Reconciler safety contract
 
 - `SELECT 1 FROM job_log_entries WHERE (job_id, seq) = ($1, $2)` per
-  candidate; deletion happens only on a positive hit.
+  candidate; deletion happens only on a positive hit. The hit does not name
+  the run, so it does not protect a later run's chunk: the Go coordinator's
+  reconciler can delete it although PG holds only the first run's text.
 - `MinAge` gate (default 5 min, `HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN`)
   protects just-landed chunks from racing the sink's batched flush.
 - PG query errors never cascade into deletions. Next reconciler tick
   retries cleanly.
 - Opt-in via `HELION_LOGSTORE_RECONCILE`. Operators who prefer dual-copy
   forever leave it off; the cache TTL still frees space eventually, the
-  PG copy remains permanent.
+  PG copy remains permanent. In the Go coordinator, leaving
+  it off also keeps a later run's output for the whole TTL.
 - `TestReconciler_ConfirmedAreDeletedUnconfirmedKept`,
   `TestReconciler_PGQueryError_NoDeletes`, and
   `TestReconciler_AgeGate_SkipsYoung` guard the contract against
@@ -252,8 +259,8 @@ Per-job stdout/stderr lives in two stores with well-defined roles:
 
 ### Trade-offs
 
-Buys: Badger stays small on high-log clusters; log history persists as
-long as PG does (no forced 7 d ceiling); live-tail UX via Badger's prefix
+Buys: with the Go coordinator, Badger stays small on high-log clusters; log history persists as
+long as PG does (no forced 7 d ceiling), save for a later run's output, as above; live-tail UX via Badger's prefix
 scan stays fast for in-flight jobs.
 
 Does not buy: a replacement for the audit log (logs are whatever the job

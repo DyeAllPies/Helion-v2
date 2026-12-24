@@ -164,6 +164,7 @@ mod tests {
             seq: 1,
             data: data.to_string(),
             timestamp: crate::store::now_nanos(),
+            run_id: 0,
         }
     }
 

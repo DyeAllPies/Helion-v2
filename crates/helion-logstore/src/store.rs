@@ -1,10 +1,12 @@
 //! Job log storage. Replaces `internal/logstore/store.go`.
 //!
-//! Log chunks are stored under the `logs/{job_id}/{seq}` key prefix (see
-//! `helion_persistence::keys`), so a prefix scan on a job ID returns its
-//! chunks in sequence order.
+//! Log chunks are stored under the `logs/{job_id}/` key prefix (see
+//! `helion_persistence::keys`): as `logs/{job_id}/{seq}` when no run is
+//! recorded, and as `logs/{job_id}/{run_id}.{seq}` otherwise, so that one
+//! attempt's output never overwrites another's. A prefix scan on a job ID
+//! returns each run's chunks in sequence order.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +24,63 @@ pub struct LogEntry {
     pub data: String,
     /// Unix nanoseconds.
     pub timestamp: i64,
+    /// Which attempt printed it. 0 = not recorded, as entries written before
+    /// this field have.
+    #[serde(default)]
+    pub run_id: i64,
+}
+
+/// The `.` (not `/`) keeps a tagged key from colliding with the
+/// `logs/{job}/{seq}` key of a job whose id extends this one's.
+fn entry_key(entry: &LogEntry) -> Vec<u8> {
+    if entry.run_id == 0 {
+        return helion_persistence::log_key(&entry.job_id, entry.seq);
+    }
+    let mut key = helion_persistence::log_prefix(&entry.job_id);
+    key.extend_from_slice(format!("{:020}.{:020}", entry.run_id, entry.seq).as_bytes());
+    key
+}
+
+/// The output of one run of a job, picked by [`select_run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLog {
+    /// The run shown.
+    pub run_id: i64,
+    /// Every run with stored output, ascending.
+    pub runs: Vec<i64>,
+    pub entries: Vec<LogEntry>,
+}
+
+/// Picks one run out of everything stored for a job, since attempts printed
+/// under one job id must not be read as one stream.
+///
+/// `requested` wins. Without it, a job that has `ended` shows its `current`
+/// run even if that printed nothing. While a retry or re-run is still going,
+/// the newest run that printed stays readable. Output with no run recorded
+/// (all 0) is shown whatever `current` says.
+pub fn select_run(
+    mut entries: Vec<LogEntry>,
+    current: Option<i64>,
+    ended: bool,
+    requested: Option<i64>,
+) -> RunLog {
+    let runs: Vec<i64> = entries
+        .iter()
+        .map(|e| e.run_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let newest = runs.last().copied().unwrap_or(0);
+    let shown = requested.unwrap_or(match current {
+        Some(r) if ended && newest != 0 => r,
+        _ => newest,
+    });
+    entries.retain(|e| e.run_id == shown);
+    RunLog {
+        run_id: shown,
+        runs,
+        entries,
+    }
 }
 
 /// Job log persistence. Implemented by [`PersistentLogStore`] (production,
@@ -36,9 +95,10 @@ pub trait LogStore: Send + Sync {
 
 /// The feature-28 extension capability: a store that can safely drop
 /// entries confirmed durably stored elsewhere (PostgreSQL's
-/// `job_log_entries` table). Kept separate from [`LogStore`] so the
-/// production path wires it but stores that don't care about
-/// reconciliation aren't forced to implement it.
+/// `job_log_entries` table). Only entries with no run recorded can be
+/// confirmed, see [`Reconcilable::reconcile_confirmed`]. Kept separate from
+/// [`LogStore`] so the production path wires it but stores that don't care
+/// about reconciliation aren't forced to implement it.
 ///
 /// Split-brain guarantee: the reconciler MUST NOT call this with a
 /// `confirmed_fn` that reports `true` for an entry it hasn't actually
@@ -51,6 +111,11 @@ pub trait Reconcilable: LogStore {
     ///
     ///   (a) `confirmed_fn` returns `Ok(true)`, AND
     ///   (b) the entry's timestamp is at least `min_age` old.
+    ///
+    /// An entry with a `run_id` is kept and `confirmed_fn` is not asked:
+    /// PostgreSQL rows are keyed (job_id, seq) with no run, so a row there
+    /// may be another run's and is not evidence that this chunk is stored.
+    /// The retention TTL still bounds the cache.
     ///
     /// The age check prevents deleting a chunk that has just arrived and
     /// the PG sink hasn't flushed yet.
@@ -94,7 +159,7 @@ impl PersistentLogStore {
 
 impl LogStore for PersistentLogStore {
     fn append(&self, entry: LogEntry) -> Result<()> {
-        let key = helion_persistence::log_key(&entry.job_id, entry.seq);
+        let key = entry_key(&entry);
         let data = serde_json::to_vec(&entry)?;
         self.db.put_raw_with_ttl(&key, &data, self.retention)?;
         Ok(())
@@ -132,6 +197,10 @@ impl Reconcilable for PersistentLogStore {
                 // delete something we can't positively identify.
                 continue;
             };
+            // PG does not record the run, see `Reconcilable`.
+            if entry.run_id != 0 {
+                continue;
+            }
             // Safety margin: entries newer than min_age might not be in
             // PG yet.
             if entry.timestamp > age_cutoff {
@@ -145,7 +214,7 @@ impl Reconcilable for PersistentLogStore {
                     continue;
                 }
             }
-            let key = helion_persistence::log_key(&entry.job_id, entry.seq);
+            let key = entry_key(&entry);
             if let Err(e) = self.db.delete(&key) {
                 first_err.get_or_insert(e.into());
                 continue;
@@ -222,6 +291,11 @@ impl Reconcilable for MemLogStore {
             let mut kept = Vec::with_capacity(entries.len());
             for entry in entries.drain(..) {
                 scanned += 1;
+                // PG does not record the run, see `Reconcilable`.
+                if entry.run_id != 0 {
+                    kept.push(entry);
+                    continue;
+                }
                 if entry.timestamp > age_cutoff {
                     kept.push(entry);
                     continue;
@@ -256,7 +330,93 @@ mod tests {
             seq,
             data: data.to_string(),
             timestamp: now_nanos(),
+            run_id: 0,
         }
+    }
+
+    fn run_entry(run_id: i64, seq: u64, data: &str) -> LogEntry {
+        LogEntry {
+            run_id,
+            ..entry("j1", seq, data)
+        }
+    }
+
+    /// Run 10 printed two chunks, run 20 one.
+    fn two_runs() -> (tempfile::TempDir, PersistentLogStore) {
+        let (dir, s) = open_temp_persistent();
+        s.append(run_entry(10, 1, "first-1")).unwrap();
+        s.append(run_entry(10, 2, "first-2")).unwrap();
+        s.append(run_entry(20, 1, "second-1")).unwrap();
+        (dir, s)
+    }
+
+    fn texts(log: &RunLog) -> Vec<&str> {
+        log.entries.iter().map(|e| e.data.as_str()).collect()
+    }
+
+    #[test]
+    fn persistent_second_run_does_not_overwrite_the_first() {
+        let (_dir, s) = two_runs();
+        assert_eq!(s.get("j1").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn rerun_printing_less_shows_only_its_own_output() {
+        let (_dir, s) = two_runs();
+
+        let current = select_run(s.get("j1").unwrap(), Some(20), true, None);
+        assert_eq!(texts(&current), ["second-1"]);
+        assert_eq!(current.run_id, 20);
+        assert_eq!(current.runs, [10, 20]);
+
+        let earlier = select_run(s.get("j1").unwrap(), Some(20), true, Some(10));
+        assert_eq!(texts(&earlier), ["first-1", "first-2"]);
+    }
+
+    #[test]
+    fn ended_run_that_printed_nothing_shows_nothing() {
+        let stored = vec![run_entry(10, 1, "first")];
+
+        let ended = select_run(stored.clone(), Some(20), true, None);
+        assert!(ended.entries.is_empty());
+        assert_eq!(ended.run_id, 20);
+        assert_eq!(ended.runs, [10]);
+
+        assert_eq!(select_run(stored.clone(), Some(20), false, None).run_id, 10);
+        assert_eq!(select_run(stored, None, true, None).run_id, 10);
+    }
+
+    #[test]
+    fn untagged_output_still_shows_for_a_tagged_job() {
+        let stored = vec![run_entry(0, 1, "old")];
+        let shown = select_run(stored, Some(20), true, None);
+        assert_eq!(texts(&shown), ["old"]);
+    }
+
+    #[test]
+    fn reconcile_keeps_tagged_entries() {
+        let (_dir, persistent) = open_temp_persistent();
+        let mem = MemLogStore::new();
+        let stores: [&dyn Reconcilable; 2] = [&persistent, &mem];
+        for s in stores {
+            let mut old = run_entry(10, 1, "old");
+            old.timestamp = now_nanos() - 10_000_000_000;
+            s.append(old).unwrap();
+
+            let (deleted, scanned) = s
+                .reconcile_confirmed(1_000_000_000, &|_, _| Ok(true))
+                .unwrap();
+            assert_eq!(deleted, 0);
+            assert_eq!(scanned, 1);
+            assert_eq!(s.get("j1").unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn entry_without_run_id_decodes_as_untagged() {
+        let old = br#"{"job_id":"j1","seq":1,"data":"x","timestamp":5}"#;
+        let entry: LogEntry = serde_json::from_slice(old).unwrap();
+        assert_eq!(entry.run_id, 0);
     }
 
     #[test]

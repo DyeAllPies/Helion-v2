@@ -111,7 +111,7 @@ ones. A workflow job's id is `{workflow_id}/{name}`.
 | `GET` | `/jobs` | Bearer | List jobs (paginated, sorted newest-first, filterable by status) |
 | `GET` | `/jobs/{id}` | Bearer | Get single job |
 | `POST` | `/jobs/{id}/cancel` | Bearer | Cancel a non-terminal job |
-| `GET` | `/jobs/{id}/logs` | Bearer | Retrieve stored job stdout/stderr (`?tail=N`) |
+| `GET` | `/jobs/{id}/logs` | Bearer | Retrieve stored job stdout/stderr (`?tail=N`). The Rust coordinator returns one run: `?run_id=` picks another, `runs` lists those stored. The Go coordinator returns every stored chunk |
 | `POST` | `/workflows` | Bearer | Submit workflow DAG `{id, name, priority, jobs}` (`?dry_run=true`) |
 | `GET` | `/workflows` | Bearer | List workflows (paginated) |
 | `GET` | `/workflows/{id}` | Bearer | Get workflow with job statuses |
@@ -170,14 +170,14 @@ successful query audits as `analytics.query`.
 | `GET` | `/api/analytics/retry-effectiveness` | Retried vs first-attempt outcomes |
 | `GET` | `/api/analytics/queue-wait` | Avg / p95 pending → running wait per hour |
 | `GET` | `/api/analytics/workflow-outcomes` | Workflow success / failure by day |
-| `GET` | `/api/analytics/events` | Paginated raw event query with type filter. Job output in `job.log` rows is admin-only; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL, or sooner with `HELION_LOGSTORE_RECONCILE`) |
+| `GET` | `/api/analytics/events` | Paginated raw event query with type filter. Job output in `job.log` rows is admin-only; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that in the Go coordinator) |
 | `GET` | `/api/analytics/submission-history` | Feature 28 — per-operator submission history (accepted, rejected, dry-run) |
 | `GET` | `/api/analytics/auth-events` | Feature 28 — logins, token mints, auth failures, rate-limits |
 | `GET` | `/api/analytics/unschedulable` | Feature 28 — selector-driven capacity gap |
 | `GET` | `/api/analytics/registry-growth` | Feature 28 — dataset + model register/delete counts by day |
 | `GET` | `/api/analytics/service-probe` | Feature 28 — service readiness transitions (ready ↔ unhealthy ↔ gone) |
 | `GET` | `/api/analytics/artifact-throughput` | Feature 28 — upload + download bytes over time |
-| `GET` | `/api/analytics/job-logs` | Feature 28 — PG-backed job log lines (operational-window retention). Job output is admin-only; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL, or sooner with `HELION_LOGSTORE_RECONCILE`) |
+| `GET` | `/api/analytics/job-logs` | Feature 28 — PG-backed job log lines (not pruned by the retention cron). Job output is admin-only; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that in the Go coordinator) |
 | `GET` | `/api/analytics/ml-runs` | Feature 40 — workflow_outcomes rollup (winner/runner-up metrics) |
 
 ## 3. WebSocket
@@ -192,7 +192,7 @@ keeps them out of server logs, browser history, and `Referer` headers.
 |---|---|
 | `GET /ws/jobs/{id}/logs` | Live log stream for one job |
 | `GET /ws/metrics` | Live cluster metrics |
-| `GET /ws/events` | Event stream (client subscribes with topic patterns). `job.log` events carry job output and are admin-only; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL, or sooner with `HELION_LOGSTORE_RECONCILE`) |
+| `GET /ws/events` | Event stream (client subscribes with topic patterns). `job.log` events carry job output and are admin-only; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that in the Go coordinator) |
 
 ## 4. Event bus (internal)
 

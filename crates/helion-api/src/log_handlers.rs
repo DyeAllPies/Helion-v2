@@ -9,6 +9,10 @@
 //! entries get a second, response-path secret scrub (feature 29) on top of
 //! the write-time one, for chunks persisted before the job carried its
 //! `secret_keys` list.
+//!
+//! One response holds one run's output, so that a retried or re-run job does
+//! not read as one stream: `?run_id=` picks another run, `runs` lists those
+//! stored.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -72,6 +76,8 @@ async fn get_job_logs(
         .filter(|n| *n > 0)
         .unwrap_or(0);
 
+    let requested = params.get("run_id").and_then(|r| r.parse::<i64>().ok());
+
     // Go answers 404 for any `Get` error, so this does too.
     let job = match state.jobs.get(&id) {
         Ok(job) => job,
@@ -90,13 +96,21 @@ async fn get_job_logs(
         return resp;
     }
 
-    let mut entries = match state.log_store.get(&id) {
+    let entries = match state.log_store.get(&id) {
         Ok(entries) => entries,
         Err(err) => {
             tracing::error!(job_id = %id, error = %err, "failed to retrieve logs");
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed to retrieve logs");
         }
     };
+
+    // The same mark `stream_logs` files under, so a job in flight at the
+    // upgrade, with no `run_id`, matches its own chunks. Those it stored
+    // before the upgrade have run 0 and show under `?run_id=0`.
+    let current = Some(crate::run_id(&job)).filter(|&r| r != 0);
+    let shown =
+        helion_logstore::select_run(entries, current, job.status().is_terminal(), requested);
+    let mut entries = shown.entries;
 
     if tail > 0 && entries.len() > tail {
         entries.drain(..entries.len() - tail);
@@ -120,7 +134,15 @@ async fn get_job_logs(
         })
         .collect();
     let total = entries.len();
-    Json(json!({ "job_id": id, "entries": entries, "total": total })).into_response()
+    // Run ids are nanoseconds, more than a JavaScript number holds exactly.
+    Json(json!({
+        "job_id": id,
+        "entries": entries,
+        "total": total,
+        "run_id": shown.run_id.to_string(),
+        "runs": shown.runs.iter().map(i64::to_string).collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 /// Mirrors Go's `collectSecretValues`: `env[k]` for each declared secret

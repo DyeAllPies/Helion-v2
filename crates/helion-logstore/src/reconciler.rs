@@ -2,8 +2,10 @@
 //! Replaces `internal/logstore/reconciler.go`.
 //!
 //! Goal: once a log chunk is durably in PostgreSQL (via the analytics
-//! sink's `job.log` event path), free the local copy. Safety properties
-//! carried over from the Go version:
+//! sink's `job.log` event path), free the local copy. Only chunks with no
+//! run recorded are freed: `job_log_entries` does not record the run, so it
+//! cannot confirm a tagged one. Safety properties carried over from the Go
+//! version:
 //!
 //!   1. We never delete an entry PG doesn't confirm — a miss means "don't
 //!      delete".
@@ -231,6 +233,7 @@ mod tests {
             seq,
             data: "x".to_string(),
             timestamp: crate::store::now_nanos() - 10_000_000_000,
+            run_id: 0,
         }
     }
 

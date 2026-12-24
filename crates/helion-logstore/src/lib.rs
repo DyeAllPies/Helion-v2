@@ -16,4 +16,6 @@ pub use reconciler::{
     ReconcilerHandle,
 };
 pub use scrub::{scrub as scrub_chunk, ScrubbingStore, SecretsLookup, REDACTED_SENTINEL};
-pub use store::{LogEntry, LogStore, MemLogStore, PersistentLogStore, Reconcilable};
+pub use store::{
+    select_run, LogEntry, LogStore, MemLogStore, PersistentLogStore, Reconcilable, RunLog,
+};

@@ -12,7 +12,8 @@
 //! auth/root_token                – Root token, sealed or plaintext.
 //! datasets/{name}/{version}     – Registered dataset metadata record.
 //! models/{name}/{version}       – Registered model metadata record.
-//! logs/{jobID}/{seq}            – Job log chunk (stdout/stderr), append-only.
+//! logs/{jobID}/{seq}            – Job log chunk (stdout/stderr) with no run recorded.
+//! logs/{jobID}/{runID}.{seq}    – Job log chunk of one run.
 //! groups/{name}                 – Feature-38 group-membership record.
 //! secretpolicy/rules/{id}       – Per-key secret-ACL policy rule record.
 //! webhooks/{id}                 – Issue #9 webhook registration record.
@@ -144,7 +145,8 @@ pub fn model_key(name: &str, version: &str) -> Vec<u8> {
     format!("{PREFIX_MODELS}{name}/{version}").into_bytes()
 }
 
-/// Key for a single job log chunk. Zero-padded `seq` (`{:020}`) keeps
+/// Key for a single job log chunk with no run recorded (the log store builds
+/// the key of a run's chunk from [`log_prefix`]). Zero-padded `seq` (`{:020}`) keeps
 /// lexicographic byte order equal to numeric sequence order, mirroring
 /// [`audit_key`]'s timestamp padding.
 pub fn log_key(job_id: &str, seq: u64) -> Vec<u8> {
@@ -152,7 +154,7 @@ pub fn log_key(job_id: &str, seq: u64) -> Vec<u8> {
 }
 
 /// Key prefix for every log chunk belonging to `job_id`; a prefix scan
-/// on this returns the job's chunks in sequence order.
+/// on this returns each run's chunks in sequence order.
 pub fn log_prefix(job_id: &str) -> Vec<u8> {
     format!("{PREFIX_LOGS}{job_id}/").into_bytes()
 }
