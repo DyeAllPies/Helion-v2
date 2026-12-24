@@ -15,7 +15,9 @@
 //! that logic is copied here rather than depended on.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -71,6 +73,107 @@ fn transient(msg: impl Into<String>) -> StageError {
     StageError::Transient(msg.into())
 }
 
+/// A directory held open. On Linux `path` leads to that very directory
+/// whatever its own path has become, while this value lives. Elsewhere it is
+/// the path it was opened by.
+struct HeldDir {
+    shown: PathBuf,
+    #[cfg(target_os = "linux")]
+    file: std::fs::File,
+}
+
+impl HeldDir {
+    /// Opens the configured root, following a link in `path`: the operator
+    /// chose that path.
+    fn open(path: &Path) -> io::Result<HeldDir> {
+        #[cfg(target_os = "linux")]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(path)?
+        };
+        Ok(HeldDir {
+            shown: path.to_path_buf(),
+            #[cfg(target_os = "linux")]
+            file,
+        })
+    }
+
+    /// Opens the directory `name` in this one. A link there is refused,
+    /// because a job may be able to write here.
+    fn child(&self, name: &OsStr) -> io::Result<HeldDir> {
+        let path = self.path().join(name);
+        #[cfg(target_os = "linux")]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&path)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        dir_id(&path)?;
+        Ok(HeldDir {
+            shown: self.shown.join(name),
+            #[cfg(target_os = "linux")]
+            file,
+        })
+    }
+
+    /// The path to work below. On Linux it names the open handle, so it must
+    /// not outlive this value, be logged, or be handed to a job.
+    fn path(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.shown.clone()
+        }
+    }
+
+    /// Identity of the held directory. Read from the handle, because on Linux
+    /// `path` is itself a link and would read as "not a directory".
+    fn id(&self) -> io::Result<DirId> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self.file.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            dir_id(&self.shown)
+        }
+    }
+
+    fn try_clone(&self) -> io::Result<HeldDir> {
+        Ok(HeldDir {
+            shown: self.shown.clone(),
+            #[cfg(target_os = "linux")]
+            file: self.file.try_clone()?,
+        })
+    }
+
+    /// Opens the directory `parts` below this one, making what is missing. A
+    /// link or a non-directory at any part fails.
+    fn make_below(&self, parts: &[&OsStr]) -> io::Result<HeldDir> {
+        let mut dir = self.try_clone()?;
+        for part in parts {
+            match make_dir(&dir.path().join(part), false) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+            dir = dir.child(part)?;
+        }
+        Ok(dir)
+    }
+}
+
 /// Copies inputs in and uploads outputs for backend jobs, against an artifact
 /// [`Store`].
 pub struct BackendStager {
@@ -96,6 +199,11 @@ impl BackendStager {
     /// exists (a symlink included) is refused and left alone; on any later
     /// failure the directory this call made is removed.
     ///
+    /// The stage root and the new directory are held open, and the marker,
+    /// inputs and output folders are written below the latter, so on Linux a
+    /// folder swapped during a slow fetch does not redirect them. A link at a
+    /// folder below the job directory is refused.
+    ///
     /// The function does blocking file work inside an async body, so its
     /// caller drives it with `Handle::block_on` on a blocking thread, never
     /// from an async task.
@@ -118,23 +226,27 @@ impl BackendStager {
         }
 
         let name = job_dir_name(job);
-        let job_dir = dirs.coordinator.join(&name);
         let backend_dir = dirs.backend.join(&name);
         let backend_str = path_str(&backend_dir)?;
 
-        make_dir(&job_dir, false).map_err(|e| format!("create job directory: {e}"))?;
-        let id = match dir_id(&job_dir) {
-            Ok(id) => id,
+        let root = HeldDir::open(&dirs.coordinator).map_err(|e| format!("stage root: {e}"))?;
+        make_dir(&root.path().join(&name), false)
+            .map_err(|e| format!("create job directory: {e}"))?;
+        let opened = root
+            .child(OsStr::new(&name))
+            .and_then(|held| held.id().map(|id| (held, id)));
+        let (held, id) = match opened {
+            Ok(opened) => opened,
             Err(e) => {
                 // Still empty, so `remove_dir` cannot take anything with it.
-                let _ = std::fs::remove_dir(&job_dir);
+                let _ = std::fs::remove_dir(root.path().join(&name));
                 return Err(format!("identify job directory: {e}"));
             }
         };
 
         match self
             .fill_job_dir(
-                &job_dir,
+                &held,
                 &backend_dir,
                 spec.inputs.as_slice(),
                 spec.outputs.as_slice(),
@@ -166,15 +278,16 @@ impl BackendStager {
     /// Returns the env additions; the caller removes the directory on `Err`.
     async fn fill_job_dir(
         &self,
-        job_dir: &Path,
+        job: &HeldDir,
         backend_dir: &Path,
         inputs: &[ArtifactBindingRecord],
         outputs: &[ArtifactBindingRecord],
     ) -> Result<Vec<(String, String)>, String> {
+        let base = job.path();
         // Resolve every path first, so a bad or duplicate one fails before
         // any byte is copied.
         let mut seen: HashSet<PathBuf> = HashSet::new();
-        seen.insert(job_dir.join(MARKER));
+        seen.insert(base.join(MARKER));
         let mut env_additions: Vec<(String, String)> = Vec::new();
         let mut input_dests: Vec<PathBuf> = Vec::with_capacity(inputs.len());
         let mut output_dests: Vec<PathBuf> = Vec::with_capacity(outputs.len());
@@ -186,7 +299,7 @@ impl BackendStager {
             for b in bindings {
                 check_binding_name(&b.name)?;
                 let local = b.local_path.as_deref().unwrap_or("");
-                let dest = safe_join(job_dir, local)
+                let dest = safe_join(&base, local)
                     .map_err(|e| format!("{} {}: {e}", kind.to_lowercase(), b.name))?;
                 if !seen.insert(dest.clone()) {
                     return Err(format!(
@@ -205,19 +318,19 @@ impl BackendStager {
             }
         }
 
-        let marker = create_new_file(&job_dir.join(MARKER), 0o640)
+        let marker = create_new_file(&base.join(MARKER), 0o640)
             .map_err(|e| format!("write stage marker: {e}"))?;
         drop(marker);
 
         for (b, dest) in inputs.iter().zip(input_dests.iter()) {
-            self.copy_input(b, dest)
+            let (parent, leaf) = open_parent(job, &base, dest)
+                .map_err(|e| format!("input {}: mkdir: {e}", b.name))?;
+            self.copy_input(b, &parent.path().join(leaf))
                 .await
                 .map_err(|e| format!("input {}: {e}", b.name))?;
         }
         for (b, dest) in outputs.iter().zip(output_dests.iter()) {
-            if let Some(parent) = dest.parent() {
-                make_dir(parent, true).map_err(|e| format!("output {}: mkdir: {e}", b.name))?;
-            }
+            open_parent(job, &base, dest).map_err(|e| format!("output {}: mkdir: {e}", b.name))?;
         }
         Ok(env_additions)
     }
@@ -235,8 +348,6 @@ impl BackendStager {
         let parent = dest
             .parent()
             .ok_or_else(|| "destination has no parent".to_string())?;
-        make_dir(parent, true).map_err(|e| format!("mkdir: {e}"))?;
-
         let tmp_path = parent.join(format!(".helion-stage-{}.tmp", unique_suffix()));
         let std_file =
             create_new_file(&tmp_path, 0o640).map_err(|e| format!("create temp file: {e}"))?;
@@ -378,6 +489,16 @@ impl BackendStager {
     }
 }
 
+/// Makes and opens the folder below `job` that is to hold `dest`, a path
+/// resolved against `base`, and returns it with `dest`'s last component.
+fn open_parent<'a>(job: &HeldDir, base: &Path, dest: &'a Path) -> io::Result<(HeldDir, &'a OsStr)> {
+    let outside = || io::Error::other("path is not below the job directory");
+    let rel = dest.strip_prefix(base).map_err(|_| outside())?;
+    let leaf = rel.file_name().ok_or_else(outside)?;
+    let parts: Vec<&OsStr> = rel.parent().map(|p| p.iter().collect()).unwrap_or_default();
+    Ok((job.make_below(&parts)?, leaf))
+}
+
 /// Name of `job`'s directory under the stage root: the sanitised job id, a
 /// dash, and the attempt's `dispatched_at_nanos` (0 when unset), so a re-run
 /// gets a directory of its own.
@@ -400,10 +521,10 @@ pub fn remove_job_dir(dirs: &StageDirs, job: &JobRecord) {
 
 /// Removes `<root>/<name>`, only if it has the identity `expected` when one
 /// is given. A job that can rename the stage root or a folder above it could
-/// otherwise send `remove_dir_all` to another directory. On Linux the check
-/// and the removal both go through one open handle on `root`, so swapping the
-/// root or a folder above it between them cannot redirect the removal;
-/// elsewhere they go by path.
+/// otherwise send `remove_dir_all` to another directory. `root` is held open
+/// ([`HeldDir`]) for the check and the removal, so on Linux swapping the root
+/// or a folder above it between them cannot redirect the removal; elsewhere
+/// they go by path.
 fn remove_stage_dir(root: &Path, name: &str, expected: Option<DirId>) {
     let shown = root.join(name);
     let failed = |e: std::io::Error| {
@@ -412,18 +533,11 @@ fn remove_stage_dir(root: &Path, name: &str, expected: Option<DirId>) {
         }
     };
 
-    #[cfg(target_os = "linux")]
-    let held = match std::fs::File::open(root) {
-        Ok(f) => f,
+    let held = match HeldDir::open(root) {
+        Ok(held) => held,
         Err(e) => return failed(e),
     };
-    #[cfg(target_os = "linux")]
-    let path = {
-        use std::os::fd::AsRawFd;
-        PathBuf::from(format!("/proc/self/fd/{}/{name}", held.as_raw_fd()))
-    };
-    #[cfg(not(target_os = "linux"))]
-    let path = shown.clone();
+    let path = held.path().join(name);
 
     if let Some(expected) = expected {
         match dir_id(&path) {
@@ -446,18 +560,37 @@ fn remove_stage_dir(root: &Path, name: &str, expected: Option<DirId>) {
 /// job that may still run or be uploaded), its mtime is older than
 /// `min_age`, and it holds the marker file as a regular file. Anything else
 /// in the root is left alone. Returns the number removed.
+///
+/// The root is opened once and listed, checked and removed below that handle,
+/// so on Linux swapping it or a folder above it during the sweep cannot send a
+/// removal elsewhere; elsewhere the sweep goes by path.
 pub fn sweep(dirs: &StageDirs, live: &HashSet<String>, min_age: Duration) -> usize {
-    let Ok(entries) = std::fs::read_dir(&dirs.coordinator) else {
+    sweep_with(dirs, live, min_age, || {})
+}
+
+/// [`sweep`], calling `before_child` before each child that is not live is
+/// checked, so that a test can swap folders there.
+fn sweep_with(
+    dirs: &StageDirs,
+    live: &HashSet<String>,
+    min_age: Duration,
+    mut before_child: impl FnMut(),
+) -> usize {
+    let Ok(root) = HeldDir::open(&dirs.coordinator) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(root.path()) else {
         return 0;
     };
     let now = SystemTime::now();
     let mut removed = 0;
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if live.contains(&name) {
+        let file_name = entry.file_name();
+        if live.contains(file_name.to_string_lossy().as_ref()) {
             continue;
         }
-        let path = entry.path();
+        before_child();
+        let path = root.path().join(&file_name);
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -478,7 +611,8 @@ pub fn sweep(dirs: &StageDirs, live: &HashSet<String>, min_age: Duration) -> usi
         match std::fs::remove_dir_all(&path) {
             Ok(()) => removed += 1,
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "stage: sweep remove failed");
+                let shown = dirs.coordinator.join(&file_name);
+                tracing::warn!(path = %shown.display(), error = %e, "stage: sweep remove failed");
             }
         }
     }
@@ -807,5 +941,101 @@ mod tests {
         remove_job_dir(&f.dirs, &job);
 
         assert!(!job_dir.exists());
+    }
+
+    /// An open job directory, made through an open stage root as `stage_in`
+    /// makes it, and the bindings of a job with one input and [`MODEL`].
+    #[cfg(target_os = "linux")]
+    async fn held_job(
+        f: &Fixture,
+    ) -> (
+        JobRecord,
+        HeldDir,
+        Vec<ArtifactBindingRecord>,
+        Vec<ArtifactBindingRecord>,
+    ) {
+        let mut bytes: &[u8] = b"input-bytes";
+        let uri = f
+            .stager
+            .store
+            .put("in/data", &mut bytes, Some(11))
+            .await
+            .unwrap();
+        let inputs = vec![ArtifactBindingRecord {
+            name: "DATA".to_string(),
+            local_path: Some("data/in.bin".to_string()),
+            uri: Some(uri.0),
+            ..Default::default()
+        }];
+        let job = output_job();
+        let outputs = job.spec.as_ref().unwrap().outputs.clone();
+        let name = job_dir_name(&job);
+        let root = HeldDir::open(&f.dirs.coordinator).unwrap();
+        make_dir(&root.path().join(&name), false).unwrap();
+        let held = root.child(OsStr::new(&name)).unwrap();
+        (job, held, inputs, outputs)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stage_in_writes_through_the_held_job_directory() {
+        let f = fixture().await;
+        let (job, held, inputs, outputs) = held_job(&f).await;
+        let name = job_dir_name(&job);
+        let decoy = swap_root(&f, &job, "keep");
+
+        f.stager
+            .fill_job_dir(&held, &f.dirs.backend.join(&name), &inputs, &outputs)
+            .await
+            .unwrap();
+
+        let moved = f.tmp.path().join("moved").join(&name);
+        assert!(moved.join(MARKER).is_file());
+        assert_eq!(
+            std::fs::read(moved.join("data/in.bin")).unwrap(),
+            b"input-bytes"
+        );
+        assert!(moved.join("out").is_dir());
+        let other = decoy.parent().unwrap();
+        for written in [MARKER, "data", "out"] {
+            assert!(!other.join(written).exists(), "{written} in the decoy");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stage_in_refuses_a_link_below_the_job_directory() {
+        let f = fixture().await;
+        let (job, held, inputs, outputs) = held_job(&f).await;
+        let name = job_dir_name(&job);
+        let outside = f.tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, f.dirs.coordinator.join(&name).join("data")).unwrap();
+
+        let result = f
+            .stager
+            .fill_job_dir(&held, &f.dirs.backend.join(&name), &inputs, &outputs)
+            .await;
+
+        assert!(result.is_err(), "a linked folder was accepted");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sweep_checks_and_removes_below_the_held_root() {
+        let f = fixture().await;
+        let (job, _job_dir) = finished_job(&f).await;
+        let mut decoy = None;
+
+        let removed = sweep_with(&f.dirs, &HashSet::new(), Duration::ZERO, || {
+            if decoy.is_none() {
+                decoy = Some(swap_root(&f, &job, "keep"));
+            }
+        });
+
+        assert_eq!(removed, 1);
+        assert!(decoy.unwrap().exists());
+        assert!(!f.tmp.path().join("moved").join(job_dir_name(&job)).exists());
     }
 }

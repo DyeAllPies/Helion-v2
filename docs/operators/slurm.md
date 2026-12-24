@@ -151,8 +151,17 @@ a real shared filesystem or cluster.
   fails. That removal leaves a directory that is not the recorded one. A sweep
   takes the rest, such as those of failed jobs and of jobs with inputs only: it
   touches only directories that carry the coordinator's marker file and are
-  older than an hour. The stage dir should hold nothing else. The sweep and
-  input staging still work by path.
+  older than an hour. The stage dir should hold nothing else.
+- On Linux, staging in, removal and the sweep each open the stage dir once and
+  work below that open directory, and staging writes through the open job
+  folder, refusing a link at a folder below it. Elsewhere they work by path.
+  So the coordinator needs read, write and search access to the stage dir.
+- The stage dir's own path is followed each time it is opened, so a swap made
+  before that is not detected: it is assumed that only the coordinator's user
+  and root can rename or replace the stage dir or any folder above it. Jobs
+  need write access to their own job folder, not to the stage dir; a job that
+  can write the stage dir can move or delete other jobs' folders in it. None of
+  this was run on a real shared filesystem.
 
 Why a shared directory and not presigned URLs: the store offers `presign_put`
 only, a URL in a script shows to other cluster users, and the checks would
