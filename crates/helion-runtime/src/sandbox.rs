@@ -368,3 +368,93 @@ pub fn make_non_dumpable() -> io::Result<()> {
 pub fn peer_allowed(peer_pid: Option<i32>, peer_uid: u32, parent_pid: i32, my_uid: u32) -> bool {
     peer_pid == Some(parent_pid) && peer_uid == my_uid
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn is_off_reads_only_the_off_words() {
+        for v in ["off", "OFF", "0", "disabled", " Disabled\n"] {
+            assert!(is_off(v), "{v:?} should be off");
+        }
+        // Anything else must leave the sandbox on.
+        for v in ["", "on", "1", "false", "of"] {
+            assert!(!is_off(v), "{v:?} should not be off");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_a_parent_with_the_same_uid_is_allowed() {
+        let allowed = |pid, uid| peer_allowed(pid, uid, 10, 1000);
+        assert!(allowed(Some(10), 1000));
+        assert!(!allowed(Some(11), 1000));
+        assert!(!allowed(Some(10), 0));
+        assert!(!allowed(Some(11), 0));
+        assert!(!allowed(None, 1000));
+    }
+
+    /// The flag is read in a child, so the test process stays dumpable.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn make_non_dumpable_reads_back_zero_in_a_child() {
+        use std::os::unix::process::CommandExt;
+
+        fn dumpable_in_child(call: bool) -> Option<i32> {
+            let mut cmd = std::process::Command::new("/bin/true");
+            // SAFETY: runs after fork in the child; only syscalls.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if call {
+                        make_non_dumpable()?;
+                    }
+                    // Exit before exec, which would reset the flag.
+                    libc::_exit(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0))
+                });
+            }
+            cmd.status().expect("spawn child").code()
+        }
+
+        // Control: without the call the child is dumpable.
+        assert_eq!(dumpable_in_child(false), Some(1));
+        assert_eq!(dumpable_in_child(true), Some(0));
+    }
+
+    /// A job can swap a folder under /tmp for a symlink to Helion state, so no
+    /// part of a working directory's path may be a symlink.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_symlinked_working_dir_is_refused() {
+        // Canonical, so that the only symlink in a path is the one made here.
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .expect("canonicalize temp dir")
+            .join(format!("helion-rt-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real").join("sub")).expect("mkdir real/sub");
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).expect("symlink");
+        let build = |dir: PathBuf| {
+            build_ruleset(&dir.to_string_lossy())
+                .map(drop)
+                .map_err(|e| e.to_string())
+        };
+        let real = build(base.join("real").join("sub"));
+        let linked = [
+            build(base.join("link")),
+            build(base.join("link").join("sub")),
+        ];
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Control: the same folder by its real path is accepted.
+        assert_eq!(real, Ok(()));
+        for result in linked {
+            let e = result.expect_err("a symlinked working directory was accepted");
+            assert!(
+                e.contains("working directory") && e.contains("refused"),
+                "error: {e}"
+            );
+        }
+    }
+}

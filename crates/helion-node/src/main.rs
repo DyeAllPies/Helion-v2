@@ -1014,4 +1014,47 @@ mod tests {
         assert!(check_token_needs_tls(true, true).is_ok());
         assert!(check_token_needs_tls(false, false).is_ok());
     }
+
+    /// The child half of the next test: it does nothing in an ordinary run, so
+    /// the shared test process never changes its own dumpable flag.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dumpable_child() {
+        if std::env::var_os("HELION_TEST_DUMPABLE_CHILD").is_none() {
+            return;
+        }
+        make_non_dumpable();
+        // SAFETY: prctl(PR_GET_DUMPABLE) takes only integer arguments.
+        let n = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+        println!("dumpable={n}");
+    }
+
+    /// A child process per case: the switch is read from the environment, and
+    /// the test process's own environment must not change.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_node_is_non_dumpable_unless_the_sandbox_is_off() {
+        for (sandbox, want) in [(None, "dumpable=0"), (Some("off"), "dumpable=1")] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "tests::dumpable_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("HELION_TEST_DUMPABLE_CHILD", "1")
+            .env_remove("HELION_RUNTIME_SANDBOX");
+            if let Some(v) = sandbox {
+                cmd.env("HELION_RUNTIME_SANDBOX", v);
+            }
+            let out = cmd.output().expect("run the test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "stdout: {stdout}, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(stdout.contains(want), "want {want}, stdout: {stdout}");
+        }
+    }
 }

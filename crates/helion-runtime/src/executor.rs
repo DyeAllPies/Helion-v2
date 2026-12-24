@@ -964,6 +964,231 @@ mod tests {
         assert_ne!(resp.exit_code, 0, "cancelled job should have non-zero exit");
     }
 
+    /// Fresh directories that no sandbox rule covers, for the caller to
+    /// remove. The first is beside the test binary, under the cargo target
+    /// directory. The second is under `/run`, where the runtime socket and the
+    /// node's identity file live; it is there only when this user can create
+    /// it (root can, an ordinary user cannot).
+    #[cfg(target_os = "linux")]
+    fn ungranted_dirs(tag: &str) -> Vec<std::path::PathBuf> {
+        let name = format!("helion-rt-deny-{}-{tag}", std::process::id());
+        let exe = std::env::current_exe().expect("current_exe");
+        let beside = exe.parent().expect("test binary directory").join(&name);
+        // Never skip: under a granted directory every denial test would be
+        // testing nothing.
+        for granted in [
+            "/tmp", "/var/tmp", "/dev", "/usr", "/opt", "/etc", "/proc", "/sys",
+        ] {
+            assert!(
+                !beside.starts_with(granted),
+                "{} is inside the job allow-list: build with a target directory outside it",
+                beside.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&beside);
+        std::fs::create_dir_all(&beside).expect("mkdir ungranted dir");
+        let mut dirs = vec![beside];
+        let run = std::path::Path::new("/run").join(&name);
+        let _ = std::fs::remove_dir_all(&run);
+        if std::fs::create_dir(&run).is_ok() {
+            dirs.push(run);
+        }
+        dirs
+    }
+
+    /// Run `script` under `/bin/sh` in `dir`; the script reads `arg` as `"$1"`,
+    /// so no path is spliced into shell text.
+    #[cfg(target_os = "linux")]
+    fn run_script_in(
+        job_id: &str,
+        dir: &std::path::Path,
+        script: &str,
+        arg: &std::path::Path,
+    ) -> RunResponse {
+        Executor::new().run(RunRequest {
+            job_id: job_id.into(),
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                arg.to_string_lossy().into_owned(),
+            ],
+            env: Default::default(),
+            timeout_seconds: 10,
+            limits: None,
+            working_dir: dir.to_string_lossy().into_owned(),
+            is_service: false,
+        })
+    }
+
+    /// The job runs as the same user as the file's owner, so the file mode does
+    /// not protect it: only the sandbox does (#225).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_job_cannot_read_outside_the_allow_list() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const MARKER: &str = "node-identity-marker";
+        let wd = crate::seccomp_filter::ordinary_job_dir("deny-read", 0);
+        let dirs = ungranted_dirs("read");
+        // Control: the same sandbox does read its own working directory.
+        let control = run_script_in("test-deny-read-control", &wd, "cat a", &wd);
+        let mut denied = Vec::new();
+        for (i, dir) in dirs.iter().enumerate() {
+            let identity = dir.join("node-identity.pem");
+            std::fs::write(&identity, MARKER).expect("write identity");
+            std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod identity");
+            denied.push((
+                run_script_in(
+                    &format!("test-deny-read-file-{i}"),
+                    &wd,
+                    "cat \"$1\"",
+                    &identity,
+                ),
+                run_script_in(&format!("test-deny-read-dir-{i}"), &wd, "ls \"$1\"", dir),
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+        for dir in &dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        for resp in std::iter::once(&control).chain(denied.iter().flat_map(|(f, d)| [f, d])) {
+            assert!(
+                resp.error.is_empty() && resp.kill_reason.is_empty(),
+                "error {:?}, kill_reason {:?}, stderr: {}",
+                resp.error,
+                resp.kill_reason,
+                String::from_utf8_lossy(&resp.stderr)
+            );
+        }
+        assert_eq!(
+            control.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+        assert_eq!(control.stdout, b"x\n");
+        for (file, listing) in &denied {
+            for resp in [file, listing] {
+                let stderr = String::from_utf8_lossy(&resp.stderr);
+                assert_ne!(resp.exit_code, 0, "read succeeded, stderr: {stderr}");
+                assert!(stderr.contains("Permission denied"), "stderr: {stderr}");
+            }
+            assert!(
+                !String::from_utf8_lossy(&file.stdout).contains(MARKER),
+                "the job read the identity file"
+            );
+        }
+    }
+
+    /// The working directory is outside `/tmp` here, so only its own grant can
+    /// make these reads and writes work.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_job_reads_and_writes_its_working_directory() {
+        let dirs = ungranted_dirs("wd");
+        let wd = &dirs[0];
+        std::fs::write(wd.join("a"), "x\n").expect("write a");
+        let resp = run_script_in(
+            "test-working-dir",
+            wd,
+            "cat a && echo y > b && cat b && mkdir d && echo z > d/c && cat d/c",
+            wd,
+        );
+        let written = wd.join("d").join("c").exists();
+        for dir in &dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        let stderr = String::from_utf8_lossy(&resp.stderr);
+        assert!(
+            resp.error.is_empty() && resp.kill_reason.is_empty(),
+            "error {:?}, kill_reason {:?}, stderr: {stderr}",
+            resp.error,
+            resp.kill_reason
+        );
+        assert_eq!(resp.exit_code, 0, "stderr: {stderr}");
+        assert!(stderr.is_empty(), "stderr: {stderr}");
+        assert_eq!(resp.stdout, b"x\ny\nz\n");
+        assert!(written, "d/c is missing on the host");
+    }
+
+    /// Each ungranted directory stands for the runtime socket's folder: a job
+    /// that could create a file there could plant a socket.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_job_cannot_create_a_file_in_the_socket_directory() {
+        let wd = crate::seccomp_filter::ordinary_job_dir("deny-sock", 0);
+        let dirs = ungranted_dirs("sock");
+        let script = "echo x > \"$1\"";
+        // Control: the same script creates a file where the job may write.
+        let control = run_script_in("test-deny-sock-control", &wd, script, &wd.join("new"));
+        let mut denied = Vec::new();
+        for (i, dir) in dirs.iter().enumerate() {
+            let target = dir.join("new");
+            let resp = run_script_in(&format!("test-deny-sock-{i}"), &wd, script, &target);
+            denied.push((resp, target.exists()));
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+        for dir in &dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        for resp in std::iter::once(&control).chain(denied.iter().map(|(r, _)| r)) {
+            assert!(
+                resp.error.is_empty() && resp.kill_reason.is_empty(),
+                "error {:?}, kill_reason {:?}, stderr: {}",
+                resp.error,
+                resp.kill_reason,
+                String::from_utf8_lossy(&resp.stderr)
+            );
+        }
+        assert_eq!(
+            control.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+        for (resp, created) in &denied {
+            let stderr = String::from_utf8_lossy(&resp.stderr);
+            assert_ne!(resp.exit_code, 0, "create succeeded, stderr: {stderr}");
+            assert!(stderr.contains("Permission denied"), "stderr: {stderr}");
+            assert!(!created, "the job created a file outside the allow-list");
+        }
+    }
+
+    /// Fail closed: a job must not start unfiltered because the build failed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_seccomp_filter_that_fails_to_build_is_an_error() {
+        assert!(matches!(
+            seccomp_program(false, || Err(anyhow::anyhow!("boom"))),
+            Err(m) if m == "boom"
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_disabled_seccomp_filter_is_not_built() {
+        assert!(matches!(
+            seccomp_program(true, || panic!("build was called")),
+            Ok(None)
+        ));
+    }
+
+    /// The real builder yields a filter, not the "no filter" answer.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_job_seccomp_filters_build() {
+        assert!(matches!(
+            seccomp_program(false, crate::seccomp_filter::build_job_filters),
+            Ok(Some(_))
+        ));
+    }
+
     /// Jobs against a plain directory standing in for the cgroup mount.
     #[cfg(target_os = "linux")]
     mod limits {
