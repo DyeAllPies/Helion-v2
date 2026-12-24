@@ -14,8 +14,8 @@ use crate::event_type::EventType;
 ///
 /// Events are stored under the `audit/` key prefix (see
 /// `helion_persistence::keys`) with time-ordered keys, so a prefix scan
-/// returns them in chronological order; [`Logger::query_events`] reverses
-/// that for the common "most recent first" read.
+/// returns them in chronological order; [`Logger::query_events`] reads the
+/// keys last first for the common "most recent first" read.
 pub struct Logger {
     store: Arc<Store>,
     ttl: Option<Duration>,
@@ -254,23 +254,31 @@ impl Logger {
 
     /// Retrieves audit events matching `query`, newest first.
     pub fn query_events(&self, query: Query) -> Result<Vec<Event>> {
-        let raw = self
-            .store
-            .scan_raw(helion_persistence::PREFIX_AUDIT.as_bytes(), query.limit)?;
+        Ok(self.query_page(query, 0)?.0)
+    }
 
-        let mut events: Vec<Event> = raw
-            .iter()
-            .filter_map(|data| serde_json::from_slice::<Event>(data).ok())
-            .filter(|e| query.start_nanos.is_none_or(|s| e.timestamp >= s))
-            .filter(|e| query.end_nanos.is_none_or(|end| e.timestamp < end))
-            .filter(|e| query.event_type.is_none_or(|t| e.event_type == t))
-            .collect();
-
-        events.reverse(); // newest first
-        if query.limit > 0 && events.len() > query.limit {
-            events.truncate(query.limit);
-        }
-        Ok(events)
+    /// The events matching `query`, newest first, after the newest `skip` of them and at most
+    /// `query.limit` long (`0`: all), with the number of all matching events.
+    ///
+    /// Each call reads and decodes every stored audit row, to count the matches; only the
+    /// returned events are held in memory.
+    pub fn query_page(&self, query: Query, skip: usize) -> Result<(Vec<Event>, usize)> {
+        let mut events = Vec::new();
+        let mut total = 0;
+        self.store
+            .scan_raw_rev(helion_persistence::PREFIX_AUDIT.as_bytes(), |data| {
+                let Ok(event) = serde_json::from_slice::<Event>(data) else {
+                    return true;
+                };
+                if query.accepts(&event) {
+                    if total >= skip && (query.limit == 0 || events.len() < query.limit) {
+                        events.push(event);
+                    }
+                    total += 1;
+                }
+                true
+            })?;
+        Ok((events, total))
     }
 }
 
@@ -284,6 +292,15 @@ pub struct Query {
     pub event_type: Option<EventType>,
     /// `0` means no limit.
     pub limit: usize,
+}
+
+impl Query {
+    /// Whether `e` passes the time-range and type filters.
+    fn accepts(&self, e: &Event) -> bool {
+        self.start_nanos.is_none_or(|s| e.timestamp >= s)
+            && self.end_nanos.is_none_or(|end| e.timestamp < end)
+            && self.event_type.is_none_or(|t| e.event_type == t)
+    }
 }
 
 pub(crate) fn now_nanos() -> i64 {
@@ -406,6 +423,57 @@ mod tests {
             })
             .unwrap();
         assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn query_page_returns_newest_page_and_total() {
+        let (_dir, logger) = open_temp();
+        for i in 0..5 {
+            logger.log_job_submit("a", &format!("j{i}"), "cmd").unwrap();
+        }
+        logger
+            .log(EventType::AuthzDeny, "a", serde_json::json!({}), None)
+            .unwrap();
+        let query = Query {
+            limit: 2,
+            ..Default::default()
+        };
+
+        let (events, total) = logger.query_page(query, 0).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event_type, EventType::AuthzDeny);
+        assert_eq!(events[1].details["job_id"], "j4");
+
+        let (events, total) = logger.query_page(query, 2).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].details["job_id"], "j3");
+        assert_eq!(events[1].details["job_id"], "j2");
+
+        let (events, total) = logger.query_page(query, 6).unwrap();
+        assert_eq!(total, 6);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn query_events_type_filter_searches_the_whole_log() {
+        let (_dir, logger) = open_temp();
+        let deny = logger
+            .log(EventType::AuthzDeny, "a", serde_json::json!({}), None)
+            .unwrap();
+        for i in 0..5 {
+            logger.log_job_submit("a", &format!("j{i}"), "cmd").unwrap();
+        }
+        let events = logger
+            .query_events(Query {
+                event_type: Some(EventType::AuthzDeny),
+                limit: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, deny.id);
     }
 
     #[test]

@@ -374,19 +374,46 @@ fn audit_error(status: StatusCode, message: &str) -> (StatusCode, Json<AuditErro
     )
 }
 
+/// An audit event as `GET /audit` sends it: [`AuditEvent`] with `timestamp` as RFC3339, the
+/// form the Go original sends. The stored record keeps integer unix nanoseconds.
+#[derive(Serialize)]
+struct AuditEventInfo {
+    id: String,
+    timestamp: String,
+    #[serde(rename = "type")]
+    event_type: EventType,
+    actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    principal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    principal_kind: Option<String>,
+    details: serde_json::Value,
+}
+
+impl From<AuditEvent> for AuditEventInfo {
+    fn from(e: AuditEvent) -> Self {
+        Self {
+            id: e.id,
+            timestamp: rfc3339_from_nanos(e.timestamp),
+            event_type: e.event_type,
+            actor: e.actor,
+            principal: e.principal,
+            principal_kind: e.principal_kind,
+            details: e.details,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct AuditListResponse {
-    events: Vec<AuditEvent>,
+    events: Vec<AuditEventInfo>,
     total: usize,
     page: usize,
     size: usize,
 }
 
-/// Mirrors `handleGetAudit`: queries the audit log with `Limit: size`, then
-/// paginates *within that already-limited batch*. For `page` > 1 this means
-/// the slice is almost always empty (`skip` quickly exceeds the batch's own
-/// length) — that's the Go original's behavior, not a Rust-side bug, kept
-/// for REST response parity rather than silently fixed in a handler port.
+/// Lists audit events newest first. The `type` filter is applied to the whole log, and the
+/// matches are then paged; `total` is the number of matches.
 async fn get_audit(
     State(state): State<ClusterApiState>,
     AuthenticatedPrincipal(_principal): AuthenticatedPrincipal,
@@ -440,8 +467,9 @@ async fn get_audit(
         limit: size,
         ..Default::default()
     };
-    let mut events = match audit.query_events(query) {
-        Ok(events) => events,
+    let skip = (page - 1).saturating_mul(size);
+    let (events, total) = match audit.query_page(query, skip) {
+        Ok(found) => found,
         Err(err) => {
             tracing::error!(error = %err, "query audit log failed");
             return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -449,17 +477,8 @@ async fn get_audit(
         }
     };
 
-    let skip = (page - 1) * size;
-    if skip >= events.len() {
-        events.clear();
-    } else {
-        let end = (skip + size).min(events.len());
-        events = events[skip..end].to_vec();
-    }
-
-    let total = events.len();
     Json(AuditListResponse {
-        events,
+        events: events.into_iter().map(AuditEventInfo::from).collect(),
         total,
         page,
         size,
@@ -919,10 +938,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_page_two_is_empty_matching_go_pagination_quirk() {
-        // Mirrors handleGetAudit: the query is already Limit:size, so
-        // skipping (page-1)*size into that batch returns nothing for any
-        // page > 1 — preserved for REST response parity.
+    async fn audit_newest_event_is_on_page_one_and_found_by_type() {
         let dir = tempdir().unwrap();
         let registry =
             Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
@@ -932,6 +948,46 @@ mod tests {
                 .log_job_submit("alice", &format!("job-{i}"), "cmd")
                 .unwrap();
         }
+        audit
+            .log(EventType::AuthzDeny, "alice", serde_json::json!({}), None)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit?size=2"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 6);
+        assert_eq!(body["events"][0]["type"], "authz_deny");
+
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit?type=authz_deny&size=2"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["events"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn audit_page_two_holds_the_next_rows() {
+        let dir = tempdir().unwrap();
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, token, audit) = auth_state_with_audit(registry);
+        for i in 0..5 {
+            audit
+                .log_job_submit("alice", &format!("job-{i}"), "cmd")
+                .unwrap();
+        }
+        audit
+            .log(EventType::AuthzDeny, "alice", serde_json::json!({}), None)
+            .unwrap();
         let addr = spawn(state).await;
 
         let resp = auth_client(&token)
@@ -941,8 +997,34 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["total"], 0);
-        assert!(body["events"].as_array().unwrap().is_empty());
+        assert_eq!(body["total"], 6);
+        assert_eq!(body["events"][0]["details"]["job_id"], "job-3");
+        assert_eq!(body["events"][1]["details"]["job_id"], "job-2");
+    }
+
+    #[tokio::test]
+    async fn audit_timestamp_is_rfc3339() {
+        let dir = tempdir().unwrap();
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, token, audit) = auth_state_with_audit(registry);
+        let event = audit.log_job_submit("alice", "job-1", "echo hi").unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let sent = body["events"][0]["timestamp"].as_str().unwrap();
+        assert_eq!(
+            OffsetDateTime::parse(sent, &Rfc3339)
+                .unwrap()
+                .unix_timestamp_nanos(),
+            i128::from(event.timestamp)
+        );
     }
 
     #[tokio::test]

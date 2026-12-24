@@ -1,3 +1,4 @@
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -181,6 +182,40 @@ impl Store {
         })
     }
 
+    /// Calls `visit` with each live value whose key begins with `prefix`, last key first,
+    /// until `visit` returns `false`. Reads only the prefix's key range and holds one value
+    /// at a time.
+    pub fn scan_raw_rev(&self, prefix: &[u8], mut visit: impl FnMut(&[u8]) -> bool) -> Result<()> {
+        self.with_db(|db| {
+            let txn = db.begin_read().map_err(Box::new)?;
+            let table = match txn.open_table(TABLE) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+                Err(e) => return Err(Box::new(e).into()),
+            };
+
+            let end = prefix_end(prefix);
+            let upper = match &end {
+                Some(end) => Bound::Excluded(end.as_slice()),
+                None => Bound::Unbounded,
+            };
+            let range = table
+                .range::<&[u8]>((Bound::Included(prefix), upper))
+                .map_err(Box::new)?;
+            for entry in range.rev() {
+                let (_, value) = entry.map_err(Box::new)?;
+                let (expires_at, payload) = decode_entry(value.value());
+                if is_expired(expires_at) {
+                    continue;
+                }
+                if !visit(payload) {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Writes raw, non-proto bytes under `key` (used for X.509 DER bytes).
     pub fn put_raw(&self, key: &[u8], value: &[u8]) -> Result<()> {
         self.write_entry(key, value.to_vec(), None)
@@ -254,6 +289,18 @@ impl Store {
             Ok(removed)
         })
     }
+}
+
+/// The first key after every key that begins with `prefix`; `None` if there is none.
+fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < u8::MAX {
+            end.push(last + 1);
+            return Some(end);
+        }
+    }
+    None
 }
 
 fn now_nanos() -> i64 {

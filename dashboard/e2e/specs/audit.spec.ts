@@ -46,6 +46,7 @@ test.describe('Audit Log Page', () => {
     await expect(page.locator('table[mat-table] tr.mat-mdc-row').first())
       .toBeVisible({ timeout: 15_000 });
 
+    await page.selectOption('select.status-select', 'coordinator_start');
     await expect(page.locator('.event-type:text-is("COORDINATOR_START")').first()).toBeVisible({ timeout: 15_000 });
   });
 
@@ -192,6 +193,8 @@ test.describe('Audit Log Page', () => {
 
     await expect(page.locator('table[mat-table] tr.mat-mdc-row').first())
       .toBeVisible({ timeout: 15_000 });
+
+    await page.selectOption('select.status-select', 'coordinator_start');
 
     // coordinator_start → evt-coordinator
     await expect(page.locator('.event-type.evt-coordinator').first())

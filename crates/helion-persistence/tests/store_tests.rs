@@ -201,6 +201,35 @@ fn scan_raw_skips_expired_entries() {
     assert_eq!(values, vec![b"alive".to_vec()]);
 }
 
+#[test]
+fn scan_raw_rev_visits_newest_key_first_and_stops() {
+    let (_dir, store) = open_fresh();
+    for key in ["a.", "a/1", "a/2", "a/3", "a0"] {
+        store.put_raw(key.as_bytes(), key.as_bytes()).unwrap();
+    }
+    store
+        .put_raw_with_ttl(b"a/4", b"a/4", Duration::from_secs(0))
+        .unwrap();
+
+    let mut seen = Vec::new();
+    store
+        .scan_raw_rev(b"a/", |v| {
+            seen.push(v.to_vec());
+            true
+        })
+        .unwrap();
+    assert_eq!(seen, [b"a/3".to_vec(), b"a/2".to_vec(), b"a/1".to_vec()]);
+
+    let mut seen = Vec::new();
+    store
+        .scan_raw_rev(b"a/", |v| {
+            seen.push(v.to_vec());
+            false
+        })
+        .unwrap();
+    assert_eq!(seen, [b"a/3".to_vec()]);
+}
+
 // ---- audit ------------------------------------------------------------------
 
 #[test]
