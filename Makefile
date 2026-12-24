@@ -83,10 +83,10 @@ test-rust-docker:
 # ── Dashboard ─────────────────────────────────────────────────────────────────
 
 test-dashboard:
-	cd dashboard && $(MAKE) test
+	cd dashboard && "$(MAKE)" test
 
 lint-dashboard:
-	cd dashboard && $(MAKE) lint
+	cd dashboard && "$(MAKE)" lint
 
 test-e2e:
 	./scripts/run-e2e.sh
