@@ -80,3 +80,43 @@ fn read_env(name: &str) -> Result<Option<String>, String> {
         Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid Unicode")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn both_settings_is_an_error() {
+        assert!(JoinPolicy::from_values(Some(TOKEN), Some("1")).is_err());
+    }
+
+    #[test]
+    fn invalid_token_error_does_not_carry_it() {
+        let short = "not-long-enough-secret";
+        let err = JoinPolicy::from_values(Some(short), None).unwrap_err();
+        assert!(!err.contains(short), "{err}");
+    }
+
+    #[test]
+    fn closed_admits_nothing() {
+        let policy = JoinPolicy::from_values(None, None).unwrap();
+        assert!(!policy.admits(None));
+        assert!(!policy.admits(Some(TOKEN)));
+    }
+
+    #[test]
+    fn open_admits() {
+        let policy = JoinPolicy::from_values(None, Some("1")).unwrap();
+        assert!(policy.admits(None));
+    }
+
+    #[test]
+    fn token_admits_only_its_token() {
+        let policy = JoinPolicy::from_values(Some(TOKEN), None).unwrap();
+        assert!(policy.admits(Some(TOKEN)));
+        assert!(!policy.admits(Some("fedcba9876543210fedcba9876543210")));
+        assert!(!policy.admits(None));
+    }
+}

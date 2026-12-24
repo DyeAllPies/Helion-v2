@@ -84,3 +84,94 @@ pub fn check_saved_identity(node_id: &str, cert_pem: &str, ca_pem: &str) -> Resu
     verifier.verify_client_cert(&leaf, &[], UnixTime::now())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use rcgen::{CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair};
+    use time::{Duration, OffsetDateTime};
+
+    use super::*;
+    use crate::ca::CA;
+
+    fn der_of(cert_pem: &str) -> Vec<u8> {
+        pem::parse(cert_pem).unwrap().contents().to_vec()
+    }
+
+    /// Parameters for a self-signed certificate with CN `node-1` and both
+    /// extended key usages.
+    fn node_params() -> CertificateParams {
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "node-1");
+        params.distinguished_name = dn;
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ClientAuth,
+            ExtendedKeyUsagePurpose::ServerAuth,
+        ];
+        params
+    }
+
+    #[test]
+    fn node_certificate_gives_its_cn() {
+        let ca = CA::new(None).unwrap();
+        let issued = ca.issue_node_cert("node-1", &[]).unwrap();
+        assert_eq!(
+            node_cn_from_der(&der_of(&issued.cert_pem)).unwrap(),
+            "node-1"
+        );
+    }
+
+    #[test]
+    fn operator_certificate_is_refused() {
+        let ca = CA::new(None).unwrap();
+        let issued = ca.issue_operator_cert("alice", None).unwrap();
+        assert!(node_cn_from_der(&der_of(&issued.cert_pem)).is_err());
+    }
+
+    #[test]
+    fn two_cns_are_refused() {
+        let mut params = node_params();
+        // The same OID as CommonName under another map key, so both are kept.
+        params
+            .distinguished_name
+            .push(DnType::CustomDnType(vec![2, 5, 4, 3]), "node-2");
+        let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        let err = node_cn_from_der(cert.der()).unwrap_err().to_string();
+        assert!(err.contains("found 2"), "{err}");
+    }
+
+    #[test]
+    fn saved_identity_accepts_own() {
+        let ca = CA::new(None).unwrap();
+        let issued = ca.issue_node_cert("node-1", &[]).unwrap();
+        check_saved_identity("node-1", &issued.cert_pem, ca.cert_pem()).unwrap();
+    }
+
+    #[test]
+    fn saved_identity_refuses_another_id() {
+        let ca = CA::new(None).unwrap();
+        let issued = ca.issue_node_cert("node-1", &[]).unwrap();
+        assert!(check_saved_identity("node-2", &issued.cert_pem, ca.cert_pem()).is_err());
+    }
+
+    #[test]
+    fn saved_identity_refuses_expired() {
+        let ca = CA::new(None).unwrap();
+        let mut params = node_params();
+        params.not_before = OffsetDateTime::now_utc() - Duration::days(2);
+        params.not_after = OffsetDateTime::now_utc() - Duration::days(1);
+        let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        let err = check_saved_identity("node-1", &cert.pem(), ca.cert_pem())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("saved certificate has expired"), "{err}");
+    }
+
+    #[test]
+    fn saved_identity_refuses_another_ca() {
+        let ca = CA::new(None).unwrap();
+        let other = CA::new(None).unwrap();
+        let issued = ca.issue_node_cert("node-1", &[]).unwrap();
+        assert!(check_saved_identity("node-1", &issued.cert_pem, other.cert_pem()).is_err());
+    }
+}

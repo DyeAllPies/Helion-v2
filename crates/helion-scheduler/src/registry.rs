@@ -610,6 +610,12 @@ impl NodeRegistry {
         self.persistence.ping()
     }
 
+    /// Closes the underlying store: every later store write fails. It lets a
+    /// test see a failed save.
+    pub fn close_store(&self) -> helion_persistence::Result<()> {
+        self.persistence.close()
+    }
+
     /// Mirrors `CountTotal`/`CountHealthy`.
     pub fn count_healthy(&self) -> usize {
         self.healthy_nodes().len()
@@ -1296,5 +1302,236 @@ mod tests {
             .unwrap()
             .as_nanos() as i64;
         assert!(registered_at_nanos >= before_nanos);
+    }
+
+    // ── enrolment, forget and revoke ─────────────────────────────────
+
+    /// Opens the store under `dir` again, as a restarted coordinator does
+    /// before it calls `restore`. The earlier registry must be dropped first.
+    fn reopen(dir: &tempfile::TempDir) -> NodeRegistry {
+        NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).expect("reopen")
+    }
+
+    fn join(reg: &NodeRegistry, node_id: &str, address: &str, auth: &RegisterAuth) {
+        reg.register(node_id, address, HashMap::new(), None, auth)
+            .expect("register");
+    }
+
+    fn try_join(reg: &NodeRegistry, node_id: &str, auth: &RegisterAuth) -> Result<()> {
+        reg.register(node_id, "10.0.0.1:9090", HashMap::new(), None, auth)
+            .map(|_| ())
+    }
+
+    fn node_records(reg: &NodeRegistry) -> Vec<NodeRecord> {
+        reg.persistence
+            .list::<NodeRecord>(helion_persistence::PREFIX_NODES.as_bytes())
+            .expect("list nodes")
+    }
+
+    #[test]
+    fn forget_then_restart_leaves_the_id_new() {
+        let (dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        reg.forget_node("node-1").expect("forget");
+        drop(reg);
+
+        let reg = reopen(&dir);
+        reg.restore().unwrap();
+        assert!(reg.lookup("node-1").is_none());
+        assert!(!reg.is_enrolled("node-1"));
+        try_join(&reg, "node-1", &adm()).expect("the id is new again");
+    }
+
+    #[test]
+    fn forget_refuses_an_unknown_id() {
+        let (_dir, reg) = open_temp();
+        assert_eq!(reg.forget_node("nope"), Err(ForgetError::Unknown));
+    }
+
+    #[test]
+    fn forget_refuses_a_revoked_id() {
+        let (_dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        reg.revoke_node("node-1", "compromised").expect("revoke");
+        assert_eq!(reg.forget_node("node-1"), Err(ForgetError::Revoked));
+        assert!(matches!(
+            try_join(&reg, "node-1", &adm()),
+            Err(RegistryError::Revoked(_))
+        ));
+    }
+
+    #[test]
+    fn forget_keeps_the_id_when_a_delete_fails() {
+        let (_dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        // An undecodable record makes the nodes/ listing fail.
+        reg.persistence
+            .put_raw(&helion_persistence::node_key("10.9.9.9:1"), &[0xff; 4])
+            .unwrap();
+        assert!(matches!(
+            reg.forget_node("node-1"),
+            Err(ForgetError::Store(_))
+        ));
+        assert!(reg.is_enrolled("node-1"));
+        assert!(reg.lookup("node-1").is_some());
+    }
+
+    #[test]
+    fn heartbeat_after_forget_writes_no_record() {
+        let (_dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        reg.forget_node("node-1").expect("forget");
+        assert!(matches!(
+            reg.handle_heartbeat("node-1", 0, HeartbeatCapacity::default()),
+            Err(RegistryError::NotRegistered(_))
+        ));
+        assert!(node_records(&reg).is_empty());
+    }
+
+    #[test]
+    fn forget_after_a_move_leaves_no_record_at_the_old_address() {
+        let (_dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        let own = RegisterAuth::with_cert("node-1");
+        join(&reg, "node-1", "10.0.0.2:9090", &own);
+        reg.forget_node("node-1").expect("forget");
+        assert!(node_records(&reg).is_empty());
+    }
+
+    #[test]
+    fn failed_enrolment_leaves_no_record() {
+        let (_dir, reg) = open_temp();
+        // A CA with no private key cannot issue.
+        let signer = CA::new(None).unwrap();
+        reg.set_ca(Arc::new(CA::from_cert_pem(signer.cert_pem()).unwrap()));
+        reg.set_coordinator_identity("helion-coordinator");
+        assert!(matches!(
+            try_join(&reg, "node-1", &adm()),
+            Err(RegistryError::IssueFailed(_))
+        ));
+        assert!(node_records(&reg).is_empty());
+        assert!(reg
+            .persistence
+            .get_raw(&helion_persistence::enrolled_key("node-1"))
+            .is_err());
+        assert!(!reg.is_enrolled("node-1"));
+    }
+
+    #[test]
+    fn restore_skips_the_coordinators_name() {
+        let (dir, reg) = open_temp();
+        // Registered while no identity is set, so the name is not yet reserved.
+        join(&reg, "Helion-Coordinator", "10.0.0.1:9090", &adm());
+        drop(reg);
+
+        let reg = reopen(&dir);
+        reg.set_coordinator_identity("helion-coordinator");
+        reg.restore().unwrap();
+        assert!(reg.lookup("Helion-Coordinator").is_none());
+        assert!(!reg.is_enrolled("Helion-Coordinator"));
+    }
+
+    #[test]
+    fn new_ca_clear_leaves_no_node_record_to_restore() {
+        let (dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        join(&reg, "node-2", "10.0.0.2:9090", &adm());
+        reg.revoke_node("node-2", "compromised").expect("revoke");
+        reg.clear_enrolled_after_new_ca();
+        drop(reg);
+
+        let reg = reopen(&dir);
+        reg.restore().unwrap();
+        assert!(reg.lookup("node-1").is_none());
+        assert!(!reg.is_enrolled("node-1"));
+        assert!(reg.is_revoked("node-2"));
+    }
+
+    #[test]
+    fn revoke_reports_a_failed_save_and_stays_revoked() {
+        let (_dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        reg.close_store().expect("close");
+        assert!(reg.revoke_node("node-1", "compromised").is_err());
+        assert!(reg.is_revoked("node-1"));
+        assert!(reg.lookup("node-1").is_none());
+    }
+
+    #[test]
+    fn revocation_survives_a_restart() {
+        let (dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        reg.revoke_node("node-1", "compromised").expect("revoke");
+        drop(reg);
+
+        let reg = reopen(&dir);
+        reg.restore().unwrap();
+        assert!(reg.is_revoked("node-1"));
+        assert!(matches!(
+            try_join(&reg, "node-1", &adm()),
+            Err(RegistryError::Revoked(_))
+        ));
+    }
+
+    #[test]
+    fn enrolment_outlives_the_node_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = NodeRegistry::open(dir.path().join("db"), Duration::from_millis(1)).unwrap();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        drop(reg);
+
+        let reg = reopen(&dir);
+        // Past the node record's TTL.
+        std::thread::sleep(Duration::from_millis(20));
+        reg.restore().unwrap();
+        assert!(reg.lookup("node-1").is_none());
+        assert!(matches!(
+            try_join(&reg, "node-1", &adm()),
+            Err(RegistryError::CertificateRequired(_))
+        ));
+    }
+
+    #[test]
+    fn a_known_id_needs_its_own_certificate() {
+        let (_dir, reg) = open_temp();
+        join(&reg, "node-1", "10.0.0.1:9090", &adm());
+        for auth in [adm(), RegisterAuth::with_cert("node-2")] {
+            assert!(matches!(
+                try_join(&reg, "node-1", &auth),
+                Err(RegistryError::CertificateRequired(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_new_id_needs_admission() {
+        let (_dir, reg) = open_temp();
+        assert!(matches!(
+            try_join(&reg, "node-1", &RegisterAuth::default()),
+            Err(RegistryError::JoinRefused)
+        ));
+    }
+
+    #[test]
+    fn concurrent_first_registers_have_one_winner() {
+        const CALLERS: usize = 16;
+        let (_dir, reg) = open_temp();
+        let barrier = std::sync::Barrier::new(CALLERS);
+        let winners = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        try_join(&reg, "node-1", &adm()).is_ok()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("register thread"))
+                .filter(|won| *won)
+                .count()
+        });
+        assert_eq!(winners, 1);
     }
 }

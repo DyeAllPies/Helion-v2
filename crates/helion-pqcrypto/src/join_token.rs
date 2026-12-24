@@ -71,3 +71,42 @@ impl JoinToken {
         &self.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn short_token_is_refused() {
+        assert!(parse(&"a".repeat(31)).is_err());
+        assert!(parse(&"a".repeat(32)).unwrap().is_some());
+    }
+
+    #[test]
+    fn non_visible_ascii_is_refused() {
+        let half = "a".repeat(MIN_LEN / 2);
+        assert!(parse(&format!("{half}é{half}")).is_err());
+        assert!(parse(&format!("{half} {half}")).is_err());
+    }
+
+    #[test]
+    fn empty_is_unset() {
+        assert!(parse("").unwrap().is_none());
+        assert!(parse("  ").unwrap().is_none());
+    }
+
+    #[test]
+    fn debug_redacts() {
+        let token = parse(TOKEN).unwrap().unwrap();
+        assert!(!format!("{token:?}").contains(TOKEN));
+    }
+
+    #[test]
+    fn one_byte_difference_does_not_match() {
+        let token = parse(TOKEN).unwrap().unwrap();
+        assert!(token.matches(TOKEN));
+        assert!(!token.matches("0123456789abcdef0123456789abcdee"));
+    }
+}
