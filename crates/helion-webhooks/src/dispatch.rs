@@ -55,6 +55,7 @@ fn delivery_client(pqc_required: bool) -> reqwest::Client {
 pub struct Dispatcher {
     store: Arc<WebhookStore>,
     client: reqwest::Client,
+    check_literal_hosts: bool,
 }
 
 impl Dispatcher {
@@ -72,7 +73,16 @@ impl Dispatcher {
         Self {
             store,
             client: delivery_client(pqc_required),
+            check_literal_hosts: true,
         }
+    }
+
+    /// Lets this crate's tests deliver to loopback receivers. Compiled only
+    /// into the test build, so nothing else can turn the check off.
+    #[cfg(test)]
+    fn allowing_literal_targets(mut self) -> Self {
+        self.check_literal_hosts = false;
+        self
     }
 
     /// Subscribes to every topic and delivers matching events to enabled
@@ -166,10 +176,9 @@ impl Dispatcher {
     /// `MAX_CONSECUTIVE_FAILURES` like any other failure.
     async fn deliver_once(&self, url: &str, signature: &str, body: Vec<u8>) -> Result<(), String> {
         // An IP-literal host never reaches the resolver, so a webhook stored
-        // before registration checked IP literals is re-checked here. Off in
-        // this crate's tests, which deliver to loopback receivers (mirrors
-        // `validate_url`).
-        if !cfg!(test) && crate::egress::literal_host_blocked(url) {
+        // before registration checked IP literals is re-checked here. Only
+        // this crate's loopback tests turn it off.
+        if self.check_literal_hosts && crate::egress::literal_host_blocked(url) {
             return Err(format!("do request: {}", crate::egress::BLOCKED_TARGET_MSG));
         }
         let resp = self
@@ -260,20 +269,27 @@ mod tests {
         (addr, received)
     }
 
-    #[tokio::test]
-    async fn delivers_matching_event_and_records_success() {
-        let (_dir, store) = store();
-        let (addr, received) = spawn_receiver(axum::http::StatusCode::OK).await;
+    /// Registers a public URL, then repoints the record at `url`, which
+    /// `create` would refuse for a loopback receiver.
+    fn stored_at(store: &WebhookStore, url: &str, topic: &str) -> crate::store::Webhook {
         let webhook = store
             .create(
-                &format!("http://{addr}/hook"),
-                &["job.*".to_string()],
+                "https://example.com/hook",
+                &[topic.to_string()],
                 TEST_SECRET,
                 "user:admin",
             )
             .unwrap();
+        store.set_url_unvalidated(&webhook.id, url).unwrap()
+    }
 
-        let dispatcher = Arc::new(Dispatcher::new(store.clone()));
+    #[tokio::test]
+    async fn delivers_matching_event_and_records_success() {
+        let (_dir, store) = store();
+        let (addr, received) = spawn_receiver(axum::http::StatusCode::OK).await;
+        let webhook = stored_at(&store, &format!("http://{addr}/hook"), "job.*");
+
+        let dispatcher = Arc::new(Dispatcher::new(store.clone()).allowing_literal_targets());
         dispatcher
             .deliver_with_retry(
                 webhook.clone(),
@@ -291,16 +307,9 @@ mod tests {
     async fn non_2xx_is_recorded_as_failure() {
         let (_dir, store) = store();
         let (addr, _received) = spawn_receiver(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
-        let webhook = store
-            .create(
-                &format!("http://{addr}/hook"),
-                &["*".to_string()],
-                TEST_SECRET,
-                "user:admin",
-            )
-            .unwrap();
+        let webhook = stored_at(&store, &format!("http://{addr}/hook"), "*");
 
-        let dispatcher = Arc::new(Dispatcher::new(store.clone()));
+        let dispatcher = Arc::new(Dispatcher::new(store.clone()).allowing_literal_targets());
         dispatcher
             .deliver_with_retry(webhook.clone(), Event::new("anything", json!({})))
             .await;
@@ -314,16 +323,9 @@ mod tests {
     async fn fan_out_skips_disabled_and_non_matching() {
         let (_dir, store) = store();
         let (addr, received) = spawn_receiver(axum::http::StatusCode::OK).await;
-        store
-            .create(
-                &format!("http://{addr}/hook"),
-                &["node.*".to_string()],
-                TEST_SECRET,
-                "user:admin",
-            )
-            .unwrap();
+        stored_at(&store, &format!("http://{addr}/hook"), "node.*");
 
-        let dispatcher = Arc::new(Dispatcher::new(store.clone()));
+        let dispatcher = Arc::new(Dispatcher::new(store.clone()).allowing_literal_targets());
         dispatcher
             .fan_out(Event::new("job.completed", json!({})))
             .await;
@@ -402,6 +404,7 @@ mod tests {
         let (_dir, store) = store();
         let (addr, seen) = spawn_tls_receiver(kx_groups);
         let err = Dispatcher::with_pqc_required(store, strict)
+            .allowing_literal_targets()
             .deliver_once(&format!("https://{addr}/hook"), "x", vec![])
             .await
             .unwrap_err();
@@ -474,12 +477,27 @@ mod tests {
 
         let (_dir, store) = store();
         let err = Dispatcher::new(store)
+            .allowing_literal_targets()
             .deliver_once(&format!("http://{first}/hook"), "x", vec![])
             .await
             .unwrap_err();
 
         assert_eq!(err, "receiver returned status 302 Found");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn blocked_literal_address_is_refused_at_delivery() {
+        let (addr, received) = spawn_receiver(axum::http::StatusCode::OK).await;
+        let (_dir, store) = store();
+        let webhook = stored_at(&store, &format!("http://{addr}/hook"), "*");
+        let err = Dispatcher::new(store)
+            .deliver_once(&webhook.url, "x", vec![])
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, "do request: host resolves to a blocked network target");
+        assert_eq!(received.0.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

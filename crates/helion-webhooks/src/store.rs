@@ -221,6 +221,18 @@ impl WebhookStore {
 }
 
 #[cfg(test)]
+impl WebhookStore {
+    /// Stands for a record stored before registration checked literal hosts.
+    pub(crate) fn set_url_unvalidated(&self, id: &str, url: &str) -> Result<Webhook> {
+        let mut record = self.load(id)?;
+        record.url = url.to_string();
+        self.persistence
+            .put(&helion_persistence::webhook_key(id), &record)?;
+        Ok(record_to_webhook(record))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;

@@ -35,9 +35,7 @@ pub const MIN_SECRET_BYTES: usize = 32;
 /// address actually dialled is checked at connection time by
 /// `BlockedTargetFilterResolver` on the delivery client, IP-literal hosts are
 /// re-checked at delivery in `Dispatcher::deliver_once`, and redirects are
-/// not followed. `cfg(test)` builds of this crate skip the registration IP
-/// check and the delivery literal check so unit tests can use a loopback
-/// receiver.
+/// not followed.
 pub fn validate_url(raw: &str) -> Result<(), ValidationError> {
     if raw.is_empty() {
         return Err(ValidationError::InvalidUrl("empty".to_string()));
@@ -51,18 +49,15 @@ pub fn validate_url(raw: &str) -> Result<(), ValidationError> {
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(ValidationError::InvalidUrl("missing host".to_string()));
     }
-    if !cfg!(test) {
-        let blocked = match parsed.host() {
-            Some(url::Host::Ipv4(v4)) => is_blocked_target(IpAddr::V4(v4)),
-            Some(url::Host::Ipv6(v6)) => is_blocked_target(IpAddr::V6(v6)),
-            _ => false,
-        };
-        if blocked {
-            return Err(ValidationError::InvalidUrl(
-                "host resolves to a loopback, link-local, private, or multicast address"
-                    .to_string(),
-            ));
-        }
+    let blocked = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => is_blocked_target(IpAddr::V4(v4)),
+        Some(url::Host::Ipv6(v6)) => is_blocked_target(IpAddr::V6(v6)),
+        _ => false,
+    };
+    if blocked {
+        return Err(ValidationError::InvalidUrl(
+            "host resolves to a loopback, link-local, private, or multicast address".to_string(),
+        ));
     }
     Ok(())
 }
@@ -141,6 +136,24 @@ mod tests {
     #[test]
     fn rejects_non_http_scheme() {
         assert!(validate_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn rejects_blocked_ip_literal_hosts() {
+        for url in [
+            "http://127.0.0.1/hook",
+            "http://169.254.169.254/",
+            "http://[::1]/",
+        ] {
+            assert_eq!(
+                validate_url(url),
+                Err(ValidationError::InvalidUrl(
+                    "host resolves to a loopback, link-local, private, or multicast address"
+                        .to_string()
+                )),
+                "{url}"
+            );
+        }
     }
 
     #[test]
