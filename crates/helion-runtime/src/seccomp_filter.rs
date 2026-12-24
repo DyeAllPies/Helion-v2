@@ -1,10 +1,11 @@
 // src/seccomp_filter.rs — seccomp-bpf allowlist for job processes.
 //
 // Builds a BPF program that allows a conservative set of syscalls and
-// kills the process (SIGSYS) for everything else.  A second filter, stacked on
-// it, makes a few listed calls return an error instead.  Both are installed in
-// the child process via pre_exec (after fork, before exec) so they do not
-// restrict the runtime process itself.
+// kills the process (SIGSYS) for everything else.  Two more filters, stacked
+// on it, make some listed calls return an error instead: one refuses a few
+// calls outright, one refuses `prlimit64` on a named process.  All are
+// installed in the child process via pre_exec (after fork, before exec) so
+// they do not restrict the runtime process itself.
 //
 // Syscall numbers are architecture-specific; this file targets x86-64.
 // The seccompiler crate is used because it does not require libseccomp to
@@ -14,8 +15,16 @@
 // This module is only compiled on Linux.
 
 use anyhow::Result;
-use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule, TargetArch,
+};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+/// The `prlimit64` filter, built by `build_job_filters` before the fork so
+/// that the child only has to read it.
+static OTHER_PID_REFUSAL: OnceLock<BpfProgram> = OnceLock::new();
 
 /// Compile and return a BPF allowlist program for the default job sandbox.
 ///
@@ -79,17 +88,56 @@ fn build_refusals() -> Result<BpfProgram> {
     Ok(filter.try_into()?)
 }
 
+/// Compile the filter that makes `prlimit64` with a non-zero pid return EPERM
+/// and allows every other call.
+///
+/// The kernel lets a process set the limits of any process with its uid and
+/// gid, so a job could lower those of another job or of a process beside it.
+/// glibc and musl `getrlimit` and `setrlimit` pass pid 0, the caller. A call
+/// that names a pid, the caller's own included (`prlimit --pid $$`), gets an
+/// error and not a kill: the filter is built before the fork and inherited by
+/// grandchildren, so "own pid" cannot be expressed in it.
+fn build_other_pid_refusal() -> Result<BpfProgram> {
+    // `pid_t` is 32 bits and the kernel reads no more, so neither does the
+    // comparison: a caller may leave the upper half of the register dirty.
+    let named = SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, 0)?;
+    let rules: BTreeMap<i64, Vec<SeccompRule>> =
+        [(libc::SYS_prlimit64, vec![SeccompRule::new(vec![named])?])]
+            .into_iter()
+            .collect();
+
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        TargetArch::x86_64,
+    )?;
+
+    Ok(filter.try_into()?)
+}
+
 /// Compile the filters a job runs under. The kernel runs every installed
 /// filter and takes the strictest result, so a call the allowlist does not
 /// name still kills.
+///
+/// The `prlimit64` filter is kept in `OTHER_PID_REFUSAL` and is not part of
+/// the returned pair.
 pub fn build_job_filters() -> Result<[BpfProgram; 2]> {
+    let _ = OTHER_PID_REFUSAL.set(build_other_pid_refusal()?);
     Ok([build_refusals()?, build_allowlist()?])
 }
 
 /// Apply the job filters to the calling process.
 ///
 /// Call this inside the `pre_exec` hook. It does not allocate on success.
+/// It fails if `build_job_filters` has not run, so no job starts without the
+/// `prlimit64` filter.
 pub fn apply_job_filters(filters: &[BpfProgram; 2]) -> std::io::Result<()> {
+    // Before the allowlist, like the other error-returning filter.
+    let other_pid = OTHER_PID_REFUSAL
+        .get()
+        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    apply(other_pid)?;
     for program in filters {
         apply(program)?;
     }
@@ -300,6 +348,9 @@ pub(crate) const ORDINARY_JOBS: &[&str] = &[
     "tail -n 1 a && echo",
     "grep x a && echo",
     "if command -v python3 >/dev/null; then python3 -c 'print(1)'; fi && echo",
+    "ulimit -n >/dev/null && ulimit -n 64 && test \"$(ulimit -n)\" = 64 && echo",
+    "if command -v python3 >/dev/null; then python3 -c 'import resource as r; \
+     h = r.getrlimit(r.RLIMIT_NOFILE)[1]; r.setrlimit(r.RLIMIT_NOFILE, (64, h))'; fi && echo",
 ];
 
 /// A fresh working directory for one ordinary job, holding file `a` and
@@ -344,6 +395,7 @@ mod tests {
     fn unlisted_syscalls(script: &str, dir: &str) -> (BTreeSet<i64>, Option<i32>) {
         // The errors send programs down fallback paths, so those are traced too.
         let refusals = build_refusals().expect("build refusal filter");
+        let other_pid = build_other_pid_refusal().expect("build prlimit64 filter");
         let program = build_with(SeccompAction::Trace(0)).expect("build trace filter");
         let ruleset = crate::sandbox::build_ruleset(dir).expect("build ruleset");
         let fd = ruleset.raw();
@@ -365,6 +417,7 @@ mod tests {
                 }
                 crate::sandbox::restrict_self(fd)?;
                 apply(&refusals)?;
+                apply(&other_pid)?;
                 apply(&program)
             });
         }
@@ -510,6 +563,156 @@ mod tests {
             let status = probe_unsupported(nr);
             assert_eq!(status.code(), Some(0), "syscall {nr}: {status:?}");
         }
+    }
+
+    /// Call `prlimit64(pid, RLIMIT_NOFILE, new, old)` in a child, under the
+    /// job filters if `filtered`. A `pid` of None is the child's own, by
+    /// number. The child exits 0 or with the errno of the call.
+    fn probe_prlimit(
+        filtered: bool,
+        pid: Option<libc::c_long>,
+        new: Option<libc::rlimit64>,
+    ) -> Option<i32> {
+        let filters = filtered.then(|| build_job_filters().expect("build_job_filters"));
+        let mut cmd = Command::new("/bin/true");
+        // SAFETY: runs after fork in the child; only syscalls and a read of
+        // errno. `new` and `old` outlive the call.
+        unsafe {
+            cmd.pre_exec(move || {
+                if let Some(filters) = &filters {
+                    apply_job_filters(filters)?;
+                }
+                let pid = pid.unwrap_or_else(|| libc::c_long::from(libc::getpid()));
+                let mut old: libc::rlimit64 = std::mem::zeroed();
+                let (new_ptr, old_ptr) = match &new {
+                    Some(new) => (new as *const libc::rlimit64, std::ptr::null_mut()),
+                    None => (std::ptr::null(), &mut old as *mut libc::rlimit64),
+                };
+                let resource = libc::RLIMIT_NOFILE as libc::c_long;
+                let ret = libc::syscall(libc::SYS_prlimit64, pid, resource, new_ptr, old_ptr);
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                libc::_exit(if ret == 0 { 0 } else { errno.unwrap_or(255) })
+            });
+        }
+        cmd.status().expect("spawn probe child").code()
+    }
+
+    const LOW_NOFILE: libc::rlimit64 = libc::rlimit64 {
+        rlim_cur: 64,
+        rlim_max: 64,
+    };
+
+    /// A process of the test's own uid, outside the job filters.
+    fn sleeper() -> std::process::Child {
+        Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep")
+    }
+
+    #[test]
+    fn prlimit_on_another_process_is_refused() {
+        let mut target = sleeper();
+        let pid = Some(libc::c_long::from(target.id() as libc::pid_t));
+        // Positive control: the kernel alone allows the set.
+        let unfiltered = probe_prlimit(false, pid, Some(LOW_NOFILE));
+        let read = probe_prlimit(true, pid, None);
+        let set = probe_prlimit(true, pid, Some(LOW_NOFILE));
+        let own_by_number = probe_prlimit(true, None, None);
+        let _ = target.kill();
+        let _ = target.wait();
+
+        assert_eq!(unfiltered, Some(0), "set without filters");
+        assert_eq!(read, Some(libc::EPERM), "read of another process");
+        assert_eq!(set, Some(libc::EPERM), "set on another process");
+        assert_eq!(own_by_number, Some(libc::EPERM), "own pid by number");
+    }
+
+    #[test]
+    fn prlimit_with_pid_zero_is_allowed() {
+        assert_eq!(probe_prlimit(true, Some(0), None), Some(0), "read");
+        assert_eq!(
+            probe_prlimit(true, Some(0), Some(LOW_NOFILE)),
+            Some(0),
+            "set"
+        );
+        // The kernel reads the low 32 bits of the pid, which are zero here.
+        assert_eq!(
+            probe_prlimit(true, Some(1 << 32), None),
+            Some(0),
+            "read with a dirty upper half"
+        );
+    }
+
+    #[test]
+    fn a_job_cannot_set_another_process_limits() {
+        use crate::executor::Executor;
+        use crate::proto::RunRequest;
+
+        let mut target = sleeper();
+        let pid = target.id();
+        let dir = ordinary_job_dir("prlimit", 0);
+        let exec = Executor::new();
+        let run = |job_id: &str, script: &str| {
+            exec.run(RunRequest {
+                job_id: job_id.into(),
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                env: Default::default(),
+                timeout_seconds: 10,
+                limits: None,
+                working_dir: dir.to_string_lossy().into_owned(),
+                is_service: false,
+            })
+        };
+
+        // Positive control: the same command works outside a job.
+        let outside = Command::new("/usr/bin/prlimit")
+            .args(["--pid", &pid.to_string(), "--nofile=512:512"])
+            .status()
+            .expect("run prlimit");
+        let other = run(
+            "test-prlimit-other",
+            &format!("/usr/bin/prlimit --pid {pid} --nofile=64:64"),
+        );
+        let limits = std::fs::read_to_string(format!("/proc/{pid}/limits"));
+        let own = run(
+            "test-prlimit-own",
+            "/usr/bin/prlimit --nofile=64:64 /bin/true",
+        );
+        let _ = target.kill();
+        let _ = target.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(outside.success(), "prlimit outside a job: {outside:?}");
+        let stderr = String::from_utf8_lossy(&other.stderr);
+        assert!(
+            other.kill_reason.is_empty() && other.exit_code != 0,
+            "kill_reason {:?}, exit {}, error {:?}, stderr: {stderr}",
+            other.kill_reason,
+            other.exit_code,
+            other.error
+        );
+        assert!(
+            stderr.contains("Operation not permitted"),
+            "stderr: {stderr}"
+        );
+        let limits = limits.expect("read limits");
+        let nofile: Vec<&str> = limits
+            .lines()
+            .find_map(|line| line.strip_prefix("Max open files"))
+            .expect("Max open files line")
+            .split_whitespace()
+            .take(2)
+            .collect();
+        assert_eq!(nofile, ["512", "512"]);
+        assert!(
+            own.kill_reason.is_empty() && own.exit_code == 0,
+            "own limits: kill_reason {:?}, exit {}, stderr: {}",
+            own.kill_reason,
+            own.exit_code,
+            String::from_utf8_lossy(&own.stderr)
+        );
     }
 
     /// Verify the allowlist compiles to a valid BPF program without panicking.

@@ -321,6 +321,13 @@ They return an error rather than kill the job because `ls -l`, `cp` and
 `shutil.disk_usage`), which get that error. The filter is off under
 `HELION_RUNTIME_SECCOMP=off`.
 
+**Resource limits of other processes (#271).** The kernel lets a process set
+the limits of any process with its uid and gid. A third seccomp filter makes
+`prlimit64` with a non-zero pid return `EPERM`, for reads as well as sets.
+`getrlimit`, `setrlimit` and `ulimit` pass pid 0 and keep working; a call that
+names the job's own pid (`prlimit --pid $$`) is refused too. This filter is
+also off under `HELION_RUNTIME_SECCOMP=off`.
+
 **Not covered.**
 
 - Signals and abstract unix sockets on kernels below Linux 6.12 (Landlock
