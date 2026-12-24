@@ -147,6 +147,8 @@ use helion_scheduler::recovery::NodeDispatcher;
 use tonic::transport::Channel;
 
 mod dispatch;
+#[cfg(test)]
+mod dispatch_tls_tests;
 pub use dispatch::DispatchLoop;
 
 /// Maps `job`'s `spec` (if any) onto the wire `DispatchRequest` the node's

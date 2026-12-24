@@ -71,7 +71,10 @@ for them are in `crates/helion-node/src/renewal_tests.rs` and
 Status: `crates/helion-pqcrypto/tests/tls13_only.rs` handshakes the two
 dispatch configs in memory, and `strict_mode.rs` checks that strict mode
 refuses them on a classical provider. A dispatch between a running coordinator
-and node is still owed.
+and node is still owed. The refusals are covered over real handshakes by
+`crates/helion-pqcrypto/tests/dispatch_identity.rs` and the
+`dispatch_tls_tests.rs` files in `crates/helion-api/src/` and
+`crates/helion-node/src/`.
 
 Node enrolment and identity is in [node-enrolment.md](node-enrolment.md).
 

@@ -10,6 +10,8 @@
 //   helion-node --listen 0.0.0.0:9100 --runtime-socket /run/helion/runtime.sock --node-id node-1 --total-gpus 4
 
 mod capacity;
+#[cfg(test)]
+mod dispatch_tls_tests;
 mod gpu;
 mod identity_store;
 mod labels;
