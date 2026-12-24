@@ -669,10 +669,20 @@ fn audit_change(
     }
 }
 
-/// Audits an enroll or rotate refused by validation. The reason is one of
-/// the static validation messages, so it carries no token or URL; the name
-/// is attacker-chosen, so it is truncated. An audit write failure is logged
-/// and the normal 400 still returned.
+/// The audit reason for a refused enroll or rotate, or `None` when the
+/// request was not refused. A store fault is not a refusal.
+fn refusal_reason(result: &Result<ClusterSummary>) -> Option<String> {
+    match result {
+        Err(FederationClusterError::Validation(reason)) => Some(reason.clone()),
+        Err(FederationClusterError::AlreadyEnrolled) => Some("cluster already enrolled".into()),
+        Err(FederationClusterError::NotFound) => Some("cluster not enrolled".into()),
+        _ => None,
+    }
+}
+
+/// Audits a refused enroll or rotate (400, 409 or 404). Every reason is fixed
+/// text, so it carries no token or URL; the name is attacker-chosen, so it is
+/// truncated. An audit write failure is logged and the refusal still returned.
 fn audit_refusal(
     state: &FederationEnrollmentApiState,
     principal: &helion_authz::Principal,
@@ -755,8 +765,8 @@ async fn enroll_cluster(
     let result = state
         .store
         .enroll(&req.name, &req.base_url, &req.bearer_token, &principal.id());
-    if let Err(FederationClusterError::Validation(reason)) = &result {
-        audit_refusal(&state, &principal, "enroll", &req.name, reason);
+    if let Some(reason) = refusal_reason(&result) {
+        audit_refusal(&state, &principal, "enroll", &req.name, &reason);
     }
     mutation_response(
         &state,
@@ -796,8 +806,8 @@ async fn rotate_cluster(
         &req.bearer_token,
         &principal.id(),
     );
-    if let Err(FederationClusterError::Validation(reason)) = &result {
-        audit_refusal(&state, &principal, "rotate", &name, reason);
+    if let Some(reason) = refusal_reason(&result) {
+        audit_refusal(&state, &principal, "rotate", &name, &reason);
     }
     mutation_response(
         &state,
@@ -1297,5 +1307,172 @@ mod tests {
     #[test]
     fn empty_enrolled_clusters_snapshot_is_empty() {
         assert!(EnrolledClusters::empty().snapshot().is_empty());
+    }
+
+    /// [`open_state`] with an audit logger on a store of its own.
+    fn open_state_with_audit() -> (
+        tempfile::TempDir,
+        FederationEnrollmentApiState,
+        Arc<helion_auth::TokenManager>,
+        Arc<AuditLogger>,
+    ) {
+        let (dir, mut state, tokens, _live) = open_state();
+        let audit_store =
+            Arc::new(helion_persistence::Store::open(dir.path().join("audit")).unwrap());
+        let audit = Arc::new(AuditLogger::new(audit_store, None));
+        state.audit = Some(audit.clone());
+        (dir, state, tokens, audit)
+    }
+
+    #[tokio::test]
+    async fn http_refused_enroll_is_audited_without_token_or_address() {
+        let (_dir, state, tokens, audit) = open_state_with_audit();
+        let token = tokens
+            .generate_token("alice", "admin", std::time::Duration::from_secs(60))
+            .unwrap();
+        let addr = spawn(state).await;
+        let base = format!("http://{addr}/admin/federation/clusters");
+
+        let resp = auth_client(&token)
+            .post(&base)
+            .json(&json!({"name": "a", "base_url": "https://127.0.0.1", "bearer_token": TOK}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EventType::FederationClusterRejected);
+        assert_eq!(
+            serde_json::to_value(events[0].event_type).unwrap(),
+            "federation.cluster_rejected"
+        );
+        assert_eq!(events[0].actor, "user:alice");
+        assert_eq!(events[0].details["operation"], "enroll");
+        assert_eq!(events[0].details["name"], "a");
+        assert_eq!(
+            events[0].details["reason"],
+            "base_url targets a blocked network address"
+        );
+        let raw = serde_json::to_string(&events[0]).unwrap();
+        assert!(!raw.contains(TOK), "{raw}");
+        assert!(!raw.contains("127.0.0.1"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn http_refused_rotate_is_audited() {
+        let (_dir, state, tokens, audit) = open_state_with_audit();
+        let token = tokens
+            .generate_token("alice", "admin", std::time::Duration::from_secs(60))
+            .unwrap();
+        state.store.enroll("a", URL_A, TOK, "alice").unwrap();
+        let addr = spawn(state).await;
+        let base = format!("http://{addr}/admin/federation/clusters");
+
+        let resp = auth_client(&token)
+            .put(format!("{base}/a"))
+            .json(&json!({"bearer_token": "leak me"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EventType::FederationClusterRejected);
+        assert_eq!(events[0].actor, "user:alice");
+        assert_eq!(events[0].details["operation"], "rotate");
+        assert_eq!(events[0].details["name"], "a");
+        assert_eq!(
+            events[0].details["reason"],
+            "bearer_token must contain only visible ASCII characters"
+        );
+        let raw = serde_json::to_string(&events[0]).unwrap();
+        assert!(!raw.contains("leak me"), "{raw}");
+        assert!(!raw.contains(TOK), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn http_refused_enroll_records_a_truncated_name() {
+        let (_dir, state, tokens, audit) = open_state_with_audit();
+        let token = tokens
+            .generate_token("alice", "admin", std::time::Duration::from_secs(60))
+            .unwrap();
+        let addr = spawn(state).await;
+        let base = format!("http://{addr}/admin/federation/clusters");
+
+        let resp = auth_client(&token)
+            .post(&base)
+            .json(&json!({"name": "n".repeat(200), "base_url": URL_A, "bearer_token": TOK}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EventType::FederationClusterRejected);
+        assert_eq!(events[0].actor, "user:alice");
+        assert_eq!(events[0].details["operation"], "enroll");
+        assert_eq!(events[0].details["name"], "n".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn http_enroll_of_an_enrolled_name_is_audited() {
+        let (_dir, state, tokens, audit) = open_state_with_audit();
+        let token = tokens
+            .generate_token("alice", "admin", std::time::Duration::from_secs(60))
+            .unwrap();
+        state.store.enroll("a", URL_A, TOK, "alice").unwrap();
+        let addr = spawn(state).await;
+        let base = format!("http://{addr}/admin/federation/clusters");
+
+        let resp = auth_client(&token)
+            .post(&base)
+            .json(&json!({"name": "a", "base_url": URL_A, "bearer_token": TOK}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 409);
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EventType::FederationClusterRejected);
+        assert_eq!(events[0].actor, "user:alice");
+        assert_eq!(events[0].details["operation"], "enroll");
+        assert_eq!(events[0].details["name"], "a");
+        assert_eq!(events[0].details["reason"], "cluster already enrolled");
+        let raw = serde_json::to_string(&events[0]).unwrap();
+        assert!(!raw.contains(TOK), "{raw}");
+        assert!(!raw.contains("cluster-a"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn http_rotate_of_an_unknown_name_is_audited() {
+        let (_dir, state, tokens, audit) = open_state_with_audit();
+        let token = tokens
+            .generate_token("alice", "admin", std::time::Duration::from_secs(60))
+            .unwrap();
+        let addr = spawn(state).await;
+        let base = format!("http://{addr}/admin/federation/clusters");
+
+        let resp = auth_client(&token)
+            .put(format!("{base}/nope"))
+            .json(&json!({"bearer_token": TOK}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 404);
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EventType::FederationClusterRejected);
+        assert_eq!(events[0].actor, "user:alice");
+        assert_eq!(events[0].details["operation"], "rotate");
+        assert_eq!(events[0].details["name"], "nope");
+        assert_eq!(events[0].details["reason"], "cluster not enrolled");
+        let raw = serde_json::to_string(&events[0]).unwrap();
+        assert!(!raw.contains(TOK), "{raw}");
     }
 }

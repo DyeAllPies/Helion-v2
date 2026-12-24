@@ -188,6 +188,10 @@ mod tests {
         assert_eq!(EventType::DatasetRegister.as_str(), "dataset.registered");
         assert_eq!(EventType::ServiceReady.as_str(), "service.ready");
         assert_eq!(EventType::AuthzDeny.as_str(), "authz_deny");
+        assert_eq!(
+            EventType::FederationClusterRejected.as_str(),
+            "federation.cluster_rejected"
+        );
     }
 
     #[test]

@@ -162,11 +162,12 @@ Fixed:
   and the webhook delivery client installs it too, with redirects off (#222).
   The guard assumes no egress proxy: reqwest honours `HTTP(S)_PROXY` and a
   proxied request resolves at the proxy, so the filter does not run there.
-- F5 (LOW) a refused enroll or rotate (validation) now emits
-  `federation.cluster_rejected` with `operation`, `name` (truncated to 64
-  characters) and `reason`, never the token or URL; authorization refusals
-  are `authz_deny`. `is_blocked_target` now blocks 100.64.0.0/10 (CGNAT) for
-  webhook delivery and the cluster fetch alike (#222).
+- F5 (LOW) a refused enroll or rotate (validation, name already enrolled, or
+  rotate of a name not enrolled) now emits `federation.cluster_rejected` with
+  `operation`, `name` (truncated to 64 characters) and `reason`, never the
+  token or URL; authorization refusals are `authz_deny`. `is_blocked_target`
+  now blocks 100.64.0.0/10 (CGNAT) for webhook delivery and the cluster fetch
+  alike (#222).
 
 Open follow-ups:
 
