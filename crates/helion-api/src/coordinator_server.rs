@@ -14,7 +14,7 @@
 //! as the job's resolved outputs before it reads Completed: the four checks
 //! of Go's `attestOutputs`/`validateReportedOutput` (shape, declared name,
 //! the job's own key, first-of-duplicate) are ported in `attest_outputs`.
-//! The per-output `artifact.uploaded` event is not ported.
+//! Each stored output publishes `artifact.uploaded`.
 //!
 //! Also deferred, tracked by the Phase-4/Phase-6 follow-ups already filed:
 //! `Runtime` stamping on `TransitionOptions` (#84), and
@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex};
 
 use helion_audit::{EventType, Logger as AuditLogger};
 use helion_authz::Principal;
+use helion_events::{topics, EventBus};
 use helion_pqcrypto::join_token;
 use helion_proto::coordinator_service_server::CoordinatorService;
 use helion_proto::{
@@ -60,6 +61,7 @@ use helion_scheduler::store::{JobStore, JobStoreError, JobUsageReport, Transitio
 use helion_scheduler::workflow_store::WorkflowStore;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::dispatch::artifact_transfer_event;
 use crate::grpc_listener::PeerAuth;
 use crate::rate_limit::RateLimiter;
 
@@ -103,6 +105,8 @@ pub struct CoordinatorServer {
     /// `None` mirrors `s.onJobCompleted != nil` — workflow notification is
     /// optional for the same reason.
     workflows: Option<Arc<WorkflowStore>>,
+    /// `None` publishes no `artifact.uploaded` events.
+    event_bus: Option<EventBus>,
     /// `None` mirrors `s.services == nil` — `ReportServiceEvent` acks and
     /// drops the payload (with a warning) when no registry is wired,
     /// rather than failing the node's RPC.
@@ -136,6 +140,7 @@ impl CoordinatorServer {
             jobs,
             audit: None,
             workflows: None,
+            event_bus: None,
             services: None,
             registry: None,
             heartbeat_interval_seconds: 10,
@@ -205,6 +210,12 @@ impl CoordinatorServer {
 
     pub fn with_workflows(mut self, workflows: Arc<WorkflowStore>) -> Self {
         self.workflows = Some(workflows);
+        self
+    }
+
+    /// Attaches an `EventBus`, enabling `artifact.uploaded` publishing.
+    pub fn with_event_bus(mut self, bus: EventBus) -> Self {
+        self.event_bus = Some(bus);
         self
     }
 
@@ -758,9 +769,29 @@ impl CoordinatorService for CoordinatorServer {
                 }
             }
             if !attested.kept.is_empty() {
-                self.jobs
+                let uploaded: Vec<(String, i64)> = attested
+                    .kept
+                    .iter()
+                    .map(|o| (o.uri.clone(), o.size))
+                    .collect();
+                let stored = self
+                    .jobs
                     .set_resolved_outputs(&result.job_id, attested.kept)
                     .map_err(store_err_to_status)?;
+                // `false` is a job already finished or cancelled, such as a
+                // replayed report.
+                if stored {
+                    if let Some(bus) = &self.event_bus {
+                        for (uri, size) in &uploaded {
+                            bus.publish(artifact_transfer_event(
+                                topics::ARTIFACT_UPLOADED,
+                                &result.job_id,
+                                uri,
+                                *size,
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -1906,6 +1937,69 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(stored_outputs(&jobs)[0].uri, OUT_URI);
+    }
+
+    #[tokio::test]
+    async fn transfer_event_report_result_publishes_uploaded() {
+        let (_dir, jobs) = open_store();
+        let record = helion_scheduler::record::JobRecord::new("job-1").with_spec(
+            helion_scheduler::record::JobSpec {
+                outputs: vec![declared("OUT", "out.bin"), declared("LOG", "log.txt")],
+                ..Default::default()
+            },
+        );
+        jobs.submit_record(record).unwrap();
+        jobs.transition(
+            "job-1",
+            Status_::Dispatching,
+            TransitionOptions {
+                node_id: Some("node-1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bus = EventBus::new(0);
+        let mut sub = bus.subscribe([topics::ARTIFACT_UPLOADED]);
+        let server = CoordinatorServer::new(jobs.clone()).with_event_bus(bus.clone());
+        let log_uri = "s3://b/jobs/job-1/log.txt";
+        let report = || {
+            peer(
+                Request::new(JobResult {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    success: true,
+                    outputs: vec![
+                        reported("OUT", OUT_URI),
+                        reported("LOG", log_uri),
+                        reported("EXTRA", "s3://b/jobs/job-1/extra.bin"),
+                    ],
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            )
+        };
+
+        server.report_result(report()).await.unwrap();
+
+        for uri in [OUT_URI, log_uri] {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+                .await
+                .expect("no artifact.uploaded event")
+                .unwrap();
+            assert_eq!(event.topic, topics::ARTIFACT_UPLOADED);
+            assert_eq!(
+                event.data,
+                serde_json::json!({"job_id": "job-1", "uri": uri, "bytes": 3, "duration_ms": 0})
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_millis(50), sub.recv())
+            .await
+            .expect_err("expected no event for the undeclared output");
+
+        server.report_result(report()).await.unwrap_err();
+        tokio::time::timeout(std::time::Duration::from_millis(50), sub.recv())
+            .await
+            .expect_err("expected no event for a replayed report");
     }
 
     #[test]

@@ -18,10 +18,14 @@
 //! the node path and the backend path. An unresolvable reference fails the
 //! job and publishes `ml.resolve_failed`.
 //!
+//! Both artifact transfer events are published at the copy steps:
+//! `artifact.downloaded` after a node accepts the job and after backend
+//! stage-in, `artifact.uploaded` after a backend job's outputs are recorded.
+//! The restart re-send in crash recovery publishes none (it runs before the
+//! analytics sink subscribes).
+//!
 //! Deferred, matching `helion-scheduler`'s lib.rs doc comment for why each
 //! piece isn't ported here:
-//! - **`artifact.downloaded` per input**: the per-`Input` emit in Go's
-//!   `sendToNode` is still not ported.
 //! - **Live event-bus publishing for `job.unschedulable` + the
 //!   `job.completed`/`job.failed` re-trigger** (#111): now wired — see
 //!   [`DispatchLoop::with_event_bus`]. `tracing` spans remain alongside the
@@ -401,6 +405,7 @@ impl DispatchLoop {
         let rt = tokio::runtime::Handle::current();
         let stager = self.stager.clone();
         let dirs = backend.stage_dirs();
+        let event_bus = self.event_bus.clone();
         tokio::task::spawn_blocking(move || {
             let has_bindings = job
                 .spec
@@ -420,6 +425,10 @@ impl DispatchLoop {
                     Some(format!("backend {name} stage-in failed: {e}"))
                 }
                 Ok(submit_job) => {
+                    // The inputs are copied, whatever `submit` then does.
+                    if let Some(bus) = &event_bus {
+                        publish_input_downloads(bus, &submit_job);
+                    }
                     // Recorded before `submit`, so no run exists whose job
                     // directory a restarted coordinator cannot identify.
                     let recorded = match &submit_job.stage_dir {
@@ -783,6 +792,7 @@ impl DispatchLoop {
         let jobs = Arc::clone(&self.jobs);
         let workflows = self.workflows.clone();
         let upload_errors = Arc::clone(&self.upload_errors);
+        let event_bus = self.event_bus.clone();
         let rt = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
@@ -801,11 +811,23 @@ impl DispatchLoop {
             };
             match result {
                 Ok(outputs) => {
+                    let uploaded: Vec<(String, i64)> =
+                        outputs.iter().map(|o| (o.uri.clone(), o.size)).collect();
                     match jobs.complete_backend_job(&job.id, &job.backend_handle, outputs) {
                         Ok(true) => {
                             backend_stage::remove_job_dir(&dirs, &job);
                             if let Ok(mut m) = upload_errors.lock() {
                                 m.remove(&(job.id.clone(), job.backend_handle.clone()));
+                            }
+                            if let Some(bus) = &event_bus {
+                                for (uri, size) in &uploaded {
+                                    bus.publish(artifact_transfer_event(
+                                        topics::ARTIFACT_UPLOADED,
+                                        &job.id,
+                                        uri,
+                                        *size,
+                                    ));
+                                }
                             }
                             finish_job(&jobs, workflows.as_deref(), &job.id, JobStatus::Completed);
                         }
@@ -996,8 +1018,9 @@ impl DispatchLoop {
             let job_id = job.id.clone();
             let node_id = node.node_id.clone();
             let node_addr = node.address.clone();
+            let event_bus = self.event_bus.clone();
             tokio::task::spawn_blocking(move || {
-                send_to_node(&jobs, dispatcher.as_ref(), &node, &job);
+                send_to_node(&jobs, dispatcher.as_ref(), event_bus.as_ref(), &node, &job);
             });
             tracing::debug!(job_id, node_id, node_addr, "dispatch: rpc fired");
         }
@@ -1129,12 +1152,44 @@ fn publish_unschedulable_event(
     ));
 }
 
+/// An `artifact.uploaded` / `artifact.downloaded` event, with Go's field
+/// names, read by `upsert_artifact_transfer`. No duration is measured and no
+/// hash result is carried, so `duration_ms` is 0 and `sha256_ok` is absent.
+/// `uri` is the store reference, never a presigned URL.
+pub(crate) fn artifact_transfer_event(topic: &str, job_id: &str, uri: &str, bytes: i64) -> Event {
+    Event::new(
+        topic,
+        json!({
+            "job_id": job_id,
+            "uri": uri,
+            "bytes": bytes,
+            "duration_ms": 0,
+        }),
+    )
+}
+
+/// One `artifact.downloaded`, `bytes` 0, per input of `job` that has a uri.
+fn publish_input_downloads(bus: &EventBus, job: &helion_scheduler::record::JobRecord) {
+    let inputs = job.spec.iter().flat_map(|s| &s.inputs);
+    for uri in inputs.filter_map(|i| i.uri.as_deref()) {
+        if !uri.is_empty() {
+            bus.publish(artifact_transfer_event(
+                topics::ARTIFACT_DOWNLOADED,
+                &job.id,
+                uri,
+                0,
+            ));
+        }
+    }
+}
+
 /// Sends `job` to `node` via `dispatcher`, transitioning to `Failed` on
 /// failure (the job is already persisted as `Dispatching`, so the next
 /// tick won't re-pick it up). Mirrors `sendToNode`.
 fn send_to_node(
     jobs: &JobStore,
     dispatcher: &(dyn NodeDispatcher + Send + Sync),
+    bus: Option<&EventBus>,
     node: &NodeRecord,
     job: &helion_scheduler::record::JobRecord,
 ) {
@@ -1151,6 +1206,9 @@ fn send_to_node(
         return;
     }
     tracing::info!(job_id = %job.id, node_id = %node.node_id, node_addr = %node.address, "job dispatched");
+    if let Some(bus) = bus {
+        publish_input_downloads(bus, job);
+    }
 }
 
 /// Distinguishes "no node in the cluster advertises the requested labels
@@ -1764,8 +1822,11 @@ mod tests {
         let uri = "s3://b/jobs/wf-1/a/out.bin";
         let (_dir, workflows) = completed_upstream(&jobs, "", vec![resolved_out(uri, "abc")]);
         let dispatcher = Arc::new(RecordingDispatcher::default());
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe([topics::ARTIFACT_DOWNLOADED]);
 
         node_loop(&jobs, &dispatcher, workflows)
+            .with_event_bus(bus.clone())
             .dispatch_pending()
             .await;
         // The RPC fires on a spawned blocking task.
@@ -1787,6 +1848,53 @@ mod tests {
         assert_eq!(stored.uri.as_deref(), Some(uri));
         assert_eq!(stored.sha256.as_deref(), Some("abc"));
         assert_eq!(stored.from.as_deref(), Some("a.OUT"));
+
+        assert_one_transfer(
+            &mut sub,
+            json!({"job_id": "wf-1/b", "uri": uri, "bytes": 0, "duration_ms": 0}),
+        )
+        .await;
+    }
+
+    /// Exactly one event arrives on `sub`, carrying `data`.
+    async fn assert_one_transfer(sub: &mut helion_events::Subscription, data: serde_json::Value) {
+        let event = tokio::time::timeout(Duration::from_secs(10), sub.recv())
+            .await
+            .expect("no transfer event")
+            .unwrap();
+        assert_eq!(event.data, data);
+        tokio::time::timeout(Duration::from_millis(50), sub.recv())
+            .await
+            .expect_err("expected no second transfer event");
+    }
+
+    #[tokio::test]
+    async fn transfer_event_failed_send_publishes_no_download() {
+        let jobs = new_store();
+        let uri = "s3://b/jobs/wf-1/a/out.bin";
+        let (_dir, workflows) = completed_upstream(&jobs, "", vec![resolved_out(uri, "abc")]);
+        let dispatcher = Arc::new(RecordingDispatcher {
+            fail: true,
+            ..Default::default()
+        });
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe([topics::ARTIFACT_DOWNLOADED]);
+
+        node_loop(&jobs, &dispatcher, workflows)
+            .with_event_bus(bus.clone())
+            .dispatch_pending()
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while jobs.get("wf-1/b").unwrap().status() != JobStatus::Failed {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the failed send never failed the job");
+
+        tokio::time::timeout(Duration::from_millis(200), sub.recv())
+            .await
+            .expect_err("expected no artifact.downloaded event");
     }
 
     #[tokio::test]
@@ -1823,9 +1931,12 @@ mod tests {
             }),
         );
         let dispatcher = Arc::new(RecordingDispatcher::default());
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe([topics::ARTIFACT_DOWNLOADED]);
         let loop_ = node_loop(&jobs, &dispatcher, workflows)
             .with_artifact_store(Arc::new(store))
-            .with_backends(Arc::new(backends));
+            .with_backends(Arc::new(backends))
+            .with_event_bus(bus.clone());
 
         loop_.dispatch_pending().await;
         // Stage-in and submit run on a spawned blocking task.
@@ -1847,6 +1958,90 @@ mod tests {
             .join(backend_stage::job_dir_name(&job))
             .join("in/data.bin");
         assert_eq!(std::fs::read(staged).unwrap(), payload);
+
+        assert_one_transfer(
+            &mut sub,
+            json!({"job_id": "wf-1/b", "uri": uri.0, "bytes": 0, "duration_ms": 0}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn transfer_event_backend_upload_publishes_uploaded() {
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        let mut record = JobRecord::new("j1");
+        record.spec = Some(helion_scheduler::record::JobSpec {
+            backend: "fake".to_string(),
+            outputs: vec![helion_scheduler::record::ArtifactBindingRecord {
+                name: "MODEL".to_string(),
+                local_path: Some("out/model.bin".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        jobs.submit_record(record).unwrap();
+
+        let mut backends = BackendRegistry::new();
+        backends.register(
+            "fake",
+            Arc::new(StagingBackend {
+                dirs: helion_scheduler::backend::StageDirs {
+                    coordinator: root.path().to_path_buf(),
+                    backend: root.path().to_path_buf(),
+                },
+            }),
+        );
+        let store = helion_artifacts::LocalStore::new(artifacts.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let source = Arc::new(FakeSource { nodes: vec![] });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe([topics::ARTIFACT_UPLOADED]);
+        let loop_ = DispatchLoop::new(
+            Arc::clone(&jobs),
+            scheduler,
+            Arc::new(RecordingDispatcher::default()) as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        )
+        .with_artifact_store(Arc::new(store))
+        .with_backends(Arc::new(backends))
+        .with_event_bus(bus.clone());
+
+        loop_.dispatch_pending().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while jobs.get("j1").unwrap().backend_handle.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the backend handle was never stored");
+
+        let job = jobs.get("j1").unwrap();
+        let out = root
+            .path()
+            .join(backend_stage::job_dir_name(&job))
+            .join("out/model.bin");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, b"model").unwrap();
+
+        loop_.apply_backend_status("j1", "h1", BackendStatus::Succeeded);
+        let event = tokio::time::timeout(Duration::from_secs(10), sub.recv())
+            .await
+            .expect("no artifact.uploaded event")
+            .unwrap();
+        let uri = jobs.get("j1").unwrap().spec.unwrap().resolved_outputs[0]
+            .uri
+            .clone();
+        assert_eq!(
+            event.data,
+            json!({"job_id": "j1", "uri": uri, "bytes": 5, "duration_ms": 0})
+        );
+        tokio::time::timeout(Duration::from_millis(50), sub.recv())
+            .await
+            .expect_err("expected no second artifact.uploaded event");
     }
 
     #[tokio::test]

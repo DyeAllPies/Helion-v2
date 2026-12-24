@@ -639,6 +639,7 @@ async fn main() -> Result<()> {
     let coordinator_server = CoordinatorServer::new(jobs.clone())
         .with_audit(audit.clone())
         .with_workflows(workflows.clone())
+        .with_event_bus(event_bus.clone())
         .with_services(services.clone())
         .with_registry(registry.clone(), cfg.heartbeat_interval.as_secs() as i64)
         // Mirrors Go's ratelimit.NewNodeLimiter() default (DefaultRateLimit
