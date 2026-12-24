@@ -3185,4 +3185,124 @@ mod tests {
             assert!(body.get("finished_at_nanos").is_none());
         }
     }
+
+    // ── backend staging ──────────────────────────────────────────────
+
+    /// A backend that accepts every submit; `stages` picks whether it
+    /// offers stage directories.
+    struct SubmitStubBackend {
+        stages: bool,
+    }
+
+    impl helion_scheduler::backend::ComputeBackend for SubmitStubBackend {
+        fn submit(&self, _: &helion_scheduler::record::JobRecord) -> Result<String, String> {
+            Ok("h1".to_string())
+        }
+
+        fn poll(&self, _: &str) -> Result<helion_scheduler::backend::BackendStatus, String> {
+            Ok(helion_scheduler::backend::BackendStatus::Running)
+        }
+
+        fn cancel(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn stage_dirs(&self) -> Option<helion_scheduler::backend::StageDirs> {
+            self.stages.then(|| helion_scheduler::backend::StageDirs {
+                coordinator: "/unused".into(),
+                backend: "/unused".into(),
+            })
+        }
+    }
+
+    fn state_with_backend(
+        stages: bool,
+    ) -> (
+        tempfile::TempDir,
+        JobApiState,
+        Arc<helion_auth::TokenManager>,
+    ) {
+        let (dir, mut state, tokens) = open_state();
+        let mut registry = helion_scheduler::backend::BackendRegistry::new();
+        registry.register("fake", Arc::new(SubmitStubBackend { stages }));
+        state.backends = Arc::new(registry);
+        (dir, state, tokens)
+    }
+
+    fn input_bindings() -> serde_json::Value {
+        serde_json::json!([{"name": "IN", "uri": "s3://bucket/in", "local_path": "in/data"}])
+    }
+
+    fn output_bindings() -> serde_json::Value {
+        serde_json::json!([{"name": "OUT", "local_path": "out/result"}])
+    }
+
+    /// Submits one job on backend "fake" with `extra` merged into its body,
+    /// and returns the status and the response JSON.
+    async fn submit_backend_job(
+        stages: bool,
+        extra: serde_json::Value,
+    ) -> (reqwest::StatusCode, serde_json::Value) {
+        let (_dir, state, tokens) = state_with_backend(stages);
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let mut body = serde_json::json!({"id": "job-1", "command": "echo", "backend": "fake"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, resp.json().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn job_on_a_staging_backend_may_carry_inputs_and_outputs() {
+        let (status, body) = submit_backend_job(
+            true,
+            serde_json::json!({"inputs": input_bindings(), "outputs": output_bindings()}),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+    }
+
+    #[tokio::test]
+    async fn job_on_a_backend_without_staging_refuses_inputs_and_outputs() {
+        for (field, bindings) in [("inputs", input_bindings()), ("outputs", output_bindings())] {
+            let (status, body) =
+                submit_backend_job(false, serde_json::json!({ field: bindings })).await;
+            assert_eq!(status, 400, "{body}");
+            let error = body["error"].as_str().unwrap();
+            assert!(
+                error.contains(&format!(
+                    "{field} is not supported for a job that names a backend"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn job_on_a_staging_backend_refuses_working_dir_with_bindings() {
+        let (status, body) = submit_backend_job(
+            true,
+            serde_json::json!({"outputs": output_bindings(), "working_dir": "/work"}),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.contains(
+                "working_dir is not supported for a job that names a backend and carries inputs or outputs"
+            ),
+            "{error}"
+        );
+    }
 }

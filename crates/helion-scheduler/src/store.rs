@@ -2533,4 +2533,162 @@ mod tests {
 
         assert_eq!(store.get("j1").unwrap().run_id, sent);
     }
+
+    // ── backend jobs: finished mark and completion ───────────────────
+
+    /// Submits a job for backend "b" and takes it to `Running` with handle
+    /// "h". Returns that attempt's dispatch mark.
+    fn running_backend_job(store: &JobStore, id: &str, retry: Option<RetryPolicy>) -> Option<i64> {
+        let mut record = JobRecord::new(id).with_spec(crate::record::JobSpec {
+            backend: "b".to_string(),
+            ..Default::default()
+        });
+        record.retry_policy = retry.map(Into::into);
+        store.submit_record(record).unwrap();
+        let at = store
+            .transition(id, JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap()
+            .dispatched_at_nanos;
+        assert!(store.set_backend_handle(id, "h", at).unwrap());
+        to(store, id, JobStatus::Running);
+        at
+    }
+
+    #[test]
+    fn mark_backend_finished_needs_a_running_job_with_that_handle() {
+        let (_dir, store) = open_temp();
+        let at = dispatching(&store, "early");
+        assert!(store.set_backend_handle("early", "h", at).unwrap());
+        running_backend_job(&store, "other", None);
+
+        assert!(!store.mark_backend_finished("early", "h").unwrap());
+        assert!(!store.mark_backend_finished("other", "other").unwrap());
+
+        assert!(!store.get("early").unwrap().backend_finished);
+        assert!(!store.get("other").unwrap().backend_finished);
+    }
+
+    #[test]
+    fn backend_finished_is_persisted_and_marking_twice_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("db");
+        {
+            let store = JobStore::open(&db_path).unwrap();
+            running_backend_job(&store, "j", None);
+            assert!(store.mark_backend_finished("j", "h").unwrap());
+            // No other write after this: one would persist the flag too.
+            assert!(store.mark_backend_finished("j", "h").unwrap());
+        }
+
+        let store = JobStore::open(&db_path).unwrap();
+        store.restore().unwrap();
+        assert!(store.get("j").unwrap().backend_finished);
+    }
+
+    #[test]
+    fn complete_backend_job_records_outputs_and_completes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("db");
+        {
+            let store = JobStore::open(&db_path).unwrap();
+            running_backend_job(&store, "j", None);
+            assert!(store.mark_backend_finished("j", "h").unwrap());
+            assert!(store.complete_backend_job("j", "h", outputs()).unwrap());
+        }
+
+        let store = JobStore::open(&db_path).unwrap();
+        store.restore().unwrap();
+        let got = store.get("j").unwrap();
+        assert_eq!(got.status(), JobStatus::Completed);
+        assert_eq!(got.exit_code, 0);
+        assert!(got.backend_finished);
+        assert_eq!(resolved_outputs_of(&store, "j"), outputs());
+    }
+
+    #[test]
+    fn complete_backend_job_refuses_unmarked_other_handle_or_not_running() {
+        let (_dir, store) = open_temp();
+        running_backend_job(&store, "unmarked", None);
+        running_backend_job(&store, "other", None);
+        assert!(store.mark_backend_finished("other", "h").unwrap());
+        running_backend_job(&store, "failed", None);
+        assert!(store.mark_backend_finished("failed", "h").unwrap());
+        to(&store, "failed", JobStatus::Failed);
+
+        for (id, handle) in [("unmarked", "h"), ("other", "other"), ("failed", "h")] {
+            assert!(
+                !store.complete_backend_job(id, handle, outputs()).unwrap(),
+                "{id}"
+            );
+            assert!(resolved_outputs_of(&store, id).is_empty(), "{id}");
+        }
+        assert_eq!(store.get("unmarked").unwrap().status(), JobStatus::Running);
+        assert_eq!(store.get("other").unwrap().status(), JobStatus::Running);
+    }
+
+    #[test]
+    fn rerun_clears_the_backend_finished_mark_and_outputs() {
+        let (_dir, store) = open_temp();
+        running_backend_job(&store, "j", None);
+        assert!(store.mark_backend_finished("j", "h").unwrap());
+        assert!(store.complete_backend_job("j", "h", outputs()).unwrap());
+
+        store.reset_for_rerun("j").unwrap();
+
+        assert!(!store.get("j").unwrap().backend_finished);
+        assert!(resolved_outputs_of(&store, "j").is_empty());
+    }
+
+    #[test]
+    fn retry_clears_the_backend_finished_mark_and_outputs() {
+        let (_dir, store) = open_temp();
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            ..Default::default()
+        };
+        running_backend_job(&store, "j", Some(policy));
+        assert!(store.mark_backend_finished("j", "h").unwrap());
+        assert!(store.set_resolved_outputs("j", outputs()).unwrap());
+        store
+            .transition(
+                "j",
+                JobStatus::Failed,
+                TransitionOptions {
+                    exit_code: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert!(store.retry_if_eligible("j", 0.0));
+
+        assert!(!store.get("j").unwrap().backend_finished);
+        assert!(resolved_outputs_of(&store, "j").is_empty());
+    }
+
+    #[test]
+    fn requeue_clears_the_backend_finished_mark_and_outputs() {
+        let (_dir, store) = open_temp();
+        running_backend_job(&store, "j", None);
+        assert!(store.mark_backend_finished("j", "h").unwrap());
+        assert!(store.set_resolved_outputs("j", outputs()).unwrap());
+
+        store.reset_to_pending("j").unwrap();
+
+        assert!(!store.get("j").unwrap().backend_finished);
+        assert!(resolved_outputs_of(&store, "j").is_empty());
+    }
+
+    #[test]
+    fn backend_stage_dir_is_refused_after_dispatching() {
+        let (_dir, store) = open_temp();
+        let at = running_backend_job(&store, "j", None);
+
+        let wrote = store
+            .set_backend_stage_dir("j", StageDirRecord { dev: 1, ino: 2 }, at)
+            .unwrap();
+
+        assert!(!wrote);
+        assert_eq!(store.get("j").unwrap().stage_dir, None);
+    }
 }
