@@ -1,11 +1,14 @@
 //! Workflow CRUD REST handlers — ports `internal/api/handlers_workflows.go`'s
 //! submit/get/list/cancel/retry routes, split out of #86 as issue #89.
 //!
-//! `handlers_workflows_lineage.go` (`GET /workflows/{id}/lineage`) is **not**
-//! ported here: it joins workflow jobs against `helion-registry`'s model
-//! store (Phase 5, not yet ported) — [`helion_scheduler::workflow`]'s module
-//! doc comment already flags `BuildWorkflowLineage` as deferred for the same
-//! reason. Tracked as a Phase-5-dependent follow-up.
+//! `GET /workflows/{id}/lineage` ports `handlers_workflows_lineage.go`: each
+//! job's live status and resolved outputs, the registry models produced by it
+//! and the `from:` artifact edges, joined by
+//! [`helion_scheduler::workflow_lineage`]. Unlike the Go handler it applies
+//! the same per-workflow read check as `GET /workflows/{id}`, because the
+//! response carries the workflow's commands and artifact URIs, and lists only
+//! the models that pass the read check of `GET /api/models/{name}/{version}`,
+//! because `source_job_id` is supplied by whoever registers a model.
 //!
 //! ## Job-spec parity with `POST /jobs` (#167)
 //!
@@ -46,14 +49,21 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
 use helion_audit::Logger as AuditLogger;
-use helion_authz::{Action, Resource};
+use helion_authz::{Action, Principal, Resource};
 use helion_dag::DependencyCondition;
+use helion_registry::RegistryStore;
 use helion_scheduler::record::{JobSpec, ServiceSpecRecord};
 use helion_scheduler::store::JobStore;
 use helion_scheduler::workflow::{Workflow, WorkflowError, WorkflowJob};
+use helion_scheduler::workflow_lineage::{
+    build_workflow_lineage, LineageError, LineageJob, LineageJobReader, LineageModelReader,
+    LineageWorkflowReader, ProducedModel, WorkflowLineage,
+};
 use helion_scheduler::workflow_store::WorkflowStore;
 use helion_secretstore::PolicyStore;
 use serde::{Deserialize, Serialize};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
 use crate::job_handlers::{
@@ -97,6 +107,9 @@ pub struct WorkflowApiState {
     pub event_counters: Option<Arc<helion_metrics::EventCounters>>,
     /// Configured compute backends (#61), same as `JobApiState::backends`.
     pub backends: Arc<helion_scheduler::backend::BackendRegistry>,
+    /// Model registry joined into lineage; `None` serves lineage without
+    /// `models_produced`.
+    pub models: Option<Arc<RegistryStore>>,
 }
 
 impl FromRef<WorkflowApiState> for AuthState {
@@ -118,6 +131,7 @@ pub fn router(state: WorkflowApiState) -> Router {
         .route("/workflows", post(submit_workflow).get(list_workflows))
         .route("/workflows/{id}", get(get_workflow).delete(cancel_workflow))
         .route("/workflows/{id}/retry", post(retry_workflow))
+        .route("/workflows/{id}/lineage", get(get_workflow_lineage))
         .with_state(state)
 }
 
@@ -445,6 +459,187 @@ fn workflow_error_response(err: WorkflowError) -> axum::response::Response {
             tracing::error!(error = %err, "workflow secret env encrypt/decrypt error");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
+    }
+}
+
+// ── Lineage ──────────────────────────────────────────────────────────────
+
+// The reader traits and the stores both live in other crates, so the orphan
+// rule requires a local type to join them.
+struct LineageWorkflows<'a>(&'a WorkflowStore);
+struct LineageJobs<'a>(&'a JobStore);
+struct LineageModels<'a>(&'a RegistryStore, &'a Principal);
+
+impl LineageWorkflowReader for LineageWorkflows<'_> {
+    fn get(&self, workflow_id: &str) -> Option<Workflow> {
+        self.0.get(workflow_id).ok()
+    }
+}
+
+impl LineageJobReader for LineageJobs<'_> {
+    fn get(&self, job_id: &str) -> Option<helion_scheduler::record::JobRecord> {
+        self.0.get(job_id).ok()
+    }
+}
+
+impl LineageModelReader for LineageModels<'_> {
+    fn list_by_source_job(&self, source_job_id: &str) -> Result<Vec<ProducedModel>, String> {
+        let models = self
+            .0
+            .list_by_source_job(source_job_id)
+            .map_err(|e| e.to_string())?;
+        // `allow`, not `authz_check`: a model left out of the list is not a
+        // denied request and must write no `authz_deny` audit event.
+        Ok(models
+            .into_iter()
+            .filter(|m| {
+                // `list_by_source_job`, unlike `get_model`, leaves the owner
+                // of a legacy record empty.
+                let owner = if m.owner_principal.is_empty() {
+                    helion_authz::owner_from_legacy(&m.created_by)
+                } else {
+                    m.owner_principal.clone()
+                };
+                let res = Resource::model(format!("{}/{}", m.name, m.version), owner)
+                    .with_shares(m.shares());
+                helion_authz::allow(self.1, Action::Read, &res).is_ok()
+            })
+            .map(|m| ProducedModel {
+                name: m.name,
+                version: m.version,
+            })
+            .collect())
+    }
+}
+
+// The JSON keys and omission rules follow the Go `WorkflowLineage` tags,
+// which the dashboard reads.
+
+#[derive(Serialize)]
+struct LineageResponse {
+    workflow_id: String,
+    name: String,
+    status: String,
+    jobs: Vec<LineageJobResponse>,
+    /// Always serialized: the dashboard types it as an array.
+    artifact_edges: Vec<ArtifactEdgeResponse>,
+}
+
+#[derive(Serialize)]
+struct LineageJobResponse {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<String>,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    outputs: Vec<LineageOutputResponse>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    models_produced: Vec<LineageModelResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatched_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_diagnostic: Option<String>,
+}
+
+#[derive(Serialize)]
+struct LineageOutputResponse {
+    name: String,
+    uri: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+#[derive(Serialize)]
+struct LineageModelResponse {
+    name: String,
+    version: String,
+}
+
+#[derive(Serialize)]
+struct ArtifactEdgeResponse {
+    from_job: String,
+    from_output: String,
+    to_job: String,
+    to_input: String,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.filter(|s| !s.is_empty())
+}
+
+/// RFC 3339, the shape Go's `time.Time` marshals to.
+fn nanos_to_rfc3339(nanos: i64) -> Option<String> {
+    OffsetDateTime::from_unix_timestamp_nanos(nanos as i128)
+        .ok()?
+        .format(&Rfc3339)
+        .ok()
+}
+
+fn lineage_job_response(job: LineageJob) -> LineageJobResponse {
+    LineageJobResponse {
+        name: job.name,
+        job_id: non_empty(job.job_id),
+        status: job.status,
+        command: non_empty(job.command),
+        depends_on: job.depends_on,
+        outputs: job
+            .outputs
+            .into_iter()
+            .map(|o| LineageOutputResponse {
+                name: o.name,
+                uri: o.uri,
+                size: o.size,
+                sha256: non_empty(o.sha256),
+            })
+            .collect(),
+        models_produced: job
+            .models_produced
+            .into_iter()
+            .map(|m| LineageModelResponse {
+                name: m.name,
+                version: m.version,
+            })
+            .collect(),
+        node_id: non_empty(job.node_id),
+        dispatched_at: job.dispatched_at_nanos.and_then(nanos_to_rfc3339),
+        finished_at: job.finished_at_nanos.and_then(nanos_to_rfc3339),
+        error: non_empty(job.error),
+        pending_diagnostic: non_empty(job.pending_diagnostic),
+    }
+}
+
+fn lineage_response(lineage: WorkflowLineage) -> LineageResponse {
+    LineageResponse {
+        workflow_id: lineage.workflow_id,
+        name: lineage.name,
+        status: lineage.status,
+        jobs: lineage.jobs.into_iter().map(lineage_job_response).collect(),
+        artifact_edges: lineage
+            .artifact_edges
+            .into_iter()
+            .map(|e| ArtifactEdgeResponse {
+                from_job: e.from_job,
+                from_output: e.from_output,
+                to_job: e.to_job,
+                to_input: e.to_input,
+            })
+            .collect(),
     }
 }
 
@@ -863,6 +1058,38 @@ async fn get_workflow(
     Json(workflow_to_response(&wf, &state.jobs)).into_response()
 }
 
+async fn get_workflow_lineage(
+    State(state): State<WorkflowApiState>,
+    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    let wf = match state.workflows.get(&id) {
+        Ok(wf) => wf,
+        Err(err) => return workflow_error_response(err),
+    };
+    if let Err(denied) = authz_check(&principal, Action::Read, &workflow_resource(&wf)) {
+        return denied;
+    }
+    let models = state
+        .models
+        .as_deref()
+        .map(|store| LineageModels(store, &principal));
+    let lineage = build_workflow_lineage(
+        &id,
+        &LineageWorkflows(&state.workflows),
+        &LineageJobs(&state.jobs),
+        models.as_ref().map(|m| m as &dyn LineageModelReader),
+    );
+    match lineage {
+        Ok(lineage) => Json(lineage_response(lineage)).into_response(),
+        Err(LineageError::NotFound(id)) => workflow_error_response(WorkflowError::NotFound(id)),
+        Err(err @ LineageError::Models(_)) => {
+            tracing::error!(error = %err, "workflow lineage failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct ListQuery {
     page: Option<usize>,
@@ -1061,6 +1288,9 @@ mod tests {
             events: None,
             event_counters: None,
             backends: Arc::new(Default::default()),
+            models: Some(Arc::new(
+                RegistryStore::open(dir.path().join("registry")).unwrap(),
+            )),
         };
         (dir, state, tokens)
     }
@@ -1254,6 +1484,205 @@ mod tests {
         let other_client = auth_client(&other_token);
         let resp = other_client
             .get(format!("http://{addr}/workflows/wf-1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "not_owner");
+    }
+
+    #[tokio::test]
+    async fn lineage_of_completed_workflow_carries_output_uri_and_model() {
+        use helion_scheduler::record::ArtifactOutputRecord;
+        use helion_scheduler::status::JobStatus;
+
+        let (_dir, state, tokens) = open_state();
+        let workflows = Arc::clone(&state.workflows);
+        let jobs = Arc::clone(&state.jobs);
+        let models = Arc::clone(state.models.as_ref().unwrap());
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let resp = client
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                "wf-1",
+                serde_json::json!([{"name": "train", "command": "echo"}]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+
+        let job_id = workflows.get("wf-1").unwrap().jobs[0]
+            .job_id
+            .clone()
+            .unwrap();
+        let uri = "s3://bucket/jobs/x/model.joblib";
+        jobs.transition(&job_id, JobStatus::Dispatching, Default::default())
+            .unwrap();
+        jobs.transition(&job_id, JobStatus::Running, Default::default())
+            .unwrap();
+        assert!(jobs
+            .set_resolved_outputs(
+                &job_id,
+                vec![ArtifactOutputRecord {
+                    name: "MODEL".to_string(),
+                    uri: uri.to_string(),
+                    size: 0,
+                    sha256: None,
+                }],
+            )
+            .unwrap());
+        jobs.transition(&job_id, JobStatus::Completed, Default::default())
+            .unwrap();
+        workflows.on_job_completed(&job_id, JobStatus::Completed, &jobs);
+        models
+            .register_model(helion_registry::Model {
+                name: "iris-logreg".to_string(),
+                version: "v1".to_string(),
+                uri: uri.to_string(),
+                source_job_id: job_id,
+                owner_principal: "user:alice".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let resp = client
+            .get(format!("http://{addr}/workflows/wf-1/lineage"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["jobs"][0]["status"], "completed");
+        assert_eq!(body["jobs"][0]["outputs"][0]["uri"], uri);
+        assert_eq!(body["jobs"][0]["models_produced"][0]["name"], "iris-logreg");
+        assert!(body["jobs"][0]["finished_at"]
+            .as_str()
+            .unwrap()
+            .contains('T'));
+        assert!(body["artifact_edges"].is_array());
+    }
+
+    #[tokio::test]
+    async fn lineage_lists_only_models_the_caller_may_read() {
+        let (_dir, state, tokens) = open_state();
+        let workflows = Arc::clone(&state.workflows);
+        let models = Arc::clone(state.models.as_ref().unwrap());
+        let alice = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let admin = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&alice)
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                "wf-1",
+                serde_json::json!([{"name": "train", "command": "echo"}]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+
+        let job_id = workflows.get("wf-1").unwrap().jobs[0]
+            .job_id
+            .clone()
+            .unwrap();
+        // The last record predates `owner_principal`: its owner comes from
+        // `created_by`.
+        for (name, owner_principal, created_by) in [
+            ("alice-model", "user:alice", ""),
+            ("bob-model", "user:bob", ""),
+            ("legacy-model", "", "alice"),
+        ] {
+            models
+                .register_model(helion_registry::Model {
+                    name: name.to_string(),
+                    version: "v1".to_string(),
+                    uri: "s3://bucket/model".to_string(),
+                    source_job_id: job_id.clone(),
+                    owner_principal: owner_principal.to_string(),
+                    created_by: created_by.to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        for (token, want) in [
+            (&alice, vec!["alice-model", "legacy-model"]),
+            (&admin, vec!["alice-model", "bob-model", "legacy-model"]),
+        ] {
+            let resp = auth_client(token)
+                .get(format!("http://{addr}/workflows/wf-1/lineage"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            let mut names: Vec<&str> = body["jobs"][0]["models_produced"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["name"].as_str().unwrap())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn lineage_unknown_workflow_is_404() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/workflows/nope/lineage"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+        // An unrouted path also answers 404, but with an empty body.
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "workflow not found");
+    }
+
+    #[tokio::test]
+    async fn lineage_denies_a_non_owning_caller() {
+        let (_dir, state, tokens) = open_state();
+        let owner_token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let other_token = tokens
+            .generate_token("bob", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&owner_token)
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                "wf-1",
+                serde_json::json!([{"name": "a", "command": "echo"}]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+
+        let resp = auth_client(&other_token)
+            .get(format!("http://{addr}/workflows/wf-1/lineage"))
             .send()
             .await
             .unwrap();

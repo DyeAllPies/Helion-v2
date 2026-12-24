@@ -751,6 +751,7 @@ async fn main() -> Result<()> {
         backends: backend_registry.clone(),
     };
     let workflow_state = WorkflowApiState {
+        models: Some(registry_store.clone()),
         workflows: workflows.clone(),
         jobs: jobs.clone(),
         auth: auth_state.clone(),

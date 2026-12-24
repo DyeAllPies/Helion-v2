@@ -8,11 +8,9 @@
 //! Doing the join here (rather than N+1 fan-out from a dashboard caller)
 //! is the same rationale as the Go original's module doc comment.
 //!
-//! **Data-shaping only** — deliberately no HTTP handler. Per the issue
-//! body and the Go file's own comment ("`internal/api/handlers_workflows_lineage.go`
-//! wraps it"), the handler is out of scope here; building it is a separate,
-//! currently-unfiled follow-up to file if/when a caller needs this surface
-//! over the wire.
+//! This module only shapes data. The `GET /workflows/{id}/lineage` handler,
+//! with its access check and JSON shape, is in helion-api's
+//! `workflow_handlers`.
 //!
 //! ## Why traits here, not concrete `&WorkflowStore`/`&JobStore` params
 //!
@@ -23,7 +21,7 @@
 //! that lets this crate stay free of a hard dependency on `helion-registry`
 //! — `helion-scheduler`'s `Cargo.toml` does not (and per the rewrite's
 //! crate-layout plan should not) depend on `helion-registry`, so the
-//! caller (eventually `helion-api`, which already depends on both) is
+//! caller (`helion-api`, which already depends on both) is
 //! responsible for handing in a `&dyn LineageModelReader` backed by a real
 //! `helion_registry::RegistryStore`.
 
@@ -98,6 +96,10 @@ pub struct ArtifactEdge {
 pub enum LineageError {
     #[error("workflow lineage: not found: {0}")]
     NotFound(String),
+    /// Kept apart from `NotFound`: a registry that cannot be read is a
+    /// server fault, not a missing workflow.
+    #[error("workflow lineage: model registry: {0}")]
+    Models(String),
 }
 
 pub type Result<T> = std::result::Result<T, LineageError>;
@@ -179,7 +181,7 @@ pub fn build_workflow_lineage(
 
         if let Some(job_id) = wf_job.job_id.as_deref() {
             if let Some(job) = jobs.get(job_id) {
-                lj.status = format!("{:?}", job.status());
+                lj.status = job.status().as_str().to_string();
                 lj.node_id = job.node_id.clone();
                 lj.error = job.error.clone();
                 lj.pending_diagnostic = job.unschedulable_reason.clone();
@@ -202,7 +204,7 @@ pub fn build_workflow_lineage(
                 if let Some(models) = models {
                     let produced = models
                         .list_by_source_job(job_id)
-                        .map_err(|_| LineageError::NotFound(workflow_id.to_string()))?;
+                        .map_err(LineageError::Models)?;
                     lj.models_produced = produced
                         .into_iter()
                         .map(|m| LineageModelRef {
@@ -337,7 +339,7 @@ mod tests {
         let jobs = FakeJobReader(jobs_map);
 
         let lineage = build_workflow_lineage("wf-1", &workflows, &jobs, None).unwrap();
-        assert_eq!(lineage.jobs[0].status, "Completed");
+        assert_eq!(lineage.jobs[0].status, "completed");
         assert_eq!(lineage.jobs[0].node_id.as_deref(), Some("node-1"));
         assert_eq!(lineage.jobs[0].outputs.len(), 1);
         assert_eq!(lineage.jobs[0].outputs[0].uri, "s3://bucket/out");
@@ -458,6 +460,32 @@ mod tests {
         let lineage = build_workflow_lineage("wf-1", &workflows, &jobs, Some(&models)).unwrap();
         assert_eq!(lineage.jobs[0].models_produced.len(), 1);
         assert_eq!(lineage.jobs[0].models_produced[0].name, "resnet");
+    }
+
+    struct FailingModelReader;
+    impl LineageModelReader for FailingModelReader {
+        fn list_by_source_job(
+            &self,
+            _source_job_id: &str,
+        ) -> std::result::Result<Vec<ProducedModel>, String> {
+            Err("boom".to_string())
+        }
+    }
+
+    #[test]
+    fn model_registry_error_is_not_not_found() {
+        let mut wf_job = WorkflowJob::new("train");
+        wf_job.job_id = Some("wf-1/train".to_string());
+        let wf = Workflow::new("wf-1", "pipeline", "owner", 50, vec![wf_job]);
+        let workflows = FakeWorkflowReader(HashMap::from([("wf-1".to_string(), wf)]));
+        let jobs = FakeJobReader(HashMap::from([(
+            "wf-1/train".to_string(),
+            JobRecord::new("wf-1/train"),
+        )]));
+
+        let err = build_workflow_lineage("wf-1", &workflows, &jobs, Some(&FailingModelReader))
+            .unwrap_err();
+        assert_eq!(err, LineageError::Models("boom".into()));
     }
 
     #[test]

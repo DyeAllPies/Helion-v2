@@ -31,6 +31,25 @@ pub enum JobStatus {
 }
 
 impl JobStatus {
+    /// The lower-case wire name, the same strings the Go API returns.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobStatus::Unknown => "unknown",
+            JobStatus::Pending => "pending",
+            JobStatus::Dispatching => "dispatching",
+            JobStatus::Running => "running",
+            JobStatus::Completed => "completed",
+            JobStatus::Failed => "failed",
+            JobStatus::Timeout => "timeout",
+            JobStatus::Lost => "lost",
+            JobStatus::Retrying => "retrying",
+            JobStatus::Scheduled => "scheduled",
+            JobStatus::Cancelled => "cancelled",
+            JobStatus::Skipped => "skipped",
+            JobStatus::ServeReady => "serve_ready",
+        }
+    }
+
     /// Mirrors `JobStatus.IsTerminal()`. `ServeReady` counts as terminal
     /// even though the underlying service process keeps running — see
     /// `coordinatorpb`'s doc comment on the enum value.

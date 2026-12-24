@@ -10,7 +10,7 @@
 //! `/audit` added in #91, `/metrics` added in #94) covers `/healthz`,
 //! `/readyz`, `/nodes`, `/audit`, `/metrics`.
 //! [`workflow_router`]/
-//! [`WorkflowApiState`] (#89) covers workflow submit/get/list/cancel/retry
+//! [`WorkflowApiState`] (#89) covers workflow submit/get/list/cancel/retry/lineage
 //! (narrower than the Go original — see that module's doc comment for what's
 //! deferred). [`job_router`]/[`JobApiState`] (#88) covers job
 //! submit/get/cancel/patch/list — see `job_handlers`'s module doc comment
