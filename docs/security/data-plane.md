@@ -225,7 +225,14 @@ Per-job stdout/stderr lives in two stores with well-defined roles:
   `HELION_LOGSTORE_RECONCILE`).
 - **BadgerDB `log:` prefix** — short-term live-tail cache. 7 d TTL by
   default; individual entries freed sooner by the reconciler once PG
-  confirms them.
+  confirms them. In the Rust coordinator the cache is the `redb` store in
+  `$HELION_DB_PATH/logs`: a chunk expires 7 days after it is written and is
+  no longer returned from then, and a sweep that runs at start and hourly
+  removes it. The freed space is reused by later writes; the file is not
+  promised to shrink. Chunks written before chunks had an expiry have none:
+  they stay, and are still served, until the reconciler removes them (only if
+  enabled and PostgreSQL confirms them) or the operator stops the coordinator
+  and deletes `$HELION_DB_PATH/logs`, which discards all cached job output.
 
 ### Reconciler safety contract
 
@@ -236,7 +243,7 @@ Per-job stdout/stderr lives in two stores with well-defined roles:
 - PG query errors never cascade into deletions. Next reconciler tick
   retries cleanly.
 - Opt-in via `HELION_LOGSTORE_RECONCILE`. Operators who prefer dual-copy
-  forever leave it off; the Badger TTL still frees space eventually, the
+  forever leave it off; the cache TTL still frees space eventually, the
   PG copy remains permanent.
 - `TestReconciler_ConfirmedAreDeletedUnconfirmedKept`,
   `TestReconciler_PGQueryError_NoDeletes`, and

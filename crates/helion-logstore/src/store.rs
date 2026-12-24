@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use helion_persistence::Store as PersistenceStore;
 use serde::{Deserialize, Serialize};
@@ -66,14 +66,29 @@ pub trait Reconcilable: LogStore {
     ) -> Result<(usize, usize)>;
 }
 
+/// How long a chunk stays in the local cache. It bounds the disk that job
+/// output takes; PostgreSQL, where configured, is the long-term home.
+pub const LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
+
 /// Production [`LogStore`] backed by [`helion_persistence::Store`].
 pub struct PersistentLogStore {
     db: Arc<PersistenceStore>,
+    retention: Duration,
 }
 
 impl PersistentLogStore {
     pub fn new(db: Arc<PersistenceStore>) -> Self {
-        Self { db }
+        Self {
+            db,
+            retention: LOG_RETENTION,
+        }
+    }
+
+    /// Replaces [`LOG_RETENTION`], so that expiry can be seen without waiting
+    /// a week.
+    pub fn with_retention(mut self, retention: Duration) -> Self {
+        self.retention = retention;
+        self
     }
 }
 
@@ -81,7 +96,7 @@ impl LogStore for PersistentLogStore {
     fn append(&self, entry: LogEntry) -> Result<()> {
         let key = helion_persistence::log_key(&entry.job_id, entry.seq);
         let data = serde_json::to_vec(&entry)?;
-        self.db.put_raw(&key, &data)?;
+        self.db.put_raw_with_ttl(&key, &data, self.retention)?;
         Ok(())
     }
 
@@ -340,6 +355,21 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].data, "hello");
         assert_eq!(entries[1].data, "world");
+    }
+
+    #[test]
+    fn persistent_chunk_expires_after_retention() {
+        let (_dir, s) = open_temp_persistent();
+        let s = s.with_retention(Duration::from_millis(50));
+        s.append(entry("j1", 1, "hello")).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(s.get("j1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn persistent_new_retains_for_seven_days() {
+        let (_dir, s) = open_temp_persistent();
+        assert_eq!(s.retention, Duration::from_secs(604800));
     }
 
     #[test]

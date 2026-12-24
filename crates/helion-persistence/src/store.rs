@@ -9,6 +9,10 @@ use crate::error::{Error, Result};
 
 const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
 
+/// Removals per write transaction in [`Store::run_gc`]: `redb` has one writer
+/// at a time, so a large backlog is split to let appends in between.
+const GC_BATCH: usize = 500;
+
 /// A thin, typed wrapper around an embedded `redb` database.
 ///
 /// `redb` (unlike BadgerDB) has no built-in TTL, so entries are encoded with
@@ -201,31 +205,53 @@ impl Store {
         self.put(&key, event)
     }
 
-    /// Sweeps and removes entries whose TTL has elapsed.
+    /// Sweeps and removes entries whose TTL has elapsed, returning how many
+    /// it removed.
     ///
     /// `redb` does not auto-evict expired entries the way BadgerDB's value-log
     /// GC does, so this performs the sweep directly rather than tuning a
-    /// discard ratio.
-    pub fn run_gc(&self) -> Result<()> {
+    /// discard ratio. It runs on a timer beside live writers, so the scan uses
+    /// a read transaction, and a write transaction is taken only when there is
+    /// something to remove, for at most `GC_BATCH` keys at a time.
+    pub fn run_gc(&self) -> Result<usize> {
         self.with_db(|db| {
-            let txn = db.begin_write().map_err(Box::new)?;
-            {
-                let mut table = txn.open_table(TABLE).map_err(Box::new)?;
-                let expired: Vec<Vec<u8>> = table
-                    .iter()
-                    .map_err(Box::new)?
-                    .filter_map(|entry| {
-                        let (key, value) = entry.ok()?;
-                        let (expires_at, _) = decode_entry(value.value());
-                        is_expired(expires_at).then(|| key.value().to_vec())
-                    })
-                    .collect();
-                for key in expired {
-                    table.remove(key.as_slice()).map_err(Box::new)?;
+            let expired: Vec<Vec<u8>> = {
+                let txn = db.begin_read().map_err(Box::new)?;
+                let table = match txn.open_table(TABLE) {
+                    Ok(t) => t,
+                    Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+                    Err(e) => return Err(Box::new(e).into()),
+                };
+                let mut keys = Vec::new();
+                for entry in table.iter().map_err(Box::new)? {
+                    let (key, value) = entry.map_err(Box::new)?;
+                    if is_expired(decode_entry(value.value()).0) {
+                        keys.push(key.value().to_vec());
+                    }
                 }
+                keys
+            };
+
+            let mut removed = 0;
+            for batch in expired.chunks(GC_BATCH) {
+                let txn = db.begin_write().map_err(Box::new)?;
+                {
+                    let mut table = txn.open_table(TABLE).map_err(Box::new)?;
+                    for key in batch {
+                        // The key may have been rewritten since the read.
+                        let still_expired = table
+                            .get(key.as_slice())
+                            .map_err(Box::new)?
+                            .is_some_and(|v| is_expired(decode_entry(v.value()).0));
+                        if still_expired {
+                            table.remove(key.as_slice()).map_err(Box::new)?;
+                            removed += 1;
+                        }
+                    }
+                }
+                txn.commit().map_err(Box::new)?;
             }
-            txn.commit().map_err(Box::new)?;
-            Ok(())
+            Ok(removed)
         })
     }
 }

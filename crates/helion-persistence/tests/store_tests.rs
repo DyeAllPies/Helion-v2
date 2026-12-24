@@ -5,9 +5,10 @@
 //! A local `StringValue` proto message stands in for the real `helionpb`
 //! messages, exactly as `wrapperspb.StringValue` did in the Go suite.
 
-use std::time::Duration;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
-use helion_persistence::{Error, Store};
+use helion_persistence::{Error, Store, Sweeper};
 
 /// Stand-in proto message for tests — plays the role `wrapperspb.StringValue`
 /// played in the Go suite (a real, fully-generated proto message, not a
@@ -319,6 +320,43 @@ fn open_invalid_path_returns_error() {
 fn run_gc_on_idle_store_is_not_an_error() {
     let (_dir, s) = open_fresh();
     s.run_gc().expect("run_gc");
+}
+
+#[test]
+fn run_gc_removes_only_expired_entries() {
+    let (_dir, s) = open_fresh();
+    s.put_raw(b"permanent", b"a").expect("put");
+    s.put_raw_with_ttl(b"live", b"b", Duration::from_secs(3600))
+        .expect("put live");
+    s.put_raw_with_ttl(b"stale", b"c", Duration::from_millis(1))
+        .expect("put stale");
+    std::thread::sleep(Duration::from_millis(20));
+
+    assert_eq!(s.run_gc().expect("first run_gc"), 1);
+    assert_eq!(s.run_gc().expect("second run_gc"), 0);
+    assert_eq!(s.get_raw(b"permanent").expect("permanent"), b"a");
+    assert_eq!(s.get_raw(b"live").expect("live"), b"b");
+}
+
+#[test]
+fn sweeper_sweeps_again_on_its_interval() {
+    let (_dir, s) = open_fresh();
+    let s = Arc::new(s);
+    let (tx, rx) = mpsc::channel();
+    let swept = s.clone();
+    let _sweeper = Sweeper::spawn(Duration::from_millis(10), move || {
+        let _ = tx.send(swept.run_gc().unwrap());
+    });
+    let limit = Duration::from_secs(5);
+    rx.recv_timeout(limit).expect("first sweep");
+
+    s.put_raw_with_ttl(b"stale", b"c", Duration::from_millis(1))
+        .expect("put stale");
+
+    let started = Instant::now();
+    while rx.recv_timeout(limit).expect("a later sweep") != 1 {
+        assert!(started.elapsed() < limit, "no sweep removed the entry");
+    }
 }
 
 #[test]

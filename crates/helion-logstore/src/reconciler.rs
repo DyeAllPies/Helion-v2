@@ -12,7 +12,8 @@
 //!   3. `min_age` keeps us from racing the sink's batched flush.
 //!   4. The whole loop is opt-in: callers only [`spawn`] it when
 //!      reconciliation is enabled; the store's own TTL still frees space
-//!      eventually if it's never started.
+//!      eventually if it's never started. Chunks written before chunks had
+//!      an expiry have none.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

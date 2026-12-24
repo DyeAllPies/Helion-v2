@@ -610,6 +610,12 @@ impl NodeRegistry {
         self.persistence.ping()
     }
 
+    /// Removes expired node records from the underlying store, which holds
+    /// them with a TTL but does not evict them itself.
+    pub fn sweep_expired(&self) -> helion_persistence::Result<usize> {
+        self.persistence.run_gc()
+    }
+
     /// Closes the underlying store: every later store write fails. It lets a
     /// test see a failed save.
     pub fn close_store(&self) -> helion_persistence::Result<()> {

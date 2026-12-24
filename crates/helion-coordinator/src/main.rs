@@ -10,7 +10,8 @@
 //!   HTTP API server (axum, mounting helion-api's already-ported REST
 //!     routers)
 //!   Background tasks: node-prune loop, job dispatch loop, optional
-//!     log-store reconciler loop (gated on `HELION_LOGSTORE_RECONCILE`)
+//!     log-store reconciler loop (gated on `HELION_LOGSTORE_RECONCILE`),
+//!     expiry sweep of the stores holding TTL entries (at start, then hourly)
 //!   Root token rotation on startup
 //!   Optional analytics pipeline, gated on `HELION_ANALYTICS_DSN`
 //!   Graceful shutdown on SIGINT/SIGTERM
@@ -256,6 +257,17 @@ async fn coordinator_renewal_loop(
 }
 
 const AUDIT_RETENTION: Duration = Duration::from_secs(90 * 24 * 3600);
+const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// A failed sweep only delays reclaiming space, so it is logged and the next
+/// one retries.
+fn report_sweep(store: &str, swept: helion_persistence::Result<usize>) {
+    match swept {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(store, removed, "removed expired entries"),
+        Err(err) => tracing::warn!(store, error = %err, "expiry sweep failed"),
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -438,7 +450,8 @@ async fn main() -> Result<()> {
     // ── Auth: token manager + root-token rotation ───────────────────────
     let auth_store_for_admin = auth_store.clone();
     let token_manager = Arc::new(
-        TokenManager::new(auth_store, secret_ring.clone()).context("create token manager")?,
+        TokenManager::new(auth_store.clone(), secret_ring.clone())
+            .context("create token manager")?,
     );
 
     let root_token = if cfg.rotate_token {
@@ -458,7 +471,8 @@ async fn main() -> Result<()> {
     // ── Audit log ─────────────────────────────────────────────────────
     let audit_store = Arc::new(Store::open(db_root.join("audit")).context("open audit store")?);
     let audit = Arc::new(
-        AuditLogger::new(audit_store, Some(AUDIT_RETENTION)).with_signer(audit_signer.clone()),
+        AuditLogger::new(audit_store.clone(), Some(AUDIT_RETENTION))
+            .with_signer(audit_signer.clone()),
     );
     match &audit_signer {
         Some(signer) => {
@@ -638,6 +652,23 @@ async fn main() -> Result<()> {
 
     // The gRPC server, the REST log route and the reconciler share one handle: redb opens a file once per process.
     let log_store_db = Arc::new(Store::open(db_root.join("logs")).context("open log store")?);
+
+    // Expired entries are only hidden at read time; this frees their space.
+    let expiry_sweeper = {
+        let stores = [
+            ("auth", auth_store.clone()),
+            ("audit", audit_store.clone()),
+            ("upload-tokens", upload_tokens_store.clone()),
+            ("logs", log_store_db.clone()),
+        ];
+        let registry = registry.clone();
+        helion_persistence::Sweeper::spawn(EXPIRY_SWEEP_INTERVAL, move || {
+            for (name, store) in &stores {
+                report_sweep(name, store.run_gc());
+            }
+            report_sweep("nodes", registry.sweep_expired());
+        })
+    };
 
     let coordinator_server = CoordinatorServer::new(jobs.clone())
         .with_audit(audit.clone())
@@ -1210,6 +1241,7 @@ async fn main() -> Result<()> {
     webhook_task.abort();
     daily_root_task.abort();
     renewal_task.abort();
+    drop(expiry_sweeper);
     if let Some(handle) = reconciler_handle {
         handle.stop().await;
     }

@@ -7,6 +7,7 @@
 mod error;
 mod keys;
 mod store;
+mod sweeper;
 
 pub use error::{Error, Result};
 pub use keys::{
@@ -19,3 +20,4 @@ pub use keys::{
     PREFIX_TOKENS, PREFIX_WEBHOOKS, PREFIX_WORKFLOWS,
 };
 pub use store::Store;
+pub use sweeper::Sweeper;
