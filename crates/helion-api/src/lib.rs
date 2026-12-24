@@ -70,8 +70,7 @@
 //! `JobStore` for pending jobs, workflow-eligibility gating, node
 //! selection, and firing [`GrpcNodeDispatcher`] (or any other
 //! `NodeDispatcher`) — see that module's doc comment for what's deferred
-//! (artifact resolution, event-bus publishing, per-tick usage refresh,
-//! retry backoff windows).
+//! (artifact resolution, event-bus publishing, per-tick usage refresh).
 
 mod admin_handlers;
 mod analytics_handlers;

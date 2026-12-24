@@ -12,6 +12,9 @@
 //! jobs are submitted bigger request first; node jobs keep their order. A
 //! pending job that already holds a backend handle is never submitted again.
 //!
+//! A retried job stays pending, and out of every pass, until its
+//! `retry_after_nanos`.
+//!
 //! Artifact-reference resolution (#231): `dispatch_pending` rewrites each
 //! `from:` input of a pending job to the completed upstream's uri and sha256
 //! (`ResolveJobInputs`, `UpdateResolvedInputs`) before the job is split into
@@ -31,10 +34,6 @@
 //!   `job.completed`/`job.failed` re-trigger** (#111): now wired — see
 //!   [`DispatchLoop::with_event_bus`]. `tracing` spans remain alongside the
 //!   publish calls, not as a substitute for them.
-//! - **Retry backoff window**: `JobStore::retry_if_eligible` computes a
-//!   delay but does not yet persist a `retry_after` timestamp onto
-//!   `JobRecord` for this loop to check before re-picking a retrying job
-//!   (see that method in `store.rs`) — out of scope here.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -947,6 +946,9 @@ impl DispatchLoop {
         // Backend jobs are re-ordered among their own slots (bigger request
         // first within equal priority); node jobs and their slots stay put.
         let mut pending = self.jobs.pending_by_priority();
+        // A retried job waits out its delay; a later tick picks it up.
+        let now = std::time::SystemTime::now();
+        pending.retain(|job| job.retry_due(now));
         let is_backend = |j: &helion_scheduler::record::JobRecord| {
             j.spec.as_ref().is_some_and(|s| !s.backend.is_empty())
         };
@@ -1580,6 +1582,84 @@ mod tests {
         let record = jobs.get("j1").unwrap();
         assert_eq!(record.status(), JobStatus::Dispatching);
         assert_eq!(record.node_id.as_deref(), Some("n1"));
+    }
+
+    #[tokio::test]
+    async fn waiting_retry_is_skipped_and_the_next_job_dispatches() {
+        use helion_scheduler::retry::{Backoff, RetryPolicy};
+
+        let jobs = new_store();
+        let mut record = JobRecord::new("j1");
+        record.retry_policy = Some(
+            RetryPolicy {
+                max_attempts: 2,
+                backoff: Backoff::None,
+                initial_delay_ms: 60_000,
+                max_delay_ms: 60_000,
+                jitter: false,
+            }
+            .into(),
+        );
+        jobs.submit_record(record).unwrap();
+        for status in [JobStatus::Dispatching, JobStatus::Failed] {
+            jobs.transition("j1", status, TransitionOptions::default())
+                .unwrap();
+        }
+        assert!(jobs.retry_if_eligible("j1", 0.0));
+        jobs.submit_record(JobRecord::new("ready")).unwrap();
+
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let loop_ = DispatchLoop::new(
+            jobs.clone(),
+            scheduler,
+            dispatcher.clone() as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        );
+
+        loop_.dispatch_pending().await;
+        wait_until("a send", || !dispatcher.calls.lock().unwrap().is_empty()).await;
+
+        assert_eq!(*dispatcher.calls.lock().unwrap(), vec!["ready"]);
+        assert_eq!(jobs.get("j1").unwrap().status(), JobStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn waiting_retry_is_dispatched_by_the_tick_once_due() {
+        let jobs = new_store();
+        let not_before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64
+            + 200_000_000;
+        let mut record = JobRecord::new("j1");
+        record.retry_after_nanos = Some(not_before);
+        jobs.submit_record(record).unwrap();
+
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let loop_ = Arc::new(DispatchLoop::new(
+            jobs.clone(),
+            scheduler,
+            Arc::new(RecordingDispatcher::default()) as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_millis(10),
+        ));
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(loop_.run(shutdown_rx));
+
+        wait_until("the dispatch", || {
+            jobs.get("j1").unwrap().dispatched_at_nanos.is_some()
+        })
+        .await;
+        assert!(jobs.get("j1").unwrap().dispatched_at_nanos.unwrap() >= not_before);
+
+        shutdown.send(true).unwrap();
+        run.await.unwrap();
     }
 
     #[tokio::test]

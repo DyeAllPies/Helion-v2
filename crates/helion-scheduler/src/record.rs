@@ -444,6 +444,12 @@ pub struct JobRecord {
     /// `Dispatching`; an older record gets one at its next `Dispatching`.
     #[prost(int64, optional, tag = "21")]
     pub run_id: Option<i64>,
+    /// When a retried job may be dispatched again, in Unix nanoseconds: set by
+    /// the retry from the policy's delay, stored so the wait survives a restart,
+    /// cleared by a re-run. `None` for a job that never retried and for records
+    /// written before this field existed.
+    #[prost(int64, optional, tag = "22")]
+    pub retry_after_nanos: Option<i64>,
 }
 
 impl JobRecord {
@@ -483,6 +489,7 @@ impl JobRecord {
             backend_finished: false,
             stage_dir: None,
             run_id: None,
+            retry_after_nanos: None,
         }
     }
 
@@ -510,6 +517,11 @@ impl JobRecord {
 
     pub fn retry_policy(&self) -> Option<RetryPolicy> {
         self.retry_policy.clone().map(Into::into)
+    }
+
+    /// Whether the retry wait, if there is one, is over at `now`.
+    pub fn retry_due(&self, now: std::time::SystemTime) -> bool {
+        !matches!(self.retry_after_nanos, Some(t) if t > system_time_to_nanos(now))
     }
 
     /// Decodes [`Self::shares`] back into [`Share`]s.
@@ -595,6 +607,17 @@ mod tests {
         let bytes = r.encode_to_vec();
         let decoded = JobRecord::decode(bytes.as_slice()).expect("decode");
         assert_eq!(decoded.owner_principal, "user:alice");
+    }
+
+    #[test]
+    fn record_without_retry_after_is_due_at_once() {
+        // An unset optional field is not on the wire, which is the shape of a
+        // record written before the field existed.
+        let bytes = JobRecord::new("job-old").encode_to_vec();
+        let decoded = JobRecord::decode(bytes.as_slice()).expect("decode");
+
+        assert_eq!(decoded.retry_after_nanos, None);
+        assert!(decoded.retry_due(std::time::SystemTime::now()));
     }
 
     #[test]

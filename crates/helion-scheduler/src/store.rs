@@ -647,6 +647,7 @@ impl JobStore {
         job.finished_at_nanos = None;
         job.error = None;
         job.exit_code = 0;
+        job.retry_after_nanos = None;
 
         let key = helion_persistence::job_key(id);
         if let Err(err) = self.persist_job(&key, job) {
@@ -714,6 +715,9 @@ impl JobStore {
         job.cpu_time_us = None;
         job.finished_at_nanos = None;
         job.error = None;
+        let retry_after =
+            now_nanos().saturating_add(i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX));
+        job.retry_after_nanos = Some(retry_after);
 
         let key = helion_persistence::job_key(id);
         if let Err(err) = self.persist_job(&key, job) {
@@ -738,13 +742,12 @@ impl JobStore {
         // so the payload carries raw Unix nanos instead. Subscribers that
         // need a wall-clock string format client-side; the value is the
         // same instant either way.
-        let next_retry_at_nanos = now_nanos() + delay.as_nanos() as i64;
         self.publish(Event::new(
             topics::JOB_RETRYING,
             json!({
                 "job_id": id,
                 "attempt": attempt,
-                "next_retry_at_nanos": next_retry_at_nanos,
+                "next_retry_at_nanos": retry_after,
             }),
         ));
         true
@@ -1645,6 +1648,57 @@ mod tests {
         assert!(got.error.is_none());
     }
 
+    const RETRY_WAIT_NANOS: i64 = 60_000_000_000;
+
+    /// Fails job `id` once and retries it under a policy with a 60 s wait.
+    fn retry_with_a_long_wait(store: &JobStore, id: &str) {
+        let policy = RetryPolicy {
+            max_attempts: 2,
+            backoff: crate::retry::Backoff::None,
+            initial_delay_ms: 60_000,
+            max_delay_ms: 60_000,
+            jitter: false,
+        };
+        submit_with_policy(store, id, policy);
+        for status in [JobStatus::Dispatching, JobStatus::Failed] {
+            store
+                .transition(id, status, TransitionOptions::default())
+                .unwrap();
+        }
+        assert!(store.retry_if_eligible(id, 0.0));
+    }
+
+    #[test]
+    fn retry_wait_is_stored_and_survives_a_restart() {
+        let (dir, store) = open_temp();
+        let before = now_nanos();
+        retry_with_a_long_wait(&store, "job-wait");
+        let after = now_nanos();
+
+        let stored = store.get("job-wait").unwrap().retry_after_nanos;
+        let at = stored.expect("the retry stores its not-before time");
+        assert!(at >= before + RETRY_WAIT_NANOS && at <= after + RETRY_WAIT_NANOS);
+
+        drop(store);
+        let reopened = JobStore::open(dir.path().join("db")).expect("reopen");
+        reopened.restore().unwrap();
+        assert_eq!(reopened.get("job-wait").unwrap().retry_after_nanos, stored);
+    }
+
+    #[test]
+    fn rerun_after_a_cancel_during_the_retry_wait_does_not_wait() {
+        let (_dir, store) = open_temp();
+        retry_with_a_long_wait(&store, "job-rerun");
+        assert!(store.get("job-rerun").unwrap().retry_after_nanos.is_some());
+
+        let cancelled = store.cancel_job("job-rerun", "test").unwrap();
+        assert_eq!(cancelled.status(), JobStatus::Cancelled);
+
+        let rerun = store.reset_for_rerun("job-rerun").unwrap();
+        assert_eq!(rerun.retry_after_nanos, None);
+        assert!(rerun.retry_due(SystemTime::now()));
+    }
+
     #[test]
     fn retry_if_eligible_false_when_attempts_exhausted() {
         let (_dir, store) = open_temp();
@@ -2099,6 +2153,9 @@ mod tests {
         let evt = sub.recv().await.expect("expected job.retrying");
         assert_eq!(evt.topic, "job.retrying");
         assert_eq!(evt.data["attempt"], 2);
+        let stored = store.get("job-retry-evt").unwrap().retry_after_nanos;
+        assert_eq!(evt.data["next_retry_at_nanos"].as_i64(), stored);
+        assert!(stored.is_some());
     }
 
     #[test]

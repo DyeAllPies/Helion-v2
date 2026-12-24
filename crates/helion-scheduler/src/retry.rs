@@ -100,9 +100,14 @@ pub fn next_retry_delay(
     };
 
     let base = Duration::from_millis(initial_delay_ms);
+    // Saturating: the delays accept any u64 and attempts reach 100, and an
+    // overflow here would panic before the cap below could apply.
     let mut delay = match policy.backoff {
-        Backoff::Linear => base * attempt,
-        Backoff::Exponential => base * (1u32 << (attempt.saturating_sub(1))),
+        Backoff::Linear => base.saturating_mul(attempt),
+        Backoff::Exponential => base.saturating_mul(
+            1u32.checked_shl(attempt.saturating_sub(1))
+                .unwrap_or(u32::MAX),
+        ),
         Backoff::None => base,
     };
 
@@ -115,7 +120,7 @@ pub fn next_retry_delay(
         // 0-25% jitter to prevent thundering herd; jitter_fraction in
         // [0.0, 1.0) maps onto that range like Go's rand.Int63n(delay/4).
         let jitter = delay.mul_f64(0.25 * jitter_fraction.clamp(0.0, 1.0));
-        delay += jitter;
+        delay = delay.saturating_add(jitter);
     }
 
     delay
@@ -278,6 +283,29 @@ mod tests {
         };
         // 10s * 16 = 160s, capped at 15s.
         assert_eq!(next_retry_delay(Some(&p), 5, 0.0), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn next_retry_delay_never_overflows() {
+        let cap = Duration::from_secs(60);
+        let mut p = RetryPolicy {
+            backoff: Backoff::Exponential,
+            initial_delay_ms: u64::MAX,
+            max_delay_ms: 60000,
+            jitter: false,
+            ..Default::default()
+        };
+        for attempt in [2, 33, 34, 100] {
+            assert_eq!(next_retry_delay(Some(&p), attempt, 0.0), cap);
+        }
+        p.backoff = Backoff::Linear;
+        assert_eq!(next_retry_delay(Some(&p), 100, 0.0), cap);
+
+        p.backoff = Backoff::Exponential;
+        p.initial_delay_ms = 1000;
+        for attempt in [33, 100] {
+            assert_eq!(next_retry_delay(Some(&p), attempt, 0.0), cap);
+        }
     }
 
     #[test]
