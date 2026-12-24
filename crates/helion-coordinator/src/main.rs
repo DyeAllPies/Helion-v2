@@ -636,6 +636,9 @@ async fn main() -> Result<()> {
     // receiver for each accepted connection.
     let (grpc_cfg_tx, grpc_cfg_rx) = tokio::sync::watch::channel(grpc_tls_cfg);
 
+    // The gRPC server, the REST log route and the reconciler share one handle: redb opens a file once per process.
+    let log_store_db = Arc::new(Store::open(db_root.join("logs")).context("open log store")?);
+
     let coordinator_server = CoordinatorServer::new(jobs.clone())
         .with_audit(audit.clone())
         .with_workflows(workflows.clone())
@@ -645,7 +648,10 @@ async fn main() -> Result<()> {
         // Mirrors Go's ratelimit.NewNodeLimiter() default (DefaultRateLimit
         // = 10 rps, burst == rate).
         .with_heartbeat_rate_limiter(Arc::new(helion_api::RateLimiter::new(10.0, 10.0)))
-        .with_join_policy(cfg.join_policy.clone());
+        .with_join_policy(cfg.join_policy.clone())
+        .with_log_store(Arc::new(helion_logstore::PersistentLogStore::new(
+            log_store_db.clone(),
+        )));
 
     // Once, before the listener binds. No line carries the token.
     match &cfg.join_policy {
@@ -829,9 +835,6 @@ async fn main() -> Result<()> {
         // Go's tokenIssueRate/tokenIssueBurst (middleware.go): 1/sec, burst 5.
         token_issue_limiter: Arc::new(RateLimiter::new(1.0, 5.0)),
     };
-
-    // The REST log route and the reconciler share one handle: redb opens a file once per process.
-    let log_store_db = Arc::new(Store::open(db_root.join("logs")).context("open log store")?);
 
     // ── Optional analytics pipeline ─────────────────────────────────────
     // `Sink::start` spawns a background task subscribed to the event bus.

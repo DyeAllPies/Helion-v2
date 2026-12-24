@@ -18,10 +18,10 @@
 //!
 //! Also deferred, tracked by the Phase-4/Phase-6 follow-ups already filed:
 //! `Runtime` stamping on `TransitionOptions` (#84), and
-//! durable log storage / dashboard websocket fan-out for `StreamLogs` (#86 —
-//! no `internal/api` REST/WebSocket surface exists in Rust yet to fan out
-//! to). `StreamLogs` here drains and acks the stream so a node's call
-//! doesn't fail, without yet persisting chunks anywhere. ML-DSA cert
+//! dashboard websocket fan-out for `StreamLogs` (#86). `StreamLogs` stores
+//! each chunk in the log store, which `GET /jobs/{id}/logs` reads;
+//! `/ws/jobs/{id}/logs` is still a stub (as in Go) and no `job.log` event is
+//! published. ML-DSA cert
 //! verification and coordinator-signed cert issuance for `Register`
 //! (#134) now happen inside `NodeRegistry::register` when a `CA` is wired
 //! via `NodeRegistry::set_ca` — this method only forwards
@@ -42,10 +42,12 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use helion_audit::{EventType, Logger as AuditLogger};
 use helion_authz::Principal;
 use helion_events::{topics, EventBus};
+use helion_logstore::{LogEntry, LogStore};
 use helion_pqcrypto::join_token;
 use helion_proto::coordinator_service_server::CoordinatorService;
 use helion_proto::{
@@ -132,6 +134,9 @@ pub struct CoordinatorServer {
     heartbeat_rate_limiter: Option<Arc<RateLimiter>>,
     /// Who may enrol a NEW node id (#218). Defaults to `Closed`.
     join_policy: JoinPolicy,
+    /// Where `StreamLogs` chunks go. `None` drops them with a warning, for
+    /// the same reason `audit` is optional.
+    log_store: Option<Arc<dyn LogStore>>,
 }
 
 impl CoordinatorServer {
@@ -148,12 +153,20 @@ impl CoordinatorServer {
             next_generation: Arc::new(AtomicU64::new(0)),
             heartbeat_rate_limiter: None,
             join_policy: JoinPolicy::Closed,
+            log_store: None,
         }
     }
 
     /// Sets who may enrol a new node id (#218). Without it no new node can register.
     pub fn with_join_policy(mut self, policy: JoinPolicy) -> Self {
         self.join_policy = policy;
+        self
+    }
+
+    /// Sets where `StreamLogs` chunks are stored. It must be the store the
+    /// REST log route reads, or that route stays empty.
+    pub fn with_log_store(mut self, store: Arc<dyn LogStore>) -> Self {
+        self.log_store = Some(store);
         self
     }
 
@@ -833,10 +846,21 @@ impl CoordinatorService for CoordinatorServer {
         Ok(Response::new(Ack { ok: true }))
     }
 
-    /// Mirrors `Server.StreamLogs`'s drain loop. Durable storage and
-    /// dashboard fan-out are #86's scope (no log store/websocket surface
-    /// exists in Rust yet); this drains the stream and acks so the node's
-    /// RPC succeeds rather than hanging or erroring.
+    /// Mirrors `Server.StreamLogs`: stores each chunk and acks the stream.
+    /// `/ws/jobs/{id}/logs` is still a stub (as in Go) and no `job.log`
+    /// event is published.
+    ///
+    /// A chunk is accepted only for a job pinned to the certificate's node,
+    /// whether or not a store is wired. The job's status is deliberately not
+    /// checked: the node sends logs after `ReportResult`, so a job that is
+    /// not retried is normally terminal, and terminal transitions keep
+    /// `node_id` (only retry, rerun and requeue clear it). A retry unpins
+    /// the job before the report is acked, so a retried attempt's output is
+    /// refused until the job is dispatched again. If the same node gets it
+    /// first, that output is stored under the job's id.
+    ///
+    /// Secrets are scrubbed before the write so no plaintext reaches disk.
+    /// A failed write is logged and the stream still acked.
     async fn stream_logs(
         &self,
         request: Request<Streaming<LogChunk>>,
@@ -855,13 +879,77 @@ impl CoordinatorService for CoordinatorServer {
                     "certificate does not match node_id",
                 ));
             }
-            tracing::debug!(
-                job_id = %chunk.job_id,
-                node_id = %chunk.node_id,
-                seq = chunk.seq,
-                bytes = chunk.data.len(),
-                "log chunk received"
-            );
+            let job = self.jobs.get(&chunk.job_id).map_err(store_err_to_status)?;
+            match &job.node_id {
+                Some(pinned) if pinned == &cn => {}
+                Some(_) => {
+                    if let Some(audit) = &self.audit {
+                        let violation =
+                            audit.log_security_violation(&cn, &chunk.job_id, "node_id_mismatch");
+                        if let Err(err) = violation {
+                            tracing::warn!(error = %err, "audit node_id mismatch failed");
+                        }
+                    }
+                    tracing::warn!(
+                        job_id = %chunk.job_id,
+                        node_id = %cn,
+                        "log chunk for a job pinned to another node"
+                    );
+                    return Err(Status::permission_denied(
+                        "job is not assigned to this node",
+                    ));
+                }
+                // No audit, since this is no violation: a retry unpins the job
+                // before the node's report is acked and the node sends logs
+                // after that ack, so a retried attempt's output is refused
+                // here until the job is dispatched again.
+                None => {
+                    tracing::warn!(
+                        job_id = %chunk.job_id,
+                        node_id = %cn,
+                        "log chunk for a job not assigned to any node"
+                    );
+                    return Err(Status::permission_denied(
+                        "job is not assigned to this node",
+                    ));
+                }
+            }
+            if chunk.data.is_empty() {
+                continue;
+            }
+            let Some(log_store) = &self.log_store else {
+                tracing::warn!(
+                    job_id = %chunk.job_id,
+                    seq = chunk.seq,
+                    "no log store wired, dropping log chunk"
+                );
+                continue;
+            };
+            let mut data = String::from_utf8_lossy(&chunk.data).into_owned();
+            if let Some(spec) = job.spec.as_ref().filter(|s| !s.secret_keys.is_empty()) {
+                data = helion_logstore::scrub_chunk(
+                    &data,
+                    &crate::log_handlers::collect_secret_values(&spec.env, &spec.secret_keys),
+                );
+            }
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or_default();
+            let stored = log_store.append(LogEntry {
+                job_id: chunk.job_id.clone(),
+                seq: chunk.seq,
+                data,
+                timestamp,
+            });
+            if let Err(err) = stored {
+                tracing::warn!(
+                    job_id = %chunk.job_id,
+                    seq = chunk.seq,
+                    error = %err,
+                    "failed to store log chunk"
+                );
+            }
         }
         Ok(Response::new(Ack { ok: true }))
     }
@@ -1757,6 +1845,7 @@ mod tests {
         use helion_proto::coordinator_service_server::CoordinatorServiceServer;
 
         let (_dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
         let server = CoordinatorServer::new(jobs);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1800,6 +1889,166 @@ mod tests {
         ];
         let resp = client
             .stream_logs(tokio_stream::iter(chunks))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.ok);
+    }
+
+    fn chunk(job_id: &str, seq: u64, data: &[u8]) -> LogChunk {
+        LogChunk {
+            job_id: job_id.into(),
+            node_id: "node-1".into(),
+            data: data.to_vec(),
+            seq,
+            sent_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_logs_stores_chunks_readable_over_rest() {
+        let (dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        for status in [Status_::Running, Status_::Completed] {
+            jobs.transition("job-1", status, TransitionOptions::default())
+                .unwrap();
+        }
+        let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let server = CoordinatorServer::new(jobs.clone()).with_log_store(logs.clone());
+        let mut client = serve_heartbeat(server).await;
+
+        let chunks = vec![chunk("job-1", 1, b"out"), chunk("job-1", 2, b"err")];
+        let resp = client
+            .stream_logs(tokio_stream::iter(chunks))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.ok);
+
+        let auth_store =
+            Arc::new(helion_persistence::Store::open(dir.path().join("auth-db")).expect("open"));
+        let tokens = Arc::new(helion_auth::TokenManager::new(auth_store, None).unwrap());
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let app = crate::log_handlers::router(crate::log_handlers::LogApiState {
+            jobs,
+            auth: crate::auth::AuthState {
+                tokens,
+                groups: None,
+            },
+            log_store: logs,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let body: serde_json::Value = reqwest::Client::new()
+            .get(format!("http://{addr}/jobs/job-1/logs"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["entries"][0]["seq"], 1);
+        assert_eq!(body["entries"][0]["data"], "out");
+        assert_eq!(body["entries"][1]["seq"], 2);
+        assert_eq!(body["entries"][1]["data"], "err");
+    }
+
+    #[tokio::test]
+    async fn stream_logs_scrubs_secrets_before_storing() {
+        let (_dir, jobs) = open_store();
+        let record = helion_scheduler::record::JobRecord::new("job-1").with_spec(
+            helion_scheduler::record::JobSpec {
+                env: HashMap::from([("TOKEN".to_string(), "s3cret".to_string())]),
+                secret_keys: vec!["TOKEN".to_string()],
+                ..Default::default()
+            },
+        );
+        jobs.submit_record(record).unwrap();
+        jobs.transition(
+            "job-1",
+            Status_::Dispatching,
+            TransitionOptions {
+                node_id: Some("node-1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let server = CoordinatorServer::new(jobs).with_log_store(logs.clone());
+        let mut client = serve_heartbeat(server).await;
+
+        client
+            .stream_logs(tokio_stream::iter(vec![chunk("job-1", 1, b"token=s3cret")]))
+            .await
+            .unwrap();
+
+        let entries = logs.get("job-1").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].data.contains("[REDACTED]"));
+        assert!(!entries[0].data.contains("s3cret"));
+    }
+
+    #[tokio::test]
+    async fn stream_logs_refuses_a_job_not_pinned_to_the_caller() {
+        let (dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-other", "node-2");
+        jobs.submit("job-unpinned").unwrap();
+        let audit = open_audit(dir.path());
+        let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let server = CoordinatorServer::new(jobs)
+            .with_audit(audit.clone())
+            .with_log_store(logs.clone());
+        let mut client = serve_heartbeat(server).await;
+
+        for (job_id, code) in [
+            ("job-other", tonic::Code::PermissionDenied),
+            ("job-unpinned", tonic::Code::PermissionDenied),
+            ("job-unknown", tonic::Code::NotFound),
+        ] {
+            let err = client
+                .stream_logs(tokio_stream::iter(vec![chunk(job_id, 1, b"out")]))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), code, "{job_id}");
+            assert!(logs.get(job_id).unwrap().is_empty(), "{job_id}");
+        }
+
+        // Only the job pinned elsewhere is a security violation.
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].event_type,
+            helion_audit::EventType::SecurityViolation
+        );
+    }
+
+    struct FailingLogStore;
+
+    impl LogStore for FailingLogStore {
+        fn append(&self, _entry: LogEntry) -> helion_logstore::Result<()> {
+            Err(helion_logstore::Error::Confirm("boom".into()))
+        }
+
+        fn get(&self, _job_id: &str) -> helion_logstore::Result<Vec<LogEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_logs_acks_when_the_store_fails() {
+        let (_dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        let server = CoordinatorServer::new(jobs).with_log_store(Arc::new(FailingLogStore));
+        let mut client = serve_heartbeat(server).await;
+
+        let resp = client
+            .stream_logs(tokio_stream::iter(vec![chunk("job-1", 1, b"out")]))
             .await
             .unwrap()
             .into_inner();

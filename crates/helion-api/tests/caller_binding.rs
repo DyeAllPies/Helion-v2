@@ -309,9 +309,9 @@ async fn stream_logs_binds_the_certificate() {
     assert_eq!(code(none), Code::Unauthenticated);
     let other = stream_logs(&mut rig.client(Some("node-2")), "node-1").await;
     assert_eq!(code(other), Code::PermissionDenied);
-    stream_logs(&mut rig.client(Some("node-1")), "node-1")
-        .await
-        .expect("own certificate");
+    // Past the gate, the unknown job is what is refused.
+    let own = stream_logs(&mut rig.client(Some("node-1")), "node-1").await;
+    assert_eq!(code(own), Code::NotFound);
     // An empty chunk id is refused as a mismatch, not as an invalid argument.
     let empty = stream_logs(&mut rig.client(Some("node-1")), "").await;
     assert_eq!(code(empty), Code::PermissionDenied);

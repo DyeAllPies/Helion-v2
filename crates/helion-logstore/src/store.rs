@@ -88,7 +88,11 @@ impl LogStore for PersistentLogStore {
     fn get(&self, job_id: &str) -> Result<Vec<LogEntry>> {
         let prefix = helion_persistence::log_prefix(job_id);
         let raw = self.db.scan_raw(&prefix, 0)?;
-        Ok(decode_entries(&raw))
+        // A workflow job's id is `workflow/name`, so another job's keys can
+        // share this prefix.
+        let mut entries = decode_entries(&raw);
+        entries.retain(|e| e.job_id == job_id);
+        Ok(entries)
     }
 }
 
@@ -336,6 +340,20 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].data, "hello");
         assert_eq!(entries[1].data, "world");
+    }
+
+    #[test]
+    fn persistent_get_excludes_a_job_sharing_the_prefix() {
+        let (_dir, s) = open_temp_persistent();
+        s.append(entry("wf1/build", 1, "workflow")).unwrap();
+        s.append(entry("wf1", 1, "plain")).unwrap();
+
+        let plain = s.get("wf1").unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].data, "plain");
+        let step = s.get("wf1/build").unwrap();
+        assert_eq!(step.len(), 1);
+        assert_eq!(step[0].data, "workflow");
     }
 
     #[test]

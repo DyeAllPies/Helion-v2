@@ -126,7 +126,10 @@ async fn get_job_logs(
 /// Mirrors Go's `collectSecretValues`: `env[k]` for each declared secret
 /// key, in declaration order, skipping keys that are unset or empty — an
 /// unset secret has no value to scrub.
-fn collect_secret_values(env: &HashMap<String, String>, secret_keys: &[String]) -> Vec<String> {
+pub(crate) fn collect_secret_values(
+    env: &HashMap<String, String>,
+    secret_keys: &[String],
+) -> Vec<String> {
     secret_keys
         .iter()
         .filter_map(|k| env.get(k).filter(|v| !v.is_empty()).cloned())
