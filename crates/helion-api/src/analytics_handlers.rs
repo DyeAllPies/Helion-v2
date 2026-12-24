@@ -2144,6 +2144,7 @@ mod tests {
     use rustls::sign::CertifiedKey;
     use rustls::{NamedGroup, ServerConfig, ServerConnection};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
 
     fn params(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
@@ -2166,6 +2167,61 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, helion_webhooks::BLOCKED_TARGET_MSG);
         assert!(!err.contains("localhost") && !err.contains("tok-secret-176"));
+    }
+
+    #[tokio::test]
+    async fn fetch_refuses_a_stored_http_row() {
+        let http = federation_http_client(false);
+        // A hostname, so the literal-address check passes it.
+        let cluster = ClusterConfig {
+            name: "c".into(),
+            base_url: "http://cluster.invalid".into(),
+            bearer_token: "tok-secret-176".into(),
+        };
+        let err = fetch_cluster_json::<serde_json::Value>(&http, &cluster, "/x", &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err, "cluster base_url must use https");
+    }
+
+    /// Calls the client directly: `fetch_cluster_json` refuses both http and
+    /// loopback, so a local redirecting server never gets past it.
+    #[tokio::test]
+    async fn federation_client_does_not_follow_a_redirect() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/x",
+            get(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(StatusCode::OK)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let app = Router::new().route(
+            "/x",
+            get(move || {
+                std::future::ready((
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, format!("http://{target}/x"))],
+                ))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let resp = federation_http_client(false)
+            .get(format!("http://{first}/x"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status().as_u16(), 302);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

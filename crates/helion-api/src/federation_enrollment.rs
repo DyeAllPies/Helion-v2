@@ -942,6 +942,31 @@ mod tests {
     }
 
     #[test]
+    fn store_refuses_http_base_url() {
+        let (_dir, store, live, _ring, _path) = open_store();
+        let http_url = "http://cluster-a.example.com";
+        let refused = |err: FederationClusterError| {
+            assert!(
+                matches!(&err, FederationClusterError::Validation(m)
+                    if m.contains("base_url scheme must be https")),
+                "{err}"
+            );
+        };
+
+        refused(store.enroll("a", http_url, "tok-a", "alice").unwrap_err());
+        assert!(store.list().unwrap().is_empty());
+
+        store.enroll("a", URL_A, "tok-a", "alice").unwrap();
+        refused(
+            store
+                .rotate("a", Some(http_url), "tok-b", "alice")
+                .unwrap_err(),
+        );
+        assert_eq!(store.list().unwrap()[0].base_url, URL_A);
+        assert_eq!(live.snapshot()[0].bearer_token, "tok-a");
+    }
+
+    #[test]
     fn store_enroll_list_remove_round_trip() {
         let (_dir, store, live, _ring, _path) = open_store();
         store.enroll("a", URL_A, "tok-a", "alice").unwrap();

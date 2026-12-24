@@ -15,18 +15,24 @@ pub const BLOCKED_TARGET_MSG: &str = "host resolves to a blocked network target"
 impl reqwest::dns::Resolve for BlockedTargetFilterResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async move {
-            let allowed: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .filter(|addr| !is_blocked_target(addr.ip()))
-                .collect();
-            if allowed.is_empty() {
-                let err: Box<dyn std::error::Error + Send + Sync> = BLOCKED_TARGET_MSG.into();
-                return Err(err);
-            }
+            let allowed = allowed_addrs(tokio::net::lookup_host((name.as_str(), 0)).await?)?;
             let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
             Ok(addrs)
         })
     }
+}
+
+/// The addresses a connection may dial: every blocked one is dropped, and
+/// none left is the fixed error.
+fn allowed_addrs(
+    addrs: impl Iterator<Item = std::net::SocketAddr>,
+) -> Result<Vec<std::net::SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    let allowed: Vec<std::net::SocketAddr> =
+        addrs.filter(|addr| !is_blocked_target(addr.ip())).collect();
+    if allowed.is_empty() {
+        return Err(BLOCKED_TARGET_MSG.into());
+    }
+    Ok(allowed)
 }
 
 /// Text for a failed send. reqwest's `Display` for a send error is
@@ -63,6 +69,23 @@ pub fn literal_host_blocked(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn resolver_keeps_only_the_public_address_of_a_mixed_name() {
+        let addrs = |list: &[&str]| {
+            list.iter()
+                .map(|a| a.parse::<SocketAddr>().unwrap())
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+
+        let mixed = allowed_addrs(addrs(&["127.0.0.1:0", "8.8.8.8:0", "[::1]:0"])).unwrap();
+        assert_eq!(mixed, addrs(&["8.8.8.8:0"]).collect::<Vec<_>>());
+
+        let err = allowed_addrs(addrs(&["127.0.0.1:0", "[::1]:0"])).unwrap_err();
+        assert_eq!(err.to_string(), BLOCKED_TARGET_MSG);
+    }
 
     #[test]
     fn literal_host_blocked_reads_ip_literals_only() {
