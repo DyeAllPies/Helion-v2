@@ -36,7 +36,7 @@
 // drops that future when the caller goes away, which would free the workdir
 // and GPU lease under a live job and report nothing.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -66,18 +66,34 @@ pub struct Server {
     stager: Option<Arc<Stager>>,
     gpus: Arc<GpuAllocator>,
     /// Ids of the jobs running on this node, each held by a `RunningId`.
-    running_ids: Arc<Mutex<HashSet<String>>>,
+    /// The value is set once a duplicate Dispatch was accepted for that id.
+    running_ids: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 /// A claim on a job id, given up on drop.
 struct RunningId {
-    ids: Arc<Mutex<HashSet<String>>>,
-    id: String,
+    ids: Arc<Mutex<HashMap<String, bool>>>,
+    /// `None` once `release` has given the claim up.
+    id: Option<String>,
+}
+
+impl RunningId {
+    /// Gives the claim up; true if a duplicate was accepted while it was held.
+    fn release(mut self) -> bool {
+        let Some(id) = self.id.take() else {
+            return false;
+        };
+        let removed = self.ids.lock().unwrap().remove(&id);
+        removed == Some(true)
+    }
 }
 
 impl Drop for RunningId {
     fn drop(&mut self) {
-        self.ids.lock().unwrap().remove(&self.id);
+        // A released claim must not remove again: a retry may hold the id.
+        if let Some(id) = &self.id {
+            self.ids.lock().unwrap().remove(id);
+        }
     }
 }
 
@@ -92,7 +108,7 @@ impl Server {
             coordinator: None,
             stager: None,
             gpus: Arc::new(GpuAllocator::new(0)),
-            running_ids: Arc::new(Mutex::new(HashSet::new())),
+            running_ids: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -100,12 +116,20 @@ impl Server {
     /// second run would share the first's GPU release and cancel entry, so
     /// the caller starts nothing. It still acks `accepted: true`: to the
     /// coordinator's restart recovery a refusal means the job is lost, and
-    /// the live run's result would then be refused.
+    /// the live run's result would then be refused. That accepted duplicate
+    /// is recorded on the id, so the run knows to report its failure.
     fn claim(&self, job_id: &str) -> Option<RunningId> {
-        let added = self.running_ids.lock().unwrap().insert(job_id.to_string());
-        added.then(|| RunningId {
+        {
+            let mut ids = self.running_ids.lock().unwrap();
+            if let Some(duplicate_accepted) = ids.get_mut(job_id) {
+                *duplicate_accepted = true;
+                return None;
+            }
+            ids.insert(job_id.to_string(), false);
+        }
+        Some(RunningId {
             ids: self.running_ids.clone(),
-            id: job_id.to_string(),
+            id: Some(job_id.to_string()),
         })
     }
 
@@ -308,12 +332,12 @@ async fn report_failure_with(
     }
 }
 
-/// The service-job background runner spawned by `dispatch` when a
+/// The service-job background runner spawned by `run_job` when a
 /// request carries a `ServiceSpec`. Mirrors `server.go`'s
 /// `runAndReportService`: runtime.run -> stager.finalize -> report,
-/// same tail as the synchronous batch-dispatch path. Fires `done` once
+/// the same tail as `run_job`'s batch path. Fires `done` once
 /// the subprocess exits so `probe_service`'s loop (spawned alongside
-/// this task by `dispatch`) stops rather than probing a dead service
+/// this task by `run_job`) stops rather than probing a dead service
 /// forever.
 #[allow(clippy::too_many_arguments)]
 async fn run_and_report_service(
@@ -454,6 +478,9 @@ impl Server {
                 Err(e) => {
                     self.running_jobs.fetch_sub(1, Ordering::SeqCst);
                     let msg = format!("gpu: {e}");
+                    // The workdir is named after the job id, so it goes
+                    // before the id is free for a retry.
+                    drop(prepared);
                     drop(claim);
                     self.report_failure(&req.job_id, &msg).await;
                     return reject(&req.job_id, &msg);
@@ -546,7 +573,7 @@ impl Server {
         // Both go before the report: the coordinator may re-send a retried
         // job as soon as it reads the result.
         drop(gpu_lease);
-        drop(claim);
+        let duplicate_accepted = claim.release();
 
         match result {
             Ok(resp) if resp.error.is_empty() => {
@@ -566,8 +593,11 @@ impl Server {
             Err(e) => {
                 let msg = format!("runtime dispatch failed: {e:#}");
                 // With no caller left to read the ack, the report is the
-                // only way the failure reaches the coordinator.
-                if caller.is_closed() {
+                // only way the failure reaches the coordinator. It is also
+                // needed when a duplicate was told "accepted": its sender may
+                // be a restarted coordinator while the first caller is dead
+                // without the node knowing.
+                if caller.is_closed() || duplicate_accepted {
                     self.report_failure(&req.job_id, &msg).await;
                 }
                 reject(&req.job_id, &msg)
@@ -1351,6 +1381,100 @@ mod tests {
         assert!(!ack.accepted);
         assert!(ack.error.contains("runtime dispatch failed"));
         assert!(coordinator.results.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_failure_after_a_duplicate_is_reported() {
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let runtime = holding_runtime();
+        let server = Server::new(runtime.path.to_string_lossy().into_owned(), "node-1")
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            ..Default::default()
+        };
+
+        let first = tokio::spawn({
+            let server = server.clone();
+            let req = req.clone();
+            async move { server.dispatch(Request::new(req)).await }
+        });
+        within("the run to start", runtime.started).await.unwrap();
+        let ack = dispatch_ack(&server, req).await;
+        assert!(ack.accepted, "duplicate refused: {}", ack.error);
+
+        runtime.release.send(false).unwrap();
+        let ack = within("the first ack", first)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner();
+        assert!(!ack.accepted);
+
+        let results = coordinator.results.lock().unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].success);
+        assert!(results[0].error.contains("runtime dispatch failed"));
+        let _ = std::fs::remove_file(&runtime.path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpu_refusal_frees_the_workdir_before_the_report() {
+        use crate::staging::Stager;
+        use helion_artifacts::LocalStore;
+
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(artifacts_dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let stager = Stager::new(Arc::new(store), work_dir.path().to_path_buf(), false);
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *coordinator.hold.lock().unwrap() = Some(hold.clone());
+
+        let server = Server::new("/nonexistent.sock", "node-1")
+            .with_total_gpus(1)
+            .with_stager(stager)
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            gpus: 2,
+            outputs: vec![helion_proto::ArtifactBinding {
+                name: "MODEL".into(),
+                uri: String::new(),
+                local_path: "out.txt".into(),
+                sha256: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let first = tokio::spawn({
+            let server = server.clone();
+            let req = req.clone();
+            async move { server.dispatch(Request::new(req)).await }
+        });
+        within("the refusal report", async {
+            while coordinator.results.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        // The first report stays held on its own clone; later ones return.
+        *coordinator.hold.lock().unwrap() = None;
+        let ack = dispatch_ack(&server, req).await;
+        assert!(!ack.accepted);
+        assert!(ack.error.starts_with("gpu: "), "{}", ack.error);
+
+        hold.notify_one();
+        within("the first ack", first).await.unwrap().unwrap();
     }
 
     #[cfg(unix)]
