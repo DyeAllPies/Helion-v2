@@ -553,16 +553,47 @@ impl JobStore {
     /// any non-terminal state, idempotent (a no-op, not an error) if the
     /// job is already terminal.
     pub fn mark_lost(&self, id: &str, reason: &str) -> Result<JobRecord> {
+        let (record, _) = self.mark_lost_if(id, reason, |job| !job.status().is_terminal())?;
+        Ok(record)
+    }
+
+    /// Marks a job `Lost`, but only while it is still the attempt the caller
+    /// gave up on: `Ok(false)` without a write unless the job is `Dispatching`
+    /// or `Running` with `dispatched_at_nanos` equal to `dispatched_at`. The
+    /// job can finish, or be run again, while the caller waits on its node.
+    /// The check and the move share one hold of the write lock.
+    pub fn mark_attempt_lost(
+        &self,
+        id: &str,
+        dispatched_at: Option<i64>,
+        reason: &str,
+    ) -> Result<bool> {
+        let (_, applied) = self.mark_lost_if(id, reason, |job| {
+            matches!(job.status(), JobStatus::Dispatching | JobStatus::Running)
+                && job.dispatched_at_nanos == dispatched_at
+        })?;
+        Ok(applied)
+    }
+
+    /// Shared body of [`JobStore::mark_lost`] and
+    /// [`JobStore::mark_attempt_lost`]: moves the job to `Lost` if `applies`
+    /// holds, and returns the record with whether it did.
+    fn mark_lost_if(
+        &self,
+        id: &str,
+        reason: &str,
+        applies: impl FnOnce(&JobRecord) -> bool,
+    ) -> Result<(JobRecord, bool)> {
         let mut jobs = self.jobs.write().expect("jobs lock poisoned");
         let job = jobs
             .get_mut(id)
             .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
 
-        let prev = job.status();
-        if prev.is_terminal() {
-            return Ok(job.clone());
+        if !applies(job) {
+            return Ok((job.clone(), false));
         }
 
+        let prev = job.status();
         job.set_status(JobStatus::Lost);
         job.finished_at_nanos = Some(now_nanos());
         job.error = Some(reason.to_string());
@@ -578,7 +609,7 @@ impl JobStore {
         drop(jobs);
 
         self.append_audit("job.lost", id, &format!("prev={prev:?} reason={reason}"));
-        Ok(snapshot)
+        Ok((snapshot, true))
     }
 
     /// Mirrors `ResetForRerun`: forcibly moves a terminal job back to
@@ -1384,6 +1415,61 @@ mod tests {
         assert_eq!(got.status(), JobStatus::Lost);
         assert!(got.status().is_terminal());
         assert!(got.finished_at_nanos.is_some());
+    }
+
+    #[test]
+    fn mark_attempt_lost_applies_to_the_live_attempt() {
+        let (_dir, store) = open_temp();
+        let mark = dispatching(&store, "j1");
+
+        assert!(store
+            .mark_attempt_lost("j1", mark, "node unreachable")
+            .unwrap());
+
+        let got = store.get("j1").unwrap();
+        assert_eq!(got.status(), JobStatus::Lost);
+        assert_eq!(got.error.as_deref(), Some("node unreachable"));
+        assert!(got.finished_at_nanos.is_some());
+    }
+
+    #[test]
+    fn mark_attempt_lost_leaves_a_finished_job() {
+        let (_dir, store) = open_temp();
+        let mark = dispatching(&store, "j1");
+        for status in [JobStatus::Running, JobStatus::Completed] {
+            store
+                .transition("j1", status, TransitionOptions::default())
+                .unwrap();
+        }
+
+        assert!(!store
+            .mark_attempt_lost("j1", mark, "node unreachable")
+            .unwrap());
+
+        let got = store.get("j1").unwrap();
+        assert_eq!(got.status(), JobStatus::Completed);
+        assert!(got.error.is_none());
+    }
+
+    #[test]
+    fn mark_attempt_lost_leaves_a_newer_attempt() {
+        let (_dir, store) = open_temp();
+        let old = dispatching(&store, "j1");
+        store.cancel_job("j1", "test").unwrap();
+        store.reset_for_rerun("j1").unwrap();
+        // The clock must move on for the two attempts to differ.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let new = store
+            .transition("j1", JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap()
+            .dispatched_at_nanos;
+        assert_ne!(old, new);
+
+        assert!(!store
+            .mark_attempt_lost("j1", old, "node unreachable")
+            .unwrap());
+
+        assert_eq!(store.get("j1").unwrap().status(), JobStatus::Dispatching);
     }
 
     #[test]

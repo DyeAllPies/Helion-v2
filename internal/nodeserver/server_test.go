@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/DyeAllPies/Helion-v2/internal/grpcclient"
 	"github.com/DyeAllPies/Helion-v2/internal/runtime"
 	pb "github.com/DyeAllPies/Helion-v2/proto"
+	"google.golang.org/grpc"
 )
 
 // ── mock runtime ──────────────────────────────────────────────────────────────
@@ -547,4 +550,252 @@ func TestDispatch_NilLimits_NoRuntimePanic(t *testing.T) {
 	if lim.MemoryBytes != 0 || lim.CPUQuotaUS != 0 || lim.CPUPeriodUS != 0 {
 		t.Errorf("expected zero limits, got %+v", lim)
 	}
+}
+
+// ── re-sent and broken Dispatch calls ─────────────────────────────────────────
+
+// gatedRuntime hands each run's context to started, then blocks until release
+// is closed or the context ends.
+type gatedRuntime struct {
+	runs    atomic.Int32
+	started chan context.Context
+	release chan struct{}
+	open    func() // closes release; safe to call twice
+	// passFirst lets the first run return at once.
+	passFirst bool
+}
+
+func newGated(t *testing.T) *gatedRuntime {
+	g := &gatedRuntime{started: make(chan context.Context, 8), release: make(chan struct{})}
+	g.open = sync.OnceFunc(func() { close(g.release) })
+	t.Cleanup(g.open)
+	return g
+}
+
+func (g *gatedRuntime) Run(ctx context.Context, _ runtime.RunRequest) (runtime.RunResult, error) {
+	run := g.runs.Add(1)
+	g.started <- ctx
+	if run == 1 && g.passFirst {
+		return runtime.RunResult{ExitCode: 0}, nil
+	}
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+	}
+	return runtime.RunResult{ExitCode: 0}, nil
+}
+func (g *gatedRuntime) Cancel(_ string) error { return nil }
+func (g *gatedRuntime) Close() error          { return nil }
+
+func dispatchAsync(ctx context.Context, srv *Server, req *pb.DispatchRequest) <-chan *pb.DispatchAck {
+	done := make(chan *pb.DispatchAck, 1)
+	go func() {
+		ack, _ := srv.Dispatch(ctx, req)
+		done <- ack
+	}()
+	return done
+}
+
+func receive[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
+func TestDispatch_DuplicateBatchJob_RunsOnce(t *testing.T) {
+	rt := newGated(t)
+	srv := newServer(rt)
+	req := &pb.DispatchRequest{JobId: "dup", Command: "cmd"}
+
+	first := dispatchAsync(context.Background(), srv, req)
+	receive(t, rt.started, "the first run")
+
+	ack := receive(t, dispatchAsync(context.Background(), srv, req), "the duplicate's ack")
+	if !ack.GetAccepted() || ack.GetError() != "" {
+		t.Errorf("duplicate ack: accepted=%v error=%q", ack.GetAccepted(), ack.GetError())
+	}
+	if got := rt.runs.Load(); got != 1 {
+		t.Errorf("runs: got %d want 1", got)
+	}
+	if got := srv.totalJobs.Load(); got != 1 {
+		t.Errorf("totalJobs: got %d want 1", got)
+	}
+
+	rt.open()
+	receive(t, first, "the first call")
+	receive(t, dispatchAsync(context.Background(), srv, req), "the call after release")
+	if got := rt.runs.Load(); got != 2 {
+		t.Errorf("runs after release: got %d want 2", got)
+	}
+}
+
+func TestDispatch_DuplicateServiceJob_RunsOnce(t *testing.T) {
+	rt := newGated(t)
+	srv := newServer(rt)
+	req := &pb.DispatchRequest{
+		JobId:   "dup-svc",
+		Command: "cmd",
+		Service: &pb.ServiceSpec{Port: 8080, HealthPath: "/healthz"},
+	}
+	defer srv.Cancel(context.Background(), &pb.CancelRequest{JobId: req.JobId}) //nolint:errcheck
+
+	receive(t, dispatchAsync(context.Background(), srv, req), "the first ack")
+	receive(t, rt.started, "the first run")
+
+	ack := receive(t, dispatchAsync(context.Background(), srv, req), "the duplicate's ack")
+	if !ack.GetAccepted() || ack.GetError() != "" {
+		t.Errorf("duplicate ack: accepted=%v error=%q", ack.GetAccepted(), ack.GetError())
+	}
+	if got := srv.totalJobs.Load(); got != 1 {
+		t.Fatalf("totalJobs: got %d want 1", got)
+	}
+
+	// Once the run has ended, the same id runs again. The release follows the
+	// run on its goroutine, so send until a run starts.
+	rt.open()
+	deadline := time.After(2 * time.Second)
+	for {
+		receive(t, dispatchAsync(context.Background(), srv, req), "an ack after release")
+		select {
+		case <-rt.started:
+			return
+		case <-deadline:
+			t.Fatal("the id was never released")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// gatedCoordinator holds the first ReportResult until proceed is closed.
+type gatedCoordinator struct {
+	pb.UnimplementedCoordinatorServiceServer
+	reports   atomic.Int32
+	reporting chan struct{}
+	proceed   chan struct{}
+}
+
+func (c *gatedCoordinator) ReportResult(ctx context.Context, _ *pb.JobResult) (*pb.Ack, error) {
+	if c.reports.Add(1) == 1 {
+		close(c.reporting)
+		select {
+		case <-c.proceed:
+		case <-ctx.Done():
+		}
+	}
+	return &pb.Ack{Ok: true}, nil
+}
+
+// newReportingServer returns a Server whose reports go to an in-process
+// coordinator, and a func that lets the held first report finish.
+func newReportingServer(t *testing.T, rt runtime.Runtime) (*Server, *gatedCoordinator, func()) {
+	t.Helper()
+	bundle, err := auth.NewCoordinatorBundle()
+	if err != nil {
+		t.Fatalf("NewCoordinatorBundle: %v", err)
+	}
+	nb, err := auth.NewNodeBundle(bundle.CA, "retry-node")
+	if err != nil {
+		t.Fatalf("NewNodeBundle: %v", err)
+	}
+	creds, err := bundle.ServerCredentials()
+	if err != nil {
+		t.Fatalf("ServerCredentials: %v", err)
+	}
+	coord := &gatedCoordinator{reporting: make(chan struct{}), proceed: make(chan struct{})}
+	gs := grpc.NewServer(grpc.Creds(creds))
+	pb.RegisterCoordinatorServiceServer(gs, coord)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+	client, err := grpcclient.New(lis.Addr().String(), "helion-coordinator", nb)
+	if err != nil {
+		t.Fatalf("grpcclient.New: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	proceed := sync.OnceFunc(func() { close(coord.proceed) })
+	t.Cleanup(proceed)
+	return New(rt, nil, client, "retry-node", "go", slog.Default()), coord, proceed
+}
+
+func TestDispatch_RetryDuringReport_Runs(t *testing.T) {
+	rt := newGated(t)
+	rt.passFirst = true
+	srv, coord, proceed := newReportingServer(t, rt)
+	req := &pb.DispatchRequest{JobId: "retry", Command: "cmd"}
+
+	first := dispatchAsync(context.Background(), srv, req)
+	receive(t, rt.started, "the first run")
+	receive(t, coord.reporting, "the first report")
+
+	second := dispatchAsync(context.Background(), srv, req)
+	receive(t, rt.started, "the retry's run")
+
+	// The first call's return must leave the retry's claim in place.
+	proceed()
+	receive(t, first, "the first call")
+	receive(t, dispatchAsync(context.Background(), srv, req), "the duplicate's ack")
+	if got := rt.runs.Load(); got != 2 {
+		t.Errorf("runs: got %d want 2", got)
+	}
+
+	rt.open()
+	receive(t, second, "the retry's call")
+}
+
+func TestDispatch_RetryDuringServiceReport_Runs(t *testing.T) {
+	rt := newGated(t)
+	rt.passFirst = true
+	srv, coord, _ := newReportingServer(t, rt)
+	req := &pb.DispatchRequest{
+		JobId:   "retry-svc",
+		Command: "cmd",
+		Service: &pb.ServiceSpec{Port: 8080, HealthPath: "/healthz"},
+	}
+
+	receive(t, dispatchAsync(context.Background(), srv, req), "the first ack")
+	receive(t, rt.started, "the first run")
+	receive(t, coord.reporting, "the first report")
+
+	receive(t, dispatchAsync(context.Background(), srv, req), "the retry's ack")
+	receive(t, rt.started, "the retry's run")
+}
+
+func TestDispatch_BrokenCall_KeepsJobRunning(t *testing.T) {
+	rt := newGated(t)
+	srv := newServer(rt)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := dispatchAsync(ctx, srv, &pb.DispatchRequest{JobId: "broken", Command: "cmd"})
+	runCtx := receive(t, rt.started, "the run")
+	cancel()
+	if err := runCtx.Err(); err != nil {
+		t.Errorf("run context ended with the call: %v", err)
+	}
+	rt.open()
+	receive(t, done, "the call")
+}
+
+func TestDispatch_CallWithDeadline_StopsJob(t *testing.T) {
+	rt := newGated(t)
+	srv := newServer(rt)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+
+	done := dispatchAsync(ctx, srv, &pb.DispatchRequest{JobId: "deadline", Command: "cmd"})
+	runCtx := receive(t, rt.started, "the run")
+	cancel()
+	if runCtx.Err() == nil {
+		t.Error("run context outlived a call that had a deadline")
+	}
+	rt.open()
+	receive(t, done, "the call")
 }

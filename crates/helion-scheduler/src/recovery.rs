@@ -53,6 +53,28 @@ pub fn mark_in_flight_jobs_lost(store: &JobStore, reason: &str) -> Result<usize>
     Ok(in_flight.len())
 }
 
+/// Why a node did not answer a `Dispatch` call with an acceptance. The
+/// variants differ in what they prove about the node, which decides whether
+/// the job may be failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchError {
+    /// The call never reached the node.
+    NotSent(String),
+    /// The node answered that it did not take the job.
+    Refused(String),
+    /// The call was sent and no usable answer came back: the node may be
+    /// running the job.
+    Broken(String),
+}
+
+impl std::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent(msg) | Self::Refused(msg) | Self::Broken(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Sends a job to a specific node. Mirrors `dispatch.go`'s
 /// `NodeDispatcher` interface — the production implementation (dialing
 /// the node's gRPC `NodeService.Dispatch`) belongs to Phase 4, not this
@@ -63,6 +85,18 @@ pub trait NodeDispatcher {
         node: &NodeRecord,
         job: &JobRecord,
     ) -> std::result::Result<(), String>;
+
+    /// [`NodeDispatcher::dispatch_to_node`] with the kind of failure kept.
+    /// The default reads every failure as a refusal, for dispatchers that
+    /// cannot tell them apart.
+    fn try_dispatch(
+        &self,
+        node: &NodeRecord,
+        job: &JobRecord,
+    ) -> std::result::Result<(), DispatchError> {
+        self.dispatch_to_node(node, job)
+            .map_err(DispatchError::Refused)
+    }
 }
 
 /// Outcome counts for [`recover_non_terminal_jobs`]. Mirrors the

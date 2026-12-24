@@ -10,6 +10,7 @@ package nodeserver
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,30 @@ type Server struct {
 	runningJobs atomic.Int32
 	totalJobs   atomic.Int32
 	log         *slog.Logger
+
+	claimsMu sync.Mutex
+	claims   map[string]struct{} // ids of the jobs this node is handling
+}
+
+// claim marks jobID as being handled. It reports false if it already is.
+// release gives the claim up. Only its first call does anything, so a deferred
+// second call cannot drop the claim a retry has taken since.
+func (s *Server) claim(jobID string) (release func(), ok bool) {
+	s.claimsMu.Lock()
+	defer s.claimsMu.Unlock()
+	if _, held := s.claims[jobID]; held {
+		return nil, false
+	}
+	if s.claims == nil {
+		s.claims = make(map[string]struct{})
+	}
+	s.claims[jobID] = struct{}{}
+	release = sync.OnceFunc(func() {
+		s.claimsMu.Lock()
+		defer s.claimsMu.Unlock()
+		delete(s.claims, jobID)
+	})
+	return release, true
 }
 
 // SetAdvertiseAddress attaches the node's externally-reachable
@@ -68,6 +93,24 @@ func (s *Server) Dispatch(ctx context.Context, req *pb.DispatchRequest) (*pb.Dis
 		return nil, status.Error(codes.InvalidArgument, "job_id required")
 	}
 
+	// The Rust coordinator sends a job again when its call breaks. Accept
+	// the duplicate: a refusal would fail a job that is running.
+	release, claimed := s.claim(req.JobId)
+	if !claimed {
+		s.log.Info("duplicate dispatch ignored", slog.String("job_id", req.JobId))
+		return &pb.DispatchAck{JobId: req.JobId, Accepted: true}, nil
+	}
+	// The claim is released before the result is reported, because the
+	// coordinator may re-send a retried job as soon as it reads the result.
+	// The deferred release covers a panic. A service job hands its claim to
+	// runAndReportService.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			release()
+		}
+	}()
+
 	s.runningJobs.Add(1)
 	s.totalJobs.Add(1)
 	defer s.runningJobs.Add(-1)
@@ -87,6 +130,16 @@ func (s *Server) Dispatch(ctx context.Context, req *pb.DispatchRequest) (*pb.Dis
 		}
 	}
 
+	// A batch job outlives a broken call when the caller set no deadline:
+	// the Rust coordinator sets none and sends the job again. The Go
+	// coordinator sets one and fails the job when the call ends, so the end
+	// of the call must still stop it.
+	if req.Service == nil {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			ctx = context.WithoutCancel(ctx)
+		}
+	}
+
 	// Step 2 — stage artifact inputs and outputs. When the job carries
 	// no bindings (legacy / non-ML path) we skip the stager entirely
 	// so existing behaviour is unchanged. A stager-less node that
@@ -98,6 +151,7 @@ func (s *Server) Dispatch(ctx context.Context, req *pb.DispatchRequest) (*pb.Dis
 		if s.stager == nil {
 			msg := "node has no artifact stager; job declares inputs/outputs"
 			s.log.Warn(msg, slog.String("job_id", req.JobId))
+			release()
 			s.reportResult(ctx, req.JobId, false, -1, msg, startedAt, time.Now(), nil)
 			return &pb.DispatchAck{JobId: req.JobId, Accepted: false, Error: msg}, nil
 		}
@@ -105,6 +159,7 @@ func (s *Server) Dispatch(ctx context.Context, req *pb.DispatchRequest) (*pb.Dis
 		p, perr := s.stager.Prepare(ctx, job)
 		if perr != nil {
 			s.log.Error("staging prepare", slog.String("job_id", req.JobId), slog.Any("err", perr))
+			release()
 			s.reportResult(ctx, req.JobId, false, -1, perr.Error(), startedAt, time.Now(), nil)
 			return &pb.DispatchAck{JobId: req.JobId, Accepted: false, Error: perr.Error()}, nil
 		}
@@ -140,8 +195,9 @@ func (s *Server) Dispatch(ctx context.Context, req *pb.DispatchRequest) (*pb.Dis
 		// ctx) does not kill the service. The runtime's own Cancel
 		// (via Runtime.Cancel(jobID)) remains the stop mechanism.
 		bgCtx := context.Background()
+		handedOff = true
 		go s.probeService(bgCtx, req.JobId, req.Service)
-		go s.runAndReportService(bgCtx, req.JobId, runReq, prepared, startedAt)
+		go s.runAndReportService(bgCtx, req.JobId, runReq, prepared, startedAt, release)
 		return &pb.DispatchAck{JobId: req.JobId, Accepted: true}, nil
 	}
 
@@ -167,6 +223,7 @@ func (s *Server) Dispatch(ctx context.Context, req *pb.DispatchRequest) (*pb.Dis
 		}
 		outputURIs = res
 	}
+	release()
 
 	if err != nil {
 		s.log.Error("runtime error", slog.String("job_id", req.JobId), slog.Any("err", err))
@@ -219,7 +276,10 @@ func (s *Server) runAndReportService(
 	runReq runtime.RunRequest,
 	prepared *staging.Prepared,
 	startedAt time.Time,
+	release func(),
 ) {
+	defer release()
+
 	result, err := s.rt.Run(ctx, runReq)
 	finishedAt := time.Now()
 
@@ -236,6 +296,7 @@ func (s *Server) runAndReportService(
 		}
 		outputURIs = res
 	}
+	release()
 
 	if err != nil {
 		s.log.Error("runtime error (service)", slog.String("job_id", jobID), slog.Any("err", err))

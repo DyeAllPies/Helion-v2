@@ -142,7 +142,7 @@ use helion_proto::{
 };
 use helion_scheduler::node_record::NodeRecord;
 use helion_scheduler::record::{ArtifactBindingRecord, JobRecord};
-use helion_scheduler::recovery::NodeDispatcher;
+use helion_scheduler::recovery::{DispatchError, NodeDispatcher};
 use tonic::transport::Channel;
 
 mod dispatch;
@@ -292,7 +292,7 @@ impl NodeDialConfig {
 /// `GRPCNodeDispatcher`, which also does not pool connections — node
 /// dispatch is infrequent enough per-node that connection reuse isn't
 /// load-bearing here). `NodeDispatcher::dispatch_to_node` is sync because
-/// the trait is shared with the (sync) recovery-loop call site; this
+/// the trait is sync; this
 /// blocks the given Tokio runtime handle for the duration of the RPC.
 ///
 /// A bare `host:port` or `https://` address is dialled over TLS 1.3 and the
@@ -384,21 +384,32 @@ impl GrpcNodeDispatcher {
         node: &NodeRecord,
         job: &JobRecord,
         dial: &NodeDialConfig,
-    ) -> Result<(), String> {
-        let channel = Self::connect_channel(node, dial).await?;
+    ) -> Result<(), DispatchError> {
+        let channel = Self::connect_channel(node, dial)
+            .await
+            .map_err(DispatchError::NotSent)?;
 
         let mut client = NodeServiceClient::new(channel);
         let ack = client
             .dispatch(build_dispatch_request(job))
             .await
-            .map_err(|e| format!("node {}: dispatch RPC failed: {e}", node.node_id))?
+            .map_err(|e| {
+                let msg = format!("node {}: dispatch RPC failed: {e}", node.node_id);
+                match e.code() {
+                    // The node checks the request before it starts anything.
+                    tonic::Code::InvalidArgument | tonic::Code::Unimplemented => {
+                        DispatchError::Refused(msg)
+                    }
+                    _ => DispatchError::Broken(msg),
+                }
+            })?
             .into_inner();
 
         if !ack.accepted {
-            return Err(format!(
+            return Err(DispatchError::Refused(format!(
                 "node {} rejected job {}: {}",
                 node.node_id, job.id, ack.error
-            ));
+            )));
         }
         Ok(())
     }
@@ -406,6 +417,10 @@ impl GrpcNodeDispatcher {
 
 impl NodeDispatcher for GrpcNodeDispatcher {
     fn dispatch_to_node(&self, node: &NodeRecord, job: &JobRecord) -> Result<(), String> {
+        self.try_dispatch(node, job).map_err(|e| e.to_string())
+    }
+
+    fn try_dispatch(&self, node: &NodeRecord, job: &JobRecord) -> Result<(), DispatchError> {
         self.runtime
             .block_on(Self::dispatch_async(node, job, &self.dial))
     }
@@ -421,6 +436,8 @@ mod tests {
 
     struct FakeNode {
         accept: bool,
+        /// Answers `dispatch` with this gRPC status instead of an ack.
+        status: Option<tonic::Code>,
     }
 
     #[tonic::async_trait]
@@ -429,6 +446,9 @@ mod tests {
             &self,
             request: Request<DispatchRequest>,
         ) -> Result<Response<helion_proto::DispatchAck>, Status> {
+            if let Some(code) = self.status {
+                return Err(Status::new(code, "scripted status"));
+            }
             let job_id = request.into_inner().job_id;
             Ok(Response::new(helion_proto::DispatchAck {
                 job_id,
@@ -454,12 +474,20 @@ mod tests {
     }
 
     async fn spawn_fake_node(accept: bool) -> SocketAddr {
+        serve_fake_node(FakeNode {
+            accept,
+            status: None,
+        })
+        .await
+    }
+
+    async fn serve_fake_node(fake: FakeNode) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(NodeServiceServer::new(FakeNode { accept }))
+                .add_service(NodeServiceServer::new(fake))
                 .serve_with_incoming(incoming)
                 .await
                 .unwrap();
@@ -493,6 +521,43 @@ mod tests {
             .await
             .unwrap();
         assert!(result.unwrap_err().contains("no capacity"));
+    }
+
+    async fn try_dispatch_to(address: String) -> Result<(), DispatchError> {
+        let handle = tokio::runtime::Handle::current();
+        let dispatcher = GrpcNodeDispatcher::new(handle, NodeDialConfig::plaintext_dev());
+        let node = NodeRecord::new("node-1", address);
+        let job = JobRecord::new("job-1");
+        tokio::task::spawn_blocking(move || dispatcher.try_dispatch(&node, &job))
+            .await
+            .unwrap()
+    }
+
+    async fn status_node(code: tonic::Code) -> String {
+        let addr = serve_fake_node(FakeNode {
+            accept: true,
+            status: Some(code),
+        })
+        .await;
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn redispatch_error_kinds() {
+        let rejecting = format!("http://{}", spawn_fake_node(false).await);
+        let got = try_dispatch_to(rejecting).await;
+        assert!(matches!(got, Err(DispatchError::Refused(_))), "{got:?}");
+
+        let got = try_dispatch_to("http://127.0.0.1:1".to_string()).await;
+        assert!(matches!(got, Err(DispatchError::NotSent(_))), "{got:?}");
+
+        let got = try_dispatch_to(status_node(tonic::Code::Unavailable).await).await;
+        assert!(matches!(got, Err(DispatchError::Broken(_))), "{got:?}");
+
+        for code in [tonic::Code::InvalidArgument, tonic::Code::Unimplemented] {
+            let got = try_dispatch_to(status_node(code).await).await;
+            assert!(matches!(got, Err(DispatchError::Refused(_))), "{got:?}");
+        }
     }
 
     #[tokio::test]
