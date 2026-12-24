@@ -19,9 +19,10 @@
 //! Also deferred, tracked by the Phase-4/Phase-6 follow-ups already filed:
 //! `Runtime` stamping on `TransitionOptions` (#84), and
 //! dashboard websocket fan-out for `StreamLogs` (#86). `StreamLogs` stores
-//! each chunk in the log store, which `GET /jobs/{id}/logs` reads;
-//! `/ws/jobs/{id}/logs` is still a stub (as in Go) and no `job.log` event is
-//! published. ML-DSA cert
+//! each chunk in the log store, which `GET /jobs/{id}/logs` reads, and
+//! publishes each stored chunk as a `job.log` event, which the analytics sink
+//! writes to Postgres; `/ws/jobs/{id}/logs` is still a stub (as in Go).
+//! ML-DSA cert
 //! verification and coordinator-signed cert issuance for `Register`
 //! (#134) now happen inside `NodeRegistry::register` when a `CA` is wired
 //! via `NodeRegistry::set_ca` — this method only forwards
@@ -226,7 +227,8 @@ impl CoordinatorServer {
         self
     }
 
-    /// Attaches an `EventBus`, enabling `artifact.uploaded` publishing.
+    /// Attaches an `EventBus`, enabling `artifact.uploaded` and `job.log`
+    /// publishing.
     pub fn with_event_bus(mut self, bus: EventBus) -> Self {
         self.event_bus = Some(bus);
         self
@@ -846,9 +848,9 @@ impl CoordinatorService for CoordinatorServer {
         Ok(Response::new(Ack { ok: true }))
     }
 
-    /// Mirrors `Server.StreamLogs`: stores each chunk and acks the stream.
-    /// `/ws/jobs/{id}/logs` is still a stub (as in Go) and no `job.log`
-    /// event is published.
+    /// Mirrors `Server.StreamLogs`: stores each chunk, publishes it as a
+    /// `job.log` event and acks the stream. `/ws/jobs/{id}/logs` is still a
+    /// stub (as in Go).
     ///
     /// A chunk is accepted only for a job pinned to the certificate's node,
     /// whether or not a store is wired. The job's status is deliberately not
@@ -860,7 +862,9 @@ impl CoordinatorService for CoordinatorServer {
     /// first, that output is stored under the job's id.
     ///
     /// Secrets are scrubbed before the write so no plaintext reaches disk.
-    /// A failed write is logged and the stream still acked.
+    /// A failed write is logged, publishes no event and the stream is still
+    /// acked. The event's copy of the text has NUL replaced; the stored one
+    /// keeps it.
     async fn stream_logs(
         &self,
         request: Request<Streaming<LogChunk>>,
@@ -936,12 +940,23 @@ impl CoordinatorService for CoordinatorServer {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as i64)
                 .unwrap_or_default();
+            // Postgres refuses NUL in TEXT and JSONB, and one refused row fails the sink's whole batch.
+            let published = self
+                .event_bus
+                .as_ref()
+                .map(|bus| (bus, data.replace('\0', "\u{FFFD}")));
             let stored = log_store.append(LogEntry {
                 job_id: chunk.job_id.clone(),
                 seq: chunk.seq,
                 data,
                 timestamp,
             });
+            if let Some((bus, data)) = published.filter(|_| stored.is_ok()) {
+                bus.publish(helion_events::Event::new(
+                    topics::JOB_LOG,
+                    serde_json::json!({"job_id": chunk.job_id, "seq": chunk.seq as i64, "data": data}),
+                ));
+            }
             if let Err(err) = stored {
                 tracing::warn!(
                     job_id = %chunk.job_id,
@@ -2001,9 +2016,12 @@ mod tests {
         jobs.submit("job-unpinned").unwrap();
         let audit = open_audit(dir.path());
         let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let bus = EventBus::new(0);
+        let mut sub = bus.subscribe([topics::JOB_LOG]);
         let server = CoordinatorServer::new(jobs)
             .with_audit(audit.clone())
-            .with_log_store(logs.clone());
+            .with_log_store(logs.clone())
+            .with_event_bus(bus.clone());
         let mut client = serve_heartbeat(server).await;
 
         for (job_id, code) in [
@@ -2018,6 +2036,9 @@ mod tests {
             assert_eq!(err.code(), code, "{job_id}");
             assert!(logs.get(job_id).unwrap().is_empty(), "{job_id}");
         }
+        tokio::time::timeout(std::time::Duration::from_millis(50), sub.recv())
+            .await
+            .expect_err("a refused chunk published a job.log event");
 
         // Only the job pinned elsewhere is a security violation.
         let events = audit.query_events(helion_audit::Query::default()).unwrap();
@@ -2053,6 +2074,98 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(resp.ok);
+    }
+
+    #[tokio::test]
+    async fn stream_logs_publishes_job_log_scrubbed() {
+        let (_dir, jobs) = open_store();
+        let record = helion_scheduler::record::JobRecord::new("job-1").with_spec(
+            helion_scheduler::record::JobSpec {
+                env: HashMap::from([("TOKEN".to_string(), "s3cret".to_string())]),
+                secret_keys: vec!["TOKEN".to_string()],
+                ..Default::default()
+            },
+        );
+        jobs.submit_record(record).unwrap();
+        jobs.transition(
+            "job-1",
+            Status_::Dispatching,
+            TransitionOptions {
+                node_id: Some("node-1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bus = EventBus::new(0);
+        let mut sub = bus.subscribe([topics::JOB_LOG]);
+        let server = CoordinatorServer::new(jobs)
+            .with_log_store(Arc::new(helion_logstore::MemLogStore::default()))
+            .with_event_bus(bus.clone());
+        let mut client = serve_heartbeat(server).await;
+
+        client
+            .stream_logs(tokio_stream::iter(vec![chunk("job-1", 1, b"token=s3cret")]))
+            .await
+            .unwrap();
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+            .await
+            .expect("no job.log event")
+            .unwrap();
+        let object = event.data;
+        assert_eq!(object.as_object().unwrap().len(), 3);
+        assert_eq!(object["job_id"], "job-1");
+        assert_eq!(object["seq"], 1);
+        let data = object["data"].as_str().unwrap();
+        assert!(data.contains("[REDACTED]"));
+        assert!(!data.contains("s3cret"));
+    }
+
+    #[tokio::test]
+    async fn stream_logs_publishes_nul_replaced() {
+        let (_dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let bus = EventBus::new(0);
+        let mut sub = bus.subscribe([topics::JOB_LOG]);
+        let server = CoordinatorServer::new(jobs)
+            .with_log_store(logs.clone())
+            .with_event_bus(bus.clone());
+        let mut client = serve_heartbeat(server).await;
+
+        client
+            .stream_logs(tokio_stream::iter(vec![chunk("job-1", 1, b"a\0b")]))
+            .await
+            .unwrap();
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+            .await
+            .expect("no job.log event")
+            .unwrap();
+        let object = event.data;
+        assert_eq!(object["data"], "a\u{FFFD}b");
+        assert_eq!(logs.get("job-1").unwrap()[0].data, "a\0b");
+    }
+
+    #[tokio::test]
+    async fn stream_logs_publishes_nothing_when_the_store_fails() {
+        let (_dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        let bus = EventBus::new(0);
+        let mut sub = bus.subscribe([topics::JOB_LOG]);
+        let server = CoordinatorServer::new(jobs)
+            .with_log_store(Arc::new(FailingLogStore))
+            .with_event_bus(bus.clone());
+        let mut client = serve_heartbeat(server).await;
+
+        client
+            .stream_logs(tokio_stream::iter(vec![chunk("job-1", 1, b"out")]))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_millis(50), sub.recv())
+            .await
+            .expect_err("an unstored chunk published a job.log event");
     }
 
     // ── reported outputs (#231) ──────────────────────────────────────

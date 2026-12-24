@@ -656,6 +656,19 @@ struct EventRow {
     workflow_id: Option<String>,
 }
 
+/// Removes the output text from `job.log` rows unless the caller is an admin:
+/// this route checks no owner, so it would otherwise show every job's output.
+/// The rows themselves stay, so paging is the same for every caller.
+fn redact_job_log_output(rows: &mut [EventRow], is_admin: bool) {
+    for row in rows {
+        if !is_admin && row.event_type == helion_events::topics::JOB_LOG {
+            if let Some(data) = row.data.as_object_mut() {
+                data.remove("data");
+            }
+        }
+    }
+}
+
 async fn events(
     State(state): State<AnalyticsApiState>,
     AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
@@ -715,10 +728,11 @@ async fn events(
         .bind(offset)
     };
 
-    let rows: Vec<EventRow> = match query.fetch_all(&state.db).await {
+    let mut rows: Vec<EventRow> = match query.fetch_all(&state.db).await {
         Ok(r) => r,
         Err(e) => return internal_error("events", e),
     };
+    redact_job_log_output(&mut rows, principal.is_admin());
     ok_json(
         json!({"from": rfc3339(from), "to": rfc3339(to), "limit": limit, "offset": offset, "data": rows}),
     )
@@ -1180,6 +1194,10 @@ async fn job_logs(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
+    // Job output: this route checks no owner, so admins only.
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
         return resp;
     }
     audit_query(
@@ -2148,6 +2166,74 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, helion_webhooks::BLOCKED_TARGET_MSG);
         assert!(!err.contains("localhost") && !err.contains("tok-secret-176"));
+    }
+
+    #[tokio::test]
+    async fn stream_logs_job_logs_route_is_admin_only() {
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_store =
+            Arc::new(helion_persistence::Store::open(dir.path().join("auth-db")).expect("open"));
+        let tokens = Arc::new(helion_auth::TokenManager::new(auth_store, None).unwrap());
+        // Nothing listens there: a request that reaches the query fails fast.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/db")
+            .unwrap();
+        let state = AnalyticsApiState::new(
+            pool,
+            AuthState {
+                tokens: tokens.clone(),
+                groups: None,
+            },
+            None,
+        );
+
+        let status = |role: &str| {
+            let token = tokens
+                .generate_token(role, role, helion_auth::TOKEN_EXPIRY)
+                .unwrap();
+            let request = axum::http::Request::get("/api/analytics/job-logs?job_id=j")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router(state.clone()).oneshot(request);
+            async move { response.await.unwrap().status() }
+        };
+
+        assert_eq!(status("user").await, StatusCode::FORBIDDEN);
+        assert_ne!(status("admin").await, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn stream_logs_event_rows_redacted_for_non_admin() {
+        let row = |event_type: &str| EventRow {
+            id: "1".into(),
+            event_type: event_type.into(),
+            timestamp: OffsetDateTime::UNIX_EPOCH,
+            data: json!({"job_id": "j", "data": "out"}),
+            job_id: Some("j".into()),
+            node_id: None,
+            workflow_id: None,
+        };
+        let rows = || {
+            [
+                row(helion_events::topics::JOB_LOG),
+                row(helion_events::topics::JOB_COMPLETED),
+            ]
+        };
+        let full = json!({"job_id": "j", "data": "out"});
+
+        let mut seen = rows();
+        redact_job_log_output(&mut seen, false);
+        assert_eq!(seen[0].data, json!({"job_id": "j"}));
+        assert_eq!(seen[1].data, full);
+
+        let mut seen = rows();
+        redact_job_log_output(&mut seen, true);
+        assert_eq!(seen[0].data, full);
+        assert_eq!(seen[1].data, full);
     }
 
     #[test]

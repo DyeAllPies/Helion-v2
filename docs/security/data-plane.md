@@ -218,7 +218,11 @@ Per-job stdout/stderr lives in two stores with well-defined roles:
 
 - **PostgreSQL `job_log_entries`** — authoritative long-term home. Never
   pruned by the analytics retention cron. A log line from 6 months ago is
-  still queryable via `GET /api/analytics/job-logs?job_id=…`.
+  still queryable by an admin via `GET /api/analytics/job-logs?job_id=…`.
+  Job output is admin-only there, on `/api/analytics/events` and on
+  `/ws/events`; owners read their own through `GET /jobs/{id}/logs` while the
+  log cache still holds it (its TTL, or sooner with
+  `HELION_LOGSTORE_RECONCILE`).
 - **BadgerDB `log:` prefix** — short-term live-tail cache. 7 d TTL by
   default; individual entries freed sooner by the reconciler once PG
   confirms them.

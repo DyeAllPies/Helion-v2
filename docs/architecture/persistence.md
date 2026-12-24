@@ -194,7 +194,8 @@ Badger keeps only the last few minutes for live-tail speed.
 - "Show me the stdout of job X from 30 minutes ago." → **Badger
   log cache** via `/jobs/{id}/logs`. Fast live-tail.
 - "Show me the stdout of job X from 2 months ago." → **PG
-  `job_log_entries`** via `/api/analytics/job-logs?job_id=X`. The
+  `job_log_entries`** via `/api/analytics/job-logs?job_id=X`, by an admin
+  (job output is admin-only there; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL, or sooner with `HELION_LOGSTORE_RECONCILE`)). The
   reconciler has long since deleted Badger's copy, but PG has
   everything.
 - "Who logged in during the breach window?" → **audit log** for

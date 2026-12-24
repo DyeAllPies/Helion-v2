@@ -124,17 +124,17 @@ struct WsAuthMsg {
 }
 
 /// Mirrors `wsAuthenticateConn`: reads the first frame, validates it as an
-/// auth frame, and replies accordingly. Returns `true` on success (caller
-/// should continue using `socket`), `false` on failure (caller should stop
-/// — the close frame has already been sent). Also enforces the token's
+/// auth frame, and replies accordingly. Returns the token's claims on success
+/// (caller should continue using `socket`), `None` on failure (caller should
+/// stop — the close frame has already been sent). Also enforces the token's
 /// cert-CN binding against the connection's verified peer cert.
 async fn authenticate(
     socket: &mut WebSocket,
     auth: &AuthState,
     peer_cert: Option<&VerifiedPeerCert>,
-) -> bool {
+) -> Option<helion_auth::Claims> {
     let Some(Ok(Message::Text(raw))) = socket.recv().await else {
-        return false;
+        return None;
     };
 
     let parsed: Result<WsAuthMsg, _> = serde_json::from_str(&raw);
@@ -157,10 +157,10 @@ async fn authenticate(
     }
 
     let _ = socket.send(text_json(json!({"type": "auth_ok"}))).await;
-    true
+    Some(claims)
 }
 
-async fn reject(socket: &mut WebSocket, message: &str) -> bool {
+async fn reject(socket: &mut WebSocket, message: &str) -> Option<helion_auth::Claims> {
     let _ = socket
         .send(text_json(json!({"type": "auth_error", "message": message})))
         .await;
@@ -170,7 +170,7 @@ async fn reject(socket: &mut WebSocket, message: &str) -> bool {
             reason: message.to_string().into(),
         })))
         .await;
-    false
+    None
 }
 
 fn text_json(value: serde_json::Value) -> Message {
@@ -188,7 +188,10 @@ async fn handle_job_log_stream(
     }
 
     ws.on_upgrade(move |mut socket| async move {
-        if !authenticate(&mut socket, &state.auth, peer_cert.as_ref()).await {
+        if authenticate(&mut socket, &state.auth, peer_cert.as_ref())
+            .await
+            .is_none()
+        {
             return;
         }
 
@@ -225,9 +228,12 @@ async fn handle_event_stream(
     };
 
     ws.on_upgrade(move |mut socket| async move {
-        if !authenticate(&mut socket, &state.auth, peer_cert.as_ref()).await {
+        let Some(claims) = authenticate(&mut socket, &state.auth, peer_cert.as_ref()).await else {
             return;
-        }
+        };
+        // Job output is shown to admins only: the bus carries every job's, and
+        // this route checks no owner.
+        let is_admin = claims.role == "admin";
 
         let Some(Ok(Message::Text(raw))) = socket.recv().await else {
             return;
@@ -258,6 +264,9 @@ async fn handle_event_stream(
             tokio::select! {
                 event = sub.recv() => {
                     let Some(event) = event else { return };
+                    if event.topic == helion_events::topics::JOB_LOG && !is_admin {
+                        continue;
+                    }
                     let Ok(payload) = serde_json::to_string(&event) else { continue };
                     if socket.send(Message::Text(payload.into())).await.is_err() {
                         return;
@@ -290,7 +299,10 @@ async fn handle_metrics_stream(
     };
 
     ws.on_upgrade(move |mut socket| async move {
-        if !authenticate(&mut socket, &state.auth, peer_cert.as_ref()).await {
+        if authenticate(&mut socket, &state.auth, peer_cert.as_ref())
+            .await
+            .is_none()
+        {
             return;
         }
 
@@ -680,6 +692,79 @@ mod tests {
 
         let received = ws.next().await.unwrap().unwrap().into_text().unwrap();
         assert!(received.contains("job.completed"));
+    }
+
+    #[tokio::test]
+    async fn stream_logs_event_output_is_admin_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_jdir, jobs) = open_store();
+        let tokens = token_manager(dir.path());
+        let user = tokens
+            .generate_token("user-1", "user", Duration::from_secs(60))
+            .unwrap();
+        let admin = tokens
+            .generate_token("root", "admin", Duration::from_secs(60))
+            .unwrap();
+        let bus = EventBus::new(0);
+        let state = WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: Some(bus.clone()),
+            registry: None,
+        };
+        let addr = spawn(state).await;
+
+        let mut sockets = Vec::new();
+        for token in [user, admin] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
+                .await
+                .unwrap();
+            ws.send(TMessage::Text(
+                json!({"type": "auth", "token": token}).to_string(),
+            ))
+            .await
+            .unwrap();
+            assert!(ws
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .contains("auth_ok"));
+            ws.send(TMessage::Text(json!({"subscribe": ["*"]}).to_string()))
+                .await
+                .unwrap();
+            assert!(ws
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .contains("subscribed"));
+            sockets.push(ws);
+        }
+
+        // Give the subscriptions a beat to register before publishing.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for topic in [helion_events::topics::JOB_LOG, "job.completed"] {
+            bus.publish(helion_events::Event::new(topic, json!({"job_id": "1"})));
+        }
+
+        for (ws, first) in sockets.iter_mut().zip(["job.completed", "job.log"]) {
+            let received = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("no event")
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap();
+            assert!(received.contains(first), "{received}");
+        }
     }
 
     #[tokio::test]
