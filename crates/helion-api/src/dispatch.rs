@@ -1212,12 +1212,14 @@ mod tests {
     #[derive(Default)]
     struct RecordingDispatcher {
         calls: Mutex<Vec<String>>,
+        seen: Mutex<Vec<JobRecord>>,
         fail: bool,
     }
 
     impl NodeDispatcher for RecordingDispatcher {
         fn dispatch_to_node(&self, _node: &NodeRecord, job: &JobRecord) -> Result<(), String> {
             self.calls.lock().unwrap().push(job.id.clone());
+            self.seen.lock().unwrap().push(job.clone());
             if self.fail {
                 return Err("boom".to_string());
             }
@@ -1678,6 +1680,211 @@ mod tests {
         assert_eq!(
             job.stage_dir,
             Some(helion_scheduler::record::StageDirRecord { dev, ino })
+        );
+    }
+
+    // ── `from` resolution (#231) ─────────────────────────────────────
+
+    /// Running workflow `wf-1` in which `b` takes input `IN` from output
+    /// `OUT` of `a`, with `a` already `Completed` holding `resolved`.
+    fn completed_upstream(
+        jobs: &JobStore,
+        backend: &str,
+        resolved: Vec<helion_scheduler::record::ArtifactOutputRecord>,
+    ) -> (tempfile::TempDir, Arc<WorkflowStore>) {
+        use helion_scheduler::record::{ArtifactBindingRecord, JobSpec};
+        use helion_scheduler::workflow::{Workflow, WorkflowJob};
+
+        let a = WorkflowJob::new("a").with_spec(JobSpec {
+            outputs: vec![ArtifactBindingRecord {
+                name: "OUT".to_string(),
+                local_path: Some("out.bin".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let b = WorkflowJob::new("b").depends_on(["a"]).with_spec(JobSpec {
+            backend: backend.to_string(),
+            inputs: vec![ArtifactBindingRecord {
+                name: "IN".to_string(),
+                from: Some("a.OUT".to_string()),
+                local_path: Some("in/data.bin".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let dir = tempdir().unwrap();
+        let workflows = Arc::new(WorkflowStore::open(dir.path().join("wf.redb")).unwrap());
+        workflows
+            .submit(Workflow::new("wf-1", "p", "owner-1", 50, vec![a, b]))
+            .unwrap();
+        workflows.start("wf-1", jobs).unwrap();
+
+        for status in [JobStatus::Dispatching, JobStatus::Running] {
+            jobs.transition("wf-1/a", status, TransitionOptions::default())
+                .unwrap();
+        }
+        assert!(jobs.set_resolved_outputs("wf-1/a", resolved).unwrap());
+        jobs.transition("wf-1/a", JobStatus::Completed, TransitionOptions::default())
+            .unwrap();
+        workflows.on_job_completed("wf-1/a", JobStatus::Completed, jobs);
+        (dir, workflows)
+    }
+
+    fn resolved_out(uri: &str, sha256: &str) -> helion_scheduler::record::ArtifactOutputRecord {
+        helion_scheduler::record::ArtifactOutputRecord {
+            name: "OUT".to_string(),
+            uri: uri.to_string(),
+            size: 3,
+            sha256: Some(sha256.to_string()),
+        }
+    }
+
+    fn node_loop(
+        jobs: &Arc<JobStore>,
+        dispatcher: &Arc<RecordingDispatcher>,
+        workflows: Arc<WorkflowStore>,
+    ) -> DispatchLoop {
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        DispatchLoop::new(
+            Arc::clone(jobs),
+            scheduler,
+            dispatcher.clone() as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        )
+        .with_workflows(workflows)
+    }
+
+    #[tokio::test]
+    async fn from_input_is_resolved_before_the_node_gets_it() {
+        let jobs = new_store();
+        let uri = "s3://b/jobs/wf-1/a/out.bin";
+        let (_dir, workflows) = completed_upstream(&jobs, "", vec![resolved_out(uri, "abc")]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+
+        node_loop(&jobs, &dispatcher, workflows)
+            .dispatch_pending()
+            .await;
+        // The RPC fires on a spawned blocking task.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while dispatcher.seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the job was never sent to the node");
+
+        let sent = dispatcher.seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        let input = &sent[0].spec.as_ref().unwrap().inputs[0];
+        assert_eq!(input.uri.as_deref(), Some(uri));
+        assert_eq!(input.sha256.as_deref(), Some("abc"));
+
+        let stored = jobs.get("wf-1/b").unwrap().spec.unwrap().inputs.remove(0);
+        assert_eq!(stored.uri.as_deref(), Some(uri));
+        assert_eq!(stored.sha256.as_deref(), Some("abc"));
+        assert_eq!(stored.from.as_deref(), Some("a.OUT"));
+    }
+
+    #[tokio::test]
+    async fn from_input_is_staged_for_a_backend_job() {
+        use helion_artifacts::Store as _;
+
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        let store = helion_artifacts::LocalStore::new(artifacts.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let payload = b"upstream bytes".to_vec();
+        let uri = store
+            .put(
+                "jobs/wf-1/a/out.bin",
+                &mut std::io::Cursor::new(payload.clone()),
+                Some(payload.len() as u64),
+            )
+            .await
+            .unwrap();
+        let sha256 = store.stat(&uri).await.unwrap().sha256;
+        let (_dir, workflows) =
+            completed_upstream(&jobs, "fake", vec![resolved_out(&uri.0, &sha256)]);
+
+        let mut backends = BackendRegistry::new();
+        backends.register(
+            "fake",
+            Arc::new(StagingBackend {
+                dirs: helion_scheduler::backend::StageDirs {
+                    coordinator: root.path().to_path_buf(),
+                    backend: root.path().to_path_buf(),
+                },
+            }),
+        );
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let loop_ = node_loop(&jobs, &dispatcher, workflows)
+            .with_artifact_store(Arc::new(store))
+            .with_backends(Arc::new(backends));
+
+        loop_.dispatch_pending().await;
+        // Stage-in and submit run on a spawned blocking task.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while jobs.get("wf-1/b").unwrap().backend_handle.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the backend handle was never stored");
+
+        let job = jobs.get("wf-1/b").unwrap();
+        assert_eq!(
+            job.spec.as_ref().unwrap().inputs[0].uri.as_deref(),
+            Some(uri.0.as_str())
+        );
+        let staged = root
+            .path()
+            .join(backend_stage::job_dir_name(&job))
+            .join("in/data.bin");
+        assert_eq!(std::fs::read(staged).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn unresolvable_from_fails_the_job_and_emits_ml_resolve_failed() {
+        let jobs = new_store();
+        let (_dir, workflows) = completed_upstream(&jobs, "", Vec::new());
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe([topics::ML_RESOLVE_FAILED]);
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+
+        node_loop(&jobs, &dispatcher, Arc::clone(&workflows))
+            .with_event_bus(bus.clone())
+            .dispatch_pending()
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let job = jobs.get("wf-1/b").unwrap();
+        assert_eq!(job.status(), JobStatus::Failed);
+        let error = job.error.unwrap_or_default();
+        assert!(error.contains("artifact resolution"), "{error}");
+        assert!(dispatcher.calls.lock().unwrap().is_empty());
+
+        let event = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("no ml.resolve_failed event")
+            .unwrap();
+        assert_eq!(event.data["job_id"], "wf-1/b");
+        assert_eq!(event.data["workflow_id"], "wf-1");
+        assert_eq!(event.data["upstream"], "a");
+        assert_eq!(event.data["output_name"], "OUT");
+        assert!(!event.data["reason"].as_str().unwrap_or("").is_empty());
+        tokio::time::timeout(Duration::from_millis(50), sub.recv())
+            .await
+            .expect_err("expected no second ml.resolve_failed event");
+
+        assert_eq!(
+            workflows.get("wf-1").unwrap().status(),
+            helion_scheduler::workflow::WorkflowStatus::Failed
         );
     }
 }

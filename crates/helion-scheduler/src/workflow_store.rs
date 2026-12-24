@@ -1444,4 +1444,61 @@ mod tests {
             Some(&"s3cr3t".to_string())
         );
     }
+
+    // ── `from` references at submit (#231) ───────────────────────────
+
+    fn binding(name: &str, from: Option<&str>) -> crate::record::ArtifactBindingRecord {
+        crate::record::ArtifactBindingRecord {
+            name: name.to_string(),
+            from: from.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// `a` declares output `OUT`; `b` takes one input from `from`, and
+    /// depends on `a` when `b_depends_on_a`.
+    fn from_workflow(from: &str, b_depends_on_a: bool) -> Workflow {
+        let a = WorkflowJob::new("a").with_spec(crate::record::JobSpec {
+            outputs: vec![binding("OUT", None)],
+            ..Default::default()
+        });
+        let mut b = WorkflowJob::new("b").with_spec(crate::record::JobSpec {
+            inputs: vec![binding("IN", Some(from))],
+            ..Default::default()
+        });
+        if b_depends_on_a {
+            b = b.depends_on(["a"]);
+        }
+        Workflow::new("wf-from", "x", "owner", 50, vec![a, b])
+    }
+
+    fn assert_invalid_dag(w: Workflow) {
+        let (_dir, wf, _jobs) = open_temp();
+        let got = wf.submit(w);
+        assert!(
+            matches!(got, Err(WorkflowError::InvalidDag(_, _))),
+            "got {got:?}"
+        );
+    }
+
+    #[test]
+    fn submit_accepts_from_an_ancestor_output() {
+        let (_dir, wf, _jobs) = open_temp();
+        wf.submit(from_workflow("a.OUT", true)).unwrap();
+    }
+
+    #[test]
+    fn submit_rejects_from_a_non_ancestor() {
+        assert_invalid_dag(from_workflow("a.OUT", false));
+    }
+
+    #[test]
+    fn submit_rejects_from_an_undeclared_output() {
+        assert_invalid_dag(from_workflow("a.OTHER", true));
+    }
+
+    #[test]
+    fn submit_rejects_from_an_unknown_job() {
+        assert_invalid_dag(from_workflow("ghost.OUT", true));
+    }
 }

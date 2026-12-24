@@ -2992,4 +2992,55 @@ mod tests {
             assert!(jobs.get(id).is_ok(), "{id:?}");
         }
     }
+
+    // ── `from` bindings (#231) ───────────────────────────────────────
+
+    fn from_binding(from: &str) -> ArtifactBindingRequest {
+        ArtifactBindingRequest {
+            name: "IN".to_string(),
+            from: from.to_string(),
+            local_path: "in.bin".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bindings_refuse_uri_with_from() {
+        let mut b = from_binding("a.OUT");
+        b.uri = "s3://b/k".to_string();
+        let err = validate_artifact_bindings_ctx("inputs", &[b], true, true).unwrap_err();
+        assert!(err.contains("mutually exclusive"), "{err}");
+    }
+
+    #[test]
+    fn bindings_refuse_a_malformed_from() {
+        for from in ["nodot", "a.", "a.lower"] {
+            let got = validate_artifact_bindings_ctx("inputs", &[from_binding(from)], true, true);
+            assert!(
+                matches!(&got, Err(e) if e.contains(".from ")),
+                "{from}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_bindings_refuse_from() {
+        let err = validate_artifact_bindings("inputs", &[from_binding("a.OUT")], true).unwrap_err();
+        assert!(err.contains("only valid on workflow-job inputs"), "{err}");
+    }
+
+    #[test]
+    fn output_bindings_refuse_from() {
+        let err = validate_artifact_bindings_ctx("outputs", &[from_binding("a.OUT")], false, true)
+            .unwrap_err();
+        assert!(err.contains("only valid on workflow-job inputs"), "{err}");
+    }
+
+    #[test]
+    fn bindings_refuse_a_from_input_staged_as_a_loader_library() {
+        let mut b = from_binding("a.OUT");
+        b.local_path = "libc.so.6".to_string();
+        let err = validate_artifact_bindings_ctx("inputs", &[b], true, true).unwrap_err();
+        assert!(err.contains("loader-critical shared library"), "{err}");
+    }
 }

@@ -282,3 +282,45 @@ fn sha256_hex(data: &[u8]) -> String {
     }
     s
 }
+
+// ── uri_has_key (#231) ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn uri_has_key_accepts_what_local_put_returns() {
+    let (store, _dir) = open_store().await;
+    for key in [
+        "jobs/j/a b",
+        "jobs/j/100%",
+        "jobs/j/caf\u{e9}",
+        "jobs/j/./out",
+    ] {
+        let uri = store
+            .put(key, &mut Cursor::new(b"x".to_vec()), Some(1))
+            .await
+            .unwrap();
+        assert!(
+            crate::store::uri_has_key(&uri.0, key),
+            "local uri {} for {key}",
+            uri.0
+        );
+        // S3Store writes the sanitised key raw.
+        let s3 = format!("s3://bucket/{}", key.replace("./", ""));
+        assert!(crate::store::uri_has_key(&s3, key), "s3 uri {s3} for {key}");
+    }
+}
+
+#[test]
+fn uri_has_key_refuses_another_key() {
+    let key = "jobs/j/out";
+    for uri in [
+        "s3://b/jobs/other/out",
+        "s3://b/xjobs/j/out",
+        "http://b/jobs/j/out",
+    ] {
+        assert!(!crate::store::uri_has_key(uri, key), "{uri}");
+    }
+    assert!(!crate::store::uri_has_key(
+        "s3://b/jobs/j/../out",
+        "jobs/j/../out"
+    ));
+}

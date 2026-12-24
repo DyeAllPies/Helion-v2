@@ -2150,4 +2150,91 @@ mod tests {
             Some(&"s3cr3t".to_string())
         );
     }
+
+    // ── artifact bindings (#231) ─────────────────────────────────────
+
+    /// A record with a spec: both artifact setters refuse a spec-less job
+    /// in every state.
+    fn submit_with_spec(store: &JobStore, id: &str) {
+        store
+            .submit_record(JobRecord::new(id).with_spec(crate::record::JobSpec::default()))
+            .unwrap();
+    }
+
+    fn outputs() -> Vec<ArtifactOutputRecord> {
+        vec![ArtifactOutputRecord {
+            name: "OUT".to_string(),
+            uri: "s3://b/jobs/j/out".to_string(),
+            size: 3,
+            sha256: None,
+        }]
+    }
+
+    fn inputs() -> Vec<ArtifactBindingRecord> {
+        vec![ArtifactBindingRecord {
+            name: "IN".to_string(),
+            uri: Some("s3://b/jobs/u/out".to_string()),
+            from: Some("a.OUT".to_string()),
+            ..Default::default()
+        }]
+    }
+
+    fn resolved_outputs_of(store: &JobStore, id: &str) -> Vec<ArtifactOutputRecord> {
+        store.get(id).unwrap().spec.unwrap().resolved_outputs
+    }
+
+    fn to(store: &JobStore, id: &str, status: JobStatus) {
+        store
+            .transition(id, status, TransitionOptions::default())
+            .unwrap();
+    }
+
+    #[test]
+    fn set_resolved_outputs_only_while_running() {
+        let (_dir, store) = open_temp();
+        submit_with_spec(&store, "j");
+
+        assert!(!store.set_resolved_outputs("j", outputs()).unwrap());
+        assert!(resolved_outputs_of(&store, "j").is_empty());
+
+        to(&store, "j", JobStatus::Dispatching);
+        to(&store, "j", JobStatus::Running);
+        assert!(store.set_resolved_outputs("j", outputs()).unwrap());
+        assert_eq!(resolved_outputs_of(&store, "j"), outputs());
+
+        to(&store, "j", JobStatus::Completed);
+        assert!(!store.set_resolved_outputs("j", Vec::new()).unwrap());
+        assert_eq!(resolved_outputs_of(&store, "j"), outputs());
+    }
+
+    #[test]
+    fn update_resolved_inputs_only_while_pending() {
+        let (_dir, store) = open_temp();
+        submit_with_spec(&store, "j");
+
+        assert!(store.update_resolved_inputs("j", inputs()).unwrap());
+        assert_eq!(store.get("j").unwrap().spec.unwrap().inputs, inputs());
+
+        to(&store, "j", JobStatus::Dispatching);
+        assert!(!store.update_resolved_inputs("j", Vec::new()).unwrap());
+        assert_eq!(store.get("j").unwrap().spec.unwrap().inputs, inputs());
+    }
+
+    #[test]
+    fn resolved_outputs_survive_a_restore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("db");
+        {
+            let store = JobStore::open(&db_path).unwrap();
+            submit_with_spec(&store, "j");
+            to(&store, "j", JobStatus::Dispatching);
+            to(&store, "j", JobStatus::Running);
+            // No transition after this: one would persist the outputs too.
+            assert!(store.set_resolved_outputs("j", outputs()).unwrap());
+        }
+
+        let store = JobStore::open(&db_path).unwrap();
+        store.restore().unwrap();
+        assert_eq!(resolved_outputs_of(&store, "j"), outputs());
+    }
 }

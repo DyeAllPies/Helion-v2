@@ -1958,4 +1958,41 @@ mod tests {
         assert_eq!(resp.status(), 201);
         assert!(jobs.get(&format!("{wf}/step 1:a")).is_ok());
     }
+
+    #[tokio::test]
+    async fn workflow_input_with_from_is_accepted() {
+        let (_dir, state, tokens) = open_state();
+        let jobs = Arc::clone(&state.jobs);
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                "wf-1",
+                serde_json::json!([
+                    {
+                        "name": "a",
+                        "command": "echo",
+                        "outputs": [{"name": "OUT", "local_path": "out.bin"}],
+                    },
+                    {
+                        "name": "b",
+                        "command": "echo",
+                        "depends_on": ["a"],
+                        "inputs": [{"name": "IN", "from": "a.OUT", "local_path": "in.bin"}],
+                    },
+                ]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+
+        let input = jobs.get("wf-1/b").unwrap().spec.unwrap().inputs.remove(0);
+        assert_eq!(input.from.as_deref(), Some("a.OUT"));
+        assert_eq!(input.uri, None);
+    }
 }

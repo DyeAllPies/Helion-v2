@@ -1774,4 +1774,206 @@ mod tests {
             .into_inner();
         assert!(resp.ok);
     }
+
+    // ── reported outputs (#231) ──────────────────────────────────────
+
+    fn declared(name: &str, local_path: &str) -> ArtifactBindingRecord {
+        ArtifactBindingRecord {
+            name: name.to_string(),
+            local_path: Some(local_path.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn reported(name: &str, uri: &str) -> helion_proto::ArtifactOutput {
+        helion_proto::ArtifactOutput {
+            name: name.to_string(),
+            uri: uri.to_string(),
+            size: 3,
+            ..Default::default()
+        }
+    }
+
+    /// `job-1`, declaring output `OUT` at `out.bin`, `Dispatching` on
+    /// `node-1`.
+    fn submit_declaring_out(jobs: &JobStore) {
+        let record = helion_scheduler::record::JobRecord::new("job-1").with_spec(
+            helion_scheduler::record::JobSpec {
+                outputs: vec![declared("OUT", "out.bin")],
+                ..Default::default()
+            },
+        );
+        jobs.submit_record(record).unwrap();
+        jobs.transition(
+            "job-1",
+            Status_::Dispatching,
+            TransitionOptions {
+                node_id: Some("node-1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn result_request(success: bool, output: helion_proto::ArtifactOutput) -> Request<JobResult> {
+        peer(
+            Request::new(JobResult {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                success,
+                outputs: vec![output],
+                ..Default::default()
+            }),
+            Some("node-1"),
+        )
+    }
+
+    fn stored_outputs(jobs: &JobStore) -> Vec<ArtifactOutputRecord> {
+        jobs.get("job-1").unwrap().spec.unwrap().resolved_outputs
+    }
+
+    const OUT_URI: &str = "s3://b/jobs/job-1/out.bin";
+
+    #[tokio::test]
+    async fn report_result_stores_declared_outputs_then_completes() {
+        let (_dir, jobs) = open_store();
+        submit_declaring_out(&jobs);
+        let server = CoordinatorServer::new(jobs.clone());
+
+        server
+            .report_result(result_request(true, reported("OUT", OUT_URI)))
+            .await
+            .unwrap();
+
+        assert_eq!(jobs.get("job-1").unwrap().status(), Status_::Completed);
+        let outputs = stored_outputs(&jobs);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].name, "OUT");
+        assert_eq!(outputs[0].uri, OUT_URI);
+    }
+
+    #[tokio::test]
+    async fn report_result_failure_stores_no_outputs() {
+        let (_dir, jobs) = open_store();
+        submit_declaring_out(&jobs);
+        let server = CoordinatorServer::new(jobs.clone());
+
+        server
+            .report_result(result_request(false, reported("OUT", OUT_URI)))
+            .await
+            .unwrap();
+
+        assert!(stored_outputs(&jobs).is_empty());
+    }
+
+    #[tokio::test]
+    async fn report_result_audits_an_undeclared_output() {
+        let (dir, jobs) = open_store();
+        submit_declaring_out(&jobs);
+        let audit = open_audit(dir.path());
+        let server = CoordinatorServer::new(jobs.clone()).with_audit(audit.clone());
+
+        server
+            .report_result(result_request(true, reported("OTHER", OUT_URI)))
+            .await
+            .unwrap();
+
+        assert!(stored_outputs(&jobs).is_empty());
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].event_type,
+            helion_audit::EventType::SecurityViolation
+        );
+    }
+
+    #[tokio::test]
+    async fn report_result_replay_keeps_the_first_outputs() {
+        let (_dir, jobs) = open_store();
+        submit_declaring_out(&jobs);
+        let server = CoordinatorServer::new(jobs.clone());
+        server
+            .report_result(result_request(true, reported("OUT", OUT_URI)))
+            .await
+            .unwrap();
+
+        server
+            .report_result(result_request(
+                true,
+                reported("OUT", "s3://other/jobs/job-1/out.bin"),
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(stored_outputs(&jobs)[0].uri, OUT_URI);
+    }
+
+    #[test]
+    fn attest_drops_a_key_that_is_not_the_outputs() {
+        let out = attest_outputs(
+            "job-1",
+            &[declared("OUT", "out.bin")],
+            &[
+                reported("OUT", "s3://b/jobs/job-2/out.bin"),
+                reported("OUT", "s3://b/jobs/job-1/other.bin"),
+            ],
+        );
+
+        assert!(out.kept.is_empty());
+        assert_eq!(out.violations, ["output_prefix_mismatch"; 2]);
+    }
+
+    #[test]
+    fn attest_matches_a_backslash_local_path() {
+        let out = attest_outputs(
+            "job-1",
+            &[declared("OUT", "dir\\out.bin")],
+            &[reported("OUT", "s3://b/jobs/job-1/dir/out.bin")],
+        );
+
+        assert_eq!(out.kept.len(), 1);
+    }
+
+    #[test]
+    fn attest_keeps_the_first_of_duplicate_names() {
+        let out = attest_outputs(
+            "job-1",
+            &[declared("OUT", "out.bin")],
+            &[
+                reported("OUT", OUT_URI),
+                reported("OUT", "s3://other/jobs/job-1/out.bin"),
+            ],
+        );
+
+        assert_eq!(out.kept.len(), 1);
+        assert_eq!(out.kept[0].uri, OUT_URI);
+    }
+
+    #[test]
+    fn attest_reads_only_the_first_64() {
+        let names: Vec<String> = (0..65).map(|i| format!("OUT_{i}")).collect();
+        let decls: Vec<_> = names.iter().map(|n| declared(n, n)).collect();
+        let reports: Vec<_> = names
+            .iter()
+            .map(|n| reported(n, &format!("s3://b/jobs/job-1/{n}")))
+            .collect();
+
+        let out = attest_outputs("job-1", &decls, &reports);
+
+        assert_eq!(out.kept.len(), 64);
+    }
+
+    #[test]
+    fn attest_drops_a_malformed_entry_without_audit() {
+        let mut negative = reported("OUT", OUT_URI);
+        negative.size = -1;
+        let out = attest_outputs(
+            "job-1",
+            &[declared("OUT", "out.bin")],
+            &[reported("OUT", "http://b/jobs/job-1/out.bin"), negative],
+        );
+
+        assert!(out.kept.is_empty());
+        assert!(out.violations.is_empty());
+    }
 }
