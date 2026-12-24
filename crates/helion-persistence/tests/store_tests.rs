@@ -89,13 +89,17 @@ fn put_with_ttl_expires() {
     let (_dir, s) = open_fresh();
     let key = helion_persistence::token_key("jti-ttl-test");
 
-    s.put_with_ttl(&key, &sv("ephemeral"), Duration::from_millis(50))
-        .expect("put_with_ttl");
+    // Expiry is set before the commit, so the live read needs a lifetime no
+    // slow disk can use up.
+    s.put_with_ttl(&key, &sv("ephemeral"), Duration::from_secs(3600))
+        .expect("put_with_ttl live");
 
     let got: StringValue = s.get(&key).expect("get before expiry");
     assert_eq!(got.value, "ephemeral");
 
-    std::thread::sleep(Duration::from_millis(150));
+    s.put_with_ttl(&key, &sv("ephemeral"), Duration::from_millis(1))
+        .expect("put_with_ttl short");
+    std::thread::sleep(Duration::from_millis(20));
 
     let err = s.get::<StringValue>(&key).unwrap_err();
     assert!(matches!(err, Error::NotFound));
