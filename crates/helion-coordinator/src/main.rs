@@ -226,6 +226,7 @@ async fn main() -> Result<()> {
 
     // HELION_PQC_REQUIRED (#199): refuse before any store opens.
     let pqc_required = helion_pqcrypto::strict::pqc_required_from_env()?;
+    config::require_rest_tls(pqc_required, cfg.client_cert_tier)?;
     let grpc_posture =
         helion_pqcrypto::strict::enforce_process_default("gRPC listener", pqc_required)?;
     tracing::info!(
@@ -977,34 +978,28 @@ async fn main() -> Result<()> {
     }));
     // Built here, not inside the task, so a HELION_PQC_REQUIRED refusal stops
     // startup instead of ending a background task (#199).
-    let rest_tls: Option<axum_server::tls_rustls::RustlsConfig> = if client_cert_tier
-        != helion_api::ClientCertTier::Off
-    {
-        // Feature 27 (#154) — both `warn` and `on` set the TLS layer to
-        // verify-if-given (never require) so /healthz, /readyz, and
-        // cert-less bearer-token callers keep working; the tier's
-        // enforcement decision lives above this listener, at the app
-        // layer, once that's wired (see helion_api::mtls module doc).
-        let (rustls_cfg, rest_posture) =
-            rest_server_config(&bundle.ca, &bundle.cert_pem, &bundle.key_pem, pqc_required)?;
-        tracing::info!(
-            listener = "rest",
-            first_kx_group = %rest_posture.first_group,
-            hybrid = rest_posture.offers_hybrid,
-            pqc_required,
-            "TLS key-exchange posture"
-        );
-        Some(axum_server::tls_rustls::RustlsConfig::from_config(
-            rustls_cfg,
-        ))
-    } else {
-        if pqc_required {
-            tracing::warn!(
-                "HELION_PQC_REQUIRED=1 but the REST listener is plaintext (client-cert tier off): no key exchange to enforce"
+    let rest_tls: Option<axum_server::tls_rustls::RustlsConfig> =
+        if client_cert_tier != helion_api::ClientCertTier::Off {
+            // Feature 27 (#154) — both `warn` and `on` set the TLS layer to
+            // verify-if-given (never require) so /healthz, /readyz, and
+            // cert-less bearer-token callers keep working; the tier's
+            // enforcement decision lives above this listener, at the app
+            // layer, once that's wired (see helion_api::mtls module doc).
+            let (rustls_cfg, rest_posture) =
+                rest_server_config(&bundle.ca, &bundle.cert_pem, &bundle.key_pem, pqc_required)?;
+            tracing::info!(
+                listener = "rest",
+                first_kx_group = %rest_posture.first_group,
+                hybrid = rest_posture.offers_hybrid,
+                pqc_required,
+                "TLS key-exchange posture"
             );
-        }
-        None
-    };
+            Some(axum_server::tls_rustls::RustlsConfig::from_config(
+                rustls_cfg,
+            ))
+        } else {
+            None
+        };
     // Kept for the renewal task; a clone shares the live config.
     let rest_tls_for_renewal = rest_tls.clone();
     let http_task = tokio::spawn(async move {

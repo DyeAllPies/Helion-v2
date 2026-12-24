@@ -116,11 +116,12 @@ check reads the `CryptoProvider`'s key-exchange group list. The gRPC paths
 REST listener checks the `rustls::ServerConfig` it is about to serve with.
 Accepted values are `1`/`true`/`on` and `0`/`false`/`off` (case-insensitive;
 unset or empty is off); any other value fails startup so a typo never
-disables the check. A plaintext REST listener (client-cert tier off) has no
-key exchange to enforce and logs a warning instead of refusing; a node with a
-coordinator address but no CA certificate refuses, since its channel would be
-plaintext. Every start logs the first offered group in a `TLS key-exchange
-posture` line (`listener`, `first_kx_group`, `hybrid`, `pqc_required`).
+disables the check. The coordinator also refuses to start when its REST
+listener would be plaintext (`HELION_REST_CLIENT_CERT_REQUIRED` unset or
+`off`, the default), so strict mode needs `warn` or `on` and clients on
+`https://`; a node with a coordinator address but no CA certificate refuses,
+since its channel would be plaintext. Every start logs the first offered
+group in a `TLS key-exchange posture` line (`listener`, `first_kx_group`, `hybrid`, `pqc_required`).
 
 Strict mode stays opt-in (default `0`). No production-profile switch exists
 in the crates, the Go default is `0`, and `hybrid_provider()` is installed
@@ -219,7 +220,7 @@ re-issue and pass only while `HELION_PQC_REQUIRED` is off. A changed
 
 **Not covered.** Plaintext dispatch (`HELION_ALLOW_PLAINTEXT_DISPATCH=1`,
 development only) and a plaintext REST listener (client-certificate tier off)
-check nothing; `HELION_PQC_REQUIRED=1` refuses plaintext dispatch.
+check nothing; `HELION_PQC_REQUIRED=1` refuses both.
 
 `crates/helion-pqcrypto/tests/cosign_handshake.rs` covers the end-to-end
 behaviour with real handshakes: certificates whose ML-DSA half is wrong while

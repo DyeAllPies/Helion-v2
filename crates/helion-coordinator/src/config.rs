@@ -343,6 +343,25 @@ pub fn secretstore_keyring_from_env() -> anyhow::Result<Option<Arc<KeyRing>>> {
     Ok(Some(Arc::new(ring)))
 }
 
+/// With `HELION_PQC_REQUIRED` set, a plaintext REST listener is refused: it has
+/// no key exchange, so strict mode could not hold on it. The listener is TLS
+/// only when the client-certificate tier is not `off`.
+pub fn require_rest_tls(
+    pqc_required: bool,
+    tier: helion_api::ClientCertTier,
+) -> anyhow::Result<()> {
+    if pqc_required && tier == helion_api::ClientCertTier::Off {
+        anyhow::bail!(
+            "HELION_PQC_REQUIRED=1 but the REST listener would serve plain HTTP \
+             (HELION_REST_CLIENT_CERT_REQUIRED is unset or off), which has no key exchange \
+             to enforce. Set HELION_REST_CLIENT_CERT_REQUIRED=warn (TLS; callers without a \
+             client certificate are still served) or on, and point clients at https://; \
+             or unset HELION_PQC_REQUIRED."
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +599,30 @@ mod tests {
 
         let env = ring.encrypt(b"secret").unwrap();
         assert_eq!(ring.decrypt(&env).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn strict_rest_refuses_the_plaintext_tier() {
+        let err = require_rest_tls(true, helion_api::ClientCertTier::Off)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HELION_PQC_REQUIRED"), "{err}");
+        assert!(err.contains("HELION_REST_CLIENT_CERT_REQUIRED"), "{err}");
+    }
+
+    #[test]
+    fn strict_rest_allows_the_tls_tiers() {
+        use helion_api::ClientCertTier::{On, Warn};
+        for tier in [Warn, On] {
+            assert!(require_rest_tls(true, tier).is_ok(), "{tier}");
+        }
+    }
+
+    #[test]
+    fn lax_mode_allows_every_rest_tier() {
+        use helion_api::ClientCertTier::{Off, On, Warn};
+        for tier in [Off, Warn, On] {
+            assert!(require_rest_tls(false, tier).is_ok(), "{tier}");
+        }
     }
 }
