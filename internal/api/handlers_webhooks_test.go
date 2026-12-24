@@ -89,7 +89,9 @@ func TestWebhooks_AdminCanCreateListDelete(t *testing.T) {
 	}
 
 	rr = doWithToken(srv, "GET", "/webhooks", "", adminTok)
-	json.Unmarshal(rr.Body.Bytes(), &listResp)
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal list after delete: %v", err)
+	}
 	if listResp.Total != 0 {
 		t.Errorf("Total after delete = %d, want 0", listResp.Total)
 	}
