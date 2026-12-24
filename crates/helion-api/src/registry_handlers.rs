@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::job_handlers::created_at_rfc3339;
 use crate::rate_limit::RateLimiter;
 
 /// Mirrors Go's `registryQueryRate`/`registryQueryBurst` (2 rps, burst 30).
@@ -121,7 +122,7 @@ struct DatasetResponse {
     size_bytes: i64,
     sha256: String,
     tags: HashMap<String, String>,
-    created_at_nanos: i64,
+    created_at: String,
     created_by: String,
     owner_principal: String,
 }
@@ -184,7 +185,7 @@ struct ModelResponse {
     size_bytes: i64,
     sha256: String,
     tags: HashMap<String, String>,
-    created_at_nanos: i64,
+    created_at: String,
     created_by: String,
     owner_principal: String,
 }
@@ -267,7 +268,7 @@ fn dataset_to_response(d: &Dataset) -> DatasetResponse {
         size_bytes: d.size_bytes,
         sha256: d.sha256.clone(),
         tags: d.tags.clone(),
-        created_at_nanos: d.created_at_nanos,
+        created_at: created_at_rfc3339(d.created_at_nanos),
         created_by: d.created_by.clone(),
         owner_principal: d.owner_principal.clone(),
     }
@@ -292,7 +293,7 @@ fn model_to_response(m: &Model) -> ModelResponse {
         size_bytes: m.size_bytes,
         sha256: m.sha256.clone(),
         tags: m.tags.clone(),
-        created_at_nanos: m.created_at_nanos,
+        created_at: created_at_rfc3339(m.created_at_nanos),
         created_by: m.created_by.clone(),
         owner_principal: m.owner_principal.clone(),
     }
@@ -318,6 +319,13 @@ fn dry_run_body<T: Serialize>(body: &T) -> serde_json::Value {
         obj.insert("dry_run".to_string(), serde_json::Value::Bool(true));
     }
     v
+}
+
+fn now_nanos() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
 }
 
 // ── Datasets ─────────────────────────────────────────────────────────────
@@ -346,6 +354,8 @@ async fn register_dataset(
         tags: req.tags,
         owner_principal: owner_principal.clone(),
         created_by: owner_principal.clone(),
+        // Stamped here so a dry run reports a real time, as Go does; the store overwrites it.
+        created_at_nanos: now_nanos(),
         ..Default::default()
     };
 
@@ -547,6 +557,8 @@ async fn register_model(
         tags: req.tags,
         owner_principal: owner_principal.clone(),
         created_by: owner_principal.clone(),
+        // Stamped here so a dry run reports a real time, as Go does; the store overwrites it.
+        created_at_nanos: now_nanos(),
         ..Default::default()
     };
 
@@ -1107,5 +1119,73 @@ mod tests {
             seen_429,
             "expected at least one 429 after exhausting registryQueryAllow burst"
         );
+    }
+
+    const REST_TIME_BASE: i64 = 1_700_000_000_123_456_789;
+    const REST_TIME_BASE_RFC3339: &str = "2023-11-14T22:13:20.123456789Z";
+
+    #[test]
+    fn rest_time_dataset_created_at() {
+        let body = serde_json::to_value(dataset_to_response(&Dataset {
+            created_at_nanos: REST_TIME_BASE,
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(body["created_at"], REST_TIME_BASE_RFC3339);
+        assert!(body.get("created_at_nanos").is_none());
+
+        let unset = serde_json::to_value(dataset_to_response(&Dataset {
+            created_at_nanos: 0,
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(unset["created_at"], "0001-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn rest_time_model_created_at() {
+        let body = serde_json::to_value(model_to_response(&Model {
+            created_at_nanos: REST_TIME_BASE,
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(body["created_at"], REST_TIME_BASE_RFC3339);
+        assert!(body.get("created_at_nanos").is_none());
+
+        let unset = serde_json::to_value(model_to_response(&Model {
+            created_at_nanos: 0,
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(unset["created_at"], "0001-01-01T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn rest_time_dry_run_is_stamped() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        for path in ["datasets", "models"] {
+            let before = time::OffsetDateTime::now_utc();
+            let resp = client
+                .post(format!("http://{addr}/api/{path}?dry_run=true"))
+                .json(&json!({"name":"imagenet","version":"v1","uri":"s3://bucket/imagenet"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            let after = time::OffsetDateTime::now_utc();
+            let created_at = time::OffsetDateTime::parse(
+                body["created_at"].as_str().unwrap(),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap();
+            assert!(before <= created_at && created_at <= after, "{path}");
+        }
     }
 }

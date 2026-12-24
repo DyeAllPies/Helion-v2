@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::io::StreamReader;
 
 use crate::auth::{AuthState, AuthenticatedPrincipal};
+use crate::cluster_handlers::rfc3339_from_nanos;
 
 /// Mirrors `uploadURLTTL`: bounds how long a minted single-shot upload
 /// URL/token remains valid.
@@ -133,7 +134,7 @@ struct UploadUrlResponse {
     url: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     uri: String,
-    expires_at_nanos: i64,
+    expires_at: String,
 }
 
 #[derive(Deserialize)]
@@ -148,7 +149,7 @@ struct MultipartPart {
     part_number: u32,
     method: &'static str,
     url: String,
-    expires_at_nanos: i64,
+    expires_at: String,
 }
 
 #[derive(Serialize)]
@@ -382,7 +383,7 @@ async fn upload_url(
         return resp;
     }
     let key = dataset_upload_key(&req.name, &req.version);
-    let expires_at_nanos = now_plus_nanos(UPLOAD_URL_TTL);
+    let expires_at = rfc3339_from_nanos(now_plus_nanos(UPLOAD_URL_TTL));
     let actor = principal.id();
 
     let response = match &state.backend {
@@ -399,7 +400,7 @@ async fn upload_url(
                 method: "PUT",
                 url,
                 uri,
-                expires_at_nanos,
+                expires_at,
             })
             .into_response()
         }
@@ -418,7 +419,7 @@ async fn upload_url(
                 method: "PUT",
                 url: format!("/api/datasets/upload-proxy?token={token}"),
                 uri: String::new(),
-                expires_at_nanos,
+                expires_at,
             })
             .into_response()
         }
@@ -550,7 +551,7 @@ async fn multipart_init(
         Err(resp) => return resp,
     };
 
-    let expires_at_nanos = now_plus_nanos(MULTIPART_UPLOAD_TTL);
+    let expires_at = rfc3339_from_nanos(now_plus_nanos(MULTIPART_UPLOAD_TTL));
     let mut parts = Vec::with_capacity(req.parts as usize);
     match &state.backend {
         ArtifactBackend::S3(s3) => {
@@ -567,7 +568,7 @@ async fn multipart_init(
                     part_number,
                     method: "PUT",
                     url,
-                    expires_at_nanos,
+                    expires_at: expires_at.clone(),
                 });
             }
         }
@@ -578,7 +579,7 @@ async fn multipart_init(
                     part_number,
                     method: "PUT",
                     url: format!("/api/datasets/multipart-part?token={token}&part={part_number}"),
-                    expires_at_nanos,
+                    expires_at: expires_at.clone(),
                 });
             }
         }
@@ -1028,5 +1029,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replay.status(), 401);
+    }
+
+    /// Asserts `value` is an RFC 3339 time `ttl` after some instant of the request.
+    fn assert_expiry(
+        value: &serde_json::Value,
+        ttl: Duration,
+        before: time::OffsetDateTime,
+        after: time::OffsetDateTime,
+    ) {
+        let expires_at = time::OffsetDateTime::parse(
+            value.as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        assert!(before + ttl <= expires_at && expires_at <= after + ttl);
+    }
+
+    #[tokio::test]
+    async fn rest_time_upload_url_expiry() {
+        let (_dir, state, tokens) = open_state_local().await;
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let before = time::OffsetDateTime::now_utc();
+        let resp = client
+            .post(format!("http://{addr}/api/datasets/upload-url"))
+            .json(&serde_json::json!({"name": "iris", "version": "v1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let after = time::OffsetDateTime::now_utc();
+        assert_expiry(&body["expires_at"], UPLOAD_URL_TTL, before, after);
+        assert!(body.get("expires_at_nanos").is_none());
+    }
+
+    #[tokio::test]
+    async fn rest_time_multipart_expiry() {
+        let (_dir, state, tokens) = open_state_local().await;
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let before = time::OffsetDateTime::now_utc();
+        let resp = client
+            .post(format!("http://{addr}/api/datasets/multipart-init"))
+            .json(&serde_json::json!({"name": "iris", "version": "v1", "parts": 3}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let after = time::OffsetDateTime::now_utc();
+        let parts = body["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        for part in parts {
+            assert_expiry(&part["expires_at"], MULTIPART_UPLOAD_TTL, before, after);
+            assert!(part.get("expires_at_nanos").is_none());
+        }
     }
 }

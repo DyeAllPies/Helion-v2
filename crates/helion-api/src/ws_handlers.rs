@@ -49,6 +49,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::auth::{check_cert_binding, AuthState};
+use crate::cluster_handlers::MetricsResponse;
 use crate::mtls::{MaybeVerifiedPeerCert, VerifiedPeerCert};
 
 #[derive(Clone)]
@@ -320,7 +321,10 @@ async fn handle_metrics_stream(
                         .map(|d| d.as_nanos() as i64)
                         .unwrap_or(0);
                     let metrics: ClusterMetrics = provider.cluster_metrics(now_nanos);
-                    let Ok(payload) = serde_json::to_string(&metrics) else { continue };
+                    let Ok(payload) = serde_json::to_string(&MetricsResponse::from(metrics))
+                    else {
+                        continue;
+                    };
                     if socket.send(Message::Text(payload.into())).await.is_err() {
                         return;
                     }
@@ -897,5 +901,10 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&received).unwrap();
         assert_eq!(body["jobs"]["total"], 1);
         assert_eq!(body["nodes"]["total"], 1);
+        assert!(time::OffsetDateTime::parse(
+            body["timestamp"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .is_ok());
     }
 }

@@ -26,8 +26,8 @@ use axum::Router;
 use helion_audit::{Event as AuditEvent, EventType, Logger as AuditLogger, Query as AuditQuery};
 use helion_metrics::{
     build_registry, ClusterCollector, ClusterMetrics, DurationSource, ExtraJobStatusCounts,
-    GpuUsageSource, JobCounter, JobStatusKind, JobUsageSample, NodeCounter,
-    Provider as MetricsProvider, UsageSource,
+    GpuUsageSource, JobCounter, JobMetrics, JobStatusKind, JobUsageSample, NodeCounter,
+    NodeMetrics, Provider as MetricsProvider, UsageSource,
 };
 use helion_scheduler::registry::NodeRegistry;
 use helion_scheduler::status::JobStatus;
@@ -486,6 +486,25 @@ async fn get_audit(
     .into_response()
 }
 
+/// The wire form of [`ClusterMetrics`] for `/metrics` and `/ws/metrics`: Go and the dashboard
+/// read an RFC 3339 `timestamp`, while the library struct keeps unix nanos.
+#[derive(Serialize)]
+pub(crate) struct MetricsResponse {
+    nodes: NodeMetrics,
+    jobs: JobMetrics,
+    timestamp: String,
+}
+
+impl From<ClusterMetrics> for MetricsResponse {
+    fn from(m: ClusterMetrics) -> Self {
+        MetricsResponse {
+            nodes: m.nodes,
+            jobs: m.jobs,
+            timestamp: rfc3339_from_nanos(m.timestamp_unix_nanos),
+        }
+    }
+}
+
 /// Mirrors `handleGetMetrics`: 501 when no job store is wired (the Go
 /// original's `s.metrics != nil` guard), otherwise computes cluster metrics
 /// on the fly via `helion-metrics::Provider`. The Go original also has a
@@ -513,7 +532,7 @@ async fn get_metrics(
         .unwrap_or(0);
     let metrics: ClusterMetrics = provider.cluster_metrics(now_nanos);
 
-    Json(metrics).into_response()
+    Json(MetricsResponse::from(metrics)).into_response()
 }
 
 /// Standalone Prometheus text-exposition scrape endpoint, separate from
@@ -1112,7 +1131,8 @@ mod tests {
         assert_eq!(body["jobs"]["total"], 2);
         assert_eq!(body["jobs"]["running"], 1);
         assert_eq!(body["jobs"]["pending"], 1);
-        assert!(body["timestamp_unix_nanos"].as_i64().unwrap() > 0);
+        let timestamp = body["timestamp"].as_str().unwrap();
+        assert!(OffsetDateTime::parse(timestamp, &Rfc3339).is_ok());
     }
 
     #[tokio::test]
@@ -1263,5 +1283,17 @@ mod tests {
             !body.contains("helion_job_duration_seconds"),
             "unexpected duration histogram: {body}"
         );
+    }
+
+    #[test]
+    fn rest_time_metrics_timestamp() {
+        let body = serde_json::to_value(MetricsResponse::from(ClusterMetrics {
+            nodes: Default::default(),
+            jobs: Default::default(),
+            timestamp_unix_nanos: 1_700_000_000_123_456_789,
+        }))
+        .unwrap();
+        assert_eq!(body["timestamp"], "2023-11-14T22:13:20.123456789Z");
+        assert!(body.get("timestamp_unix_nanos").is_none());
     }
 }
