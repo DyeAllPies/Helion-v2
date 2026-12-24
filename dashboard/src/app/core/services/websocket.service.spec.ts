@@ -4,7 +4,7 @@ import { Router } from '@angular/router';
 
 import { WebSocketService } from './websocket.service';
 import { AuthService } from './auth.service';
-import { LogChunk } from '../../shared/models';
+import { LogChunk, EventFrame, MetricsFrame } from '../../shared/models';
 
 // Minimal WebSocket mock
 class MockWebSocket {
@@ -131,5 +131,96 @@ describe('WebSocketService', () => {
     });
     MockWebSocket.instance.onmessage?.({ data: 'not-json{{{' });
     MockWebSocket.instance.simulateClose(1000);
+  });
+
+  // ── events() ───────────────────────────────────────────────────────────────
+
+  function watchEvents(topics: string[] = ['jobs.*']) {
+    const seen = { frames: [] as EventFrame[], error: undefined as Error | undefined, completed: false };
+    const sub = service.events(topics).subscribe({
+      next:     f => seen.frames.push(f),
+      error:    (e: Error) => (seen.error = e),
+      complete: () => (seen.completed = true),
+    });
+    return { seen, sub, socket: MockWebSocket.instance };
+  }
+
+  const frame: EventFrame = { id: 'e1', type: 'job.completed', timestamp: '2026-04-20T00:00:00Z' };
+
+  it('events authenticates then subscribes to the topics', () => {
+    const { socket } = watchEvents(['jobs.*', 'nodes.*']);
+    expect(socket.url).toContain('/ws/events');
+    socket.simulateOpen();
+    expect(JSON.parse(socket.lastSent)).toEqual({ type: 'auth', token: 'test-jwt' });
+    socket.simulateMessage({ type: 'auth_ok' });
+    expect(socket.lastSent).toBe(JSON.stringify({ subscribe: ['jobs.*', 'nodes.*'] }));
+  });
+
+  it('events emits frames only after the subscribed ack', () => {
+    const { seen, socket } = watchEvents();
+    socket.simulateMessage({ ...frame, id: 'early' });
+    socket.simulateMessage({ type: 'subscribed' });
+    socket.simulateMessage(frame);
+    expect(seen.frames).toEqual([frame]);
+  });
+
+  it('events errors on auth_error', () => {
+    const { seen, socket } = watchEvents();
+    socket.simulateMessage({ type: 'auth_error' });
+    expect(seen.error?.message).toBe('Event stream authentication failed');
+  });
+
+  it('events completes on close 1000 and errors otherwise', () => {
+    const clean = watchEvents();
+    clean.socket.simulateClose(1000);
+    expect(clean.seen.completed).toBeTrue();
+    expect(clean.seen.error).toBeUndefined();
+
+    const dropped = watchEvents();
+    dropped.socket.simulateClose(1006);
+    expect(dropped.seen.error?.message).toContain('Event stream closed 1006');
+    expect(dropped.seen.completed).toBeFalse();
+
+    const broken = watchEvents();
+    broken.socket.simulateError();
+    expect(broken.seen.error?.message).toBe('Event stream error');
+  });
+
+  it('events closes the socket on unsubscribe', () => {
+    const { sub, socket } = watchEvents();
+    sub.unsubscribe();
+    expect(socket.readyState).toBe(MockWebSocket.CLOSED);
+  });
+
+  // ── jobLogs() / metrics() frames ───────────────────────────────────────────
+
+  it('jobLogs errors on auth_error and skips auth_ok', () => {
+    const received: LogChunk[] = [];
+    let error: Error | undefined;
+    service.jobLogs('job-005').subscribe({
+      next:  c => received.push(c),
+      error: (e: Error) => (error = e),
+    });
+    MockWebSocket.instance.simulateMessage({ type: 'auth_ok' });
+    expect(received).toEqual([]);
+    MockWebSocket.instance.simulateMessage({ type: 'auth_error' });
+    expect(error?.message).toBe('WebSocket authentication failed');
+  });
+
+  it('metrics maps the nested coordinator frame', () => {
+    let got: MetricsFrame | undefined;
+    let error: unknown;
+    service.metrics().subscribe({
+      next:  m => (got = m),
+      error: (e: unknown) => (error = e),
+    });
+    MockWebSocket.instance.simulateMessage({
+      nodes: { total: 3, healthy: 2 }, jobs: { running: 1 }, timestamp: 't',
+    });
+    expect(error).toBeUndefined();
+    expect(got?.total_nodes).toBe(3);
+    expect(got?.healthy_nodes).toBe(2);
+    expect(got?.running_jobs).toBe(1);
+    expect(got?.failed_jobs).toBe(0);
   });
 });

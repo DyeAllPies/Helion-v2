@@ -1,10 +1,15 @@
 // src/app/core/services/api.service.spec.ts
 import { TestBed } from '@angular/core/testing';
-import { provideHttpClient } from '@angular/common/http';
+import { HttpEventType, provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { Observable } from 'rxjs';
 
 import { ApiService } from './api.service';
-import { Job, JobsPage, ClusterMetrics, AuditPage } from '../../shared/models';
+import {
+  Job, JobsPage, ClusterMetrics, AuditPage, RevealSecretRequest, SubmitWorkflowRequest,
+  DatasetRegisterRequest, DatasetUploadURLRequest, DatasetMultipartInitRequest,
+  DatasetMultipartCompleteRequest, DatasetMultipartAbortRequest, ModelRegisterRequest,
+} from '../../shared/models';
 
 // API response format (what the coordinator actually returns)
 const mockApiNode = {
@@ -404,5 +409,168 @@ describe('ApiService', () => {
     expect(req.request.method).toBe('DELETE');
     expect(req.request.body).toEqual({ reason: 'lost it' });
     req.flush(null);
+  });
+
+  // ── Request shapes across the remaining routes ─────────────────────────────
+
+  // Subscribes, answers the one request ending in `path`, and returns both
+  // the request that was sent and the last value the subscriber received.
+  function exchange<T>(source: Observable<T>, path: string, reply: object | string | null = {}) {
+    let value: T | undefined;
+    let error: unknown;
+    source.subscribe({ next: v => (value = v), error: (e: unknown) => (error = e) });
+    const req = httpMock.expectOne(r => r.url.endsWith(path));
+    req.flush(reply);
+    expect(error).toBeUndefined();
+    return { req: req.request, value: value as T };
+  }
+
+  // For routes that hand the response through unmapped.
+  function route<T>(source: Observable<T>, method: string, path: string, reply: object | null = { ok: path }) {
+    const { req, value } = exchange(source, path, reply);
+    expect(req.method).withContext(path).toBe(method);
+    expect(value as unknown).withContext(path).toEqual(reply);
+    return req;
+  }
+
+  it('getBackends returns the names and an empty list when absent', () => {
+    const named = exchange(service.getBackends(), '/backends', { backends: ['a'], total: 1 });
+    expect(named.req.method).toBe('GET');
+    expect(named.value).toEqual(['a']);
+    expect(exchange(service.getBackends(), '/backends').value).toEqual([]);
+  });
+
+  it('getNodes defaults missing usage and registered_at', () => {
+    const bare = {
+      id: 'n2', address: '10.0.0.2:9090', health: 'unhealthy',
+      last_seen: '2026-04-20T00:00:00Z', running_jobs: 0,
+    };
+    const { req, value } = exchange(service.getNodes(), '/nodes', { nodes: [bare], total: 1 });
+    expect(req.method).toBe('GET');
+    expect(value[0].cpu_percent).toBe(0);
+    expect(value[0].mem_percent).toBe(0);
+    expect(value[0].registered_at).toBe(bare.last_seen);
+  });
+
+  it('getJobLogs sends tail only when given', () => {
+    expect(route(service.getJobLogs('j1'), 'GET', '/jobs/j1/logs').params.has('tail')).toBeFalse();
+    expect(route(service.getJobLogs('j1', 20), 'GET', '/jobs/j1/logs').params.get('tail')).toBe('20');
+  });
+
+  it('revealSecret posts to the encoded job id', () => {
+    const body = { key: 'API_KEY', reason: 'debugging' } as RevealSecretRequest;
+    const req = route(service.revealSecret('a/b', body), 'POST', '/admin/jobs/a%2Fb/reveal-secret');
+    expect(req.body).toEqual(body);
+  });
+
+  it('getWorkflows sends paging and the model filter only when asked', () => {
+    const plain = route(service.getWorkflows(), 'GET', '/workflows');
+    expect(plain.params.get('page')).toBe('1');
+    expect(plain.params.get('size')).toBe('20');
+    expect(plain.params.has('has_registered_model')).toBeFalse();
+
+    const filtered = route(service.getWorkflows(1, 5, true), 'GET', '/workflows');
+    expect(filtered.params.get('page')).toBe('2');
+    expect(filtered.params.get('size')).toBe('5');
+    expect(filtered.params.get('has_registered_model')).toBe('true');
+  });
+
+  it('workflow item routes use the right verbs', () => {
+    route(service.getWorkflow('w1'), 'GET', '/workflows/w1');
+    const body = { id: 'w2', name: 'train', jobs: [] } as SubmitWorkflowRequest;
+    expect(route(service.submitWorkflow(body), 'POST', '/workflows').body).toEqual(body);
+    route(service.cancelWorkflow('w1'), 'DELETE', '/workflows/w1');
+    route(service.getWorkflowLineage('a/b'), 'GET', '/workflows/a%2Fb/lineage');
+  });
+
+  it('submission history sends every given filter including accepted false', () => {
+    const { params } = route(
+      service.getAnalyticsSubmissionHistory('f', 't', { kind: 'job', actor: 'alice', accepted: false, limit: 5 }),
+      'GET', '/api/analytics/submission-history');
+    expect(params.get('from')).toBe('f');
+    expect(params.get('to')).toBe('t');
+    expect(params.get('kind')).toBe('job');
+    expect(params.get('actor')).toBe('alice');
+    expect(params.get('accepted')).toBe('false');
+    expect(params.get('limit')).toBe('5');
+  });
+
+  it('submission history without options sends only from and to', () => {
+    const { params } = route(
+      service.getAnalyticsSubmissionHistory('f', 't'), 'GET', '/api/analytics/submission-history');
+    expect(params.keys()).toEqual(['from', 'to']);
+  });
+
+  it('auth events sends event_type and limit only when given', () => {
+    const path = '/api/analytics/auth-events';
+    const full = route(service.getAnalyticsAuthEvents('f', 't', { event_type: 'login', limit: 7 }), 'GET', path);
+    expect(full.params.get('event_type')).toBe('login');
+    expect(full.params.get('limit')).toBe('7');
+    const bare = route(service.getAnalyticsAuthEvents('f', 't'), 'GET', path);
+    expect(bare.params.keys()).toEqual(['from', 'to']);
+  });
+
+  it('federation routes hit their endpoints', () => {
+    route(service.getFederationClusters(), 'GET', '/api/analytics/federation-clusters');
+    const aggregate = route(service.getFederationAggregate(), 'GET', '/api/analytics/federation-aggregate');
+    expect(aggregate.params.get('limit')).toBe('100');
+
+    const throughput = route(
+      service.getFederationThroughput('f', 't'), 'GET', '/api/analytics/federation/throughput');
+    expect(throughput.params.get('bucket')).toBe('hour');
+    const queueWait = route(
+      service.getFederationQueueWait('f', 't'), 'GET', '/api/analytics/federation/queue-wait');
+    expect(queueWait.params.get('bucket')).toBe('hour');
+
+    route(service.getFederationNodeReliability(), 'GET', '/api/analytics/federation/node-reliability');
+    route(service.getFederationRetryEffectiveness(), 'GET', '/api/analytics/federation/retry-effectiveness');
+    const outcomes = route(
+      service.getFederationWorkflowOutcomes('f', 't'), 'GET', '/api/analytics/federation/workflow-outcomes');
+    expect(outcomes.params.get('from')).toBe('f');
+    expect(outcomes.params.get('to')).toBe('t');
+  });
+
+  it('dataset routes page and encode', () => {
+    const list = route(service.getDatasets(), 'GET', '/api/datasets');
+    expect(list.params.get('page')).toBe('1');
+    expect(list.params.get('size')).toBe('25');
+
+    route(service.getDataset('a/b', 'v1'), 'GET', '/api/datasets/a%2Fb/v1');
+    const body = { name: 'd', version: 'v1', uri: 's3://b/d' } as DatasetRegisterRequest;
+    expect(route(service.registerDataset(body), 'POST', '/api/datasets').body).toEqual(body);
+    route(service.deleteDataset('a/b', 'v1'), 'DELETE', '/api/datasets/a%2Fb/v1', null);
+  });
+
+  it('upload routes post and put with progress', () => {
+    const url = { name: 'd', version: 'v1' } as DatasetUploadURLRequest;
+    expect(route(service.requestDatasetUploadURL(url), 'POST', '/api/datasets/upload-url').body).toEqual(url);
+    const init = { name: 'd', version: 'v1', parts: 2 } as DatasetMultipartInitRequest;
+    expect(route(service.initDatasetMultipartUpload(init), 'POST', '/api/datasets/multipart-init').body)
+      .toEqual(init);
+    const complete = { token: 'tk', parts: [] } as DatasetMultipartCompleteRequest;
+    expect(route(service.completeDatasetMultipartUpload(complete), 'POST', '/api/datasets/multipart-complete').body)
+      .toEqual(complete);
+    const abort = { token: 'tk' } as DatasetMultipartAbortRequest;
+    expect(route(service.abortDatasetMultipartUpload(abort), 'POST', '/api/datasets/multipart-abort').body)
+      .toEqual(abort);
+
+    const blob = new Blob(['bytes']);
+    const put = exchange(service.putUploadBytes('/api/datasets/upload/tk', blob), '/api/datasets/upload/tk', 'done');
+    expect(put.req.method).toBe('PUT');
+    expect(put.req.body).toBe(blob);
+    expect(put.req.reportProgress).toBeTrue();
+    expect(put.req.responseType).toBe('text');
+    expect(put.value.type).toBe(HttpEventType.Response);
+  });
+
+  it('model and service routes hit their endpoints', () => {
+    route(service.getModels(), 'GET', '/api/models');
+    route(service.getModel('a/b', 'v 1'), 'GET', '/api/models/a%2Fb/v%201');
+    route(service.getLatestModel('a/b'), 'GET', '/api/models/a%2Fb/latest');
+    const body = { name: 'm', version: 'v1', uri: 's3://b/m' } as ModelRegisterRequest;
+    expect(route(service.registerModel(body), 'POST', '/api/models').body).toEqual(body);
+    route(service.deleteModel('a/b', 'v 1'), 'DELETE', '/api/models/a%2Fb/v%201', null);
+    route(service.getServices(), 'GET', '/api/services');
+    route(service.getService('a/b'), 'GET', '/api/services/a%2Fb');
   });
 });
