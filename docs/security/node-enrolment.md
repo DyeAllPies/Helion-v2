@@ -52,7 +52,8 @@ the audit row is written. The admin retries the revoke.
 the new build first, so each saves its identity; then upgrade the
 coordinator. A node that restarts without a saved identity after that, or
 whose first Register succeeded but whose reply was lost, needs the forget
-step.
+step. A volume or host folder written by an earlier Rust image belongs to
+999:999 and needs `chown -R 100:101`.
 
 **Limit: the key is only as safe as the jobs.** A job runs as the node's
 user. The Rust runtime's job sandbox
