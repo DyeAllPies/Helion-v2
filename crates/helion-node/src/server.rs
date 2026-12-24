@@ -29,11 +29,16 @@
 // CUDA_VISIBLE_DEVICES="" stamped (so it can't see devices it was never
 // granted), and a CPU-only node leaves the env untouched. Unlike the Go
 // reference's manual `defer Release`, the claim is a `gpu::Lease` whose
-// `Drop` releases it — the lease lives for exactly the runtime-dispatch
-// scope below.
+// `Drop` releases it — the lease is held through the runtime call and
+// finalize, and released before the result is reported.
+//
+// A job runs in its own task, not in the Dispatch request's future: tonic
+// drops that future when the caller goes away, which would free the workdir
+// and GPU lease under a live job and report nothing.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use helion_proto::coordinator_service_client::CoordinatorServiceClient;
 use helion_proto::node_service_server::NodeService;
@@ -50,6 +55,7 @@ use crate::runtime_proto::{ResourceLimits as RtResourceLimits, RunRequest, RunRe
 use crate::service_probe::probe_service;
 use crate::staging::{Prepared, ResolvedOutput, Stager};
 
+#[derive(Clone)]
 pub struct Server {
     runtime: RuntimeClient,
     node_id: String,
@@ -59,6 +65,20 @@ pub struct Server {
     coordinator: Option<CoordinatorServiceClient<Channel>>,
     stager: Option<Arc<Stager>>,
     gpus: Arc<GpuAllocator>,
+    /// Ids of the jobs running on this node, each held by a `RunningId`.
+    running_ids: Arc<Mutex<HashSet<String>>>,
+}
+
+/// A claim on a job id, given up on drop.
+struct RunningId {
+    ids: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for RunningId {
+    fn drop(&mut self) {
+        self.ids.lock().unwrap().remove(&self.id);
+    }
 }
 
 impl Server {
@@ -72,7 +92,21 @@ impl Server {
             coordinator: None,
             stager: None,
             gpus: Arc::new(GpuAllocator::new(0)),
+            running_ids: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Claims `job_id` for one run; `None` means it is already running. A
+    /// second run would share the first's GPU release and cancel entry, so
+    /// the caller starts nothing. It still acks `accepted: true`: to the
+    /// coordinator's restart recovery a refusal means the job is lost, and
+    /// the live run's result would then be refused.
+    fn claim(&self, job_id: &str) -> Option<RunningId> {
+        let added = self.running_ids.lock().unwrap().insert(job_id.to_string());
+        added.then(|| RunningId {
+            ids: self.running_ids.clone(),
+            id: job_id.to_string(),
+        })
     }
 
     /// Sets the total whole GPUs available on this node. 0 (the default
@@ -291,7 +325,8 @@ async fn run_and_report_service(
     job_id: String,
     run_req: RunRequest,
     prepared: Option<Prepared>,
-    _gpu_lease: Option<Lease>,
+    gpu_lease: Option<Lease>,
+    claim: RunningId,
     done: tokio::sync::oneshot::Sender<()>,
 ) {
     let result = runtime.run(run_req).await;
@@ -312,11 +347,18 @@ async fn run_and_report_service(
             Ok(resolved) => outputs = resolved,
             Err(e) => {
                 tracing::error!(job_id = %job_id, error = %e, "staging finalize (service)");
+                drop(gpu_lease);
+                drop(claim);
                 report_failure_with(&coordinator, &node_id, &job_id, &e.to_string()).await;
                 return;
             }
         }
     }
+
+    // Both go before the report: the coordinator may re-send a retried job
+    // as soon as it reads the result.
+    drop(gpu_lease);
+    drop(claim);
 
     match result {
         Ok(resp) => {
@@ -341,21 +383,15 @@ async fn run_and_report_service(
     }
 }
 
-#[tonic::async_trait]
-impl NodeService for Server {
-    async fn dispatch(
-        &self,
-        request: Request<DispatchRequest>,
-    ) -> Result<Response<DispatchAck>, Status> {
-        let req = request.into_inner();
-        if req.job_id.is_empty() {
-            return Err(Status::invalid_argument("job_id required"));
-        }
-
-        self.running_jobs.fetch_add(1, Ordering::SeqCst);
-        self.total_jobs.fetch_add(1, Ordering::SeqCst);
-        tracing::info!(job_id = %req.job_id, command = %req.command, "job dispatched");
-
+impl Server {
+    /// Runs one claimed job from staging to report and returns its ack.
+    /// `caller` is closed once the Dispatch request has been dropped.
+    async fn run_job(
+        self,
+        req: DispatchRequest,
+        claim: RunningId,
+        caller: &tokio::sync::oneshot::Sender<DispatchAck>,
+    ) -> DispatchAck {
         // Step 2 — stage artifact inputs/outputs. Mirrors server.go: a job
         // with no bindings skips the stager entirely; a stager-less node
         // that receives bindings refuses the job rather than running it
@@ -366,8 +402,9 @@ impl NodeService for Server {
             let Some(stager) = &self.stager else {
                 self.running_jobs.fetch_sub(1, Ordering::SeqCst);
                 let msg = "node has no artifact stager; job declares inputs/outputs";
+                drop(claim);
                 self.report_failure(&req.job_id, msg).await;
-                return Ok(Response::new(reject(&req.job_id, msg)));
+                return reject(&req.job_id, msg);
             };
             match stager
                 .prepare(&req.job_id, &req.working_dir, &req.inputs, &req.outputs)
@@ -377,8 +414,9 @@ impl NodeService for Server {
                 Err(e) => {
                     self.running_jobs.fetch_sub(1, Ordering::SeqCst);
                     let msg = e.to_string();
+                    drop(claim);
                     self.report_failure(&req.job_id, &msg).await;
-                    return Ok(Response::new(reject(&req.job_id, &msg)));
+                    return reject(&req.job_id, &msg);
                 }
             }
         } else {
@@ -397,14 +435,14 @@ impl NodeService for Server {
 
         // CUDA_VISIBLE_DEVICES policy mirrors rust_client.go's Run exactly:
         //   - GPU job: claim indices from the allocator, stamp the
-        //     comma-separated assignment. The lease is held until this
-        //     scope ends (after the runtime call below), then released.
+        //     comma-separated assignment. The lease is held through the
+        //     runtime call and finalize, then released before the report.
         //   - CPU job on a GPU-equipped node: stamp "" so the subprocess
         //     can't see devices the allocator never handed it — without
         //     this hide, a CPU job supplying its own CUDA_VISIBLE_DEVICES
         //     could access pinned devices.
         //   - CPU-only node: leave the env untouched.
-        let _gpu_lease = if req.gpus > 0 {
+        let gpu_lease = if req.gpus > 0 {
             match self.gpus.allocate(&req.job_id, req.gpus) {
                 Ok(lease) => {
                     if let Some(lease) = &lease {
@@ -416,8 +454,9 @@ impl NodeService for Server {
                 Err(e) => {
                     self.running_jobs.fetch_sub(1, Ordering::SeqCst);
                     let msg = format!("gpu: {e}");
+                    drop(claim);
                     self.report_failure(&req.job_id, &msg).await;
-                    return Ok(Response::new(reject(&req.job_id, &msg)));
+                    return reject(&req.job_id, &msg);
                 }
             }
         } else if self.gpus.capacity() > 0 {
@@ -447,8 +486,9 @@ impl NodeService for Server {
         // the subprocess running until Cancel), and the coordinator's
         // dial is timeout-bounded. Spawn the runtime call + prober +
         // reporting in the background and ACK immediately; Cancel
-        // remains the only graceful stop path. Batch jobs below keep the
-        // old synchronous semantics.
+        // remains the only graceful stop path. For batch jobs below the
+        // handler still waits for the ack, but the work no longer dies
+        // with it.
         if let Some(spec) = req.service {
             let job_id = req.job_id.clone();
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -469,14 +509,15 @@ impl NodeService for Server {
                 job_id,
                 run_req,
                 prepared,
-                _gpu_lease,
+                gpu_lease,
+                claim,
                 done_tx,
             ));
-            return Ok(Response::new(DispatchAck {
+            return DispatchAck {
                 job_id: req.job_id,
                 accepted: true,
                 error: String::new(),
-            }));
+            };
         }
 
         let result = self.runtime.run(run_req).await;
@@ -494,32 +535,81 @@ impl NodeService for Server {
                 Err(e) => {
                     tracing::error!(job_id = %req.job_id, error = %e, "staging finalize");
                     let msg = e.to_string();
+                    drop(gpu_lease);
+                    drop(claim);
                     self.report_failure(&req.job_id, &msg).await;
-                    return Ok(Response::new(reject(&req.job_id, &msg)));
+                    return reject(&req.job_id, &msg);
                 }
             }
         }
+
+        // Both go before the report: the coordinator may re-send a retried
+        // job as soon as it reads the result.
+        drop(gpu_lease);
+        drop(claim);
 
         match result {
             Ok(resp) if resp.error.is_empty() => {
                 self.report_result_and_logs(&req.job_id, &resp, &outputs)
                     .await;
-                Ok(Response::new(DispatchAck {
+                DispatchAck {
                     job_id: req.job_id,
                     accepted: true,
                     error: String::new(),
-                }))
+                }
             }
             Ok(resp) => {
                 self.report_result_and_logs(&req.job_id, &resp, &outputs)
                     .await;
-                Ok(Response::new(reject(&req.job_id, &resp.error)))
+                reject(&req.job_id, &resp.error)
             }
-            Err(e) => Ok(Response::new(reject(
-                &req.job_id,
-                &format!("runtime dispatch failed: {e:#}"),
-            ))),
+            Err(e) => {
+                let msg = format!("runtime dispatch failed: {e:#}");
+                // With no caller left to read the ack, the report is the
+                // only way the failure reaches the coordinator.
+                if caller.is_closed() {
+                    self.report_failure(&req.job_id, &msg).await;
+                }
+                reject(&req.job_id, &msg)
+            }
         }
+    }
+}
+
+#[tonic::async_trait]
+impl NodeService for Server {
+    async fn dispatch(
+        &self,
+        request: Request<DispatchRequest>,
+    ) -> Result<Response<DispatchAck>, Status> {
+        let req = request.into_inner();
+        if req.job_id.is_empty() {
+            return Err(Status::invalid_argument("job_id required"));
+        }
+
+        let Some(claim) = self.claim(&req.job_id) else {
+            tracing::info!(job_id = %req.job_id, "job already running; not started again");
+            return Ok(Response::new(DispatchAck {
+                job_id: req.job_id,
+                accepted: true,
+                error: String::new(),
+            }));
+        };
+
+        self.running_jobs.fetch_add(1, Ordering::SeqCst);
+        self.total_jobs.fetch_add(1, Ordering::SeqCst);
+        tracing::info!(job_id = %req.job_id, command = %req.command, "job dispatched");
+
+        // Dropping `rx` with the request leaves the task running.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = self.clone();
+        tokio::spawn(async move {
+            let ack = server.run_job(req, claim, &tx).await;
+            let _ = tx.send(ack);
+        });
+        rx.await
+            .map(Response::new)
+            .map_err(|_| Status::internal("dispatch task ended without an ack"))
     }
 
     async fn cancel(&self, request: Request<PbCancelRequest>) -> Result<Response<Ack>, Status> {
@@ -746,29 +836,34 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn dispatch_decrements_running_jobs_when_service_job_finishes() {
-        let server = Server::new("/nonexistent.sock", "node-1");
-        let ack = server
-            .dispatch(Request::new(DispatchRequest {
-                job_id: "j1".into(),
-                service: Some(ServiceSpec {
-                    port: 0,
-                    health_path: String::new(),
-                    health_initial_ms: 0,
-                }),
-                ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(ack.accepted);
+        let runtime = holding_runtime();
+        let server = Server::new(runtime.path.to_string_lossy().into_owned(), "node-1");
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            service: Some(ServiceSpec {
+                port: 0,
+                health_path: String::new(),
+                health_initial_ms: 0,
+            }),
+            ..Default::default()
+        };
+
+        assert!(dispatch_ack(&server, req).await.accepted);
+        within("the run to start", runtime.started).await.unwrap();
         assert_eq!(server.running_jobs.load(Ordering::SeqCst), 1);
 
-        // The background task connects to a nonexistent runtime socket,
-        // which fails fast; give it a moment to run and decrement.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        runtime.release.send(false).unwrap();
+        within("the job to finish", async {
+            while server.running_jobs.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         assert_eq!(server.running_jobs.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_file(&runtime.path);
     }
 
     #[tokio::test]
@@ -876,6 +971,8 @@ mod tests {
     struct RecordingCoordinator {
         results: std::sync::Mutex<Vec<JobResult>>,
         log_chunks: std::sync::Mutex<Vec<LogChunk>>,
+        /// When set, `report_result` records the result, then waits on it.
+        hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     }
 
     #[tonic::async_trait]
@@ -907,6 +1004,10 @@ mod tests {
             request: Request<JobResult>,
         ) -> Result<Response<Ack>, Status> {
             self.results.lock().unwrap().push(request.into_inner());
+            let hold = self.hold.lock().unwrap().clone();
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
             Ok(Response::new(Ack { ok: true }))
         }
 
@@ -936,6 +1037,7 @@ mod tests {
         let coordinator = std::sync::Arc::new(RecordingCoordinator {
             results: std::sync::Mutex::new(Vec::new()),
             log_chunks: std::sync::Mutex::new(Vec::new()),
+            hold: std::sync::Mutex::new(None),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1012,5 +1114,267 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(!results[0].success);
         assert_eq!(results[0].error, "OOMKilled");
+    }
+
+    #[cfg(unix)]
+    async fn within<F: std::future::Future>(what: &str, future: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(10), future)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+    }
+
+    /// A fake runtime that holds its one run until told how to end it:
+    /// `true` answers with success and some stdout, `false` hangs up.
+    #[cfg(unix)]
+    struct HoldingRuntime {
+        path: std::path::PathBuf,
+        started: tokio::sync::oneshot::Receiver<RunRequest>,
+        release: tokio::sync::oneshot::Sender<bool>,
+    }
+
+    /// The listener is gone once `started` resolves, so any later run on
+    /// this socket fails to connect.
+    #[cfg(unix)]
+    fn holding_runtime() -> HoldingRuntime {
+        use prost::Message;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let path = gpu_socket_path();
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = within("a runtime connection", listener.accept())
+                .await
+                .unwrap();
+            drop(listener);
+            let mut hdr = [0u8; 8];
+            within("the request header", stream.read_exact(&mut hdr))
+                .await
+                .unwrap();
+            let length = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+            let mut payload = vec![0u8; length as usize];
+            within("the request body", stream.read_exact(&mut payload))
+                .await
+                .unwrap();
+            let req = RunRequest::decode(payload.as_slice()).unwrap();
+            let job_id = req.job_id.clone();
+            let _ = started_tx.send(req);
+
+            if !within("the release", release_rx).await.unwrap_or(false) {
+                return;
+            }
+            let body = RunResponse {
+                job_id,
+                stdout: b"done".to_vec(),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let mut out_hdr = [0u8; 8];
+            out_hdr[0..4].copy_from_slice(&2u32.to_be_bytes()); // MSG_RUN_RESPONSE
+            out_hdr[4..8].copy_from_slice(&(body.len() as u32).to_be_bytes());
+            within("the header write", stream.write_all(&out_hdr))
+                .await
+                .unwrap();
+            within("the body write", stream.write_all(&body))
+                .await
+                .unwrap();
+        });
+
+        HoldingRuntime {
+            path,
+            started,
+            release,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn dispatch_ack(server: &Server, req: DispatchRequest) -> DispatchAck {
+        within("a dispatch ack", server.dispatch(Request::new(req)))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    /// Dispatches `req`, then drops the request once the runtime has the job.
+    #[cfg(unix)]
+    async fn dispatch_then_drop(
+        server: &Server,
+        req: DispatchRequest,
+        started: tokio::sync::oneshot::Receiver<RunRequest>,
+    ) -> RunRequest {
+        let server = server.clone();
+        let handle = tokio::spawn(async move { server.dispatch(Request::new(req)).await });
+        let run = within("the run to start", started).await.unwrap();
+        handle.abort();
+        let _ = within("the dropped request", handle).await;
+        run
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_batch_dispatch_still_finishes_and_reports() {
+        use crate::staging::Stager;
+        use helion_artifacts::LocalStore;
+
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(artifacts_dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let stager = Stager::new(Arc::new(store), work_dir.path().to_path_buf(), false);
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *coordinator.hold.lock().unwrap() = Some(hold.clone());
+
+        let runtime = holding_runtime();
+        let server = Server::new(runtime.path.to_string_lossy().into_owned(), "node-1")
+            .with_total_gpus(1)
+            .with_stager(stager)
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            gpus: 1,
+            outputs: vec![helion_proto::ArtifactBinding {
+                name: "MODEL".into(),
+                uri: String::new(),
+                local_path: "out.txt".into(),
+                sha256: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let run = dispatch_then_drop(&server, req.clone(), runtime.started).await;
+        let workdir = std::path::PathBuf::from(&run.working_dir);
+        assert!(workdir.exists(), "workdir removed under a live job");
+        assert_eq!(server.gpu_allocator_handle().in_use(), 1);
+        assert_eq!(server.running_jobs.load(Ordering::SeqCst), 1);
+
+        let ack = dispatch_ack(&server, req).await;
+        assert!(ack.accepted, "duplicate refused: {}", ack.error);
+        assert_eq!(server.running_jobs.load(Ordering::SeqCst), 1);
+        assert_eq!(server.total_jobs.load(Ordering::SeqCst), 1);
+
+        std::fs::write(workdir.join("out.txt"), b"weights").unwrap();
+        runtime.release.send(true).unwrap();
+        within("the result", async {
+            while coordinator.results.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        {
+            let results = coordinator.results.lock().unwrap();
+            assert_eq!(results.len(), 1);
+            assert!(results[0].success, "{}", results[0].error);
+            assert_eq!(results[0].outputs.len(), 1);
+            assert_eq!(results[0].outputs[0].name, "MODEL");
+        }
+        assert!(!workdir.exists());
+        assert_eq!(server.running_jobs.load(Ordering::SeqCst), 0);
+        assert_eq!(server.gpu_allocator_handle().in_use(), 0);
+
+        // The report is still held: the id and the device must be free
+        // already. The run fails only because the fake runtime is gone.
+        let retry = DispatchRequest {
+            job_id: "j1".into(),
+            gpus: 1,
+            ..Default::default()
+        };
+        let ack = dispatch_ack(&server, retry).await;
+        assert!(!ack.accepted);
+        assert!(
+            ack.error.contains("runtime dispatch failed"),
+            "{}",
+            ack.error
+        );
+
+        hold.notify_one();
+        within("the log chunk", async {
+            while coordinator.log_chunks.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let _ = std::fs::remove_file(&runtime.path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_dispatch_reports_a_runtime_failure() {
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let runtime = holding_runtime();
+        let server = Server::new(runtime.path.to_string_lossy().into_owned(), "node-1")
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            ..Default::default()
+        };
+
+        dispatch_then_drop(&server, req, runtime.started).await;
+        runtime.release.send(false).unwrap();
+        within("the result", async {
+            while coordinator.results.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        let results = coordinator.results.lock().unwrap();
+        assert!(!results[0].success);
+        assert!(results[0].error.contains("runtime dispatch failed"));
+        let _ = std::fs::remove_file(&runtime.path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_dispatch_runtime_failure_sends_no_report() {
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let server = Server::new("/nonexistent.sock", "node-1")
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            ..Default::default()
+        };
+
+        let ack = dispatch_ack(&server, req).await;
+
+        assert!(!ack.accepted);
+        assert!(ack.error.contains("runtime dispatch failed"));
+        assert!(coordinator.results.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn service_job_id_runs_once() {
+        let runtime = holding_runtime();
+        let server = Server::new(runtime.path.to_string_lossy().into_owned(), "node-1");
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            service: Some(ServiceSpec {
+                port: 8080,
+                health_path: "/healthz".into(),
+                health_initial_ms: 0,
+            }),
+            ..Default::default()
+        };
+
+        assert!(dispatch_ack(&server, req.clone()).await.accepted);
+        within("the run to start", runtime.started).await.unwrap();
+        let ack = dispatch_ack(&server, req).await;
+
+        assert!(ack.accepted, "duplicate refused: {}", ack.error);
+        assert_eq!(server.total_jobs.load(Ordering::SeqCst), 1);
+        runtime.release.send(true).unwrap();
+        let _ = std::fs::remove_file(&runtime.path);
     }
 }
