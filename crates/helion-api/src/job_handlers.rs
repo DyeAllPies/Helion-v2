@@ -48,6 +48,7 @@ use helion_secretstore::{check_policy, PolicyAction, PolicyStore};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::cluster_handlers::rfc3339_from_nanos;
 use crate::rate_limit::RateLimiter;
 
 /// Mirrors `maxArgsLen`/`maxEnvLen`/`maxGPUs`/`maxArtifactBindings`/
@@ -383,11 +384,11 @@ struct JobResponse {
     attempt: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     node_id: Option<String>,
-    created_at_nanos: i64,
+    created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    dispatched_at_nanos: Option<i64>,
+    dispatched_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    finished_at_nanos: Option<i64>,
+    finished_at: Option<String>,
     exit_code: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -422,6 +423,16 @@ struct JobResponse {
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
+}
+
+/// `created_at` is always sent, and Go marshals an unset `time.Time` as year 1 rather than
+/// the Unix epoch, so a stored `0` must not be formatted as 1970.
+pub(crate) fn created_at_rfc3339(nanos: i64) -> String {
+    if nanos == 0 {
+        "0001-01-01T00:00:00Z".to_string()
+    } else {
+        rfc3339_from_nanos(nanos)
+    }
 }
 
 #[derive(Serialize)]
@@ -1368,9 +1379,15 @@ fn job_to_response(job: &JobRecord) -> JobResponse {
         priority: job.priority,
         attempt: job.attempt,
         node_id: job.node_id.clone(),
-        created_at_nanos: job.created_at_nanos,
-        dispatched_at_nanos: job.dispatched_at_nanos,
-        finished_at_nanos: job.finished_at_nanos,
+        created_at: created_at_rfc3339(job.created_at_nanos),
+        dispatched_at: job
+            .dispatched_at_nanos
+            .filter(|n| *n != 0)
+            .map(rfc3339_from_nanos),
+        finished_at: job
+            .finished_at_nanos
+            .filter(|n| *n != 0)
+            .map(rfc3339_from_nanos),
         exit_code: job.exit_code,
         error: job.error.clone(),
         peak_memory_bytes: job.peak_memory_bytes,
@@ -1921,6 +1938,13 @@ async fn list_jobs(
     if let Some(status) = status_filter {
         all.retain(|j| j.status() == status);
     }
+    // The store lists in hash-map order: sort before paging so a new job is on page 1, and
+    // break ties by id so that pages neither overlap nor skip rows.
+    all.sort_by(|a, b| {
+        b.created_at_nanos
+            .cmp(&a.created_at_nanos)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     // Per-row filter, not `authz_check` — a denial here is expected
     // behaviour, not a security event worth logging, mirroring
@@ -3066,5 +3090,99 @@ mod tests {
         b.local_path = "libc.so.6".to_string();
         let err = validate_artifact_bindings_ctx("inputs", &[b], true, true).unwrap_err();
         assert!(err.contains("loader-critical shared library"), "{err}");
+    }
+
+    const LIST_BASE_NANOS: i64 = 1_700_000_000_123_456_789;
+
+    async fn get_json(client: &reqwest::Client, url: String) -> serde_json::Value {
+        let resp = client.get(url).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.json().await.unwrap()
+    }
+
+    /// Submits `job-00`..`job-29` with the given creation times and returns the ids of
+    /// pages 1 and 2 at size 25.
+    async fn thirty_job_pages(created_at: impl Fn(i64) -> i64) -> (Vec<String>, Vec<String>) {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        for i in 0..30 {
+            let mut r = JobRecord::new(format!("job-{i:02}"));
+            r.created_at_nanos = created_at(i);
+            state.jobs.submit_record(r).unwrap();
+        }
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let mut pages = Vec::new();
+        for page in 1..=2 {
+            let body = get_json(&client, format!("http://{addr}/jobs?page={page}&size=25")).await;
+            assert_eq!(body["total"], 30);
+            let ids: Vec<String> = body["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|j| j["id"].as_str().unwrap().to_string())
+                .collect();
+            pages.push(ids);
+        }
+        let second = pages.pop().unwrap();
+        (pages.pop().unwrap(), second)
+    }
+
+    fn job_ids(range: impl Iterator<Item = i64>) -> Vec<String> {
+        range.map(|i| format!("job-{i:02}")).collect()
+    }
+
+    #[tokio::test]
+    async fn list_contract_jobs_newest_first_across_pages() {
+        let (first, second) = thirty_job_pages(|i| LIST_BASE_NANOS + i * 1_000_000_000).await;
+        assert_eq!(first, job_ids((5..30).rev()));
+        assert_eq!(second, job_ids((0..5).rev()));
+    }
+
+    #[tokio::test]
+    async fn list_contract_jobs_equal_times_by_id() {
+        let (first, _) = thirty_job_pages(|_| LIST_BASE_NANOS).await;
+        assert_eq!(first, job_ids(0..25));
+    }
+
+    #[tokio::test]
+    async fn list_contract_job_time_fields() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let mut set = JobRecord::new("job-set");
+        set.created_at_nanos = LIST_BASE_NANOS;
+        set.dispatched_at_nanos = Some(LIST_BASE_NANOS + 1_000_000_000);
+        set.finished_at_nanos = Some(LIST_BASE_NANOS + 2_000_000_000);
+        let mut unset = JobRecord::new("job-unset");
+        unset.created_at_nanos = LIST_BASE_NANOS;
+        unset.dispatched_at_nanos = None;
+        unset.finished_at_nanos = None;
+        let mut zero = JobRecord::new("job-zero");
+        zero.created_at_nanos = 0;
+        for r in [set, unset, zero] {
+            state.jobs.submit_record(r).unwrap();
+        }
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let set = get_json(&client, format!("http://{addr}/jobs/job-set")).await;
+        assert_eq!(set["created_at"], "2023-11-14T22:13:20.123456789Z");
+        assert_eq!(set["dispatched_at"], "2023-11-14T22:13:21.123456789Z");
+        assert_eq!(set["finished_at"], "2023-11-14T22:13:22.123456789Z");
+        let unset = get_json(&client, format!("http://{addr}/jobs/job-unset")).await;
+        assert!(unset.get("dispatched_at").is_none());
+        assert!(unset.get("finished_at").is_none());
+        let zero = get_json(&client, format!("http://{addr}/jobs/job-zero")).await;
+        assert_eq!(zero["created_at"], "0001-01-01T00:00:00Z");
+        for body in [&set, &unset, &zero] {
+            assert!(body.get("created_at_nanos").is_none());
+            assert!(body.get("dispatched_at_nanos").is_none());
+            assert!(body.get("finished_at_nanos").is_none());
+        }
     }
 }

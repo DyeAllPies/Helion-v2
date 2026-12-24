@@ -66,13 +66,14 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::cluster_handlers::rfc3339_from_nanos;
 use crate::job_handlers::{
-    backend_stages, check_secret_set_policy, convert_bindings, parse_dry_run, record_submission,
-    redact_secret_env, validate_artifact_bindings, validate_backend, validate_backend_job_fields,
-    validate_backend_working_dir, validate_node_selector, validate_secret_keys,
-    validate_service_spec, validate_submit_id, ArtifactBindingRequest, ServiceSpecRequest,
-    SubmitQuery, FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN, MAX_TIMEOUT_SECONDS,
-    MAX_WORKING_DIR_LEN,
+    backend_stages, check_secret_set_policy, convert_bindings, created_at_rfc3339, parse_dry_run,
+    record_submission, redact_secret_env, validate_artifact_bindings, validate_backend,
+    validate_backend_job_fields, validate_backend_working_dir, validate_node_selector,
+    validate_secret_keys, validate_service_spec, validate_submit_id, ArtifactBindingRequest,
+    ServiceSpecRequest, SubmitQuery, FORBIDDEN_COMMAND_CHARS, MAX_ARGS_LEN, MAX_ENV_LEN,
+    MAX_TIMEOUT_SECONDS, MAX_WORKING_DIR_LEN,
 };
 
 /// Mirrors `handleSubmitWorkflow`'s `maxWorkflowJobs` cap.
@@ -224,11 +225,11 @@ struct WorkflowResponse {
     name: String,
     status: String,
     jobs: Vec<WorkflowJobResponse>,
-    created_at_nanos: i64,
+    created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    started_at_nanos: Option<i64>,
+    started_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    finished_at_nanos: Option<i64>,
+    finished_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -303,6 +304,12 @@ fn workflow_status_str(s: helion_scheduler::workflow::WorkflowStatus) -> &'stati
     }
 }
 
+/// Go formats a workflow's times without a fraction; dropping it before formatting keeps the
+/// two servers' rows identical. `rem_euclid` rounds down on both sides of the epoch.
+fn whole_second(nanos: i64) -> i64 {
+    nanos - nanos.rem_euclid(1_000_000_000)
+}
+
 fn workflow_to_response(wf: &Workflow, jobs: &JobStore) -> WorkflowResponse {
     let job_responses = wf
         .jobs
@@ -336,9 +343,15 @@ fn workflow_to_response(wf: &Workflow, jobs: &JobStore) -> WorkflowResponse {
         name: wf.name.clone(),
         status: workflow_status_str(wf.status()).to_string(),
         jobs: job_responses,
-        created_at_nanos: wf.created_at_nanos,
-        started_at_nanos: wf.started_at_nanos,
-        finished_at_nanos: wf.finished_at_nanos,
+        created_at: created_at_rfc3339(whole_second(wf.created_at_nanos)),
+        started_at: wf
+            .started_at_nanos
+            .filter(|n| *n != 0)
+            .map(|n| rfc3339_from_nanos(whole_second(n))),
+        finished_at: wf
+            .finished_at_nanos
+            .filter(|n| *n != 0)
+            .map(|n| rfc3339_from_nanos(whole_second(n))),
         error: wf.error.clone(),
         owner_principal: wf.owner_principal.clone(),
         params: wf.params.clone(),
@@ -1120,7 +1133,12 @@ async fn list_workflows(
     };
 
     let mut all = state.workflows.list();
-    all.sort_by_key(|w| std::cmp::Reverse(w.created_at_nanos));
+    // Newest first; the id breaks ties so that pages neither overlap nor skip rows.
+    all.sort_by(|a, b| {
+        b.created_at_nanos
+            .cmp(&a.created_at_nanos)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     // Per-row filter, not `authz_check` — a denial here is expected
     // behaviour (the caller just can't see someone else's workflow), not a
@@ -2454,5 +2472,75 @@ mod tests {
         let input = jobs.get("wf-1/b").unwrap().spec.unwrap().inputs.remove(0);
         assert_eq!(input.from.as_deref(), Some("a.OUT"));
         assert_eq!(input.uri, None);
+    }
+
+    const LIST_BASE_NANOS: i64 = 1_700_000_000_123_456_789;
+
+    fn list_workflow(id: &str) -> Workflow {
+        let mut wf = Workflow::new(id, "wf", "user:alice", 50, vec![WorkflowJob::new("a")]);
+        wf.created_at_nanos = LIST_BASE_NANOS;
+        wf
+    }
+
+    async fn get_json(client: &reqwest::Client, url: String) -> serde_json::Value {
+        let resp = client.get(url).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_contract_workflows_equal_times_by_id() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        for i in 0..30 {
+            let wf = list_workflow(&format!("wf-{i:02}"));
+            state.workflows.submit(wf).unwrap();
+        }
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let body = get_json(&client, format!("http://{addr}/workflows?page=1&size=25")).await;
+        let ids: Vec<&str> = body["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["id"].as_str().unwrap())
+            .collect();
+        let want: Vec<String> = (0..25).map(|i| format!("wf-{i:02}")).collect();
+        assert_eq!(ids, want);
+    }
+
+    #[tokio::test]
+    async fn list_contract_workflow_time_fields() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let mut set = list_workflow("wf-set");
+        set.started_at_nanos = Some(LIST_BASE_NANOS + 1_000_000_000);
+        set.finished_at_nanos = Some(LIST_BASE_NANOS + 2_000_000_000);
+        let mut unset = list_workflow("wf-unset");
+        unset.started_at_nanos = None;
+        unset.finished_at_nanos = None;
+        for wf in [set, unset] {
+            state.workflows.submit(wf).unwrap();
+        }
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let set = get_json(&client, format!("http://{addr}/workflows/wf-set")).await;
+        assert_eq!(set["created_at"], "2023-11-14T22:13:20Z");
+        assert_eq!(set["started_at"], "2023-11-14T22:13:21Z");
+        assert_eq!(set["finished_at"], "2023-11-14T22:13:22Z");
+        let unset = get_json(&client, format!("http://{addr}/workflows/wf-unset")).await;
+        assert!(unset.get("started_at").is_none());
+        assert!(unset.get("finished_at").is_none());
+        for body in [&set, &unset] {
+            assert!(body.get("created_at_nanos").is_none());
+            assert!(body.get("started_at_nanos").is_none());
+            assert!(body.get("finished_at_nanos").is_none());
+        }
     }
 }
