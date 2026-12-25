@@ -9,6 +9,8 @@
 //! response carries the workflow's commands and artifact URIs, and lists only
 //! the models that pass the read check of `GET /api/models/{name}/{version}`,
 //! because `source_job_id` is supplied by whoever registers a model.
+//! `GET /workflows?has_registered_model=true` keeps only workflows with a job
+//! that produced a model the caller may read.
 //!
 //! ## Job-spec parity with `POST /jobs` (#167)
 //!
@@ -1107,6 +1109,7 @@ async fn get_workflow_lineage(
 struct ListQuery {
     page: Option<usize>,
     size: Option<usize>,
+    has_registered_model: Option<String>,
 }
 
 async fn list_workflows(
@@ -1144,10 +1147,31 @@ async fn list_workflows(
     // behaviour (the caller just can't see someone else's workflow), not a
     // security event worth logging, mirroring `handleListWorkflows`'s
     // comment that per-row denials do NOT audit.
-    let permitted: Vec<&Workflow> = all
+    let mut permitted: Vec<&Workflow> = all
         .iter()
         .filter(|wf| helion_authz::allow(&principal, Action::Read, &workflow_resource(wf)).is_ok())
         .collect();
+
+    // Only the exact value `true` filters, and a coordinator without a model
+    // registry ignores the parameter.
+    let registry = state
+        .models
+        .as_deref()
+        .filter(|_| q.has_registered_model.as_deref() == Some("true"));
+    if let Some(store) = registry {
+        // A model the caller may not read does not count, as in lineage.
+        let models = LineageModels(store, &principal);
+        permitted.retain(|wf| {
+            wf.jobs
+                .iter()
+                .filter_map(|j| j.job_id.as_deref())
+                .any(|id| {
+                    models
+                        .list_by_source_job(id)
+                        .is_ok_and(|produced| !produced.is_empty())
+                })
+        });
+    }
 
     let total = permitted.len();
     let start = ((page - 1) * size).min(total);
@@ -2030,6 +2054,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 400);
+    }
+
+    async fn submit_one_job(client: &reqwest::Client, addr: SocketAddr, id: &str) {
+        let resp = client
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body(
+                id,
+                serde_json::json!([{"name": "train", "command": "echo"}]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+    }
+
+    fn register_model_for(
+        workflows: &WorkflowStore,
+        models: &RegistryStore,
+        workflow_id: &str,
+        owner_principal: &str,
+    ) {
+        let job_id = workflows.get(workflow_id).unwrap().jobs[0]
+            .job_id
+            .clone()
+            .unwrap();
+        models
+            .register_model(helion_registry::Model {
+                name: "iris-logreg".to_string(),
+                version: "v1".to_string(),
+                uri: "s3://bucket/model".to_string(),
+                source_job_id: job_id,
+                owner_principal: owner_principal.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    async fn list_body(
+        client: &reqwest::Client,
+        addr: SocketAddr,
+        query: &str,
+    ) -> serde_json::Value {
+        let resp = client
+            .get(format!("http://{addr}/workflows{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_has_registered_model_keeps_only_producing_workflows() {
+        let (_dir, state, tokens) = open_state();
+        let workflows = Arc::clone(&state.workflows);
+        let models = Arc::clone(state.models.as_ref().unwrap());
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        submit_one_job(&client, addr, "wf-model").await;
+        submit_one_job(&client, addr, "wf-plain").await;
+        register_model_for(&workflows, &models, "wf-model", "user:alice");
+
+        // `wf-plain` is newest, so a page of one holds `wf-model` only if the
+        // filter runs before paging.
+        let body = list_body(&client, addr, "?has_registered_model=true&size=1").await;
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["workflows"][0]["id"], "wf-model");
+
+        for query in ["", "?has_registered_model=false"] {
+            let body = list_body(&client, addr, query).await;
+            assert_eq!(body["total"], 2, "query {query:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_has_registered_model_counts_only_models_the_caller_may_read() {
+        let (_dir, state, tokens) = open_state();
+        let workflows = Arc::clone(&state.workflows);
+        let models = Arc::clone(state.models.as_ref().unwrap());
+        let alice = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let admin = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        submit_one_job(&auth_client(&alice), addr, "wf-1").await;
+        register_model_for(&workflows, &models, "wf-1", "user:bob");
+
+        for (token, want) in [(&alice, 0), (&admin, 1)] {
+            let body = list_body(&auth_client(token), addr, "?has_registered_model=true").await;
+            assert_eq!(body["total"], want);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_has_registered_model_is_ignored_without_a_registry() {
+        let (_dir, mut state, tokens) = open_state();
+        state.models = None;
+        let token = tokens
+            .generate_token("alice", "user", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        submit_one_job(&client, addr, "wf-1").await;
+
+        let body = list_body(&client, addr, "?has_registered_model=true").await;
+        assert_eq!(body["total"], 1);
     }
 
     #[tokio::test]
