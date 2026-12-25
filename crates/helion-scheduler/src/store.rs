@@ -697,8 +697,10 @@ impl JobStore {
         // comment: `Retrying` is dead in the *typestate* graph but still
         // meaningful here as a transient record-only marker).
         job.set_status(JobStatus::Retrying);
+        // A re-run job counts from 0 (`reset_for_rerun`); its first failure is still attempt 1 to the backoff.
+        let failed_attempt = job.attempt.max(1);
         job.attempt += 1;
-        let delay = retry::next_retry_delay(policy.as_ref(), job.attempt, jitter_fraction);
+        let delay = retry::next_retry_delay(policy.as_ref(), failed_attempt, jitter_fraction);
 
         job.set_status(JobStatus::Pending);
         job.node_id = None;
@@ -1683,6 +1685,71 @@ mod tests {
         let reopened = JobStore::open(dir.path().join("db")).expect("reopen");
         reopened.restore().unwrap();
         assert_eq!(reopened.get("job-wait").unwrap().retry_after_nanos, stored);
+    }
+
+    fn drive_to_failed(store: &JobStore, id: &str) {
+        for status in [JobStatus::Dispatching, JobStatus::Failed] {
+            store
+                .transition(id, status, TransitionOptions::default())
+                .unwrap();
+        }
+    }
+
+    /// Retries the failed job `id` and checks the not-before time it stores.
+    fn assert_retry_wait(store: &JobStore, id: &str, wait_secs: i64, case: &str) {
+        let before = now_nanos();
+        assert!(store.retry_if_eligible(id, 0.0));
+        let after = now_nanos();
+
+        let wait = wait_secs * 1_000_000_000;
+        let stored = store.get(id).unwrap().retry_after_nanos;
+        let at = stored.expect("the retry stores its not-before time");
+        assert!(
+            at >= before + wait && at <= after + wait,
+            "{case}: want a {wait_secs} s wait, got {} ns",
+            at - before
+        );
+    }
+
+    fn four_second_policy(backoff: crate::retry::Backoff) -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: 3,
+            backoff,
+            initial_delay_ms: 4_000,
+            max_delay_ms: 60_000,
+            jitter: false,
+        }
+    }
+
+    #[test]
+    fn retry_wait_follows_the_failed_attempt() {
+        use crate::retry::Backoff;
+
+        let (_dir, store) = open_temp();
+        for (id, backoff) in [
+            ("job-linear", Backoff::Linear),
+            ("job-exponential", Backoff::Exponential),
+        ] {
+            submit_with_policy(&store, id, four_second_policy(backoff));
+
+            for (failure, wait_secs) in [(1, 4), (2, 8)] {
+                drive_to_failed(&store, id);
+                let case = format!("{backoff:?} failure {failure}");
+                assert_retry_wait(&store, id, wait_secs, &case);
+            }
+        }
+    }
+
+    #[test]
+    fn retry_wait_after_a_rerun_starts_at_the_initial_delay() {
+        let (_dir, store) = open_temp();
+        let policy = four_second_policy(crate::retry::Backoff::Linear);
+        submit_with_policy(&store, "job-rerun-wait", policy);
+        drive_to_failed(&store, "job-rerun-wait");
+        store.reset_for_rerun("job-rerun-wait").unwrap();
+        drive_to_failed(&store, "job-rerun-wait");
+
+        assert_retry_wait(&store, "job-rerun-wait", 4, "first failure after a re-run");
     }
 
     #[test]
