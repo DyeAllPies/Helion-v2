@@ -42,7 +42,7 @@
 //! `tracing::warn!`'d, not written to a durable trail (no Rust audit-log
 //! port exists; see `crate::auth`'s doc comment).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{FromRef, Path, Query, State};
@@ -53,7 +53,7 @@ use axum::Router;
 use helion_audit::Logger as AuditLogger;
 use helion_authz::{Action, Principal, Resource};
 use helion_dag::DependencyCondition;
-use helion_registry::RegistryStore;
+use helion_registry::{Model, RegistryStore};
 use helion_scheduler::record::{JobSpec, ServiceSpecRecord};
 use helion_scheduler::store::JobStore;
 use helion_scheduler::workflow::{Workflow, WorkflowError, WorkflowJob};
@@ -503,28 +503,59 @@ impl LineageModelReader for LineageModels<'_> {
             .0
             .list_by_source_job(source_job_id)
             .map_err(|e| e.to_string())?;
-        // `allow`, not `authz_check`: a model left out of the list is not a
-        // denied request and must write no `authz_deny` audit event.
         Ok(models
             .into_iter()
-            .filter(|m| {
-                // `list_by_source_job`, unlike `get_model`, leaves the owner
-                // of a legacy record empty.
-                let owner = if m.owner_principal.is_empty() {
-                    helion_authz::owner_from_legacy(&m.created_by)
-                } else {
-                    m.owner_principal.clone()
-                };
-                let res = Resource::model(format!("{}/{}", m.name, m.version), owner)
-                    .with_shares(m.shares());
-                helion_authz::allow(self.1, Action::Read, &res).is_ok()
-            })
+            .filter(|m| model_readable(self.1, m))
             .map(|m| ProducedModel {
                 name: m.name,
                 version: m.version,
             })
             .collect())
     }
+}
+
+fn model_readable(principal: &Principal, m: &Model) -> bool {
+    // `list_by_source_job`, unlike `get_model`, leaves the owner of a legacy
+    // record empty.
+    let owner = if m.owner_principal.is_empty() {
+        helion_authz::owner_from_legacy(&m.created_by)
+    } else {
+        m.owner_principal.clone()
+    };
+    let res = Resource::model(format!("{}/{}", m.name, m.version), owner).with_shares(m.shares());
+    // `allow`, not `authz_check`: a model left out of the list is not a
+    // denied request and must write no `authz_deny` audit event.
+    helion_authz::allow(principal, Action::Read, &res).is_ok()
+}
+
+/// The ids of the jobs that produced a model the caller may read. A registry
+/// read error yields none.
+fn producing_job_ids(
+    listed: helion_registry::Result<Vec<Model>>,
+    principal: &Principal,
+) -> HashSet<String> {
+    listed
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| !m.source_job_id.is_empty() && model_readable(principal, m))
+        .map(|m| m.source_job_id)
+        .collect()
+}
+
+/// Keeps the workflows with a job that produced a model the caller may read.
+/// The models are listed once per request, not once per job.
+fn retain_producing_workflows(
+    workflows: &mut Vec<&Workflow>,
+    principal: &Principal,
+    list_models: impl Fn() -> helion_registry::Result<Vec<Model>>,
+) {
+    let producers = producing_job_ids(list_models(), principal);
+    workflows.retain(|wf| {
+        wf.jobs
+            .iter()
+            .filter_map(|j| j.job_id.as_deref())
+            .any(|id| producers.contains(id))
+    });
 }
 
 // The JSON keys and omission rules follow the Go `WorkflowLineage` tags,
@@ -1160,16 +1191,8 @@ async fn list_workflows(
         .filter(|_| q.has_registered_model.as_deref() == Some("true"));
     if let Some(store) = registry {
         // A model the caller may not read does not count, as in lineage.
-        let models = LineageModels(store, &principal);
-        permitted.retain(|wf| {
-            wf.jobs
-                .iter()
-                .filter_map(|j| j.job_id.as_deref())
-                .any(|id| {
-                    models
-                        .list_by_source_job(id)
-                        .is_ok_and(|produced| !produced.is_empty())
-                })
+        retain_producing_workflows(&mut permitted, &principal, || {
+            store.list_models(1, usize::MAX).map(|(all, _)| all)
         });
     }
 
@@ -2168,6 +2191,59 @@ mod tests {
 
         let body = list_body(&client, addr, "?has_registered_model=true").await;
         assert_eq!(body["total"], 1);
+    }
+
+    fn workflow_with_jobs(id: &str, job_ids: &[&str]) -> Workflow {
+        let mut wf = Workflow::default();
+        wf.id = id.to_string();
+        wf.jobs = job_ids
+            .iter()
+            .map(|job_id| {
+                let mut job = WorkflowJob::default();
+                job.job_id = Some(job_id.to_string());
+                job
+            })
+            .collect();
+        wf
+    }
+
+    fn alice_model(source_job_id: &str) -> Model {
+        Model {
+            name: "iris-logreg".to_string(),
+            version: "v1".to_string(),
+            source_job_id: source_job_id.to_string(),
+            owner_principal: "user:alice".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn registered_model_filter_lists_models_once() {
+        let plain = workflow_with_jobs("wf-plain", &["plain-a", "plain-b"]);
+        let producing = workflow_with_jobs("wf-model", &["model-a", "model-b"]);
+        let mut workflows = vec![&plain, &producing];
+        let reads = std::cell::Cell::new(0_usize);
+
+        retain_producing_workflows(&mut workflows, &Principal::user("alice", "user"), || {
+            reads.set(reads.get() + 1);
+            Ok(vec![alice_model("model-b")])
+        });
+
+        assert_eq!(reads.get(), 1);
+        assert_eq!(workflows.len(), 1);
+        assert_eq!(workflows[0].id, "wf-model");
+    }
+
+    #[test]
+    fn registered_model_filter_ignores_a_model_without_a_source_job() {
+        let wf = workflow_with_jobs("wf-1", &[""]);
+        let mut workflows = vec![&wf];
+
+        retain_producing_workflows(&mut workflows, &Principal::user("alice", "user"), || {
+            Ok(vec![alice_model("")])
+        });
+
+        assert!(workflows.is_empty());
     }
 
     #[tokio::test]
