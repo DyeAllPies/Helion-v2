@@ -32,8 +32,9 @@ func TestServe_StartsAndShutdown_NoError(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(addr) }()
 
-	// Give the server time to start.
-	time.Sleep(20 * time.Millisecond)
+	// Wait for an HTTP answer, not a fixed time: until Serve has stored its
+	// http.Server, Shutdown finds nothing to stop and Serve then never ends.
+	waitHealthz(t, addr, errCh)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -49,6 +50,30 @@ func TestServe_StartsAndShutdown_NoError(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Error("Serve did not return after Shutdown")
+	}
+}
+
+// waitHealthz blocks until the server at addr answers GET /healthz.
+func waitHealthz(t *testing.T, addr string, served <-chan error) {
+	t.Helper()
+	client := &http.Client{Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := client.Get("http://" + addr + "/healthz")
+		if err == nil {
+			resp.Body.Close()
+			return
+		}
+		select {
+		case serveErr := <-served:
+			t.Fatalf("Serve returned before answering: %v", serveErr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no answer from %s: %v", addr, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

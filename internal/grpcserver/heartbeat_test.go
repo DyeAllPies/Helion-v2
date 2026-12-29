@@ -14,7 +14,25 @@ import (
 	"github.com/DyeAllPies/Helion-v2/internal/cluster"
 	"github.com/DyeAllPies/Helion-v2/internal/grpcclient"
 	"github.com/DyeAllPies/Helion-v2/internal/grpcserver"
+	pb "github.com/DyeAllPies/Helion-v2/proto"
 )
+
+// waitListening blocks until addr accepts a TCP connection.
+func waitListening(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			conn.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("nothing listening on %s: %v", addr, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
 // ── Heartbeat ─────────────────────────────────────────────────────────────────
 
@@ -85,7 +103,7 @@ func TestHeartbeat_NoRegistry_AcceptsAndResponds(t *testing.T) {
 
 	go func() { _ = srv.Serve(addr) }()
 	t.Cleanup(srv.Stop)
-	time.Sleep(40 * time.Millisecond)
+	waitListening(t, addr)
 
 	nb, _ := auth.NewNodeBundle(coordBundle.CA, "hb-noregistry")
 	client, err := grpcclient.New(addr, "helion-coordinator", nb)
@@ -96,12 +114,27 @@ func TestHeartbeat_NoRegistry_AcceptsAndResponds(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	acked := make(chan struct{}, 1)
 	go func() {
 		done <- client.SendHeartbeats(ctx, "hb-noregistry", 20*time.Millisecond,
-			func() int32 { return 0 }, nil, nil)
+			func() int32 { return 0 }, nil,
+			func(*pb.HeartbeatAck) {
+				select {
+				case acked <- struct{}{}:
+				default:
+				}
+			})
 	}()
 
-	time.Sleep(60 * time.Millisecond)
+	// Cancel only once the server has answered: a fixed wait can end before
+	// the stream is open, which fails the open with Canceled.
+	select {
+	case <-acked:
+	case err := <-done:
+		t.Fatalf("SendHeartbeats ended before the first ack: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no heartbeat ack")
+	}
 	cancel()
 
 	select {
