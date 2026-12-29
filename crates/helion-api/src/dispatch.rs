@@ -82,7 +82,9 @@ pub struct DispatchLoop {
     /// Consecutive transient upload errors per job id and backend handle, so
     /// a later attempt never inherits an older attempt's count.
     upload_errors: Arc<std::sync::Mutex<HashMap<(String, String), PollErrors>>>,
-    /// Wait between two sends of a job whose `Dispatch` call broke.
+    /// Wait between two passes of [`watch_node_job`]. A pass sends the job
+    /// again only if its node has not accepted it, or has since gone
+    /// unhealthy or registered again.
     resend_delay: Duration,
     /// How long such a node must stay unreachable before the job is `Lost`.
     resend_give_up_after: Duration,
@@ -175,7 +177,9 @@ const BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_ERROR_GIVE_UP_COUNT: u32 = 10;
 /// ...and only once this long has passed since the first of them.
 const POLL_ERROR_GIVE_UP_AFTER: Duration = Duration::from_secs(600);
-/// Wait before a job whose `Dispatch` call broke is sent to its node again.
+/// Wait between two passes of [`watch_node_job`], over a job whose `Dispatch`
+/// call broke or was accepted, or one adopted after a restart. A pass need not
+/// send the job.
 const RESEND_DELAY: Duration = Duration::from_secs(10);
 
 /// Consecutive poll errors for one job; any good poll drops the entry.
@@ -222,8 +226,8 @@ impl DispatchLoop {
         }
     }
 
-    /// Sets how often a job whose `Dispatch` call broke is sent again
-    /// (default 10 s), and how long its node must stay unreachable before the
+    /// Sets how often a watched job is checked, and sent again if its node's
+    /// state calls for it (default 10 s), and how long its node must stay unreachable before the
     /// job is given up on (default 10 min): marked `Lost`, or put back to
     /// pending if it was adopted after a restart.
     pub fn with_resend_timing(mut self, delay: Duration, give_up_after: Duration) -> Self {
@@ -320,8 +324,10 @@ impl DispatchLoop {
     /// is still stored is restored, unhealthy until its next heartbeat, and is
     /// asked at its stored address at once. A node whose record is gone but
     /// whose id is enrolled is waited for, until it registers again. Only the
-    /// job of a node that cannot return at startup (forgotten or revoked) goes
-    /// back to pending at once; one removed later runs out the give-up window.
+    /// job of a node that cannot return (forgotten or revoked) goes back to
+    /// pending without a send, at startup or on the next pass after the node is
+    /// removed. After the node accepts, the job is still watched, as
+    /// [`watch_node_job`] says.
     fn adopt_in_flight(&self) {
         for job in self.jobs.non_terminal() {
             if job.spec.as_ref().is_some_and(|s| !s.backend.is_empty())
@@ -339,24 +345,15 @@ impl DispatchLoop {
                 }
                 continue;
             }
-            // Read on every pass: a node that registers again may have a new
-            // address.
-            let scheduler = Arc::clone(&self.scheduler);
-            let wanted = node_id.clone();
-            let lookup = move || {
-                scheduler
-                    .snapshot_all_nodes()
-                    .into_iter()
-                    .find(|n| n.node_id == wanted)
-            };
             tokio::spawn(watch_node_job(
                 Arc::clone(&self.jobs),
                 Arc::clone(&self.dispatcher),
                 self.event_bus.clone(),
                 self.workflows.clone(),
                 node_id,
-                lookup,
+                Arc::clone(&self.scheduler),
                 job,
+                None,
                 Duration::ZERO,
                 self.resend_delay,
                 self.resend_give_up_after,
@@ -1077,8 +1074,12 @@ impl DispatchLoop {
             let workflows = self.workflows.clone();
             let delay = self.resend_delay;
             let give_up_after = self.resend_give_up_after;
+            let scheduler = Arc::clone(&self.scheduler);
+            // Read before the send, so a registration made while the call is
+            // open counts as a new one.
+            let registered = scheduler.node_registration_count(&node_id);
             tokio::spawn(async move {
-                let broken = {
+                let outcome = {
                     let jobs = Arc::clone(&jobs);
                     let dispatcher = Arc::clone(&dispatcher);
                     let event_bus = event_bus.clone();
@@ -1096,24 +1097,28 @@ impl DispatchLoop {
                         )
                     })
                     .await
-                    .unwrap_or(false)
+                    .unwrap_or(SendOutcome::Failed)
                 };
-                if broken {
-                    watch_node_job(
-                        jobs,
-                        dispatcher,
-                        event_bus,
-                        workflows,
-                        node.node_id.clone(),
-                        move || Some(node.clone()),
-                        job,
-                        delay,
-                        delay,
-                        give_up_after,
-                        OnUnreachable::Lose,
-                    )
-                    .await;
-                }
+                let accepted = match outcome {
+                    SendOutcome::Accepted => Some(registered),
+                    SendOutcome::Broken => None,
+                    SendOutcome::Failed => return,
+                };
+                watch_node_job(
+                    jobs,
+                    dispatcher,
+                    event_bus,
+                    workflows,
+                    node.node_id,
+                    scheduler,
+                    job,
+                    accepted,
+                    delay,
+                    delay,
+                    give_up_after,
+                    OnUnreachable::Lose,
+                )
+                .await;
             });
             tracing::debug!(job_id, node_id, node_addr, "dispatch: rpc fired");
         }
@@ -1276,13 +1281,24 @@ fn publish_input_downloads(bus: &EventBus, job: &helion_scheduler::record::JobRe
     }
 }
 
+/// How the first send of a job to its node ended.
+enum SendOutcome {
+    /// The node answered that it took the job.
+    Accepted,
+    /// The call broke: the node may or may not have the job.
+    Broken,
+    /// The node did not take the job, which has been failed.
+    Failed,
+}
+
 /// Sends `job` to `node` via `dispatcher` (the job is already persisted as
 /// `Dispatching`, so the next tick won't re-pick it up). Mirrors `sendToNode`.
 ///
 /// A failure that shows the node did not take the job fails it. A broken call
-/// writes nothing and returns true, because the node may be running the job
-/// and a `Failed` record would refuse the node's report; the caller then
-/// watches it with [`watch_node_job`].
+/// writes nothing, because the node may be running the job and a `Failed`
+/// record would refuse the node's report. After a broken call, and after an
+/// accepted one, the caller watches the job with [`watch_node_job`]: a node
+/// that dies after answering never reports.
 fn send_to_node(
     jobs: &JobStore,
     dispatcher: &(dyn NodeDispatcher + Send + Sync),
@@ -1290,23 +1306,23 @@ fn send_to_node(
     workflows: Option<&WorkflowStore>,
     node: &NodeRecord,
     job: &helion_scheduler::record::JobRecord,
-) -> bool {
+) -> SendOutcome {
     match dispatcher.try_dispatch(node, job) {
         Ok(()) => {}
         Err(DispatchError::Broken(err)) => {
             tracing::warn!(job_id = %job.id, node_id = %node.node_id, %err, "dispatch: call broke, will send to the same node again");
-            return true;
+            return SendOutcome::Broken;
         }
         Err(err) => {
             fail_dispatch(jobs, workflows, &node.node_id, job, &err);
-            return false;
+            return SendOutcome::Failed;
         }
     }
     tracing::info!(job_id = %job.id, node_id = %node.node_id, node_addr = %node.address, "job dispatched");
     if let Some(bus) = bus {
         publish_input_downloads(bus, job);
     }
-    false
+    SendOutcome::Accepted
 }
 
 /// Fails `job` after its node did not take it, but only while it is still the
@@ -1343,17 +1359,23 @@ enum OnUnreachable {
     Requeue,
 }
 
-/// Sends a job to the same node, `node_id`, first after `first_delay` and then
-/// every `delay`, until the node answers or the attempt ends some other way:
-/// after a
-/// `Dispatch` call broke, and for a job adopted after a restart. It never
-/// picks another node while this one may answer, which could run the job
-/// twice. It gives up, as `on_unreachable` says, only after
-/// `POLL_ERROR_GIVE_UP_COUNT` sends in a row never reached the node, spanning
-/// at least `give_up_after`. The record is not written before that.
+/// Watches a job on its node, `node_id`, until the attempt ends: after its
+/// `Dispatch` call broke or was accepted, and for a job adopted after a
+/// restart. The first pass runs after `first_delay`, the next every `delay`.
 ///
-/// `lookup` gives the node's record before each send. While it gives `None`
-/// nothing is sent, and the pass counts as one that never reached the node.
+/// `accepted` is the node's registration count read before the send it
+/// accepted, `None` while it has accepted none. While the node stays healthy
+/// with that count nothing is sent, because the node frees its claim on a job
+/// before the report lands, so a send to a healthy node could start a finished
+/// job again. Otherwise the job is sent to the same node again: a node that has
+/// restarted starts it, one still running it only acknowledges. It never picks
+/// another node while this one may answer, which could run the job twice.
+///
+/// It gives up, as `on_unreachable` says, after `POLL_ERROR_GIVE_UP_COUNT`
+/// sends in a row never reached the node, spanning at least `give_up_after`,
+/// or at once when the node has been forgotten or revoked. The record is not
+/// written before that. While the node has no record nothing is sent, and the
+/// pass counts as one that never reached it.
 ///
 /// An async task, so that its wait holds no blocking thread and does not hang
 /// runtime shutdown.
@@ -1364,8 +1386,9 @@ async fn watch_node_job(
     event_bus: Option<EventBus>,
     workflows: Option<Arc<WorkflowStore>>,
     node_id: String,
-    lookup: impl Fn() -> Option<NodeRecord> + Send,
+    scheduler: Arc<Scheduler>,
     job: helion_scheduler::record::JobRecord,
+    mut accepted: Option<u64>,
     first_delay: Duration,
     delay: Duration,
     give_up_after: Duration,
@@ -1390,51 +1413,74 @@ async fn watch_node_job(
             return;
         }
 
-        let result = match lookup() {
-            Some(node) => {
-                let dispatcher = Arc::clone(&dispatcher);
-                let to_send = job.clone();
-                match tokio::task::spawn_blocking(move || dispatcher.try_dispatch(&node, &to_send))
+        let gone = !scheduler.node_may_return(&node_id);
+        if gone {
+            unreachable.last_err = "the node was forgotten or revoked".to_string();
+        } else if accepted == Some(scheduler.node_registration_count(&node_id))
+            && scheduler.node_healthy(&node_id)
+        {
+            unreachable.count = 0;
+            continue;
+        } else {
+            let registered = scheduler.node_registration_count(&node_id);
+            // Looked up on every send: a node that registers again may have a
+            // new address.
+            let node = scheduler
+                .snapshot_all_nodes()
+                .into_iter()
+                .find(|n| n.node_id == node_id);
+            let result = match node {
+                Some(node) => {
+                    let dispatcher = Arc::clone(&dispatcher);
+                    let to_send = job.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        dispatcher.try_dispatch(&node, &to_send)
+                    })
                     .await
-                {
-                    Ok(result) => result,
-                    Err(err) => {
-                        tracing::warn!(job_id = %job.id, %err, "dispatch: resend task failed");
-                        return;
+                    {
+                        Ok(result) => result,
+                        Err(err) => {
+                            tracing::warn!(job_id = %job.id, %err, "dispatch: resend task failed");
+                            return;
+                        }
                     }
                 }
-            }
-            None => Err(DispatchError::NotSent(
-                "node has not registered since the restart".to_string(),
-            )),
-        };
-        match result {
-            Ok(()) => {
-                tracing::info!(job_id = %job.id, node_id, "job dispatched on resend");
-                if let Some(bus) = &event_bus {
-                    publish_input_downloads(bus, &job);
+                None => Err(DispatchError::NotSent(
+                    "node has not registered since the restart".to_string(),
+                )),
+            };
+            match result {
+                Ok(()) => {
+                    if accepted.is_none() {
+                        tracing::info!(job_id = %job.id, node_id, "job dispatched on resend");
+                        if let Some(bus) = &event_bus {
+                            publish_input_downloads(bus, &job);
+                        }
+                    }
+                    accepted = Some(registered);
+                    unreachable.count = 0;
                 }
-                return;
-            }
-            Err(err @ DispatchError::Refused(_)) => {
-                fail_dispatch(&jobs, workflows.as_deref(), &node_id, &job, &err);
-                return;
-            }
-            Err(DispatchError::Broken(err)) => {
-                tracing::debug!(job_id = %job.id, node_id, %err, "dispatch: resend broke");
-                unreachable.count = 0;
-            }
-            Err(DispatchError::NotSent(err)) => {
-                if unreachable.count == 0 {
-                    unreachable.first = std::time::Instant::now();
+                Err(err @ DispatchError::Refused(_)) => {
+                    fail_dispatch(&jobs, workflows.as_deref(), &node_id, &job, &err);
+                    return;
                 }
-                unreachable.count += 1;
-                unreachable.last_err = err;
+                Err(DispatchError::Broken(err)) => {
+                    tracing::debug!(job_id = %job.id, node_id, %err, "dispatch: resend broke");
+                    unreachable.count = 0;
+                }
+                Err(DispatchError::NotSent(err)) => {
+                    if unreachable.count == 0 {
+                        unreachable.first = std::time::Instant::now();
+                    }
+                    unreachable.count += 1;
+                    unreachable.last_err = err;
+                }
             }
         }
 
-        if unreachable.count >= POLL_ERROR_GIVE_UP_COUNT
-            && unreachable.first.elapsed() >= give_up_after
+        if gone
+            || (unreachable.count >= POLL_ERROR_GIVE_UP_COUNT
+                && unreachable.first.elapsed() >= give_up_after)
         {
             if let OnUnreachable::Requeue = on_unreachable {
                 // The send above can block until the dial times out.
@@ -1501,7 +1547,7 @@ mod tests {
     use helion_artifacts::{ArtifactError, LocalStore, Store, Uri};
     use helion_scheduler::record::{ArtifactBindingRecord, JobRecord};
     use helion_scheduler::scheduler::{NodeSource, RoundRobinPolicy};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tempfile::tempdir;
 
@@ -2075,9 +2121,11 @@ mod tests {
     /// A restored registry: `all` holds the nodes with a record, only some of
     /// them healthy, and `may_return` the ids still enrolled.
     struct SplitSource {
-        healthy: Vec<NodeRecord>,
+        healthy: Mutex<Vec<NodeRecord>>,
         all: Mutex<Vec<NodeRecord>>,
-        may_return: HashSet<String>,
+        may_return: Mutex<HashSet<String>>,
+        /// The registration count of every node.
+        registrations: AtomicU64,
     }
 
     fn split_source(
@@ -2086,21 +2134,25 @@ mod tests {
         may_return: &[&str],
     ) -> Arc<SplitSource> {
         Arc::new(SplitSource {
-            healthy,
+            healthy: Mutex::new(healthy),
             all: Mutex::new(all),
-            may_return: may_return.iter().map(|id| id.to_string()).collect(),
+            may_return: Mutex::new(may_return.iter().map(|id| id.to_string()).collect()),
+            registrations: AtomicU64::new(0),
         })
     }
 
     impl NodeSource for SplitSource {
         fn healthy_nodes(&self) -> Vec<NodeRecord> {
-            self.healthy.clone()
+            self.healthy.lock().unwrap().clone()
         }
         fn snapshot(&self) -> Vec<NodeRecord> {
             self.all.lock().unwrap().clone()
         }
         fn may_return(&self, node_id: &str) -> bool {
-            self.may_return.contains(node_id)
+            self.may_return.lock().unwrap().contains(node_id)
+        }
+        fn registration_count(&self, _node_id: &str) -> u64 {
+            self.registrations.load(Ordering::SeqCst)
         }
     }
 
@@ -2144,7 +2196,7 @@ mod tests {
         seed_in_flight(&jobs, JobRecord::new("j1"), "n2");
         let dispatched_at = jobs.get("j1").unwrap().dispatched_at_nanos;
         let source = split_source(
-            Vec::new(),
+            vec![node("n2", &[])],
             vec![node("n1", &[]), node("n2", &[])],
             &["n1", "n2"],
         );
@@ -2285,6 +2337,8 @@ mod tests {
 
         let mut back = node("n1", &[]);
         back.address = "n1:9999".to_string();
+        // Healthy first: the pass that finds the record must find it healthy.
+        source.healthy.lock().unwrap().push(back.clone());
         source.all.lock().unwrap().push(back);
         wait_until("the send", || dispatcher.call_count() >= 1).await;
 
@@ -2309,6 +2363,111 @@ mod tests {
         .await;
 
         assert_eq!(dispatcher.call_count(), 0);
+    }
+
+    // ── a node that accepted the job ────────────────────────────────
+
+    /// Node `n1`, healthy and enrolled.
+    fn one_healthy_node() -> Arc<SplitSource> {
+        split_source(vec![node("n1", &[])], vec![node("n1", &[])], &["n1"])
+    }
+
+    fn not_sent() -> Result<(), DispatchError> {
+        Err(DispatchError::NotSent("refused".to_string()))
+    }
+
+    #[tokio::test]
+    async fn accepted_resend_then_a_dead_node_ends_the_workflow() {
+        use helion_scheduler::workflow::{Workflow, WorkflowJob, WorkflowStatus};
+
+        let jobs = new_store();
+        let dir = tempdir().unwrap();
+        let workflows = Arc::new(WorkflowStore::open(dir.path().join("wf.redb")).unwrap());
+        workflows
+            .submit(Workflow::new(
+                "wf-1",
+                "p",
+                "owner-1",
+                50,
+                vec![WorkflowJob::new("a")],
+            ))
+            .unwrap();
+        workflows.start("wf-1", &jobs).unwrap();
+        let source = one_healthy_node();
+        let (loop_, dispatcher) =
+            adopting_loop(&jobs, Arc::clone(&source), not_sent(), Duration::ZERO);
+        dispatcher.script.lock().unwrap().extend([broken(), Ok(())]);
+        loop_
+            .with_workflows(Arc::clone(&workflows))
+            .dispatch_pending()
+            .await;
+
+        wait_until("the second send", || dispatcher.call_count() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(dispatcher.call_count(), 2);
+        assert_eq!(status_of(&jobs, "wf-1/a"), JobStatus::Dispatching);
+
+        source.healthy.lock().unwrap().clear();
+        wait_until("the workflow to fail", || {
+            workflows.get("wf-1").unwrap().status() == WorkflowStatus::Failed
+        })
+        .await;
+        assert_eq!(status_of(&jobs, "wf-1/a"), JobStatus::Lost);
+    }
+
+    #[tokio::test]
+    async fn accepted_node_that_registers_again_is_sent_the_job_again() {
+        let jobs = new_store();
+        jobs.submit_record(JobRecord::new("j1")).unwrap();
+        let source = one_healthy_node();
+        let (loop_, dispatcher) = adopting_loop(&jobs, Arc::clone(&source), Ok(()), Duration::ZERO);
+        dispatcher.script.lock().unwrap().extend([broken()]);
+        loop_.dispatch_pending().await;
+
+        wait_until("the second send", || dispatcher.call_count() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(dispatcher.call_count(), 2);
+
+        source.registrations.store(1, Ordering::SeqCst);
+        wait_until("the third send", || dispatcher.call_count() >= 3).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(dispatcher.call_count(), 3);
+        assert_eq!(status_of(&jobs, "j1"), JobStatus::Dispatching);
+    }
+
+    #[tokio::test]
+    async fn accepted_first_send_then_a_dead_node_ends_lost() {
+        let jobs = new_store();
+        jobs.submit_record(JobRecord::new("j1")).unwrap();
+        let source = one_healthy_node();
+        let (loop_, dispatcher) =
+            adopting_loop(&jobs, Arc::clone(&source), not_sent(), Duration::ZERO);
+        dispatcher.script.lock().unwrap().extend([Ok(())]);
+        loop_.dispatch_pending().await;
+
+        wait_until("the first send", || dispatcher.call_count() >= 1).await;
+        source.healthy.lock().unwrap().clear();
+        wait_until("the job to be lost", || {
+            status_of(&jobs, "j1") == JobStatus::Lost
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn forgotten_node_during_the_wait_requeues_at_once() {
+        let jobs = new_store();
+        seed_in_flight(&jobs, JobRecord::new("j1"), "n1");
+        let source = split_source(Vec::new(), vec![node("n1", &[])], &["n1"]);
+        let window = Duration::from_secs(60);
+        let (loop_, dispatcher) = adopting_loop(&jobs, Arc::clone(&source), not_sent(), window);
+
+        loop_.adopt_in_flight();
+        wait_until("the send", || dispatcher.call_count() >= 1).await;
+        source.may_return.lock().unwrap().remove("n1");
+        wait_until("the job to be requeued", || {
+            status_of(&jobs, "j1") == JobStatus::Pending
+        })
+        .await;
     }
 
     // ── event bus publishing (#111) ─────────────────────────────────

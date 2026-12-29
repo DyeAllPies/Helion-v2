@@ -76,6 +76,12 @@ pub trait NodeSource {
     fn may_return(&self, node_id: &str) -> bool {
         self.snapshot().iter().any(|n| n.node_id == node_id)
     }
+
+    /// A number that goes up each time `node_id` registers. A source that
+    /// takes no registrations stays at 0.
+    fn registration_count(&self, _node_id: &str) -> u64 {
+        0
+    }
 }
 
 impl NodeSource for crate::registry::NodeRegistry {
@@ -90,6 +96,10 @@ impl NodeSource for crate::registry::NodeRegistry {
     /// The enrolled set has no TTL, unlike the node records.
     fn may_return(&self, node_id: &str) -> bool {
         self.is_enrolled(node_id) && !self.is_revoked(node_id)
+    }
+
+    fn registration_count(&self, node_id: &str) -> u64 {
+        self.register_count(node_id)
     }
 }
 
@@ -301,6 +311,19 @@ impl Scheduler {
     /// [`NodeSource::may_return`] of the configured source.
     pub fn node_may_return(&self, node_id: &str) -> bool {
         self.source.may_return(node_id)
+    }
+
+    /// [`NodeSource::registration_count`] of the configured source.
+    pub fn node_registration_count(&self, node_id: &str) -> u64 {
+        self.source.registration_count(node_id)
+    }
+
+    /// Whether `node_id` is among the source's healthy nodes.
+    pub fn node_healthy(&self, node_id: &str) -> bool {
+        self.source
+            .healthy_nodes()
+            .iter()
+            .any(|n| n.node_id == node_id)
     }
 }
 

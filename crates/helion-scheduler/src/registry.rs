@@ -164,6 +164,9 @@ pub struct NodeRegistry {
     /// Node ids that have been enrolled (durable, no TTL). Lock order is always
     /// `nodes` then `enrolled`.
     enrolled: RwLock<HashSet<String>>,
+    /// Successful [`NodeRegistry::register`] calls per node id since this
+    /// registry was built. Not persisted.
+    register_counts: RwLock<HashMap<String, u64>>,
     cert_pinner: RwLock<Option<CertPinner>>,
     ca: RwLock<Option<Arc<CA>>>,
     coordinator_identity: RwLock<Option<String>>,
@@ -203,6 +206,7 @@ impl NodeRegistry {
             nodes: RwLock::new(HashMap::new()),
             revoked: RwLock::new(HashSet::new()),
             enrolled: RwLock::new(HashSet::new()),
+            register_counts: RwLock::new(HashMap::new()),
             cert_pinner: RwLock::new(None),
             ca: RwLock::new(None),
             coordinator_identity: RwLock::new(None),
@@ -219,6 +223,7 @@ impl NodeRegistry {
             nodes: RwLock::new(HashMap::new()),
             revoked: RwLock::new(HashSet::new()),
             enrolled: RwLock::new(HashSet::new()),
+            register_counts: RwLock::new(HashMap::new()),
             cert_pinner: RwLock::new(None),
             ca: RwLock::new(None),
             coordinator_identity: RwLock::new(None),
@@ -406,10 +411,29 @@ impl NodeRegistry {
             },
         };
 
+        *self
+            .register_counts
+            .write()
+            .expect("register_counts lock poisoned")
+            .entry(node_id.to_string())
+            .or_insert(0) += 1;
+
         Ok(RegisterOutcome {
             record: snapshot,
             signed_certificate,
         })
+    }
+
+    /// How many times `node_id` has registered since this registry was built,
+    /// 0 for an unknown id. A change means the node may have restarted and
+    /// lost the jobs it held.
+    pub fn register_count(&self, node_id: &str) -> u64 {
+        self.register_counts
+            .read()
+            .expect("register_counts lock poisoned")
+            .get(node_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Removes a node and its enrolment record again (a failed registration).
@@ -986,6 +1010,18 @@ mod tests {
         assert_eq!(got.address, "10.0.0.2:9090");
         assert_eq!(got.labels.get("gpu"), Some(&"a100".to_string()));
         assert_eq!(reg.len(), 1);
+    }
+
+    #[test]
+    fn each_register_counts_up() {
+        let (_dir, reg) = open_temp();
+        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &adm())
+            .unwrap();
+        let own = RegisterAuth::with_cert("node-1");
+        reg.register("node-1", "10.0.0.1:9090", HashMap::new(), None, &own)
+            .unwrap();
+        assert_eq!(reg.register_count("node-1"), 2);
+        assert_eq!(reg.register_count("unknown"), 0);
     }
 
     #[test]

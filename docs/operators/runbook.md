@@ -83,3 +83,33 @@ failure. Verify the token has not expired and is being sent as the first frame.
 Expected behaviour — the Rust runtime enforces syscall and memory limits. Check the
 coordinator audit log for a `security_violation` event with details about the violation.
 If the limits are too restrictive, adjust via the job submission request fields.
+
+## Jobs when a node or the coordinator goes away (Rust coordinator)
+
+- A job whose node stops sending heartbeats is sent to that node again, once no
+  dispatch call for the job is still open. If the node stays unreachable for
+  about ten minutes the job ends `lost` (a job adopted after a coordinator
+  restart goes back to `pending`). While a node still answers dispatch calls
+  but its heartbeats are missing, the job is sent again at every send interval
+  (10 seconds) and never ends `lost`. A node that is forgotten or revoked ends
+  the wait at the next send interval.
+- A node that registers again (after a restart, or when a Rust node renews its
+  certificate) is sent its unfinished jobs again. One that restarted starts them
+  from the beginning; one still running them only acknowledges.
+- A job is not guaranteed to run only once. If a job finished but its report
+  never reached the coordinator, a later re-send (coordinator restart, node
+  registering again, missed heartbeats) runs it again. Make jobs safe to repeat.
+  While a node answers but its heartbeats are missing, a batch job whose report
+  was lost runs again on each send, until the job is cancelled or the node is
+  forgotten or revoked. While the node stays healthy and does not register
+  again, such a job stays `dispatching`; cancel it.
+- A batch job whose node machine vanishes without closing the connection (power
+  loss, network cut) while a dispatch call (the first or a re-sent one) is still
+  open may stay `dispatching`, since the coordinator sends no keepalive. Cancel
+  it.
+- After a re-run is refused because the node still runs the earlier run, log
+  output the earlier run sends afterwards is stored with the new run.
+- Go node agent with the Rust coordinator: staging for a service job runs under
+  the dispatch call, so a broken call stops it; staging for a batch job has no
+  time limit; a cancel reaches neither. With the Go coordinator the call's
+  deadline bounds staging.
