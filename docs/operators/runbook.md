@@ -90,9 +90,12 @@ If the limits are too restrictive, adjust via the job submission request fields.
   dispatch call for the job is still open. If the node stays unreachable for
   about ten minutes the job ends `lost` (a job adopted after a coordinator
   restart goes back to `pending`). While a node still answers dispatch calls
-  but its heartbeats are missing, the job is sent again at every send interval
-  (10 seconds) and never ends `lost`. A node that is forgotten or revoked ends
-  the wait at the next send interval.
+  but its heartbeats are missing and it accepts the job sent again, the wait
+  doubles after each send, from one send interval (10 seconds) up to ten
+  minutes, and the job does not end `lost`. A returning heartbeat or a new
+  registration ends the wait. A node that stops answering during a wait is
+  noticed at the next send, so `lost` can come up to about ten minutes later.
+  A node that is forgotten or revoked ends the wait at the next send interval.
 - A node that registers again (after a restart, or when a Rust node renews its
   certificate) is sent its unfinished jobs again. One that restarted starts them
   from the beginning; one still running them only acknowledges.
@@ -100,8 +103,9 @@ If the limits are too restrictive, adjust via the job submission request fields.
   never reached the coordinator, a later re-send (coordinator restart, node
   registering again, missed heartbeats) runs it again. Make jobs safe to repeat.
   While a node answers but its heartbeats are missing, a batch job whose report
-  was lost runs again on each send, until the job is cancelled or the node is
-  forgotten or revoked. While the node stays healthy and does not register
+  was lost runs again on each send; the sends thin out to one every ten
+  minutes and go on until the job is cancelled or the node is forgotten or
+  revoked. While the node stays healthy and does not register
   again, such a job stays `dispatching`; cancel it.
 - A batch job whose node machine vanishes without closing the connection (power
   loss, network cut) while a dispatch call (the first or a re-sent one) is still

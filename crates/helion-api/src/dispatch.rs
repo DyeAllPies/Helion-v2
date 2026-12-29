@@ -84,7 +84,9 @@ pub struct DispatchLoop {
     upload_errors: Arc<std::sync::Mutex<HashMap<(String, String), PollErrors>>>,
     /// Wait between two passes of [`watch_node_job`]. A pass sends the job
     /// again only if its node has not accepted it, or has since gone
-    /// unhealthy or registered again.
+    /// unhealthy or registered again. While an unhealthy node keeps accepting
+    /// the sends, they are spaced further apart than the passes, because each
+    /// may start a finished job again.
     resend_delay: Duration,
     /// How long such a node must stay unreachable before the job is `Lost`.
     resend_give_up_after: Duration,
@@ -181,6 +183,9 @@ const POLL_ERROR_GIVE_UP_AFTER: Duration = Duration::from_secs(600);
 /// call broke or was accepted, or one adopted after a restart. A pass need not
 /// send the job.
 const RESEND_DELAY: Duration = Duration::from_secs(10);
+/// Longest hold-off between two sends an unhealthy node keeps accepting, in
+/// send intervals.
+const RESEND_BACKOFF_MAX_FACTOR: u32 = 60;
 
 /// Consecutive poll errors for one job; any good poll drops the entry.
 struct PollErrors {
@@ -229,7 +234,9 @@ impl DispatchLoop {
     /// Sets how often a watched job is checked, and sent again if its node's
     /// state calls for it (default 10 s), and how long its node must stay unreachable before the
     /// job is given up on (default 10 min): marked `Lost`, or put back to
-    /// pending if it was adopted after a restart.
+    /// pending if it was adopted after a restart. The interval is also the
+    /// first hold-off between sends an unhealthy node accepts, and sets the
+    /// longest one (`RESEND_BACKOFF_MAX_FACTOR` intervals).
     pub fn with_resend_timing(mut self, delay: Duration, give_up_after: Duration) -> Self {
         self.resend_delay = delay;
         self.resend_give_up_after = give_up_after;
@@ -1371,6 +1378,14 @@ enum OnUnreachable {
 /// restarted starts it, one still running it only acknowledges. It never picks
 /// another node while this one may answer, which could run the job twice.
 ///
+/// An unhealthy node that keeps accepting is sent the job less and less often,
+/// because each send may start a finished job again: the wait doubles from
+/// `delay` up to `RESEND_BACKOFF_MAX_FACTOR` times it. Only the send is held
+/// off. The passes keep their pace, so a finished attempt, a forgotten node, a
+/// new registration and a returning heartbeat are seen at once, and the last
+/// two end the wait. A node that stops answering during a wait is found out at
+/// the next send.
+///
 /// It gives up, as `on_unreachable` says, after `POLL_ERROR_GIVE_UP_COUNT`
 /// sends in a row never reached the node, spanning at least `give_up_after`,
 /// or at once when the node has been forgotten or revoked. The record is not
@@ -1395,6 +1410,10 @@ async fn watch_node_job(
     on_unreachable: OnUnreachable,
 ) {
     let mut wait = first_delay;
+    // Hold-off between sends an unhealthy node keeps accepting: each may
+    // start a finished job again.
+    let mut hold = delay;
+    let mut next_send: Option<tokio::time::Instant> = None;
     let mut unreachable = PollErrors {
         count: 0,
         first: std::time::Instant::now(),
@@ -1413,6 +1432,7 @@ async fn watch_node_job(
             return;
         }
 
+        let backing_off = next_send.is_some_and(|t| tokio::time::Instant::now() < t);
         let gone = !scheduler.node_may_return(&node_id);
         if gone {
             unreachable.last_err = "the node was forgotten or revoked".to_string();
@@ -1420,6 +1440,10 @@ async fn watch_node_job(
             && scheduler.node_healthy(&node_id)
         {
             unreachable.count = 0;
+            hold = delay;
+            next_send = None;
+            continue;
+        } else if backing_off && accepted == Some(scheduler.node_registration_count(&node_id)) {
             continue;
         } else {
             let registered = scheduler.node_registration_count(&node_id);
@@ -1459,6 +1483,10 @@ async fn watch_node_job(
                     }
                     accepted = Some(registered);
                     unreachable.count = 0;
+                    next_send = Some(tokio::time::Instant::now() + hold);
+                    hold = hold
+                        .saturating_mul(2)
+                        .min(delay.saturating_mul(RESEND_BACKOFF_MAX_FACTOR));
                 }
                 Err(err @ DispatchError::Refused(_)) => {
                     fail_dispatch(&jobs, workflows.as_deref(), &node_id, &job, &err);
@@ -2468,6 +2496,70 @@ mod tests {
             status_of(&jobs, "j1") == JobStatus::Pending
         })
         .await;
+    }
+
+    /// `j1` accepted by `n1`, whose heartbeats then go missing: passes every
+    /// 10 s of paused time, and `then` answers every send after `script`.
+    async fn accepted_then_unhealthy(
+        script: Vec<Result<(), DispatchError>>,
+        then: Result<(), DispatchError>,
+    ) -> (Arc<JobStore>, Arc<SplitSource>, Arc<ScriptedDispatcher>) {
+        let jobs = new_store();
+        jobs.submit_record(JobRecord::new("j1")).unwrap();
+        let source = one_healthy_node();
+        let (loop_, dispatcher) = adopting_loop(&jobs, Arc::clone(&source), then, Duration::ZERO);
+        let loop_ = loop_.with_resend_timing(Duration::from_secs(10), Duration::ZERO);
+        dispatcher.script.lock().unwrap().extend(script);
+        loop_.dispatch_pending().await;
+        source.healthy.lock().unwrap().clear();
+        (jobs, source, dispatcher)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accepted_sends_to_an_unhealthy_node_back_off() {
+        let (jobs, _source, dispatcher) = accepted_then_unhealthy(Vec::new(), Ok(())).await;
+
+        // Sends at 0, 10, 20, 40, 80, 160, 320, 640, then every 600 s.
+        tokio::time::sleep(Duration::from_secs(3605)).await;
+
+        assert_eq!(dispatcher.call_count(), 12);
+        assert_eq!(status_of(&jobs, "j1"), JobStatus::Dispatching);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn node_that_dies_during_a_backoff_still_ends_lost() {
+        let script = (0..10).map(|_| Ok(())).collect();
+        let (jobs, _source, _dispatcher) = accepted_then_unhealthy(script, not_sent()).await;
+
+        // The first send that fails is at 2440 s, the tenth at 2530 s.
+        tokio::time::sleep(Duration::from_secs(2400)).await;
+        assert_eq!(status_of(&jobs, "j1"), JobStatus::Dispatching);
+
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        assert_eq!(status_of(&jobs, "j1"), JobStatus::Lost);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registration_or_recovery_ends_a_backoff() {
+        let (_jobs, source, dispatcher) = accepted_then_unhealthy(Vec::new(), Ok(())).await;
+        let interval = Duration::from_secs(10);
+
+        tokio::time::sleep(Duration::from_secs(2005)).await;
+        assert_eq!(dispatcher.call_count(), 10);
+
+        source.registrations.store(1, Ordering::SeqCst);
+        tokio::time::sleep(interval).await;
+        assert_eq!(dispatcher.call_count(), 11);
+
+        source.healthy.lock().unwrap().push(node("n1", &[]));
+        tokio::time::sleep(interval).await;
+        source.healthy.lock().unwrap().clear();
+        tokio::time::sleep(interval).await;
+        assert_eq!(dispatcher.call_count(), 12);
+
+        // The hold-off started again at one interval.
+        tokio::time::sleep(interval).await;
+        assert_eq!(dispatcher.call_count(), 13);
     }
 
     // ── event bus publishing (#111) ─────────────────────────────────
