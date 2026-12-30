@@ -46,6 +46,27 @@ function hoursAgoISO(h: number): string {
   return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
+// The expected token comes from the browser's own locale, with the options
+// formatBucketLabel passes, so no test assumes a language. Returns the text
+// from the `a` part through the `b` part, whichever of the two comes first.
+function labelPart(
+  iso: string,
+  opts: Intl.DateTimeFormatOptions,
+  a: Intl.DateTimeFormatPartTypes,
+  b: Intl.DateTimeFormatPartTypes,
+): string {
+  const parts = new Intl.DateTimeFormat(undefined, { hour12: false, ...opts })
+    .formatToParts(new Date(iso));
+  const i = parts.findIndex(p => p.type === a);
+  const j = parts.findIndex(p => p.type === b);
+  return parts.slice(Math.min(i, j), Math.max(i, j) + 1).map(p => p.value).join('');
+}
+
+// The options formatBucketLabel passes for hour buckets.
+const HOUR_OPTS: Intl.DateTimeFormatOptions = {
+  month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+};
+
 function mkApiSpy(): jasmine.SpyObj<ApiService> {
   const spy = jasmine.createSpyObj<ApiService>('ApiService', [
     'getAnalyticsThroughput',
@@ -504,7 +525,7 @@ describe('AnalyticsDashboardComponent', () => {
     expect(nonZeroLabels.length).toBe(2);
     expect(nonZeroLabels[0]).not.toBe(nonZeroLabels[1]);
     for (const label of nonZeroLabels) {
-      expect(label).toMatch(/\d{1,2}/);
+      expect(label).toMatch(/\p{Nd}{1,2}/u);
     }
     // Data arrays carry the two counts somewhere in order.
     const nonZeros = component.completedData.filter(v => v !== 0);
@@ -1003,25 +1024,31 @@ describe('bucketKey', () => {
 
 describe('formatBucketLabel', () => {
   it('renders second-resolution labels with hh:mm:ss', () => {
-    const label = formatBucketLabel('2026-04-18T14:32:05Z', 'second');
-    expect(label).toMatch(/\d{1,2}:\d{2}:\d{2}/);
+    const iso = '2026-04-18T14:32:05Z';
+    const label = formatBucketLabel(iso, 'second');
+    expect(label).toContain(labelPart(
+      iso, { hour: '2-digit', minute: '2-digit', second: '2-digit' }, 'hour', 'second'));
   });
 
   it('renders minute-resolution labels with hh:mm (no seconds)', () => {
-    const label = formatBucketLabel('2026-04-18T14:32:00Z', 'minute');
-    expect(label).toMatch(/\d{1,2}:\d{2}/);
-    // "14:32:00" would slip through the previous regex, so also
-    // assert the trailing :SS isn't there.
-    expect(label).not.toMatch(/\d{1,2}:\d{2}:\d{2}/);
+    const iso = '2026-04-18T14:32:00Z';
+    const label = formatBucketLabel(iso, 'minute');
+    expect(label).toContain(labelPart(
+      iso, { hour: '2-digit', minute: '2-digit' }, 'hour', 'minute'));
+    // A label with seconds would still contain hh:mm, so also
+    // assert the hh:mm:ss form isn't there.
+    expect(label).not.toContain(labelPart(
+      iso, { hour: '2-digit', minute: '2-digit', second: '2-digit' }, 'hour', 'second'));
   });
 
   it('renders hour-resolution labels with a date prefix', () => {
     // Hour buckets can straddle midnight in a 24h window, so the
-    // label has to carry a date token. Check for "Apr" (month
-    // abbreviation) or "04" (numeric month) to be locale-neutral.
-    const label = formatBucketLabel('2026-04-18T14:00:00Z', 'hour');
-    expect(label).toMatch(/Apr|04/);
-    expect(label).toMatch(/\d{1,2}:\d{2}/);
+    // label has to carry a date token. The expected month-and-day
+    // and time text are what the browser's own locale produces.
+    const iso = '2026-04-18T14:00:00Z';
+    const label = formatBucketLabel(iso, 'hour');
+    expect(label).toContain(labelPart(iso, HOUR_OPTS, 'month', 'day'));
+    expect(label).toContain(labelPart(iso, HOUR_OPTS, 'hour', 'minute'));
   });
 
   it('returns the original string on malformed input', () => {
@@ -1045,13 +1072,14 @@ describe('formatBucketLabel', () => {
 
 describe('formatHourLabel', () => {
   it('projects an ISO hour into a label that carries both date and hour', () => {
-    const label = formatHourLabel('2026-04-18T14:00:00Z');
+    const iso = '2026-04-18T14:00:00Z';
+    const label = formatHourLabel(iso);
     // Exact format depends on the Karma host's locale, so don't
     // pin the string — just require that it's not the old buggy
-    // shape (date only) by asserting BOTH a month token *and* an
-    // hour token land in the output.
-    expect(label).toMatch(/Apr|04/);
-    expect(label).toMatch(/\d{1,2}:\d{2}/);
+    // shape (date only) by asserting BOTH the locale's month-and-day
+    // *and* its time land in the output.
+    expect(label).toContain(labelPart(iso, HOUR_OPTS, 'month', 'day'));
+    expect(label).toContain(labelPart(iso, HOUR_OPTS, 'hour', 'minute'));
   });
 
   it('returns the original string when the input is unparseable', () => {
