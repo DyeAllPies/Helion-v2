@@ -10,6 +10,9 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  # The Go job stays while a shipped image builds Go: Dockerfile.coordinator and
+  # Dockerfile.node (docker-compose.yml, cd.yml) and the agent in the Python node
+  # images. Remove it when none does.
   # ── Go: build, lint, test, coverage ──────────────────────────────────────────
   build:
     name: Go — build, lint, test
@@ -130,8 +133,12 @@ jobs:
 
   # ── Rust: clippy + tests ──────────────────────────────────────────────────────
   test-rust:
-    name: Rust — clippy, test
+    name: Rust — build, clippy, test, coverage
     runs-on: ubuntu-latest
+    # Keeps target/ small enough for the runner; line coverage needs no debuginfo.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - name: Checkout
@@ -158,21 +165,18 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      # Builds the whole workspace (helion-runtime, helion-proto, and any
-      # crate added in later rewrite phases) — not just the one crate the
-      # coverage gate below targets.
+      # Builds every crate in the workspace.
       - name: cargo build (workspace)
-        run: cargo build --workspace
+        run: cargo build --workspace --locked
 
       - name: cargo clippy (workspace)
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Coverage replaces the bare `cargo test` step — llvm-cov runs the same
-      # tests under instrumentation and emits both a summary and an lcov file.
-      # Scoped to helion-runtime for now: it's the only crate with hand-written
-      # logic to cover. helion-proto is generated tonic/prost code with no unit
-      # tests of its own; later-phase crates pick up their own coverage step
-      # (or join this one) as they land.
+      # tests under instrumentation and emits an lcov file. Two steps gate:
+      #   workspace      — every crate's tests, and the workspace line total
+      #   helion-runtime — that crate alone, so a drop there cannot hide in the workspace total (85 %)
+      # llvm-cov runs no doctests, so they have a step of their own.
       #
       # Excluded from the denominator:
       #   main.rs    — binary entry point (signal/exec wiring, same rationale
@@ -180,9 +184,20 @@ jobs:
       #   proto.rs   — generated protobuf stubs
       #   cgroups.rs — root-only Linux cgroup syscalls; cannot run in CI
       #                without privileged containers
-      - name: cargo llvm-cov (test + coverage)
+      # Workspace floor: 85 % of lines.
+      - name: cargo llvm-cov (workspace test + coverage)
         run: |
-          cargo llvm-cov -p helion-runtime \
+          cargo llvm-cov --workspace --locked --no-fail-fast \
+            --ignore-filename-regex '(main\.rs|proto\.rs|cgroups\.rs)' \
+            --lcov --output-path lcov-workspace.info \
+            --fail-under-lines 85
+
+      - name: cargo test (doctests)
+        run: cargo test --workspace --doc --locked
+
+      - name: cargo llvm-cov (helion-runtime coverage)
+        run: |
+          cargo llvm-cov -p helion-runtime --locked \
             --ignore-filename-regex '(main\.rs|proto\.rs|cgroups\.rs)' \
             --lcov --output-path crates/helion-runtime/lcov.info \
             --fail-under-lines 85
@@ -192,7 +207,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rust-coverage
-          path: crates/helion-runtime/lcov.info
+          path: |
+            crates/helion-runtime/lcov.info
+            lcov-workspace.info
           retention-days: 14
 
   # ── Docs: frontmatter + line-budget lint (feature 44) ────────────────────────
@@ -285,31 +302,21 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.coordinator
+          file: Dockerfile.coordinator-rust
           tags: helion-coordinator:e2e
           outputs: type=docker,dest=/tmp/coordinator.tar
-          cache-from: type=gha,scope=coordinator
-          cache-to: type=gha,mode=max,scope=coordinator
+          cache-from: type=gha,scope=coordinator-rust
+          cache-to: type=gha,mode=max,scope=coordinator-rust
 
-      - name: Build and export node image (Go runtime)
+      - name: Build and export node image
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.node
+          file: Dockerfile.node-full-rust
           tags: helion-node:e2e
           outputs: type=docker,dest=/tmp/node.tar
-          cache-from: type=gha,scope=node
-          cache-to: type=gha,mode=max,scope=node
-
-      - name: Build and export node-rust image (Rust runtime)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile.node-rust
-          tags: helion-node-rust:e2e
-          outputs: type=docker,dest=/tmp/node-rust.tar
-          cache-from: type=gha,scope=node-rust
-          cache-to: type=gha,mode=max,scope=node-rust
+          cache-from: type=gha,scope=node-full-rust
+          cache-to: type=gha,mode=max,scope=node-full-rust
 
       - name: Upload images
         uses: actions/upload-artifact@v4
@@ -324,8 +331,9 @@ jobs:
   # metrics, audit, login, security-rest, observability, navigation,
   # admin-operator-certs. The ML specs (ml-iris, ml-mnist-parallel-
   # walkthrough, ml-artifacts) live in their own jobs below —
-  # splitting them keeps this job's cluster small (alpine Go + Rust
-  # nodes, no MinIO, no Python image) and its runtime bounded.
+  # splitting them keeps this job's cluster small (a Rust coordinator and
+  # two Rust nodes on Debian, no Python image; MinIO runs under the `ml`
+  # profile) and its runtime bounded.
   #
   # Recorded separately by a developer into docs/e2e-full-run.mp4
   # with E2E_VIDEO=1 for documentation; CI only needs the pass/fail
@@ -366,11 +374,10 @@ jobs:
         run: |
           docker load -i /tmp/coordinator.tar
           docker load -i /tmp/node.tar
-          docker load -i /tmp/node-rust.tar
           # Tag to match what compose expects (project name "helion-v2-e2e")
           docker tag helion-coordinator:e2e helion-v2-e2e-coordinator:latest
           docker tag helion-node:e2e helion-v2-e2e-node1:latest
-          docker tag helion-node-rust:e2e helion-v2-e2e-node2:latest
+          docker tag helion-node:e2e helion-v2-e2e-node2:latest
 
       - name: Start cluster (coordinator + 2 nodes)
         run: |
@@ -468,8 +475,9 @@ jobs:
           CI: "true"
           # E2E_TOKEN was set in GITHUB_ENV by the "Read root token" step.
           # The Playwright cluster fixture reads it to authenticate with the dashboard.
-        # Explicit non-ML spec list — this job's cluster is the alpine
-        # base (no Python, no MinIO, no iris overlay) so ml-* specs
+        # Explicit non-ML spec list — this job's cluster is a Rust
+        # coordinator and two Rust nodes on Debian (no Python, no iris
+        # overlay; MinIO runs under the `ml` profile) so ml-* specs
         # would fail against it. The e2e-iris + e2e-mnist jobs below
         # own the ML coverage on the Python-capable iris overlay.
         run: |

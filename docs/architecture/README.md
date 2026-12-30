@@ -93,7 +93,7 @@ helion-v2/
 | Trigger | Job | Steps |
 |---|---|---|
 | Every push / PR | `build` | `go vet` · `golangci-lint` · `go test -race -count=1 ./...` · coverage gates (internal/ ≥ 85%, cmd/ ≥ 25%) |
-| Every push / PR | `test-rust` | `cargo clippy -D warnings` · `cargo llvm-cov` with ≥ 85% coverage gate |
+| Every push / PR | `test-rust` | `cargo clippy --all-targets -D warnings` · tests of every workspace crate under `cargo llvm-cov` · workspace coverage gate 85%, `helion-runtime` 85% |
 | Every push / PR | `test-dashboard` | `npm ci` · `ng lint` · `ng test --browsers=ChromeHeadless` with coverage thresholds (85 / 60 / 85 / 85) |
 | Every push / PR | `docs-lint` | Frontmatter + per-folder line-budget gate (feature 44) |
 | After unit suites pass | `e2e` | Build Docker images · boot cluster · wait for healthy nodes · run Playwright non-ML specs · tear down |

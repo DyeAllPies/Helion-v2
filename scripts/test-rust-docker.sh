@@ -10,7 +10,7 @@
 # helion-conventions' note on treating WSL as CI-tier tooling).
 #
 # Mirrors CI's test-rust job (.github/workflows/ci.yml): install protoc,
-# cargo build --workspace, cargo clippy --workspace -D warnings, cargo test.
+# cargo build --workspace, cargo clippy --workspace --all-targets -D warnings, cargo test.
 #
 # This is a last-local-check tool, same tier as `make test-race` and
 # `make test-e2e` — run it once before pushing a finished Rust-rewrite
@@ -59,6 +59,6 @@ MSYS_NO_PATHCONV=1 docker run --rm \
     apt-get update -y >/dev/null && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev >/dev/null
     rustup component add clippy >/dev/null
     cargo build --workspace
-    cargo clippy --workspace -- -D warnings
+    cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
   "

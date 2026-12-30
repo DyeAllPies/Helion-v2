@@ -71,7 +71,7 @@ test-rust:
 	cargo test --workspace
 
 lint-rust:
-	cargo clippy --workspace -- -D warnings
+	cargo clippy --workspace --all-targets -- -D warnings
 
 # test-rust-docker: last-local-check gate for the Rust workspace, same tier
 # as test-race/test-e2e — run once before pushing a finished rust-rewrite

@@ -111,7 +111,7 @@ docker build -q -f "$ROOT_DIR/Dockerfile.rust-dev-base" -t "$BASE_IMAGE" "$ROOT_
 # `cargo test` has no stable --keep-going, so a test target that does not
 # compile still stops the test stage.
 CMD="cargo build --workspace --keep-going"
-CLIPPY_CMD="cargo clippy --workspace --keep-going -- -D warnings"
+CLIPPY_CMD="cargo clippy --workspace --all-targets --keep-going -- -D warnings"
 TEST_CMD="cargo test --workspace --no-fail-fast"
 BUILD_LOG="build"
 if [ "$#" -gt 0 ]; then
