@@ -107,6 +107,14 @@ fn opt_i64(n: i64) -> Option<i64> {
     }
 }
 
+/// The run a `job.log` event names, carried as a string; 0 = none.
+fn log_run_id(data: &Value) -> i64 {
+    data.get("run_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Batch-inserts rows into the `events` table via a single multi-row
 /// `INSERT ... ON CONFLICT (id) DO NOTHING`.
 async fn insert_events(
@@ -761,20 +769,37 @@ impl PgSink {
         }
         let seq = extract_i64(&evt.data, "seq");
         let data = extract_str(&evt.data, "data");
+        let run_id = log_run_id(&evt.data);
 
-        sqlx::query(
-            r#"
-            INSERT INTO job_log_entries (occurred_at, job_id, seq, data)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (job_id, seq) DO NOTHING
-            "#,
-        )
-        .bind(evt.timestamp)
-        .bind(job_id)
-        .bind(seq)
-        .bind(data)
-        .execute(&mut **tx)
-        .await?;
+        // Lines with a run have their own table, so that one run's line does
+        // not stand in for another's under the same seq.
+        let insert = if run_id == 0 {
+            sqlx::query(
+                r#"
+                INSERT INTO job_log_entries (occurred_at, job_id, seq, data)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (job_id, seq) DO NOTHING
+                "#,
+            )
+            .bind(evt.timestamp)
+            .bind(job_id)
+            .bind(seq)
+            .bind(data)
+        } else {
+            sqlx::query(
+                r#"
+                INSERT INTO job_log_run_entries (occurred_at, job_id, run_id, seq, data)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (job_id, run_id, seq) DO NOTHING
+                "#,
+            )
+            .bind(evt.timestamp)
+            .bind(job_id)
+            .bind(run_id)
+            .bind(seq)
+            .bind(data)
+        };
+        insert.execute(&mut **tx).await?;
         Ok(())
     }
 }
@@ -782,6 +807,17 @@ impl PgSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_run_id_reads_the_string_field() {
+        let run_id = |data| log_run_id(&data);
+        assert_eq!(
+            run_id(serde_json::json!({"run_id": "1790000000000000001"})),
+            1_790_000_000_000_000_001
+        );
+        assert_eq!(run_id(serde_json::json!({})), 0);
+        assert_eq!(run_id(serde_json::json!({"run_id": "junk"})), 0);
+    }
 
     #[test]
     fn hash_actor_disabled_by_default() {

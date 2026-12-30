@@ -1249,6 +1249,8 @@ struct JobLogRow {
     occurred_at: OffsetDateTime,
     seq: i64,
     data: String,
+    /// "0" = not recorded. A string: nanoseconds do not fit a JavaScript number.
+    run_id: String,
 }
 
 async fn job_logs(
@@ -1279,10 +1281,17 @@ async fn job_logs(
 
     let rows: Vec<JobLogRow> = match sqlx::query_as(
         r#"
-        SELECT occurred_at, seq, data
-        FROM job_log_entries
-        WHERE job_id = $1
-        ORDER BY seq ASC
+        SELECT occurred_at, seq, data, run_id::text AS run_id
+        FROM (
+            SELECT occurred_at, seq, data, 0::bigint AS run_id
+            FROM job_log_entries
+            WHERE job_id = $1
+            UNION ALL
+            SELECT occurred_at, seq, data, run_id
+            FROM job_log_run_entries
+            WHERE job_id = $1
+        ) AS l
+        ORDER BY l.run_id ASC, l.seq ASC
         LIMIT $2
         "#,
     )

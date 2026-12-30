@@ -211,6 +211,7 @@ async fn stream_logs(client: &mut Client, node_id: &str) -> Result<(), Status> {
         data: b"out".to_vec(),
         seq: 1,
         sent_at: None,
+        run_id: 0,
     };
     client
         .stream_logs(tokio_stream::iter([chunk]))

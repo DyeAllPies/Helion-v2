@@ -860,9 +860,13 @@ impl CoordinatorService for CoordinatorServer {
     /// finds the job finished (terminal transitions keep `node_id`; only
     /// retry, rerun and requeue clear it) or unpinned.
     ///
-    /// A chunk is filed under the run the record names when it arrives; one
-    /// that arrives after the same node was given the job again is filed under
-    /// the newer run. If another node has the job, the chunk is refused.
+    /// A chunk is filed under the run it names, so that late output does not
+    /// pass for a newer run's. The name is the node's claim: run ids are
+    /// dispatch times, so one later than the record's run (for a job with no
+    /// run yet, later than now) is a run not issued, and it is not believed.
+    /// Such a chunk, and one naming no run (Go node, older agent), is filed
+    /// under the run the record names when it arrives. If another node has
+    /// the job, the chunk is refused.
     ///
     /// Secrets are scrubbed before the write so no plaintext reaches disk.
     /// A failed write is logged, publishes no event and the stream is still
@@ -942,6 +946,13 @@ impl CoordinatorService for CoordinatorServer {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as i64)
                 .unwrap_or_default();
+            let current = crate::run_id(&job);
+            let bound = if current == 0 { timestamp } else { current };
+            let run_id = if chunk.run_id > 0 && chunk.run_id <= bound {
+                chunk.run_id
+            } else {
+                current
+            };
             // Postgres refuses NUL in TEXT and JSONB, and one refused row fails the sink's whole batch.
             let published = self
                 .event_bus
@@ -952,12 +963,18 @@ impl CoordinatorService for CoordinatorServer {
                 seq: chunk.seq,
                 data,
                 timestamp,
-                run_id: crate::run_id(&job),
+                run_id,
             });
             if let Some((bus, data)) = published.filter(|_| stored.is_ok()) {
                 bus.publish(helion_events::Event::new(
                     topics::JOB_LOG,
-                    serde_json::json!({"job_id": chunk.job_id, "seq": chunk.seq as i64, "data": data}),
+                    serde_json::json!({
+                        "job_id": chunk.job_id,
+                        "seq": chunk.seq as i64,
+                        "data": data,
+                        // A string: nanoseconds do not fit a JavaScript number.
+                        "run_id": run_id.to_string(),
+                    }),
                 ));
             }
             if let Err(err) = stored {
@@ -1896,6 +1913,7 @@ mod tests {
                 data: b"out".to_vec(),
                 seq: 1,
                 sent_at: None,
+                run_id: 0,
             },
             LogChunk {
                 job_id: "job-1".into(),
@@ -1903,6 +1921,7 @@ mod tests {
                 data: b"err".to_vec(),
                 seq: 2,
                 sent_at: None,
+                run_id: 0,
             },
         ];
         let resp = client
@@ -1920,6 +1939,7 @@ mod tests {
             data: data.to_vec(),
             seq,
             sent_at: None,
+            run_id: 0,
         }
     }
 
@@ -2155,6 +2175,103 @@ mod tests {
         .await;
     }
 
+    /// A chunk from `node-1` that names `run_id`.
+    fn chunk_of_run(seq: u64, data: &[u8], run_id: i64) -> LogChunk {
+        LogChunk {
+            run_id,
+            ..chunk("job-1", seq, data)
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_logs_files_a_late_chunk_under_the_run_it_names() {
+        let (_dir, jobs) = open_store();
+        submit_retryable(&jobs);
+        let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let server = CoordinatorServer::new(jobs.clone()).with_log_store(logs.clone());
+        let mut client = serve_heartbeat(server).await;
+
+        let first = crate::run_id(&jobs.get("job-1").unwrap());
+        for status in [Status_::Running, Status_::Failed] {
+            jobs.transition("job-1", status, TransitionOptions::default())
+                .unwrap();
+        }
+        assert!(jobs.retry_if_eligible("job-1", 0.0));
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        dispatch_to_node_1(&jobs);
+        let second = crate::run_id(&jobs.get("job-1").unwrap());
+        assert!(first < second);
+
+        client
+            .stream_logs(tokio_stream::iter(vec![chunk_of_run(1, b"late", first)]))
+            .await
+            .unwrap();
+
+        let entries = logs.get("job-1").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].run_id, first);
+        let shown = helion_logstore::select_run(entries, Some(second), true, None);
+        assert!(shown.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_logs_ignores_a_run_later_than_the_current_one() {
+        let (_dir, jobs) = open_store();
+        submit_retryable(&jobs);
+        let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let server = CoordinatorServer::new(jobs.clone()).with_log_store(logs.clone());
+        let mut client = serve_heartbeat(server).await;
+        let current = crate::run_id(&jobs.get("job-1").unwrap());
+
+        client
+            .stream_logs(tokio_stream::iter(vec![chunk_of_run(
+                1,
+                b"ahead",
+                current + 1,
+            )]))
+            .await
+            .unwrap();
+
+        assert_eq!(logs.get("job-1").unwrap()[0].run_id, current);
+    }
+
+    #[tokio::test]
+    async fn stream_logs_bounds_a_named_run_by_now_for_a_job_with_no_run() {
+        let (_dir, jobs) = open_store();
+        jobs.submit_record(helion_scheduler::record::JobRecord::new("job-1"))
+            .unwrap();
+        jobs.transition(
+            "job-1",
+            Status_::Scheduled,
+            TransitionOptions {
+                node_id: Some("node-1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(crate::run_id(&jobs.get("job-1").unwrap()), 0);
+        let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let server = CoordinatorServer::new(jobs).with_log_store(logs.clone());
+        let mut client = serve_heartbeat(server).await;
+
+        let chunks = vec![
+            chunk_of_run(1, b"past", 5),
+            chunk_of_run(2, b"ahead", i64::MAX),
+        ];
+        client
+            .stream_logs(tokio_stream::iter(chunks))
+            .await
+            .unwrap();
+
+        let runs: Vec<(u64, i64)> = logs
+            .get("job-1")
+            .unwrap()
+            .iter()
+            .map(|e| (e.seq, e.run_id))
+            .collect();
+        assert_eq!(runs, [(1, 5), (2, 0)]);
+    }
+
     #[tokio::test]
     async fn stream_logs_scrubs_secrets_before_storing() {
         let (_dir, jobs) = open_store();
@@ -2279,6 +2396,7 @@ mod tests {
         .unwrap();
         let bus = EventBus::new(0);
         let mut sub = bus.subscribe([topics::JOB_LOG]);
+        let run_id = crate::run_id(&jobs.get("job-1").unwrap()).to_string();
         let server = CoordinatorServer::new(jobs)
             .with_log_store(Arc::new(helion_logstore::MemLogStore::default()))
             .with_event_bus(bus.clone());
@@ -2294,7 +2412,8 @@ mod tests {
             .expect("no job.log event")
             .unwrap();
         let object = event.data;
-        assert_eq!(object.as_object().unwrap().len(), 3);
+        assert_eq!(object.as_object().unwrap().len(), 4);
+        assert_eq!(object["run_id"], serde_json::Value::String(run_id));
         assert_eq!(object["job_id"], "job-1");
         assert_eq!(object["seq"], 1);
         let data = object["data"].as_str().unwrap();

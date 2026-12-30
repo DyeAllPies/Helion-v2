@@ -898,7 +898,8 @@ async fn main() -> Result<()> {
 
         // ── Log-store reconciler (feature 28, #133) ──────────────────────
         // Only meaningful once the analytics DB is up, since it confirms
-        // against `job_log_entries`; opt-in via HELION_LOGSTORE_RECONCILE,
+        // against `job_log_entries` and `job_log_run_entries`; opt-in via
+        // HELION_LOGSTORE_RECONCILE,
         // same "unset means disabled" shape as `analytics` itself — mirrors
         // Go's inline wiring in `cmd/helion-coordinator/main.go`.
         let reconcile_enabled = std::env::var("HELION_LOGSTORE_RECONCILE")

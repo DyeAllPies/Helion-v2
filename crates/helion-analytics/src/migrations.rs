@@ -62,6 +62,12 @@ pub const MIGRATIONS: &[Migration] = &[
         up: include_str!("../migrations/007_workflow_outcomes_duration.up.sql"),
         down: include_str!("../migrations/007_workflow_outcomes_duration.down.sql"),
     },
+    Migration {
+        version: 8,
+        name: "008_job_log_run_entries",
+        up: include_str!("../migrations/008_job_log_run_entries.up.sql"),
+        down: include_str!("../migrations/008_job_log_run_entries.down.sql"),
+    },
 ];
 
 #[derive(Debug, Error)]
@@ -244,6 +250,7 @@ mod tests {
             (5, "005_unified_sink"),
             (6, "006_workflow_outcomes"),
             (7, "007_workflow_outcomes_duration"),
+            (8, "008_job_log_run_entries"),
         ];
         assert_eq!(MIGRATIONS.len(), expected.len());
         for (m, (version, name)) in MIGRATIONS.iter().zip(expected.iter()) {

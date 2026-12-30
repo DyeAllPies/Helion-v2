@@ -16,6 +16,7 @@
 //! second chance by concatenating entries first.
 
 use crate::error::Result;
+use crate::reconciler::LogEntryKey;
 use crate::store::{LogEntry, LogStore, Reconcilable};
 
 /// Replacement text for every matched secret value.
@@ -91,7 +92,7 @@ impl<S: Reconcilable, L: SecretsLookup> Reconcilable for ScrubbingStore<S, L> {
     fn reconcile_confirmed(
         &self,
         min_age_nanos: i64,
-        confirmed_fn: &dyn Fn(&str, u64) -> Result<bool>,
+        confirmed_fn: &dyn Fn(&LogEntryKey) -> Result<bool>,
     ) -> Result<(usize, usize)> {
         self.inner.reconcile_confirmed(min_age_nanos, confirmed_fn)
     }

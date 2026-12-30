@@ -2,13 +2,14 @@
 //! Replaces `internal/logstore/reconciler.go`.
 //!
 //! Goal: once a log chunk is durably in PostgreSQL (via the analytics
-//! sink's `job.log` event path), free the local copy. Only chunks with no
-//! run recorded are freed: `job_log_entries` does not record the run, so it
-//! cannot confirm a tagged one. Safety properties carried over from the Go
+//! sink's `job.log` event path), free the local copy. Safety properties carried over from the Go
 //! version:
 //!
 //!   1. We never delete an entry PG doesn't confirm — a miss means "don't
-//!      delete".
+//!      delete". For a chunk that names its run, confirmation is a row for
+//!      that run written no earlier than the chunk: PG keeps the first text
+//!      per (job, run, seq) and the store the last, so a matching key alone
+//!      is not proof.
 //!   2. A confirm-query error for one batch does not cascade into
 //!      deletions elsewhere; the sweep logs and retries next tick.
 //!   3. `min_age` keeps us from racing the sink's batched flush.
@@ -21,14 +22,15 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::store::Reconcilable;
+use crate::store::{LogEntry, Reconcilable};
 
 /// The narrow query surface the reconciler needs against PostgreSQL.
 /// Satisfied by a `sqlx::PgPool`-backed implementation in production;
 /// tests plug in a mock.
 #[async_trait::async_trait]
 pub trait PgLogConfirmer: Send + Sync {
-    /// Returns which of `candidates` are present in `job_log_entries`.
+    /// Returns which of `candidates` PostgreSQL holds, keyed by the
+    /// candidates themselves.
     /// Implementations should run ONE query (ANY/IN) per call —
     /// per-entry queries would make this an N+1 nightmare on a busy
     /// cluster.
@@ -38,11 +40,27 @@ pub trait PgLogConfirmer: Send + Sync {
     ) -> Result<HashMap<LogEntryKey, bool>, ConfirmError>;
 }
 
-/// A `(job_id, seq)` pair identifying one log entry.
+/// Identifies one stored log entry, as of one write of it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LogEntryKey {
     pub job_id: String,
+    /// 0 = not recorded.
+    pub run_id: i64,
     pub seq: u64,
+    /// [`LogEntry::timestamp`], Unix nanoseconds. It keeps a chunk that was
+    /// overwritten between the two passes of a sweep.
+    pub written_at: i64,
+}
+
+impl LogEntryKey {
+    pub(crate) fn of(entry: &LogEntry) -> Self {
+        Self {
+            job_id: entry.job_id.clone(),
+            run_id: entry.run_id,
+            seq: entry.seq,
+            written_at: entry.timestamp,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,14 +106,11 @@ where
     let min_age_nanos = cfg.min_age.as_nanos() as i64;
 
     let candidates_lock: Mutex<Vec<LogEntryKey>> = Mutex::new(Vec::new());
-    let gather = |job_id: &str, seq: u64| -> crate::error::Result<bool> {
+    let gather = |key: &LogEntryKey| -> crate::error::Result<bool> {
         candidates_lock
             .lock()
             .expect("candidates lock poisoned")
-            .push(LogEntryKey {
-                job_id: job_id.to_string(),
-                seq,
-            });
+            .push(key.clone());
         Ok(false) // never delete on the gathering pass
     };
     let scanned = match store.reconcile_confirmed(min_age_nanos, &gather) {
@@ -120,13 +135,8 @@ where
         }
     };
 
-    let delete = |job_id: &str, seq: u64| -> crate::error::Result<bool> {
-        Ok(*confirmed
-            .get(&LogEntryKey {
-                job_id: job_id.to_string(),
-                seq,
-            })
-            .unwrap_or(&false))
+    let delete = |key: &LogEntryKey| -> crate::error::Result<bool> {
+        Ok(*confirmed.get(key).unwrap_or(&false))
     };
     match store.reconcile_confirmed(min_age_nanos, &delete) {
         Ok((deleted, _)) => {
@@ -204,7 +214,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{LogEntry, LogStore, MemLogStore};
+    use crate::store::{LogStore, MemLogStore};
     use std::sync::Mutex;
 
     #[derive(Default)]

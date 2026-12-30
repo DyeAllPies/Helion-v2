@@ -17,7 +17,7 @@ use sqlx::PgPool;
 /// `retainedTables` from the Go version: every feature-28 table the cron
 /// prunes when retention is explicitly enabled.
 ///
-/// NOTABLY ABSENT: `job_log_entries`. PostgreSQL is the long-term home for
+/// NOTABLY ABSENT: `job_log_entries` and `job_log_run_entries`. PostgreSQL is the long-term home for
 /// per-job logs, not a retention-bounded mirror — pruning it here would
 /// defeat the point of storing logs in Postgres at all. See
 /// `docs/architecture/persistence.md`.
@@ -175,6 +175,7 @@ mod tests {
     #[test]
     fn never_prunes_job_logs() {
         assert!(!RETAINED_TABLES.contains(&"job_log_entries"));
+        assert!(!RETAINED_TABLES.contains(&"job_log_run_entries"));
     }
 
     #[tokio::test]

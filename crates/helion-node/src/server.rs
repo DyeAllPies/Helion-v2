@@ -245,6 +245,7 @@ impl Server {
     async fn report_result_and_logs(
         &self,
         job_id: &str,
+        run_id: i64,
         result: &RunResponse,
         outputs: &[ResolvedOutput],
         claim: Option<RunningId>,
@@ -253,6 +254,7 @@ impl Server {
             &self.coordinator,
             &self.node_id,
             job_id,
+            run_id,
             result,
             outputs,
             claim,
@@ -273,6 +275,7 @@ async fn report_result_and_logs_with(
     coordinator: &Option<CoordinatorServiceClient<Channel>>,
     node_id: &str,
     job_id: &str,
+    run_id: i64,
     result: &RunResponse,
     outputs: &[ResolvedOutput],
     claim: Option<RunningId>,
@@ -281,7 +284,7 @@ async fn report_result_and_logs_with(
     // unpins it. The claim is held over the send so a re-sent Dispatch
     // starts nothing, and is free before the report, which may bring the
     // retried job straight back.
-    send_logs_with(coordinator, node_id, job_id, result).await;
+    send_logs_with(coordinator, node_id, job_id, run_id, result).await;
     drop(claim);
     report_result_with(coordinator, node_id, job_id, result, outputs).await;
 }
@@ -292,6 +295,7 @@ async fn send_logs_with(
     coordinator: &Option<CoordinatorServiceClient<Channel>>,
     node_id: &str,
     job_id: &str,
+    run_id: i64,
     result: &RunResponse,
 ) {
     let Some(mut client) = coordinator.clone() else {
@@ -308,6 +312,7 @@ async fn send_logs_with(
             node_id: node_id.to_string(),
             data: data.clone(),
             seq,
+            run_id,
             sent_at: None,
         })
         .collect();
@@ -428,6 +433,7 @@ async fn run_and_report_service(
     stager: Option<Arc<Stager>>,
     running_jobs: Arc<AtomicI32>,
     job_id: String,
+    run_id: i64,
     run_req: RunRequest,
     prepared: Option<Prepared>,
     gpu_lease: Option<Lease>,
@@ -456,7 +462,7 @@ async fn run_and_report_service(
                 // A failed upload fails the attempt, so its output is kept
                 // like any other's.
                 if let Ok(resp) = &result {
-                    send_logs_with(&coordinator, &node_id, &job_id, resp).await;
+                    send_logs_with(&coordinator, &node_id, &job_id, run_id, resp).await;
                 }
                 drop(claim);
                 report_failure_with(&coordinator, &node_id, &job_id, &e.to_string()).await;
@@ -482,6 +488,7 @@ async fn run_and_report_service(
                 &coordinator,
                 &node_id,
                 &job_id,
+                run_id,
                 &resp,
                 &outputs,
                 Some(claim),
@@ -511,6 +518,7 @@ impl Server {
         claim: RunningId,
         caller: &tokio::sync::oneshot::Sender<DispatchAck>,
     ) -> DispatchAck {
+        let run_id = req.run_id;
         // Step 2 — stage artifact inputs/outputs. Mirrors server.go: a job
         // with no bindings skips the stager entirely; a stager-less node
         // that receives bindings refuses the job rather than running it
@@ -629,6 +637,7 @@ impl Server {
                 self.stager.clone(),
                 self.running_jobs.clone(),
                 job_id,
+                run_id,
                 run_req,
                 prepared,
                 gpu_lease,
@@ -661,7 +670,8 @@ impl Server {
                     // A failed upload fails the attempt, so its output is
                     // kept like any other's.
                     if let Ok(resp) = &result {
-                        send_logs_with(&self.coordinator, &self.node_id, &req.job_id, resp).await;
+                        send_logs_with(&self.coordinator, &self.node_id, &req.job_id, run_id, resp)
+                            .await;
                     }
                     drop(claim);
                     self.report_failure(&req.job_id, &msg).await;
@@ -677,7 +687,7 @@ impl Server {
 
         match result {
             Ok(resp) if resp.error.is_empty() => {
-                self.report_result_and_logs(&req.job_id, &resp, &outputs, Some(claim))
+                self.report_result_and_logs(&req.job_id, run_id, &resp, &outputs, Some(claim))
                     .await;
                 DispatchAck {
                     job_id: req.job_id,
@@ -686,7 +696,7 @@ impl Server {
                 }
             }
             Ok(resp) => {
-                self.report_result_and_logs(&req.job_id, &resp, &outputs, Some(claim))
+                self.report_result_and_logs(&req.job_id, run_id, &resp, &outputs, Some(claim))
                     .await;
                 reject(&req.job_id, &resp.error)
             }
@@ -1220,6 +1230,7 @@ mod tests {
         server
             .report_result_and_logs(
                 "job-1",
+                0,
                 &RunResponse {
                     job_id: "job-1".into(),
                     exit_code: 0,
@@ -1255,6 +1266,7 @@ mod tests {
         server
             .report_result_and_logs(
                 "job-1",
+                0,
                 &RunResponse {
                     job_id: "job-1".into(),
                     exit_code: -1,
@@ -1291,7 +1303,7 @@ mod tests {
             .unwrap();
 
         server
-            .report_result_and_logs("job-1", &run_with_stdout(), &[], None)
+            .report_result_and_logs("job-1", 0, &run_with_stdout(), &[], None)
             .await;
 
         assert_eq!(*coordinator.chunks_at_report.lock().unwrap(), [1]);
@@ -1307,7 +1319,7 @@ mod tests {
 
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            server.report_result_and_logs("job-1", &run_with_stdout(), &[], None),
+            server.report_result_and_logs("job-1", 0, &run_with_stdout(), &[], None),
         )
         .await
         .expect("the result waited on the log stream");
@@ -1767,6 +1779,55 @@ mod tests {
             .into_inner();
         assert!(ack.accepted, "{}", ack.error);
         let _ = std::fs::remove_file(&runtime.path);
+    }
+
+    /// Dispatches `j1` as run 7 and returns the run the node's one chunk
+    /// names.
+    #[cfg(unix)]
+    async fn run_named_by_output(service: Option<ServiceSpec>) -> i64 {
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let runtime = holding_runtime();
+        let server = Server::new(runtime.path.to_string_lossy().into_owned(), "node-1")
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            run_id: 7,
+            service,
+            ..Default::default()
+        };
+
+        let first = tokio::spawn({
+            let server = server.clone();
+            async move { server.dispatch(Request::new(req)).await }
+        });
+        within("the run to start", runtime.started).await.unwrap();
+        runtime.release.send(true).unwrap();
+        within("the log stream", coordinator.logs_entered.notified()).await;
+        within("the first ack", first).await.unwrap().unwrap();
+        let _ = std::fs::remove_file(&runtime.path);
+
+        let chunks = coordinator.log_chunks.lock().unwrap();
+        assert_eq!(chunks.len(), 1);
+        chunks[0].run_id
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_names_its_run() {
+        assert_eq!(run_named_by_output(None).await, 7);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn service_output_names_its_run() {
+        let service = ServiceSpec {
+            port: 8080,
+            health_path: "/healthz".into(),
+            health_initial_ms: 60_000,
+        };
+        assert_eq!(run_named_by_output(Some(service)).await, 7);
     }
 
     /// Runs a job whose declared output is never written, so the upload

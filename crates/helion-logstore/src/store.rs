@@ -14,6 +14,7 @@ use helion_persistence::Store as PersistenceStore;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+use crate::reconciler::LogEntryKey;
 
 /// A single chunk of job output (stdout or stderr).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,8 +96,7 @@ pub trait LogStore: Send + Sync {
 
 /// The feature-28 extension capability: a store that can safely drop
 /// entries confirmed durably stored elsewhere (PostgreSQL's
-/// `job_log_entries` table). Only entries with no run recorded can be
-/// confirmed, see [`Reconcilable::reconcile_confirmed`]. Kept separate from
+/// log tables). Kept separate from
 /// [`LogStore`] so the production path wires it but stores that don't care
 /// about reconciliation aren't forced to implement it.
 ///
@@ -106,16 +106,16 @@ pub trait LogStore: Send + Sync {
 /// would permanently lose data (the log store is the only copy until PG
 /// has it).
 pub trait Reconcilable: LogStore {
-    /// Walks every stored entry, calls `confirmed_fn(job_id, seq)` for
-    /// each, and deletes the entry if BOTH:
+    /// Walks every stored entry, calls `confirmed_fn` with the entry's
+    /// [`LogEntryKey`], and deletes the entry if BOTH:
     ///
     ///   (a) `confirmed_fn` returns `Ok(true)`, AND
     ///   (b) the entry's timestamp is at least `min_age` old.
     ///
-    /// An entry with a `run_id` is kept and `confirmed_fn` is not asked:
-    /// PostgreSQL rows are keyed (job_id, seq) with no run, so a row there
-    /// may be another run's and is not evidence that this chunk is stored.
-    /// The retention TTL still bounds the cache.
+    /// The key names the run and when the chunk was written, so that
+    /// `confirmed_fn` can require a row for this run that is no older than
+    /// this chunk: PostgreSQL keeps the first text per key and this store the
+    /// last.
     ///
     /// The age check prevents deleting a chunk that has just arrived and
     /// the PG sink hasn't flushed yet.
@@ -127,7 +127,7 @@ pub trait Reconcilable: LogStore {
     fn reconcile_confirmed(
         &self,
         min_age_nanos: i64,
-        confirmed_fn: &dyn Fn(&str, u64) -> Result<bool>,
+        confirmed_fn: &dyn Fn(&LogEntryKey) -> Result<bool>,
     ) -> Result<(usize, usize)>;
 }
 
@@ -180,7 +180,7 @@ impl Reconcilable for PersistentLogStore {
     fn reconcile_confirmed(
         &self,
         min_age_nanos: i64,
-        confirmed_fn: &dyn Fn(&str, u64) -> Result<bool>,
+        confirmed_fn: &dyn Fn(&LogEntryKey) -> Result<bool>,
     ) -> Result<(usize, usize)> {
         let raw = self
             .db
@@ -197,16 +197,12 @@ impl Reconcilable for PersistentLogStore {
                 // delete something we can't positively identify.
                 continue;
             };
-            // PG does not record the run, see `Reconcilable`.
-            if entry.run_id != 0 {
-                continue;
-            }
             // Safety margin: entries newer than min_age might not be in
             // PG yet.
             if entry.timestamp > age_cutoff {
                 continue;
             }
-            match confirmed_fn(&entry.job_id, entry.seq) {
+            match confirmed_fn(&LogEntryKey::of(&entry)) {
                 Ok(false) => continue,
                 Ok(true) => {}
                 Err(e) => {
@@ -279,7 +275,7 @@ impl Reconcilable for MemLogStore {
     fn reconcile_confirmed(
         &self,
         min_age_nanos: i64,
-        confirmed_fn: &dyn Fn(&str, u64) -> Result<bool>,
+        confirmed_fn: &dyn Fn(&LogEntryKey) -> Result<bool>,
     ) -> Result<(usize, usize)> {
         let age_cutoff = now_nanos() - min_age_nanos;
         let mut guard = self.entries.lock().expect("mem log store lock poisoned");
@@ -291,16 +287,11 @@ impl Reconcilable for MemLogStore {
             let mut kept = Vec::with_capacity(entries.len());
             for entry in entries.drain(..) {
                 scanned += 1;
-                // PG does not record the run, see `Reconcilable`.
-                if entry.run_id != 0 {
-                    kept.push(entry);
-                    continue;
-                }
                 if entry.timestamp > age_cutoff {
                     kept.push(entry);
                     continue;
                 }
-                match confirmed_fn(&entry.job_id, entry.seq) {
+                match confirmed_fn(&LogEntryKey::of(&entry)) {
                     Ok(true) => {
                         deleted += 1;
                     }
@@ -394,21 +385,29 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_keeps_tagged_entries() {
+    fn reconcile_asks_about_tagged_entries_by_run_and_write_time() {
         let (_dir, persistent) = open_temp_persistent();
         let mem = MemLogStore::new();
         let stores: [&dyn Reconcilable; 2] = [&persistent, &mem];
         for s in stores {
+            let written = now_nanos() - 10_000_000_000;
             let mut old = run_entry(10, 1, "old");
-            old.timestamp = now_nanos() - 10_000_000_000;
+            old.timestamp = written;
             s.append(old).unwrap();
 
             let (deleted, scanned) = s
-                .reconcile_confirmed(1_000_000_000, &|_, _| Ok(true))
+                .reconcile_confirmed(1_000_000_000, &|_| Ok(false))
                 .unwrap();
-            assert_eq!(deleted, 0);
-            assert_eq!(scanned, 1);
+            assert_eq!((deleted, scanned), (0, 1));
             assert_eq!(s.get("j1").unwrap().len(), 1);
+
+            let (deleted, _) = s
+                .reconcile_confirmed(1_000_000_000, &|k| {
+                    Ok(k.run_id == 10 && k.written_at == written)
+                })
+                .unwrap();
+            assert_eq!(deleted, 1);
+            assert!(s.get("j1").unwrap().is_empty());
         }
     }
 
@@ -454,9 +453,7 @@ mod tests {
         old.timestamp = now_nanos() - 10_000_000_000; // 10s ago
         s.append(old).unwrap();
 
-        let (deleted, scanned) = s
-            .reconcile_confirmed(1_000_000_000, &|_, _| Ok(true))
-            .unwrap();
+        let (deleted, scanned) = s.reconcile_confirmed(1_000_000_000, &|_| Ok(true)).unwrap();
         assert_eq!(deleted, 1);
         assert_eq!(scanned, 1);
         assert!(s.get("j1").unwrap().is_empty());
@@ -468,7 +465,7 @@ mod tests {
         s.append(entry("j1", 1, "fresh")).unwrap();
 
         let (deleted, scanned) = s
-            .reconcile_confirmed(3_600_000_000_000, &|_, _| Ok(true))
+            .reconcile_confirmed(3_600_000_000_000, &|_| Ok(true))
             .unwrap();
         assert_eq!(deleted, 0);
         assert_eq!(scanned, 1); // scanned counts every decoded entry, age check only gates deletion
@@ -483,7 +480,7 @@ mod tests {
         s.append(old).unwrap();
 
         let (deleted, scanned) = s
-            .reconcile_confirmed(1_000_000_000, &|_, _| Ok(false))
+            .reconcile_confirmed(1_000_000_000, &|_| Ok(false))
             .unwrap();
         assert_eq!(deleted, 0);
         assert_eq!(scanned, 1);
@@ -496,7 +493,7 @@ mod tests {
         // version's `confirmedFn == nil` runtime check unrepresentable —
         // callers can't pass "no callback" at all.
         let s = MemLogStore::new();
-        assert_eq!(s.reconcile_confirmed(0, &|_, _| Ok(false)).unwrap(), (0, 0));
+        assert_eq!(s.reconcile_confirmed(0, &|_| Ok(false)).unwrap(), (0, 0));
     }
 
     fn open_temp_persistent() -> (tempfile::TempDir, PersistentLogStore) {
@@ -555,7 +552,7 @@ mod tests {
         s.append(entry("j1", 2, "fresh")).unwrap();
 
         let (deleted, scanned) = s
-            .reconcile_confirmed(1_000_000_000, &|_, seq| Ok(seq == 1))
+            .reconcile_confirmed(1_000_000_000, &|k| Ok(k.seq == 1))
             .unwrap();
         assert_eq!(deleted, 1);
         assert_eq!(scanned, 2); // both entries are scanned; "fresh" is just too young to delete
@@ -571,7 +568,7 @@ mod tests {
         let key = helion_persistence::log_key("j1", 1);
         s.db.put_raw(&key, b"not json").unwrap();
 
-        let (deleted, scanned) = s.reconcile_confirmed(0, &|_, _| Ok(true)).unwrap();
+        let (deleted, scanned) = s.reconcile_confirmed(0, &|_| Ok(true)).unwrap();
         assert_eq!(deleted, 0);
         assert_eq!(scanned, 1); // counted as scanned even though undecodable, matching the Go original
                                 // Still present — corrupt entries are left for the store's own TTL/GC.

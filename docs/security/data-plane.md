@@ -216,19 +216,22 @@ Spec: [feature 29 — Stdout Secret Scrubbing](https://github.com/users/DyeAllPi
 
 Per-job stdout/stderr lives in two stores with well-defined roles:
 
-- **PostgreSQL `job_log_entries`** — authoritative long-term home. Never
-  pruned by the analytics retention cron. A log line from 6 months ago is
+- **PostgreSQL `job_log_entries`** (and, for lines that name their run in the
+  Rust coordinator, `job_log_run_entries`) — authoritative long-term home.
+  Never pruned by the analytics retention cron. A log line from 6 months ago is
   still queryable by an admin via `GET /api/analytics/job-logs?job_id=…`.
   Job output is admin-only there, on `/api/analytics/events` and on
   `/ws/events`; owners read their own through `GET /jobs/{id}/logs` while the
   log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens
-  that in the Go coordinator).
-  PostgreSQL keeps one text per (job, `seq`), the first it receives. A retried or
-  re-run job counts `seq` from 1 again, so a later run's output may exist
-  only in the cache, until its TTL.
+  that).
+  A retried or re-run job counts `seq` from 1 again. The Go coordinator keeps
+  one text per (job, `seq`), the first it receives, so a later run's output may
+  exist only in the cache, until its TTL. The Rust coordinator records the run
+  and keeps one text per (job, run, `seq`).
 - **BadgerDB `log:` prefix** — short-term live-tail cache. 7 d TTL by
   default; individual entries freed sooner by the reconciler once PG
-  confirms them (Rust coordinator: only older chunks, with no run recorded).
+  confirms them (Rust coordinator: a chunk that names its run only when
+  PostgreSQL holds a row for that run written since the chunk).
   In the Rust coordinator the cache is the `redb` store in
   `$HELION_DB_PATH/logs`: a chunk expires 7 days after it is written and is
   no longer returned from then, and a sweep that runs at start and hourly
@@ -243,7 +246,11 @@ Per-job stdout/stderr lives in two stores with well-defined roles:
 - `SELECT 1 FROM job_log_entries WHERE (job_id, seq) = ($1, $2)` per
   candidate; deletion happens only on a positive hit. The hit does not name
   the run, so it does not protect a later run's chunk: the Go coordinator's
-  reconciler can delete it although PG holds only the first run's text.
+  reconciler can delete it although PG holds only the first run's text. The
+  Rust reconciler asks this only for a chunk with no run recorded. For one
+  that names its run it needs a row in `job_log_run_entries` for that run,
+  written since the chunk; a second execution under the same run id keeps the
+  first text in PG, and its own chunk stays until the TTL.
 - `MinAge` gate (default 5 min, `HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN`)
   protects just-landed chunks from racing the sink's batched flush.
 - PG query errors never cascade into deletions. Next reconciler tick
@@ -259,9 +266,11 @@ Per-job stdout/stderr lives in two stores with well-defined roles:
 
 ### Trade-offs
 
-Buys: with the Go coordinator, Badger stays small on high-log clusters; log history persists as
-long as PG does (no forced 7 d ceiling), save for a later run's output, as above; live-tail UX via Badger's prefix
-scan stays fast for in-flight jobs.
+Buys: with the reconciler on, Badger stays small on high-log clusters in both
+coordinators (the Rust one keeps a chunk that names its run while PostgreSQL
+has no row for that run written since the chunk); log history persists as
+long as PG does (no forced 7 d ceiling), save for output PG does not hold, as
+above; live-tail UX via Badger's prefix scan stays fast for in-flight jobs.
 
 Does not buy: a replacement for the audit log (logs are whatever the job
 printed, not accountability records). A PG outage during a live job means
@@ -273,7 +282,7 @@ chunks are lost — same as pre-28.
 | Threat | Mitigation |
 |---|---|
 | Analytics database compromised; attacker reads JWT subjects out of a PG dump | `HELION_ANALYTICS_PII_MODE=hash_actor` writes `sha256(salt \|\| actor)` into every analytics `actor` column. Dashboards still group by hash; audit log remains authoritative for accountability. |
-| Analytics database fills indefinitely | `HELION_ANALYTICS_RETENTION_DAYS` default 0 (disabled) because PG is the intended long-term store. Operators set a positive value to enable the cron; every feature-28 table is pruned EXCEPT `job_log_entries` (see § 5). Audit log in BadgerDB is untouched regardless. |
+| Analytics database fills indefinitely | `HELION_ANALYTICS_RETENTION_DAYS` default 0 (disabled) because PG is the intended long-term store. Operators set a positive value to enable the cron; every feature-28 table is pruned EXCEPT `job_log_entries` and `job_log_run_entries` (see § 5). Audit log in BadgerDB is untouched regardless. |
 | Secret env values sneak into analytics tables | `submission_history` stores only `resource_id` (a ULID), never the submit body. Command/args/env live in the audit log under the matching `job_id`. Feature 26's redaction applies to the audit store too — an analytics dump is never a secret-exposure event. |
 
 ## 7. ML artifact attestation (features 12, 13)

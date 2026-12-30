@@ -130,7 +130,7 @@ difference between a clean forensic trail and a support escalation.
 |---|---|---|---|---|
 | **Audit log**   | BadgerDB (`audit/` prefix) | **forever** (append-only) | Accountability. Compliance. Security incident response. | Per-key lookup; `Scan(prefix)` range walk. |
 | **Analytics (non-log)** | PostgreSQL (feature 09 + 28) | **indefinite by default**; opt-in retention via `HELION_ANALYTICS_RETENTION_DAYS` | Dashboards. Capacity planning. Trend graphs. | `GROUP BY date_trunc` aggregation + percentiles. |
-| **Log store**   | PostgreSQL (`job_log_entries`) — **authoritative long-term home**; BadgerDB (`log:` prefix) — **short-term cache** | PG: indefinite (NEVER pruned by the retention cron); Badger: default 7 d TTL, or freed sooner by the reconciler when PG confirms (Rust coordinator: only older chunks, with no run recorded) | Per-job stdout/stderr. | `GET /jobs/{id}/logs` (Badger, fast live-tail); `GET /api/analytics/job-logs?job_id=…` (PG, long-term; of a job run more than once, the first text per `seq`). |
+| **Log store**   | PostgreSQL (`job_log_entries`; the Rust coordinator puts lines that name their run in `job_log_run_entries`) — **authoritative long-term home**; BadgerDB (`log:` prefix) — **short-term cache** | PG: indefinite (NEVER pruned by the retention cron); Badger: default 7 d TTL, or freed sooner by the reconciler when PG confirms (Rust coordinator: a chunk that names its run only when PG holds a row for that run written since the chunk) | Per-job stdout/stderr. | `GET /jobs/{id}/logs` (Badger, fast live-tail); `GET /api/analytics/job-logs?job_id=…` (PG, long-term; of a job run more than once, the first text per `seq` in the Go coordinator, per run and `seq` in the Rust one). |
 
 ### Why PG is the log long-term store, not Badger
 
@@ -146,40 +146,51 @@ being a good answer at month-old-archive timescales:
 - Operators who want SQL-shaped queries against log bytes
   (`WHERE data ILIKE '%traceback%'`) can't get there from Badger.
 
-PostgreSQL's `job_log_entries` table solves all three. The
+PostgreSQL's log tables solve all three. The
 feature-28 reconciler flips the natural deletion direction:
 
 1. Node streams a chunk → gRPC `StreamLogs` handler.
 2. Handler writes to Badger (primary read path today) AND
    publishes `job.log` to the event bus.
-3. Analytics sink batches the event into `job_log_entries`.
-4. Reconciler periodically asks PG "do you have (job_id, seq)?"
-   and deletes the Badger copy when the answer is yes AND the
+3. Analytics sink batches the event into `job_log_entries` (the Rust
+   coordinator: into `job_log_run_entries` for a line that names its run).
+4. Reconciler periodically asks PG "do you have (job_id, seq)?" (the Rust
+   coordinator: also by run, for a line that names it) and deletes the Badger copy when the answer is yes AND the
    entry is at least `MinAge` old.
 
 For a job that ran once, **PG is then the only durable copy** of what the
-reconciler freed. A job that was retried or re-run is different: PG keeps one
-text per (job, `seq`), the first it receives, and does not record the run, so
-a later run's output may exist only in the cache.
+reconciler freed. A job that was retried or re-run depends on the coordinator.
 
-- The Go coordinator's reconciler, when on, asks by (job, `seq`) alone. It can
-  free a later run's chunk that PG does not hold, and that output is lost.
-- The Rust coordinator's frees only older chunks with no run recorded, where
-  the same can happen. All newer output stays until the TTL.
+- The Go coordinator keeps one text per (job, `seq`), the first it receives,
+  and does not record the run, so a later run's output may exist only in the
+  cache. Its reconciler, when on, asks by (job, `seq`) alone. It can free a
+  later run's chunk that PG does not hold, and that output is lost.
+- The Rust coordinator keeps one text per (job, run, `seq`). Its reconciler
+  frees a chunk that names its run only when PG holds a row for that run
+  written since the chunk. A second execution under the same run id keeps the
+  first text in PG, and its own chunk stays in the cache until the TTL.
+- A chunk with no run recorded is confirmed by (job, `seq`) in both, where a
+  later run's chunk can be lost as above.
+- The Go coordinator does not read `job_log_run_entries`. A chunk whose line
+  is only in `job_log_entries` although the chunk names a run (stored before
+  that table existed) is not freed by the Rust reconciler.
 
 ### Invariants
 
-- **PG `job_log_entries` is NEVER pruned by the retention cron.**
+- **PG `job_log_entries` is NEVER pruned by the retention cron**, and
+  neither is the Rust coordinator's `job_log_run_entries`.
   `retainedTables` in `internal/analytics/retention.go` deliberately
   excludes it; a test (`TestRetentionCron_NeverPrunesJobLogs`)
   guards against regressions. If an operator enables retention via
   `HELION_ANALYTICS_RETENTION_DAYS=30`, every other feature-28
   table ages out but logs stay.
 - **Badger log entries are deleted only when PG confirms them.**
-  The reconciler runs a `SELECT 1 FROM job_log_entries WHERE
-  job_id = $1 AND seq = $2` for each candidate; a miss means
-  "don't delete". A hit does not name the run (see above). A PG outage never causes data loss — the next
-  tick retries.
+  The Go reconciler runs a `SELECT 1 FROM job_log_entries WHERE
+  job_id = $1 AND seq = $2` for each candidate; such a hit does not name
+  the run. The Rust one asks that only for a chunk with no run recorded; for
+  a chunk that names its run it asks `job_log_run_entries` for a row of that
+  run written since the chunk. In both a miss means "don't delete". A PG
+  outage never causes data loss — the next tick retries.
 - **Safety-margin MinAge (default 5 min)** keeps just-landed
   chunks from racing the sink's batched flush. Entries younger
   than MinAge are skipped even when PG confirms them.
@@ -200,10 +211,11 @@ a later run's output may exist only in the cache.
 - "Show me the stdout of job X from 30 minutes ago." → **Badger
   log cache** via `/jobs/{id}/logs`. Fast live-tail.
 - "Show me the stdout of job X from 2 months ago." → **PG
-  `job_log_entries`** via `/api/analytics/job-logs?job_id=X`, by an admin
-  (job output is admin-only there; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that in the Go coordinator)). The
+  log tables** via `/api/analytics/job-logs?job_id=X`, by an admin
+  (job output is admin-only there; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that)). The
   cached copy is long gone, but PG has the job's output (of a job run more
-  than once, the first text per `seq`).
+  than once, the first text per `seq` in the Go coordinator, per run and `seq`
+  in the Rust one).
 - "Who logged in during the breach window?" → **audit log** for
   accountability AND **analytics** `auth_events` for the
   time-series form. Both stores are authoritative, both are
@@ -230,7 +242,7 @@ in as their deployment grows.
 
 - `HELION_ANALYTICS_RETENTION_DAYS` — default **0 (disabled)**.
   Set positive to prune non-log analytics rows older than N days.
-  `job_log_entries` is excluded regardless.
+  `job_log_entries` and `job_log_run_entries` are excluded regardless.
 - `HELION_ANALYTICS_PII_MODE` — `off` (default) or `hash_actor`.
   Controls whether actor columns are written as raw strings or
   SHA-256 hashes.
@@ -240,8 +252,8 @@ in as their deployment grows.
   (documented, not automated).
 - `HELION_LOGSTORE_RECONCILE` — set to any non-empty value to
   enable the Badger→PG reconciler. Default: disabled (Badger's
-  7 d TTL is the only log cleanup). The Rust coordinator's frees only older
-  chunks with no run recorded.
+  7 d TTL is the only log cleanup). The Rust coordinator's frees a chunk that
+  names its run only when PG holds a row for that run written since the chunk.
 - `HELION_LOGSTORE_RECONCILE_INTERVAL_MIN` — minutes between
   reconciler sweeps. Default 10.
 - `HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN` — minimum age an entry
