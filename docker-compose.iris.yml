@@ -1,14 +1,15 @@
 # docker-compose.iris.yml — iris end-to-end demo overlay (feature 19).
 #
 # Layers on top of docker-compose.yml + docker-compose.e2e.yml to:
-#   1. Swap both nodes to the Python-capable image
-#      (Dockerfile.node-python) that ships the iris pipeline's deps.
-#   2. Inject HELION_COORDINATOR + HELION_TOKEN into each node's env
-#      so the iris subprocess jobs (register.py, etc.) can POST back
-#      to the registry endpoints. Token is read from the shared
-#      /app/state volume that the coordinator writes at startup.
-#   3. Override node2 to use the Python Dockerfile rather than the
-#      Rust runtime one — the iris demo is single-runtime.
+#   1. Swap node1 and node2 to the Python-capable image
+#      (Dockerfile.node-python) that ships the pipelines' deps.
+#   2. Add a third node, node-rust, on the same image.
+#
+# Every node is the Rust node agent and runtime. `runtime=go` and
+# `runtime=rust` are only scheduling labels the walkthroughs select on.
+# Seccomp is off on these demo nodes because CPython and sklearn use calls
+# outside the allowlist; Landlock stays on, with the read paths listed in
+# HELION_RUNTIME_SANDBOX_READ.
 #
 # Usage (from a clean checkout):
 #   rm -rf state/ && mkdir -p state logs
@@ -18,144 +19,70 @@
 #                    -f docker-compose.iris.yml \
 #                    up -d --build
 #
-# Nodes wait for the coordinator to be healthy before starting so the
-# root-token file is guaranteed readable.
+# Nodes wait for the coordinator to be healthy before starting.
 
 name: helion-v2-e2e
 
 services:
-  # #218: node1 and node2 run the Go node binary (Dockerfile.node-python), which
-  # cannot send a join token, so this overlay opens registration on the
-  # coordinator (development only; it logs a warning at startup). The empty
-  # token overrides the e2e overlay's by key and reads as unset, never as "no
-  # token needed". node-rust below runs the Rust node; an open coordinator
-  # ignores a token, so it gets none.
-  coordinator:
-    environment:
-      - HELION_NODE_JOIN_TOKEN=
-      - HELION_ALLOW_OPEN_REGISTRATION=1
-
   node1:
     build:
       context: .
       dockerfile: Dockerfile.node-python
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        # The coordinator writes the root token to /app/state/root-token
-        # at startup (HELION_TOKEN_FILE in docker-compose.e2e.yml).
-        # depends_on: service_healthy gates this, but a 500ms belt-and-
-        # braces wait handles the narrow window between healthcheck
-        # success and the token file being fsync'd.
-        until [ -s /app/state/root-token ]; do sleep 0.2; done
-        export HELION_TOKEN="$$(cat /app/state/root-token)"
-        # HELION_COORDINATOR stays as coordinator:9090 (gRPC) for the
-        # node binary. HELION_API_URL is the iris scripts' HTTP base.
-        # The name must be one the coordinator's certificate carries.
-        export HELION_API_URL="https://helion-coordinator:8080"
-        export HELION_CA_FILE="/app/state/ca.pem"
-        exec /usr/local/bin/helion-node
-    # Feature 21 — label this node `runtime=go` so the MNIST walkthrough
-    # can pin the train job to the Rust-runtime node via node_selector
-    # while ingest / preprocess / register flow onto the Go nodes.
+    # The MNIST workflow selects `runtime=go` for its light steps.
     environment:
       - HELION_LABEL_runtime=go
-    depends_on:
-      coordinator:
-        # service_started not service_healthy — the coordinator's
-        # container healthcheck has a known wget/IPv6 quirk that
-        # marks it unhealthy even when the HTTP API is responsive.
-        # The entrypoint above polls for /app/state/root-token to
-        # gate readiness regardless.
-        condition: service_started
+      - HELION_RUNTIME_SECCOMP=off
+      - HELION_RUNTIME_SANDBOX_READ=/app/ml-iris:/app/ml-mnist:/app/state/ca.pem
 
   node2:
     build:
       context: .
       dockerfile: Dockerfile.node-python
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        until [ -s /app/state/root-token ]; do sleep 0.2; done
-        export HELION_TOKEN="$$(cat /app/state/root-token)"
-        # HELION_COORDINATOR stays as coordinator:9090 (gRPC) for the
-        # node binary. HELION_API_URL is the iris scripts' HTTP base.
-        export HELION_API_URL="https://helion-coordinator:8080"
-        export HELION_CA_FILE="/app/state/ca.pem"
-        exec /usr/local/bin/helion-node
-    # Override the Rust runtime env the e2e overlay sets — the iris
-    # demo is single-runtime. Keep the S3 backend wiring from the
-    # e2e overlay so artifact uploads land in MinIO.
+    # Keep the S3 backend wiring from the e2e overlay so artifact uploads
+    # land in MinIO.
     environment:
       - PORT=8081
       - HELION_NODE_ID=iris-node-2
       - HELION_COORDINATOR=coordinator:9090
-      - HELION_ALLOW_ISOLATION=false
       - HELION_CA_CERT=/app/state/ca.pem
-      - HELION_RUNTIME=go
       - HELION_LABEL_runtime=go
+      - HELION_RUNTIME_SECCOMP=off
+      - HELION_RUNTIME_SANDBOX_READ=/app/ml-iris:/app/ml-mnist:/app/state/ca.pem
       - HELION_ARTIFACTS_BACKEND=s3
       - HELION_ARTIFACTS_S3_ENDPOINT=minio:9000
       - HELION_ARTIFACTS_S3_BUCKET=helion
       - HELION_ARTIFACTS_S3_ACCESS_KEY=helion
       - HELION_ARTIFACTS_S3_SECRET_KEY=helion-dev-secret
       - HELION_ARTIFACTS_S3_USE_SSL=0
-    depends_on:
-      coordinator:
-        # service_started not service_healthy — the coordinator's
-        # container healthcheck has a known wget/IPv6 quirk that
-        # marks it unhealthy even when the HTTP API is responsive.
-        # The entrypoint above polls for /app/state/root-token to
-        # gate readiness regardless.
-        condition: service_started
-      minio-bootstrap:
-        condition: service_completed_successfully
 
-  # Feature 21 — third node that carries the Rust subprocess runtime
-  # *plus* Python + sklearn, so heavy ML jobs pinned via
-  # `node_selector: { runtime: rust }` land here. See
-  # Dockerfile.node-python-rust for the combined build. Sits on the
-  # same helion-net + shared state/minio volumes as node1 / node2
-  # so artifact staging and root-token access Just Work.
+  # Third node for the MNIST walkthrough: heavy jobs pinned via
+  # `node_selector: { runtime: rust }` land here. Shares helion-net and the
+  # state/minio volumes with node1 and node2.
   node-rust:
     build:
       context: .
-      dockerfile: Dockerfile.node-python-rust
+      dockerfile: Dockerfile.node-python
     container_name: helion-node-rust
     networks:
       - helion-net
     volumes:
       - e2e-state:/app/state
       - ./logs:/app/logs
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        until [ -s /app/state/root-token ]; do sleep 0.2; done
-        export HELION_TOKEN="$$(cat /app/state/root-token)"
-        export HELION_API_URL="https://helion-coordinator:8080"
-        export HELION_CA_FILE="/app/state/ca.pem"
-        exec /usr/local/bin/entrypoint-node-rust.sh
     environment:
       - PORT=8082
       - HELION_NODE_ID=mnist-node-rust
       - HELION_COORDINATOR=coordinator:9090
-      - HELION_ALLOW_ISOLATION=false
       - HELION_CA_CERT=/app/state/ca.pem
-      - HELION_RUNTIME=rust
+      - HELION_ADVERTISE_ADDRESS=node-rust:8082
+      - HELION_NODE_IDENTITY_FILE=/run/helion/node-identity.pem
+      # Development only; the same value as the e2e overlay's coordinator.
+      - HELION_NODE_JOIN_TOKEN=e2e-dev-join-token-0123456789abcdef0123456789abcdef
       # This is the label the MNIST workflow's train step selects on.
       # HELION_LABEL_<key>=<value> registers a node-side label; the
       # scheduler matches node_selector entries against these.
       - HELION_LABEL_runtime=rust
-      # Opt out of the Rust runtime's default seccomp-bpf allowlist.
-      # CPython + sklearn/numpy use several syscalls not on the
-      # conservative allowlist (e.g. sched_getaffinity paths from
-      # NumPy's threadpool probing), which otherwise kill the child
-      # with "Seccomp" the moment sklearn imports. Demo-only: in a
-      # production cluster you'd broaden the allowlist instead of
-      # disabling it — see SECURITY.md § Rust runtime isolation.
+      # See the header: demo-only; in production, broaden the allowlist
+      # rather than disable it.
       - HELION_RUNTIME_SECCOMP=off
       - HELION_RUNTIME_SANDBOX_READ=/app/ml-iris:/app/ml-mnist:/app/state/ca.pem
       - HELION_ARTIFACTS_BACKEND=s3
@@ -166,6 +93,6 @@ services:
       - HELION_ARTIFACTS_S3_USE_SSL=0
     depends_on:
       coordinator:
-        condition: service_started
+        condition: service_healthy
       minio-bootstrap:
         condition: service_completed_successfully

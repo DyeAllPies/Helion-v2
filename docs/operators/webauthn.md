@@ -26,8 +26,8 @@ safety properties this guide backs. Pairs with feature 27
   - **Android** 7+ phone acting as a platform authenticator.
 - A browser with WebAuthn support: Chrome 67+, Safari 14+,
   Firefox 60+, Edge 79+.
-- Coordinator deployed with `HELION_WEBAUTHN_RPID` and
-  `HELION_WEBAUTHN_ORIGINS` set (see §1 below).
+- Coordinator deployed with `HELION_WEBAUTHN_RP_ORIGIN` and
+  `HELION_WEBAUTHN_RP_ID` set (see §1 below).
 
 ## 1. Configure the coordinator
 
@@ -37,24 +37,27 @@ WebAuthn needs three env vars at coordinator boot:
 # Relying Party ID — the public domain the dashboard serves from.
 # MUST match the hostname the browser is connected to when the
 # ceremony runs. "localhost" is fine for local dev.
-export HELION_WEBAUTHN_RPID="dashboard.helion.internal"
+export HELION_WEBAUTHN_RP_ID="dashboard.helion.internal"   # default: localhost
 
 # Human-readable label shown to the authenticator UI.
-export HELION_WEBAUTHN_DISPLAY="Helion Coordinator"
+export HELION_WEBAUTHN_RP_NAME="Helion Coordinator"       # default: Helion
 
-# Comma-separated list of allowed origins. Authenticator will
-# refuse ceremonies from any other origin — this is the main
-# phishing defence.
-export HELION_WEBAUTHN_ORIGINS="https://dashboard.helion.internal"
+# The one allowed origin; setting it turns WebAuthn on. The
+# authenticator refuses ceremonies from any other origin — this is
+# the main phishing defence.
+export HELION_WEBAUTHN_RP_ORIGIN="https://dashboard.helion.internal"
 
 # Enforcement tier — starts at off for rollout.
 export HELION_AUTH_WEBAUTHN_REQUIRED=off   # off | warn | on
 ```
 
-Restart the coordinator. If `HELION_WEBAUTHN_RPID` or
-`HELION_WEBAUTHN_ORIGINS` are unset, WebAuthn stays disabled
-cleanly — the ceremony endpoints return `503` and admin
-middleware treats the tier as `off`.
+Restart the coordinator. If `HELION_WEBAUTHN_RP_ORIGIN` is unset,
+the ceremony routes are not mounted, so they return `404`. Leave the
+tier `off` then: `on` refuses every request it guards, since no one
+can get a WebAuthn token.
+
+The Go build names these `HELION_WEBAUTHN_RPID`, `_DISPLAY` and
+`_ORIGINS` (comma-separated), and needs `_RPID` and `_ORIGINS` both.
 
 Verify the feature is live:
 
@@ -64,8 +67,8 @@ curl -fsS -H "Authorization: Bearer $HELION_TOKEN" \
 # → {"credentials": []}
 ```
 
-A `503` here means the env vars weren't picked up; check the
-coordinator log for `webauthn disabled: RPID or ORIGINS missing`.
+A `404` here means the origin wasn't picked up; an enabled
+coordinator logs `WebAuthn admin routes mounted` at startup.
 
 ## 2. Register a hardware key (admin-gated)
 
@@ -320,9 +323,9 @@ admin authority.
 
 | Symptom | Likely cause |
 |---|---|
-| `register-begin` returns 503 | `HELION_WEBAUTHN_RPID` or `HELION_WEBAUTHN_ORIGINS` unset at coordinator boot. |
+| `register-begin` returns 404 | `HELION_WEBAUTHN_RP_ORIGIN` unset at coordinator boot. |
 | `register-finish` returns 400 "stale session" | The browser took longer than 5 minutes between begin/finish, or the subject in the JWT differs between the two calls. |
-| `navigator.credentials.create` throws `NotAllowedError` | The RPID doesn't match the page's hostname, or the user dismissed the touch prompt. Verify the origin in `HELION_WEBAUTHN_ORIGINS`. |
+| `navigator.credentials.create` throws `NotAllowedError` | The RP ID doesn't match the page's hostname, or the user dismissed the touch prompt. Verify the origin in `HELION_WEBAUTHN_RP_ORIGIN`. |
 | `login-finish` returns 401 "sign count replay" | Authenticator returned a sign-counter ≤ the stored value. On YubiKeys this is almost always cloned / tampered hardware. Revoke the credential and investigate. |
 | Tier `on` refuses the admin who just registered | The JWT used was the bearer-minted one, not the freshly minted WebAuthn token. Re-run step 3 and use the response's `token` field. |
 

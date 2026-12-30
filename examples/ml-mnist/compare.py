@@ -8,11 +8,11 @@ tag, and emits a comparison summary for the dashboard to pick up.
 Why this exists
 ───────────────
 The demo workflow runs LogisticRegression twice in parallel: a
-fast low-iter variant on the Go-runtime node and a slower high-
-iter variant on the Rust-runtime node. The point of the compare
+fast low-iter variant on a node labelled runtime=go and a slower high-
+iter variant on the node labelled runtime=rust. The point of the compare
 step is to prove that:
 
-  1. Parallel dispatch really landed on different runtimes (the
+  1. Parallel dispatch really landed on different nodes (the
      Jobs page shows the two variants each with their own
      `node_id`).
   2. The heterogeneous split produced two DIFFERENT model

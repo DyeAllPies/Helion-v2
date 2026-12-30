@@ -5,12 +5,14 @@
 # Helion Rust Runtime (`runtime-rust/`)
 
 The Rust runtime is the hardened job-execution backend for the Helion node
-agent. It runs as its own long-lived process next to the Go node agent,
+agent. It runs as its own long-lived process next to the node agent,
 listens on a Unix domain socket, and executes jobs inside a cgroup v2 scope
 with a seccomp-bpf syscall allowlist applied to the child.
 
-The Go runtime (`internal/runtime/go_runtime.go`) remains the default; the
-Rust runtime is opt-in and meant for Linux nodes where isolation matters.
+The shipped node images run the Rust node agent (`crates/helion-node`), which
+always uses this runtime. The Go node agent, whose source is still in the tree,
+defaults to the Go runtime (`internal/runtime/go_runtime.go`) and uses this one
+only when asked to.
 
 ---
 
@@ -18,12 +20,12 @@ Rust runtime is opt-in and meant for Linux nodes where isolation matters.
 
 ```
  coordinator ──gRPC──► node agent ──UDS──► helion-runtime (Rust)
-                      (Go)                   └─► cgroup v2
+                                             └─► cgroup v2
                                               └─► seccomp-bpf
                                               └─► child process
 ```
 
-The node agent chooses a runtime at startup from two env vars:
+The Go node agent chooses a runtime at startup from two env vars:
 
 | Env var                   | Values          | Effect                          |
 | ------------------------- | --------------- | ------------------------------- |
@@ -176,8 +178,8 @@ CI is the first reading.
 
 ### 4.3 What the runtime does **not** do
 
-- **Artifact staging**. Input download and output upload live in the Go
-  staging layer. The runtime receives only the final `working_dir` + env
+- **Artifact staging**. Input download and output upload live in the node
+  agent's staging layer. The runtime receives only the final `working_dir` + env
   and has no awareness of artifact URIs. This keeps the hot path small
   and means artifact backends can change without touching Rust.
 - **Command allowlist**. Enforced upstream in GoRuntime
@@ -201,7 +203,8 @@ make lint-rust    # cargo clippy -p helion-runtime -- -D warnings
 ```
 
 The release binary lives at `runtime-rust/target/release/helion-runtime`.
-Dockerfile.node-rust builds it into the same image as the node agent.
+`Dockerfile.node-full-rust` and `Dockerfile.node-python` build it into the same
+image as the Rust node agent.
 
 Run standalone:
 

@@ -18,6 +18,7 @@ operators. For design rationale behind the mitigations, see
 | [webauthn.md](webauthn.md) | Registering hardware authenticators and the step-up login flow (feature 34). |
 | [jwt.md](jwt.md) | JWT token lifecycle — issuance, usage, revocation. |
 | [docker-compose.md](docker-compose.md) | Local-dev compose workflow notes. |
+| [upgrade-rust-images.md](upgrade-rust-images.md) | Upgrading from the Go images to the Rust ones. |
 | [slurm.md](slurm.md) | Slurm compute backend: endpoint, token, API version, limits (#61). |
 
 ## Environment variable reference
@@ -30,17 +31,17 @@ the exact section that owns the feature.
 
 | Variable | Component | Default | Description |
 |---|---|---|---|
-| `HELION_COORDINATOR` | Node, CLI | `localhost:9090` | Coordinator gRPC address. |
-| `HELION_ALLOW_ISOLATION` | Node | `false` | Enable Linux namespace isolation (needs root / `CAP_SYS_ADMIN`). |
-| `HELION_RUNTIME` | Node | `go` | Runtime backend: `go` (subprocess) or `rust` (cgroup v2 + seccomp). `go` applies no resource limits and refuses a job that asks for them (see `HELION_RUNTIME_LIMITS`). |
+| `HELION_COORDINATOR` | Node, CLI | `coordinator:9090` | Coordinator gRPC address. The Go CLI has no default and takes the HTTP address. |
+| `HELION_ALLOW_ISOLATION` | Node (Go build only) | `false` | Enable Linux namespace isolation (needs root / `CAP_SYS_ADMIN`). The Rust node images ignore it. |
+| `HELION_RUNTIME` | Node (Go build only) | `go` | Runtime backend: `go` (subprocess) or `rust` (cgroup v2 + seccomp). `go` applies no resource limits and refuses a job that asks for them (see `HELION_RUNTIME_LIMITS`). The Rust node images ignore it: they always use the Rust runtime. |
 | `HELION_RUNTIME_SOCKET` | Node | _(unset)_ | Unix socket path for the Rust runtime. |
 | `HELION_RUNTIME_SANDBOX` | Runtime, Node (Rust) | on | Job filesystem sandbox (Landlock). `off`, `0` or `disabled` turns it off — see [security/runtime.md § 6](../security/runtime.md#6-job-filesystem-sandbox-225). |
 | `HELION_RUNTIME_SANDBOX_READ` | Runtime | _(unset)_ | Colon-separated extra paths a job may read and execute. |
 | `HELION_RUNTIME_SANDBOX_WRITE` | Runtime | _(unset)_ | Colon-separated extra paths a job may read, write and create under. |
 | `HELION_RUNTIME_LIMITS` | Runtime, Node (Go) | `required` | A job asking for limits that cannot be applied is refused; `best-effort` runs it without them. This also covers the Go runtime, which can never apply limits; there it is read from the node agent's environment. The shipped Rust-runtime images cannot apply limits unless given a writable cgroup v2 hierarchy — see [architecture/runtime-rust.md § 4.1](../architecture/runtime-rust.md). |
-| `HELION_DEFAULT_TIMEOUT_SEC` | Runtime | `300` | Fallback job timeout when `TimeoutSeconds` is unset or ≤ 0. |
-| `HELION_ALLOWED_COMMANDS` | Runtime | _(unset)_ | Comma-separated command allowlist; unset = allow-all (dev). |
-| `HELION_RATE_LIMIT_RPS` | Coordinator | `10` | Per-node job-submission rate limit — see [security/auth.md § 2](../security/auth.md#2-rate-limiting). |
+| `HELION_DEFAULT_TIMEOUT_SEC` | Runtime (Go build only) | `300` | Fallback job timeout when `TimeoutSeconds` is unset or ≤ 0. The Rust runtime ignores it and uses 1800 s. |
+| `HELION_ALLOWED_COMMANDS` | Runtime (Go build only) | _(unset)_ | Comma-separated command allowlist; unset = allow-all (dev). The Rust node images refuse to start when it is set. |
+| `HELION_RATE_LIMIT_RPS` | Coordinator (Go build only) | `10` | Per-node rate limit — see [security/auth.md § 2](../security/auth.md#2-rate-limiting). The Rust coordinator does not read it: its per-node heartbeat limit is fixed at 10/s. |
 | `HELION_RATE_LIMIT_GLOBAL_RPS` | Coordinator | `2` | Whole-router per-client-IP refill rate (req/s); must be > 0, a bad value refuses startup. |
 | `HELION_RATE_LIMIT_GLOBAL_BURST` | Coordinator | `200` | Per-client-IP burst; must be >= 1. Raised only in the E2E overlay. |
 | `HELION_SCHEDULER` | Coordinator | `roundrobin` | Scheduler policy. Options: `roundrobin`, `least`. |
@@ -50,8 +51,8 @@ the exact section that owns the feature.
 
 | Variable | Component | Default | Description |
 |---|---|---|---|
-| `HELION_CA_CERT_TTL_DAYS` | Coordinator | `730` | Internal CA certificate lifetime. |
-| `HELION_NODE_CERT_TTL_HOURS` | Coordinator | `24` | Node certificate lifetime (renewed on each Register). |
+| `HELION_CA_CERT_TTL_DAYS` | Coordinator (Go build only) | `730` | Internal CA certificate lifetime. Fixed at 730 days in the Rust coordinator. |
+| `HELION_NODE_CERT_TTL_HOURS` | Coordinator (Go build only) | `24` | Node certificate lifetime (renewed on each Register). Fixed at 24 hours in the Rust coordinator. |
 | `HELION_NODE_PINS` | Coordinator | _(unset)_ | Pre-configured cert pins `nodeID:sha256hex,…`; applies to a certificate a Register carries. |
 | `HELION_CA_FILE` | All | _(unset)_ | Path to the coordinator CA PEM for in-cluster TLS. |
 | `HELION_EXTRA_SANS` | Coordinator | _(unset)_ | Go coordinator only. Comma-separated extra names added to its certificate. The Rust coordinator refuses to start when it is set: its certificate carries `helion-coordinator` (or `HELION_COORDINATOR_IDENTITY`), `localhost`, `127.0.0.1` and `::1`, and clients must use one of those names. |
@@ -62,8 +63,8 @@ the exact section that owns the feature.
 | `HELION_PQC_REQUIRED` | Coordinator, Node | `0` | `1` fails startup if hybrid-KEM silently downgrades to classical (Rust coordinator gRPC and REST, and the node agent; logs a `TLS key-exchange posture` line with `first_kx_group`). On the coordinator it also needs TLS on REST: with `HELION_REST_CLIENT_CERT_REQUIRED` unset or `off` the REST listener is plain HTTP and the coordinator refuses to start; set `warn` or `on`. `1` also refuses a peer certificate with no ML-DSA co-signature, and a trust anchor without one, on every Rust TLS path; `0` accepts such a certificate with a warning once per serial. See [security/crypto.md § 2](../security/crypto.md#2-post-quantum-cryptography). |
 | `HELION_PQC_KEM` | Coordinator, Node | `768` | `768` or `1024`. ML-KEM level of the TLS key exchange: `768` offers X25519MLKEM768 first, `1024` offers SecP384r1MLKEM1024 (P-384 ECDH + ML-KEM-1024) first; both keep the classical groups after it. At `1024` the group applies to the gRPC listener, the node's client, the process default, and the federation and webhook clients. Those two offer SecP384r1MLKEM1024, then X25519MLKEM768, then the classical groups, and with `HELION_PQC_REQUIRED` only the two hybrid groups; sqlx (Postgres) is not reached. The `1024` group has been run only in memory, between Helion ends; a second implementation (Go 1.27 crypto/tls) and a live coordinator and node are still owed (#205). An unknown value fails startup. See [security/pqc-inventory.md](../security/pqc-inventory.md). |
 | `HELION_PQC_DSA` | Coordinator, Node | `65` | `65` or `87`. ML-DSA level of the node-cert co-signature (checked in every TLS handshake and at Register). An unknown value fails startup. |
-| `HELION_REST_TLS` | Coordinator | `on` | `off` disables REST TLS (feature 39 retired the opt-out from default). |
-| `HELION_REST_CLIENT_CERT_REQUIRED` | Coordinator | `off` | `off` / `warn` / `on`. Operator-cert mTLS. See [security/operator-auth.md § 1](../security/operator-auth.md#1-browser-mtls-feature-27). |
+| `HELION_REST_TLS` | Coordinator (Go build only) | `on` | `off` disables REST TLS. The Rust coordinator ignores it: use `HELION_REST_CLIENT_CERT_REQUIRED` (`off` gives plain HTTP). |
+| `HELION_REST_CLIENT_CERT_REQUIRED` | Coordinator | `off` (the published image sets `warn`) | `off` / `warn` / `on`. Operator-cert mTLS. See [security/operator-auth.md § 1](../security/operator-auth.md#1-browser-mtls-feature-27). |
 
 To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order in which to upgrade nodes and coordinator, see [security/node-enrolment.md, Node enrolment and identity](../security/node-enrolment.md).
 
@@ -73,22 +74,25 @@ To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order i
 |---|---|---|---|
 | `HELION_ROTATE_TOKEN` | Coordinator | `true` | Rotate root token on each startup; `false` reuses the stored token. |
 | `HELION_TOKEN_FILE` | Coordinator | `/var/lib/helion/root-token` | Path the rotated root token is written to (mode `0600`). |
-| `HELION_TOKEN` | CLI | _(unset)_ | Bearer token attached to all API requests. |
-| `HELION_JOB_ID` | CLI | _(unset)_ | Stable job ID for idempotent retries. |
-| `HELION_WEBAUTHN_RPID` | Coordinator | _(unset)_ | Effective domain (no scheme/port) for WebAuthn. Required to enable the feature. |
-| `HELION_WEBAUTHN_DISPLAY` | Coordinator | _(unset)_ | Display name shown in the browser's touch prompt. |
-| `HELION_WEBAUTHN_ORIGINS` | Coordinator | _(unset)_ | Comma-separated permitted full-origin URLs. |
+| `HELION_TOKEN` | CLI (Go build only) | _(unset)_ | Bearer token attached to all API requests. The example `submit.py` scripts read it too. |
+| `HELION_JOB_ID` | CLI (Go build only) | _(unset)_ | Stable job ID for idempotent retries. |
+| `HELION_WEBAUTHN_RPID` | Coordinator (Go build only) | _(unset)_ | Effective domain (no scheme/port). Rust: `HELION_WEBAUTHN_RP_ID`. |
+| `HELION_WEBAUTHN_DISPLAY` | Coordinator (Go build only) | _(unset)_ | Display name shown in the browser's touch prompt. Rust: `HELION_WEBAUTHN_RP_NAME`. |
+| `HELION_WEBAUTHN_ORIGINS` | Coordinator (Go build only) | _(unset)_ | Comma-separated permitted full-origin URLs. Rust: `HELION_WEBAUTHN_RP_ORIGIN`. |
+| `HELION_WEBAUTHN_RP_ORIGIN` | Coordinator | _(unset)_ | One full-origin URL. Setting it turns WebAuthn on. |
+| `HELION_WEBAUTHN_RP_ID` | Coordinator | `localhost` | Effective domain (no scheme/port) for WebAuthn. |
+| `HELION_WEBAUTHN_RP_NAME` | Coordinator | `Helion` | Display name shown in the browser's touch prompt. |
 | `HELION_AUTH_WEBAUTHN_REQUIRED` | Coordinator | `off` | `off` / `warn` / `on`. See [security/operator-auth.md § 3](../security/operator-auth.md#3-webauthn--fido2-feature-34). |
 
 ### Audit, analytics, logs
 
 | Variable | Component | Default | Description |
 |---|---|---|---|
-| `HELION_AUDIT_TTL` | Coordinator | `90d` | Audit log TTL. `0` disables expiry. |
+| `HELION_AUDIT_TTL` | Coordinator (Go build only) | `90d` | Audit log TTL. `0` disables expiry. Fixed at 90 days in the Rust coordinator. |
 | `HELION_ANALYTICS_DSN` | Coordinator | _(unset)_ | PostgreSQL DSN; when set, enables the analytics pipeline and the `/api/analytics/*` surface. |
-| `HELION_ANALYTICS_FLUSH_MS` | Coordinator | `1000` | Sink batch-flush interval. E2E cluster pins this to `200` for snappy assertions. |
-| `HELION_ANALYTICS_PII_MODE` | Coordinator | _(unset)_ | `hash_actor` hashes JWT subjects in analytics actor columns. See [security/data-plane.md § 6](../security/data-plane.md#6-analytics-pii-mode-feature-28). |
-| `HELION_ANALYTICS_RETENTION_DAYS` | Coordinator | `0` | Retention cron over feature-28 tables (excluding `job_log_entries` and `job_log_run_entries`). `0` disables. |
+| `HELION_ANALYTICS_FLUSH_MS` | Coordinator | `500` | Sink batch-flush interval. E2E cluster pins this to `200` for snappy assertions. |
+| `HELION_ANALYTICS_PII_MODE` | Coordinator (Go build only) | _(unset)_ | `hash_actor` hashes JWT subjects in analytics actor columns. The Rust coordinator does not read it and stores them unhashed. See [security/data-plane.md § 6](../security/data-plane.md#6-analytics-pii-mode-feature-28). |
+| `HELION_ANALYTICS_RETENTION_DAYS` | Coordinator (Go build only) | `0` | Retention cron over feature-28 tables (excluding `job_log_entries` and `job_log_run_entries`). `0` disables. The Rust coordinator runs no retention cron. |
 | `HELION_LOGSTORE_RECONCILE` | Coordinator | _(unset)_ | Opt-in to the PG-confirm-then-delete Badger log reconciler. The Rust coordinator's frees a chunk that names its run only when PostgreSQL holds a row for that run written since the chunk. |
 | `HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN` | Coordinator | `5` | MinAge safety margin on the reconciler. |
 
@@ -109,7 +113,7 @@ To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order i
 | `HELION_ARTIFACTS_S3_BUCKET` | Coordinator, Node | _(unset)_ | Bucket name. |
 | `HELION_ARTIFACTS_S3_ACCESS_KEY` | Coordinator, Node | _(unset)_ | Access key. |
 | `HELION_ARTIFACTS_S3_SECRET_KEY` | Coordinator, Node | _(unset)_ | Secret key. |
-| `HELION_ARTIFACTS_S3_USE_SSL` | Coordinator, Node | `1` | `0` disables TLS for the S3 endpoint (MinIO dev). |
+| `HELION_ARTIFACTS_S3_USE_SSL` | Coordinator, Node | _(unset: off)_ | `1` uses TLS for the S3 endpoint. Set it in production; without it the program logs a warning and connects in the clear. |
 
 ### Slurm compute backend (#61)
 
@@ -134,4 +138,4 @@ To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order i
 
 | Variable | Component | Default | Description |
 |---|---|---|---|
-| `HELION_ENV_DENYLIST_EXCEPTIONS` | Coordinator | _(unset)_ | Per-node denylist overrides. See [security/runtime.md § 2](../security/runtime.md#2-dangerous-env-denylist-feature-25). |
+| `HELION_ENV_DENYLIST_EXCEPTIONS` | Coordinator (Go build only) | _(unset)_ | Per-node denylist overrides; the Rust coordinator has none. See [security/runtime.md § 2](../security/runtime.md#2-dangerous-env-denylist-feature-25). |

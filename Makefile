@@ -146,18 +146,16 @@ check-full: check test-e2e
 verify-repo:
 	./scripts/verify-repo-hygiene.sh
 
-# docker-smoke: build the coordinator container image. This catches
-# CI-only failures such as missing go.sum entries that a pristine
-# Docker module cache would hit (Dockerfile runs `go mod download`
-# against go.sum only, then `go build` — a transitive dep not in
-# go.sum fails the build). Run before pushing a dep change.
+# docker-smoke: build the coordinator container image. This catches a
+# manifest or Cargo.lock drift that the image build hits (it copies only
+# Cargo.toml, Cargo.lock, proto/ and crates/). Run before pushing a dep change.
 #
 # Uses Docker's default layer cache so the build matches CI's behaviour
 # (CI uses `cache-from: type=gha`). For a fully pristine repro, add
 # `--no-cache --pull` to the docker build command manually.
 docker-smoke:
-	@echo "==> Building Dockerfile.coordinator..."
-	docker build -f Dockerfile.coordinator -t helion-coordinator:smoke .
+	@echo "==> Building Dockerfile.coordinator-rust..."
+	docker build -f Dockerfile.coordinator-rust -t helion-coordinator:smoke .
 	@echo "==> Smoke build passed."
 
 build-all: build build-rust

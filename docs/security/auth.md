@@ -29,7 +29,7 @@ Each node has an independent token-bucket rate limiter in the coordinator.
 |---|---|
 | Default rate | 10 jobs/s per node |
 | Algorithm | Token bucket (allows short bursts up to the rate limit) |
-| Configuration | `HELION_RATE_LIMIT_RPS` environment variable |
+| Configuration | `HELION_RATE_LIMIT_RPS` environment variable (Go build only; fixed in the Rust coordinator) |
 | gRPC status on limit hit | `ResourceExhausted` |
 | Audit event | `rate_limit_hit` |
 

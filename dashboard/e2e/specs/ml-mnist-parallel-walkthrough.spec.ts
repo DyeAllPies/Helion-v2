@@ -26,10 +26,10 @@
 //
 // The pipeline shape (see examples/ml-mnist/workflow.yaml):
 //
-//   ingest   (Go)  ──┐
-//                    ├→ preprocess (Go) ──┬→ train_light (Go)  ──┐
-//                                         │                       ├→ compare (Go)
-//                                         └→ train_heavy (Rust) ──┘
+//   ingest   (go)  ──┐
+//                    ├→ preprocess (go) ──┬→ train_light (go)  ──┐
+//                                         │                       ├→ compare (go)
+//                                         └→ train_heavy (rust) ──┘
 //
 // Total wall-clock: ~70–120 s on a warm OpenML cache. The two
 // train_* jobs run in parallel so the heavy-variant's 20–30 s
@@ -321,24 +321,24 @@ test.describe('Feature 40 — MNIST parallel-heterogeneous walkthrough (video)',
     await page.waitForTimeout(PAUSE_LONG);
 
     // ──────────────────────────────────────────────────────────
-    // 3. Nodes page — both nodes healthy with the runtime labels
-    //    visible. This is the "two nodes, two runtimes" beat
+    // 3. Nodes page — three nodes healthy, with the runtime=go
+    //    and runtime=rust labels visible. This is the beat
     //    that makes the parallel-dispatch story land.
     // ──────────────────────────────────────────────────────────
     await page.click('a.nav-link >> text=Nodes');
     await expect(page).toHaveURL(/\/nodes$/);
     // Give the list a tick to populate. The iris-overlay brings
-    // up THREE nodes — two Go-runtime Python nodes (node1 =
-    // e2e-node-1, node2 = iris-node-2) and one Rust-runtime
-    // Python node (mnist-node-rust). The parallel walkthrough
-    // lands the Go jobs on either of the Go nodes (round-robin)
-    // and the heavy-training job specifically on the Rust node.
+    // up THREE Python nodes — two labelled runtime=go (node1 =
+    // e2e-node-1, node2 = iris-node-2) and one labelled
+    // runtime=rust (mnist-node-rust). The parallel walkthrough
+    // lands the runtime=go jobs on either of those two (round-robin)
+    // and the heavy-training job specifically on the third.
     // If fewer than three rows, the demo's parallel split risks
     // collapsing; ≥ 3 keeps the compare step meaningful.
     await expect(
       page.locator('table[mat-table] tr.mat-mdc-row'),
     ).toHaveCount(3, { timeout: 15_000 });
-    // Additional narrative beat: assert the rust-runtime node is
+    // Additional narrative beat: assert the runtime=rust node is
     // actually present by ID. Helps the viewer correlate the
     // Jobs page's node_id column against the Nodes page.
     await expect(
@@ -364,8 +364,8 @@ test.describe('Feature 40 — MNIST parallel-heterogeneous walkthrough (video)',
       ).toBeVisible({ timeout: 90_000 });
     }
     // Park for the LIVE CAMERA BEAT: let the viewer watch the
-    // status chips transition. train_light on Go finishes first;
-    // train_heavy keeps running on Rust. The NODE column gives
+    // status chips transition. train_light on runtime=go finishes first;
+    // train_heavy keeps running on runtime=rust. The NODE column gives
     // the viewer two different node_ids side-by-side for the
     // same workflow — that's the parallel-heterogeneous
     // orchestration money shot.

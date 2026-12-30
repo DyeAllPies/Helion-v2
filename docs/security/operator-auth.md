@@ -250,21 +250,22 @@ bearer-only via the audit log, harden them one by one, then flip to `on`.
 
 ```bash
 # Relying Party ID — the effective domain (no scheme/port).
-export HELION_WEBAUTHN_RPID=helion.example.com
+export HELION_WEBAUTHN_RP_ID=helion.example.com
 
 # Display name shown in the browser's touch prompt.
-export HELION_WEBAUTHN_DISPLAY="Helion Coordinator"
+export HELION_WEBAUTHN_RP_NAME="Helion Coordinator"
 
-# Comma-separated list of permitted full-origin URLs.
-export HELION_WEBAUTHN_ORIGINS=https://helion.example.com
+# The one permitted full-origin URL; setting it turns WebAuthn on.
+export HELION_WEBAUTHN_RP_ORIGIN=https://helion.example.com
 
 # Enforcement tier. Default off.
 export HELION_AUTH_WEBAUTHN_REQUIRED=on
 ```
 
-The first three must all be set; omitting any (including an empty
-`RPID`) disables the feature entirely — the coordinator starts fine but
-the webauthn routes stay unregistered.
+Without `HELION_WEBAUTHN_RP_ORIGIN` the coordinator starts but the
+webauthn routes stay unregistered. `_RP_ID` defaults to `localhost` and
+`_RP_NAME` to `Helion`. The Go build names these `HELION_WEBAUTHN_RPID`,
+`_DISPLAY` and `_ORIGINS`, and needs `_RPID` and `_ORIGINS` both.
 
 ### Storage
 

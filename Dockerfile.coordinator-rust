@@ -2,9 +2,8 @@
 # Dockerfile.coordinator-rust
 #
 # Fully-Rust coordinator image: crates/helion-coordinator, no Go process.
-# Used by docker-compose.rust-e2e.yml for #121's full-Rust cluster smoke
-# test (dashboard/E2E parity with the Go coordinator is not yet complete —
-# see that compose file's header comment for what's covered).
+# The published helion-coordinator image (cd.yml). Used by
+# docker-compose.yml and docker-compose.rust-e2e.yml.
 #
 # cargo-chef splits dependency compilation into its own Docker layer (the
 # "cook" step) keyed on the dependency recipe, not the crate source — so

@@ -9,9 +9,9 @@ The parallel-training demo (see compare.py) runs this script twice
 in the same workflow. Feature 43 gives the two runs intentionally
 asymmetric inputs:
 
-  - light variant — 1 000 train rows × max_iter=50 on the Go-runtime
+  - light variant — 1 000 train rows × max_iter=50 on a runtime=go
     node (fast, ~1–2 s fit, noisy baseline).
-  - heavy variant — 20 000 train rows × max_iter=400 on the Rust-runtime
+  - heavy variant — 20 000 train rows × max_iter=400 on the runtime=rust
     node (real work, ~30–60 s fit, firm accuracy).
 
 The `variant` tag in metrics.json lets compare.py render a clear A/B

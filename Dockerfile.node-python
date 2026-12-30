@@ -1,27 +1,26 @@
 # Dockerfile.node-python
 #
-# Node image for the ML-pipeline demos (feature 19 iris + feature 21
-# MNIST). Runs the same helion-node agent as Dockerfile.node but with
-# Python 3.11 and the shared pipeline pip deps pre-installed so
-# subprocess jobs can exec `python ingest.py` etc. and `uvicorn
-# serve:app`.
+# Node image for the ML-pipeline demos (iris and MNIST). The same Rust
+# node agent and runtime as Dockerfile.node-full-rust, on python:3.11-slim
+# with the shared pipeline pip deps pre-installed so jobs can exec
+# `python ingest.py` and `uvicorn serve:app`.
 #
-# The standard Dockerfile.node is alpine + a stripped Go binary (no
-# Python, ~30 MiB). Adding sklearn + pandas + pyarrow pulls ~300 MiB
-# of wheels, so this image is intentionally separate — operators who
-# don't run ML jobs keep the small image.
+# sklearn + pandas + pyarrow add ~300 MiB of wheels, so this image is kept
+# separate: operators who don't run ML jobs keep the small one.
 #
-# Built by docker-compose.iris.yml on top of the standard compose so
-# the analytics + minio profiles still apply. (The overlay name still
-# says "iris" because it predates the MNIST demo; the overlay covers
-# both.)
+# Built by docker-compose.iris.yml on top of the standard compose so the
+# analytics + minio profiles still apply. (The overlay name says "iris"
+# because it predates the MNIST demo; it covers both.) The builder stage is
+# the same as Dockerfile.node-full-rust's, so the layers are shared.
 
-FROM golang:1.26-alpine AS go-builder
-WORKDIR /app
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o /helion-node ./cmd/helion-node
+FROM rust:1-bookworm AS builder
+RUN apt-get update -y && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY proto/ ./proto/
+COPY crates/ ./crates/
+RUN cargo build --release -p helion-node -p helion-runtime
 
 FROM python:3.11-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -43,9 +42,9 @@ RUN pip install --no-cache-dir -r /tmp/iris-requirements.txt
 # directory is the Stager workdir, not /app/ml-*, so relative
 # `python foo.py` wouldn't find them). Service jobs use
 # `uvicorn serve:app` with PYTHONPATH set per-job via the job's env
-# block — NOT from this ENV directive — because the Go runtime
-# builds the subprocess env from req.Env only, not from the node's
-# env. The ENV below is kept as documentation / host-debug hint.
+# block, NOT from this ENV directive: the runtime builds the job's
+# env from the request only, not from the node's env. The ENV below
+# is kept as documentation / host-debug hint.
 COPY examples/ml-iris/ingest.py      /app/ml-iris/ingest.py
 COPY examples/ml-iris/preprocess.py  /app/ml-iris/preprocess.py
 COPY examples/ml-iris/train.py       /app/ml-iris/train.py
@@ -60,18 +59,24 @@ COPY examples/ml-mnist/compare.py    /app/ml-mnist/compare.py
 COPY examples/ml-mnist/serve.py      /app/ml-mnist/serve.py
 ENV PYTHONPATH=/app/ml-iris:/app/ml-mnist
 
-# UID/GID must match Dockerfile.coordinator (alpine adduser -S
-# allocates helion=100:101) so the shared /app/state named volume
-# is readable by both containers. Without this alignment the
-# coordinator's first BadgerDB write fails with "permission denied"
-# because the node (debian useradd -r defaults to 999) created the
-# volume mountpoint first.
+# The uid and gid are the same in every image that shares /app/state,
+# or the container that starts second cannot write there.
 RUN groupadd -g 101 helion && useradd -u 100 -g 101 -M helion
-COPY --from=go-builder /helion-node /usr/local/bin/helion-node
 
-RUN mkdir -p /app/state /app/artifacts && chown helion:helion /app/state /app/artifacts
+COPY --from=builder /build/target/release/helion-node /usr/local/bin/helion-node
+COPY --from=builder /build/target/release/helion-runtime /usr/local/bin/helion-runtime
+COPY scripts/entrypoint-node-full-rust.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+RUN mkdir -p /run/helion /app/state /app/artifacts && chown helion:helion /run/helion /app/state /app/artifacts
+
 USER helion
 EXPOSE 8080
+
+ENV HELION_RUNTIME_SOCKET=/run/helion/runtime.sock
+ENV RUST_LOG=info
+
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
   CMD nc -z localhost "${PORT:-8080}" || exit 1
-ENTRYPOINT ["/usr/local/bin/helion-node"]
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

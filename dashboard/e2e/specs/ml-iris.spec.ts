@@ -36,7 +36,7 @@
 //   docker-compose.yml + docker-compose.e2e.yml + docker-compose.iris.yml
 //     with COMPOSE_PROFILES=analytics,ml
 //
-// The iris.yml overlay swaps both nodes to the Python-capable
+// The iris.yml overlay swaps node1 and node2 to the Python-capable
 // image (Dockerfile.node-python); without it the iris workflow
 // jobs fail with `python: command not found`. The CI wiring in
 // .github/workflows/ci.yml's e2e-iris-ui job applies all three
@@ -181,9 +181,8 @@ async function submitIrisWorkflow(token: string): Promise<void> {
       // [dispatched_at, finished_at] intervals even though both
       // complete in well under a second.
       //
-      // runtime=go pins both to the Go-runtime Python nodes
-      // (iris overlay also ships a Rust node for MNIST that
-      // can't run iris's python-based jobs without PATH in env).
+      // runtime=go is a scheduling label that pins both to node1
+      // and node2 (the third node is left to MNIST).
       {
         name: 'train',
         command: 'python',
@@ -301,7 +300,7 @@ async function submitServeJob(token: string): Promise<void> {
     env: { PYTHONPATH: '/app/ml-iris' },
     inputs: [{ name: 'MODEL', uri: modelURI, local_path: 'model.joblib' }],
     service: { port: 8000, health_path: '/healthz', health_initial_ms: 2000 },
-    // uvicorn needs Python — pin to the Go runtime. Workflow jobs in
+    // Pin to the runtime=go label (node1, node2). Workflow jobs in
     // this spec already carry the same selector.
     node_selector: { runtime: 'go' },
   };

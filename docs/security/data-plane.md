@@ -40,7 +40,8 @@ log. Design invariant: never updated, never deleted in normal operation.
 ### Storage
 
 - Key: `audit:{timestamp_nanos}:{event_id}` — time-ordered
-- Default TTL: 90 days; set `HELION_AUDIT_TTL=0` to disable expiry
+- Default TTL: 90 days; set `HELION_AUDIT_TTL=0` to disable expiry (Go build
+  only; fixed in the Rust coordinator)
 - Never updated, never deleted in normal operation
 
 ### Query API
@@ -284,8 +285,8 @@ chunks are lost — same as pre-28.
 
 | Threat | Mitigation |
 |---|---|
-| Analytics database compromised; attacker reads JWT subjects out of a PG dump | `HELION_ANALYTICS_PII_MODE=hash_actor` writes `sha256(salt \|\| actor)` into every analytics `actor` column. Dashboards still group by hash; audit log remains authoritative for accountability. |
-| Analytics database fills indefinitely | `HELION_ANALYTICS_RETENTION_DAYS` default 0 (disabled) because PG is the intended long-term store. Operators set a positive value to enable the cron; every feature-28 table is pruned EXCEPT `job_log_entries` and `job_log_run_entries` (see § 5). Audit log in BadgerDB is untouched regardless. |
+| Analytics database compromised; attacker reads JWT subjects out of a PG dump | `HELION_ANALYTICS_PII_MODE=hash_actor` writes `sha256(salt \|\| actor)` into every analytics `actor` column (Go build only). Dashboards still group by hash; audit log remains authoritative for accountability. |
+| Analytics database fills indefinitely | `HELION_ANALYTICS_RETENTION_DAYS` default 0 (disabled) because PG is the intended long-term store (Go build only). Operators set a positive value to enable the cron; every feature-28 table is pruned EXCEPT `job_log_entries` and `job_log_run_entries` (see § 5). Audit log in BadgerDB is untouched regardless. |
 | Secret env values sneak into analytics tables | `submission_history` stores only `resource_id` (a ULID), never the submit body. Command/args/env live in the audit log under the matching `job_id`. Feature 26's redaction applies to the audit store too — an analytics dump is never a secret-exposure event. |
 
 ## 7. ML artifact attestation (features 12, 13)

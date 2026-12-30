@@ -10,9 +10,8 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  # The Go job stays while a shipped image builds Go: Dockerfile.coordinator and
-  # Dockerfile.node (docker-compose.yml, cd.yml) and the agent in the Python node
-  # images. Remove it when none does.
+  # The Go job stays while the Go source is in the tree. No shipped image builds
+  # it; removing the source (and this job) is #122.
   # ── Go: build, lint, test, coverage ──────────────────────────────────────────
   build:
     name: Go — build, lint, test
@@ -538,8 +537,8 @@ jobs:
   #      Services chip=READY. Proves the frontend renders what the
   #      backend produced.
   #
-  # Both layers ride the same cluster (coordinator + 2 Python-capable
-  # iris nodes + MinIO + Postgres). The REST harness keeps the cluster
+  # Both layers ride the same cluster (coordinator + 3 Python-capable
+  # nodes + MinIO + Postgres). The REST harness keeps the cluster
   # up (IRIS_SKIP_TEARDOWN=1) so the Playwright run reuses its state;
   # a final `docker compose down -v` step tears down regardless of
   # pass/fail. This halves the overall CI time vs. running the two
@@ -628,8 +627,8 @@ jobs:
   #     train_heavy, different runtimes, overlapping
   #     [dispatched_at, finished_at] intervals asserted.
   #   - Heterogeneous scheduling (feature 21): jobs pinned by
-  #     runtime=go|rust selector; iris-node-2 (Go Python) and
-  #     mnist-node-rust (Rust Python) both light up.
+  #     runtime=go|rust selector (scheduling labels only);
+  #     iris-node-2 (go) and mnist-node-rust (rust) both light up.
   #   - Workflow-level analytics (feature 40 + 40b + 40c):
   #     workflow_outcomes row with job_count=5 / duration_ms /
   #     tags round-trip via /api/analytics/ml-runs.
@@ -637,7 +636,7 @@ jobs:
   #     heavy=20000 rows; observable wall-clock gap.
   #
   # Runs on the same iris overlay the iris job uses (coordinator +
-  # 2 Go-Python nodes + 1 Rust-Python node + MinIO + Postgres).
+  # 3 Rust nodes on the node-python image + MinIO + Postgres).
   # Takes ~2 minutes of cluster time on CI for the full walkthrough.
   # Chained AFTER e2e-iris in the same tier-2 branch (branch A):
   # iris is the quicker minimum-ML gate; if it's red the longer
@@ -664,22 +663,19 @@ jobs:
         run: pip install pyyaml
 
       - name: Build + start iris-overlay cluster
-        # The MNIST walkthrough needs BOTH node-python and
-        # node-python-rust images (pipeline fork pins train_light
-        # to runtime=go + train_heavy to runtime=rust). The iris
-        # overlay ships both.
+        # All three nodes use the node-python image. The pipeline
+        # fork pins train_light to the runtime=go label and
+        # train_heavy to runtime=rust; the iris overlay sets both.
         run: |
           mkdir -p state logs
           chmod 777 state logs
           docker compose -f docker-compose.yml -f docker-compose.e2e.yml -f docker-compose.iris.yml up -d --build
 
       - name: Wait for nodes healthy
-        # The coordinator's healthcheck is disabled in the e2e
-        # overlay (feature 39 — plain-HTTP HEALTHCHECK incompatible
-        # with TLS-on REST). So we gate on the THREE node containers
-        # reporting 'healthy' instead. Nodes only become healthy
-        # after they register with the coordinator over gRPC+mTLS,
-        # so node-healthy implies coordinator-reachable.
+        # The coordinator's healthcheck is a TCP probe of the gRPC port.
+        # We gate on the THREE node containers reporting 'healthy': a node
+        # only becomes healthy after it registers with the coordinator over
+        # gRPC+mTLS, so node-healthy implies coordinator-reachable.
         run: |
           for i in $(seq 1 60); do
             HEALTHY=$(docker compose -p helion-v2-e2e ps --format json 2>/dev/null \
@@ -792,7 +788,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.coordinator
+          file: Dockerfile.coordinator-rust
           push: false
           load: true
           tags: helion-coordinator:${{ github.sha }}
@@ -825,7 +821,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.coordinator
+          file: Dockerfile.coordinator-rust
           push: false
           tags: helion-coordinator:${{ github.sha }}
           cache-from: type=gha
@@ -835,7 +831,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.node
+          file: Dockerfile.node-full-rust
           push: false
           tags: helion-node:${{ github.sha }}
           cache-from: type=gha

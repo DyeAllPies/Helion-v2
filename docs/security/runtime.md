@@ -76,7 +76,8 @@ regex-matching error strings.
 
 For legitimate needs (e.g. a dedicated GPU node pool that needs
 `LD_LIBRARY_PATH` for CUDA dlopen), the coordinator accepts a whitelist
-via `HELION_ENV_DENYLIST_EXCEPTIONS` at startup:
+via `HELION_ENV_DENYLIST_EXCEPTIONS` at startup (Go build only: the Rust
+coordinator does not read it, so it has no overrides):
 
 ```
 HELION_ENV_DENYLIST_EXCEPTIONS=role=gpu:LD_LIBRARY_PATH
@@ -339,5 +340,5 @@ also off under `HELION_RUNTIME_SECCOMP=off`.
   may touch.
 - `stat`: by the kernel's Landlock documentation it is not governed, so a job
   can still read the size, owner and times of a path it may not open.
-- `HELION_RUNTIME=go`: the Go runtime runs jobs with no sandbox, so a node's
+- `HELION_RUNTIME=go` (Go build only): the Go runtime runs jobs with no sandbox, so a node's
   key there is only as safe as the jobs it runs.

@@ -1,0 +1,79 @@
+> **Audience:** operators
+> **Scope:** Upgrading from the Go coordinator and node images to the Rust ones.
+> **Depth:** runbook
+
+# Upgrading to the Rust images
+
+## Images and state
+
+- Image names and tags are unchanged (`helion-coordinator`, `helion-node`).
+  They now hold Rust programs on Debian bookworm; they were static Go programs
+  on alpine. There is no `apk` or `wget` now; `nc` is there.
+- **State is not migrated.** The Rust coordinator does not read the Go one's
+  BadgerDB: it keeps one redb directory per subsystem under `HELION_DB_PATH`.
+  Jobs, workflows, the registry, the audit log, tokens and the CA start empty.
+  Back up the old volume first.
+- **Ownership.** The Go images already ran as uid 100, gid 101, so their
+  volumes need no `chown`. A volume written by an earlier Rust image belongs to
+  999:999 and needs `chown -R 100:101`. On Linux, a bind-mounted `./state` and
+  `./logs` must be writable by 100:101.
+
+## REST and enrolment
+
+- REST is served over TLS by default, with the client-certificate tier `warn`.
+  `HELION_REST_CLIENT_CERT_REQUIRED=off` gives plain HTTP. `HELION_REST_TLS` is
+  ignored.
+- Nodes need `HELION_NODE_JOIN_TOKEN` (the same value as on the coordinator)
+  and `HELION_CA_CERT` (the coordinator's `HELION_CA_FILE`), and
+  `HELION_NODE_IDENTITY_FILE` to survive a restart. Without
+  `HELION_SECRETSTORE_KEK` the CA is new at every coordinator start, so restart
+  the nodes after it. See
+  [node enrolment](../security/node-enrolment.md).
+- A node id is letters, digits and `-`, at most 63 characters, not ending in
+  `-` and not all digits. A Go-style `host:port` id is refused.
+  `HELION_NODE_ADDR` still works; `HELION_ADVERTISE_ADDRESS` wins over it.
+  `HELION_RUNTIME` is ignored: the runtime is always the Rust one.
+  `HELION_ALLOW_ISOLATION` is not read.
+- A node's identity file lives in its container. A node container recreated
+  while the coordinator keeps running is refused, because its id is known,
+  until an operator calls `POST /admin/nodes/{id}/forget` or, without a KEK,
+  restarts the coordinator.
+
+## Jobs
+
+- The seccomp filter and the Landlock sandbox are on by default (Linux 5.13+).
+  See `HELION_RUNTIME_SECCOMP` and `HELION_RUNTIME_SANDBOX*` in
+  [security/runtime.md](../security/runtime.md).
+- A job with resource limits is refused without a writable cgroup v2
+  hierarchy; `HELION_RUNTIME_LIMITS=best-effort` runs it without them.
+- The default job timeout is 1800 s. `HELION_DEFAULT_TIMEOUT_SEC` (Go default
+  300 s) is ignored.
+- `HELION_ALLOWED_COMMANDS` stops the node at start.
+- A job no longer inherits the node's environment. The Go node passed its own
+  to a job that set no env.
+- A node with no `HELION_ARTIFACTS_BACKEND` stages artifacts on its own local
+  disk; the Go node refused such jobs. `HELION_NO_STAGING=true` restores the
+  refusal.
+- **GPU.** There is no CUDA image variant. The node counts GPUs with
+  `nvidia-smi` or takes `HELION_TOTAL_GPUS`. GPU jobs under seccomp and
+  Landlock are not verified.
+
+## Coordinator settings
+
+- `HELION_WEBAUTHN_RPID`, `_ORIGINS` and `_DISPLAY` are now
+  `HELION_WEBAUTHN_RP_ID`, `HELION_WEBAUTHN_RP_ORIGIN` (one origin) and
+  `HELION_WEBAUTHN_RP_NAME`.
+- `HELION_EXTRA_SANS` stops startup.
+- `HELION_RATE_LIMIT_RPS` is not read.
+- `HELION_SCHEDULER=resource-aware` is refused.
+- `HELION_ANALYTICS_PII_MODE` is not read: analytics stores actors unhashed.
+- `HELION_ANALYTICS_RETENTION_DAYS` is not read: no retention cron runs.
+- `HELION_AUDIT_TTL` is not read: audit events expire after 90 days.
+- `HELION_CA_CERT_TTL_DAYS` is not read: the CA lasts 730 days.
+- `HELION_NODE_CERT_TTL_HOURS` is not read: node certificates last 24 hours.
+- `HELION_ENV_DENYLIST_EXCEPTIONS` is not read: there are no overrides.
+
+## Kubernetes
+
+`deploy/helm` is scaffolding and has not been adapted to these images: the node
+pod needs a writable `/run/helion`, a CA file, a join token and a node id.

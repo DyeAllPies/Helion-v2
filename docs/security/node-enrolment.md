@@ -39,7 +39,7 @@ enrolment, the node record and the certificate pin, and closes a live
 heartbeat stream; the node then enrols again with the join token. It does
 not invalidate an earlier certificate: that certificate is accepted again
 once the id is enrolled again, until it expires
-(`HELION_NODE_CERT_TTL_HOURS`, 24 by default). A node whose key may be
+(24 hours; `HELION_NODE_CERT_TTL_HOURS` is Go build only). A node whose key may be
 stolen is revoked, never forgotten; a revoked id cannot be reused.
 
 **Revocation that cannot be saved.** If the revocation cannot be saved,
@@ -59,11 +59,11 @@ step. A volume or host folder written by an earlier Rust image belongs to
 user. The Rust runtime's job sandbox
 ([runtime.md § 6](runtime.md#6-job-filesystem-sandbox-225)) is what keeps the
 identity file and the coordinator's root token from it. With
-`HELION_RUNTIME_SANDBOX=off`, or with `HELION_RUNTIME=go`, a job can read the
+`HELION_RUNTIME_SANDBOX=off`, or with `HELION_RUNTIME=go` (Go build only), a job can read the
 node's key. The tests for the sandbox's filesystem refusals have run in the
 Debian 12 container; the signal and socket refusal has not been run.
 
 **Go build.** It has the same gap: `internal/grpcserver/handlers.go` trusts
 `req.NodeId`, and `RequireAnyClientCert` in `internal/pqcrypto/ca.go` verifies
-no chain (#224). A Go node cannot send the join token, so
-`docker-compose.iris.yml` sets `HELION_ALLOW_OPEN_REGISTRATION=1`.
+no chain (#224). A Go node cannot send the join token, so a coordinator admits
+one only with `HELION_ALLOW_OPEN_REGISTRATION=1`; no compose file here sets it.

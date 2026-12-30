@@ -4,16 +4,17 @@
 # the orchestrator in a single run:
 #
 #   ingest       ─┐
-#                 ├→ preprocess ─┬→ train_light (Go)  ─┐
-#                                │                      ├→ compare (Go)
-#                                └→ train_heavy (Rust) ─┘
+#                 ├→ preprocess ─┬→ train_light (go)  ─┐
+#                                │                      ├→ compare (go)
+#                                └→ train_heavy (rust) ─┘
+#   (go) and (rust) are the runtime label a step selects.
 #
 # - ingest + preprocess are the cheap orchestration steps, both on
-#   Go-runtime nodes (node_selector: {runtime: go}).
-# - train_light + train_heavy run in PARALLEL on different runtime
+#   nodes labelled runtime=go (node_selector: {runtime: go}).
+# - train_light + train_heavy run in PARALLEL on differently labelled
 #   nodes with intentionally asymmetric input sizes (feature 43):
-#   light on Go trains on 1 000 rows × 50 iters (~1–2 s fit) while
-#   heavy on Rust trains on 20 000 rows × 400 iters (~30–60 s fit).
+#   light on runtime=go trains on 1 000 rows × 50 iters (~1–2 s fit) while
+#   heavy on runtime=rust trains on 20 000 rows × 400 iters (~30–60 s fit).
 #   The Jobs page shows both with DIFFERENT node_id columns at the
 #   same moment — that's the heterogeneous-dispatch visual. The
 #   wide wall-clock gap makes the "heavy is doing real work" beat
@@ -35,9 +36,9 @@
 # confirms the run" beat of the demo.
 #
 # Heterogeneous scheduling (feature 21): each job declares a
-# `node_selector: { runtime: <go|rust> }` label. The Rust runtime
-# subprocess runs with env_clear() so PATH is injected explicitly
-# below (submit.py does the same for the top-level API submit).
+# `node_selector: { runtime: <go|rust> }` label. These are only
+# scheduling labels: every node runs the Rust agent and runtime.
+# submit.py adds HELION_* variables and a PATH to each job's env.
 
 id: mnist-wf-1
 name: mnist-parallel-heterogeneous
@@ -88,8 +89,8 @@ jobs:
   # ── Parallel training (feature 21 heterogeneous dispatch) ─────
   #
   # Both train_* jobs depend ONLY on preprocess, so the scheduler
-  # dispatches them concurrently. The runtime split lands light
-  # on Go and heavy on Rust, which the Jobs page renders with
+  # dispatches them concurrently. The runtime labels put light
+  # on runtime=go and heavy on runtime=rust, which the Jobs page renders with
   # different node_id + runtime columns side-by-side.
   - name: train_light
     command: python

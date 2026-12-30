@@ -66,10 +66,10 @@ On the node(s) that will run the workflow jobs:
 
 For the local Docker-Compose run, this repo ships
 [`Dockerfile.node-python`](../../Dockerfile.node-python) (Python +
-iris deps pre-baked) and [`docker-compose.iris.yml`](../../docker-compose.iris.yml)
-(overlay that swaps both nodes to that image and injects the
-coordinator-side credentials). See the updated "Running it" section
-below.
+iris deps pre-baked, on the Rust node agent and runtime) and
+[`docker-compose.iris.yml`](../../docker-compose.iris.yml)
+(overlay that swaps both nodes to that image and adds a third one). See
+the "Running it" section below.
 
 ---
 
@@ -86,10 +86,11 @@ below.
      up -d --build
    ```
 
-   The three-file overlay gives you: coordinator + 2 Python-capable
+   The three-file overlay gives you: coordinator + 3 Python-capable
    nodes + MinIO (S3 artifact store) + Postgres (analytics sink),
-   with a root token written to the shared `/app/state/root-token`
-   and injected into each node's env.
+   with a root token written to the shared `/app/state/root-token`.
+   `submit.py` uses the token you export to mint a 1-hour admin token
+   and puts that one into each job's env.
 
 2. **Export environment.**
 
@@ -259,15 +260,13 @@ the live cluster, and a final `docker compose down -v` tears
 down on both pass and failure paths. Running them in the same
 job halves CI time vs. two separate cluster stands.
 
-### Rust runtime (deferred)
+### Runtime
 
-The Rust runtime (`Dockerfile.node-rust`) uses cgroup v2 + seccomp-bpf
-for process isolation — both Linux-only. On Windows or macOS Docker
-Desktop the Rust node fails at startup with a cgroup mount error, so
-the iris demo is pinned to the Go runtime (`Dockerfile.node-python`
-extends `golang:1.26-alpine`'s builder plus a `python:3.11-slim`
-final stage). A Rust-runtime-on-Linux variant of this harness is a
-future enhancement; CI would gate it on `uname -s = Linux`.
+The node images are the Rust node agent plus the Rust runtime. The labels
+`runtime=go` and `runtime=rust` in the overlay are only scheduling labels that
+the walkthroughs select on. The demo nodes run with seccomp off
+(`HELION_RUNTIME_SECCOMP=off`) for CPython and sklearn; the Landlock sandbox
+stays on.
 
 ## Token scoping
 
@@ -319,12 +318,11 @@ injected instead, and a warning is logged.
    up the concrete URI via `curl` and pasting it into the submit.
    A proper fix is a small resolver addition — likely filed as a
    deferred issue on the Helion project board after first use.
-2. **Node image doesn't ship Python.** The local Docker-Compose
-   `Dockerfile.node` builds a minimal Go binary; running Python
-   jobs needs a different base image. This is a per-cluster
-   operator choice (Python 3.11 + `pip install -r requirements.txt`
-   at build time) rather than something the example can ship on
-   its own.
+2. **The default node image doesn't ship Python.** The base Docker-Compose
+   nodes (`Dockerfile.node-full-rust`) hold only the Rust agent and runtime;
+   running Python jobs needs a different base image such as
+   `Dockerfile.node-python`. This is a per-cluster operator choice (Python
+   3.11 + `pip install -r requirements.txt` at build time).
 3. **Iris CSV mirror availability.** `ingest.py` pulls from the
    `scikit-learn` GitHub raw URL. If that URL ever moves, edit
    `IRIS_URL` in `ingest.py`. A more robust alternative is to

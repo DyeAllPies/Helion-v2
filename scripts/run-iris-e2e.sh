@@ -5,7 +5,7 @@
 # pipeline against a fresh docker-compose cluster and asserts every
 # checkpoint on the spec's six-item acceptance list:
 #
-#   1. cluster comes up clean (coordinator + 2 Python nodes healthy)
+#   1. cluster comes up clean (coordinator + at least 2 Python nodes healthy)
 #   2. submit.py returns 201 with the workflow ID
 #   3. workflow reaches `completed` with zero ml.resolve_failed events
 #   4. /api/datasets has iris/v1; /api/models has iris-logreg/v1
@@ -28,13 +28,8 @@
 #              cluster logs are dumped before teardown so CI
 #              surfaces them.
 #
-# Rust runtime: feature 19 currently targets the Go runtime only.
-# The Rust runtime (Dockerfile.node-rust) uses cgroup v2 + seccomp
-# which are Linux-only; running it on Windows or macOS Docker
-# Desktop fails at startup with a cgroup mount error. A Rust-runtime
-# variant of this harness is sketched in the companion file
-# scripts/run-iris-e2e-rust.sh (Linux-gated); CI should gate that
-# on `uname -s = Linux`.
+# The nodes are the Rust node agent and runtime; `runtime=go` in the overlay
+# is only a scheduling label.
 
 set -euo pipefail
 

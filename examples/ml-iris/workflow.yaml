@@ -25,13 +25,10 @@
 # the workflow_outcomes row in PostgreSQL analytics. The CI E2E
 # spec asserts the tags round-trip.
 #
-# Every job pins node_selector: { runtime: go } because the iris
-# demo is single-runtime (see docker-compose.iris.yml line 11).
-# The iris overlay adds a Rust-runtime node for the MNIST walk-
-# through; without this selector the scheduler's round-robin could
-# land an iris job on the Rust node, where env_clear() strips PATH
-# and `python` exec fails. The node_selector makes the
-# single-runtime invariant load-bearing.
+# Every job pins node_selector: { runtime: go }. It is only a
+# scheduling label (see docker-compose.iris.yml): it keeps the iris
+# jobs on node1 and node2, and the third node, labelled
+# runtime=rust, free for the MNIST walkthrough.
 #
 # The coordinator's dispatch-time resolver rewrites each
 # `from: <upstream>.<NAME>` reference into a concrete artifact URI
@@ -101,8 +98,8 @@ jobs:
   # since register.py still owns the iris-logreg/v1 entry. The CI
   # spec asserts train and baseline have overlapping
   # [dispatched_at, finished_at] intervals to prove parallel
-  # dispatch works end-to-end. Lands on a DIFFERENT Go node than
-  # `train` via round-robin (there are two Go nodes in the iris
+  # dispatch works end-to-end. Lands on a DIFFERENT node than
+  # `train` via round-robin (two nodes carry runtime=go in the iris
   # overlay) so the overlap is genuinely parallel per-node too.
   - name: baseline
     command: python

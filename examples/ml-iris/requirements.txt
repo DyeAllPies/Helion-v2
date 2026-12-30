@@ -19,7 +19,8 @@
 # ML plumbing. If a dep floats out of ABI compatibility, pin here
 # before debugging Helion.
 
-pandas>=2.0
+# Below 3: scikit-learn 1.9.1's OpenML loader fails on pandas 3.
+pandas>=2.0,<3
 pyarrow>=14.0
 scikit-learn>=1.3
 joblib>=1.3

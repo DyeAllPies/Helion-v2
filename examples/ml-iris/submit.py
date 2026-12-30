@@ -152,7 +152,7 @@ def _inject_api_env(spec: dict, api_url: str, token: str) -> None:
     """Inject HELION_API_URL + HELION_TOKEN + HELION_CA_FILE into
     every workflow job's env block so in-workflow scripts
     (register.py) can POST back to the coordinator over TLS. The
-    Go runtime does not forward node-agent env to subprocess jobs —
+    runtime does not forward node-agent env to subprocess jobs —
     only the job spec's declared env reaches them — so the
     submitter owns credential plumbing.
 
@@ -229,13 +229,9 @@ def _serve_job_body(model_name: str, model_version: str) -> dict:
             "health_path": "/healthz",
             "health_initial_ms": 2000,
         },
-        # Pin to the Go runtime: the iris serve job runs `uvicorn`, which
-        # needs Python on the node. The mnist iris overlay also wires a
-        # Rust-runtime node for MNIST parallel-train walk-throughs; that
-        # node has no Python and the Rust runtime env_clear()'s PATH, so
-        # a serve job landing there fails with exec error. The workflow
-        # jobs (preprocess/train/eval/register) pin the same selector —
-        # see examples/ml-iris/workflow.yaml line 28.
+        # `runtime=go` is only a scheduling label: the iris overlay puts it
+        # on node1 and node2. The workflow jobs pin the same selector, see
+        # examples/ml-iris/workflow.yaml.
         "node_selector": {"runtime": "go"},
     }
 

@@ -42,6 +42,20 @@ jobs:
       - name: go test (race detector)
         run: go test -race -count=1 ./...
 
+      # The published images are Rust, so the release gate tests Rust.
+      - name: Install protoc
+        run: sudo apt-get update -y && sudo apt-get install -y protobuf-compiler libprotobuf-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo test (workspace)
+        # Keeps target/ small enough for the runner.
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo test --workspace --locked
+
   # ── 2. Build & push images ─────────────────────────────────────────────────
   # Builds coordinator and node images in parallel and pushes to Docker Hub
   # tagged with both the semver tag and latest.
@@ -72,7 +86,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.coordinator
+          file: Dockerfile.coordinator-rust
           push: true
           tags: |
             ${{ env.COORDINATOR_IMAGE }}:${{ steps.version.outputs.tag }}
@@ -84,7 +98,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.node
+          file: Dockerfile.node-full-rust
           push: true
           tags: |
             ${{ env.NODE_IMAGE }}:${{ steps.version.outputs.tag }}

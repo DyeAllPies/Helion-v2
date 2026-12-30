@@ -1,9 +1,8 @@
 # Dockerfile.node-full-rust
 #
 # Fully-Rust node image: crates/helion-node + crates/helion-runtime, no Go
-# process anywhere. Distinct from Dockerfile.node-rust, which pairs the Go
-# node agent with the Rust runtime — this one exercises the Rust node
-# agent's own gRPC/mTLS/heartbeat path. Used by docker-compose.rust-e2e.yml.
+# process anywhere. The published helion-node image (cd.yml). Used by
+# docker-compose.yml and docker-compose.rust-e2e.yml.
 
 FROM rust:1-bookworm AS builder
 RUN apt-get update -y && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \

@@ -7,7 +7,7 @@ services:
   coordinator:
     build:
       context: .
-      dockerfile: Dockerfile.coordinator
+      dockerfile: Dockerfile.coordinator-rust
     container_name: helion-coordinator
     ports:
       - "127.0.0.1:9090:9090"
@@ -18,21 +18,30 @@ services:
       - ./logs:/app/logs
     environment:
       - HELION_SCHEDULER=roundrobin
+      - HELION_DB_PATH=/app/state/db
+      - HELION_TOKEN_FILE=/app/state/root-token
+      - HELION_CA_FILE=/app/state/ca.pem
+      # A new node is admitted by this token, set on the coordinator and on
+      # each node. The default is for local development only; use 32+
+      # characters (`openssl rand -hex 32`).
+      - HELION_NODE_JOIN_TOKEN=${HELION_NODE_JOIN_TOKEN:-helion-local-dev-join-token-0123456789abcdef}
       # Set HELION_ANALYTICS_DSN to enable the analytics pipeline.
       # Uncomment (or use --profile analytics) to connect to the analytics-db:
       # - HELION_ANALYTICS_DSN=postgres://helion:secret@analytics-db:5432/helion_analytics?sslmode=disable
     restart: "no"
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/healthz"]
-      interval: 10s
+      # The gRPC port binds after the CA file is written, so a node that
+      # waits for healthy does not read a stale ca.pem.
+      test: ["CMD", "nc", "-z", "127.0.0.1", "9090"]
+      interval: 3s
       timeout: 3s
-      retries: 3
-      start_period: 5s
+      retries: 20
+      start_period: 3s
 
   node1:
     build:
       context: .
-      dockerfile: Dockerfile.node
+      dockerfile: Dockerfile.node-full-rust
     container_name: helion-node-1
     networks:
       - helion-net
@@ -41,17 +50,23 @@ services:
       - ./logs:/app/logs
     environment:
       - PORT=8080
+      - HELION_NODE_ID=helion-node-1
       - HELION_COORDINATOR=coordinator:9090
-      - HELION_ALLOW_ISOLATION=false
+      - HELION_ADVERTISE_ADDRESS=node1:8080
+      - HELION_CA_CERT=/app/state/ca.pem
+      # The identity file holds the node's private key: keep it in the node's
+      # own container filesystem, never on the volume shared with other nodes.
+      - HELION_NODE_IDENTITY_FILE=/run/helion/node-identity.pem
+      - HELION_NODE_JOIN_TOKEN=${HELION_NODE_JOIN_TOKEN:-helion-local-dev-join-token-0123456789abcdef}
     depends_on:
       coordinator:
-        condition: service_started
+        condition: service_healthy
     restart: "no"
 
   node2:
     build:
       context: .
-      dockerfile: Dockerfile.node
+      dockerfile: Dockerfile.node-full-rust
     container_name: helion-node-2
     networks:
       - helion-net
@@ -60,11 +75,17 @@ services:
       - ./logs:/app/logs
     environment:
       - PORT=8081
+      - HELION_NODE_ID=helion-node-2
       - HELION_COORDINATOR=coordinator:9090
-      - HELION_ALLOW_ISOLATION=false
+      - HELION_ADVERTISE_ADDRESS=node2:8081
+      - HELION_CA_CERT=/app/state/ca.pem
+      # The identity file holds the node's private key: keep it in the node's
+      # own container filesystem, never on the volume shared with other nodes.
+      - HELION_NODE_IDENTITY_FILE=/run/helion/node-identity.pem
+      - HELION_NODE_JOIN_TOKEN=${HELION_NODE_JOIN_TOKEN:-helion-local-dev-join-token-0123456789abcdef}
     depends_on:
       coordinator:
-        condition: service_started
+        condition: service_healthy
     restart: "no"
 
   # ── Analytics PostgreSQL (opt-in) ──────────────────────────────────────

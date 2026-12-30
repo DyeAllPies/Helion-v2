@@ -43,7 +43,8 @@ OpenML takes ~30 s and caches under `~/.scikit_learn_data`.
 The Python node image [`Dockerfile.node-python`](../../Dockerfile.node-python)
 bakes both the iris AND MNIST scripts (under `/app/ml-iris/` and
 `/app/ml-mnist/` respectively) so the iris compose overlay works
-for both demos with no changes.
+for both demos with no changes. The image runs the Rust node agent plus
+the Rust runtime.
 
 ---
 

@@ -10,6 +10,14 @@
 docker compose up --build
 ```
 
+On Linux, before the first start, create the two mounted folders and give them
+to the images' user. Docker would otherwise create them as root, and the
+coordinator would stop with `Permission denied`. Docker Desktop does not need this.
+
+```bash
+mkdir -p state logs && sudo chown 100:101 state logs
+```
+
 ## Stop cleanly
 
 ```bash
@@ -34,13 +42,18 @@ docker compose logs -f node1
 - Ports are bound to `127.0.0.1` only — not reachable from LAN.
 - `restart: "no"` prevents containers restarting automatically during dev.
 - `state/` and `logs/` are mounted as volumes so data survives container restarts.
-- `HELION_ALLOW_ISOLATION=false` because namespace isolation requires root or CAP_SYS_ADMIN.
-- The healthcheck on the coordinator uses `/healthz`. Node depends_on uses `service_healthy`.
-- mTLS between coordinator and nodes is fully active. The CA is generated in-memory on
-  coordinator startup and node certs are issued on registration.
+- Nodes enrol with `HELION_NODE_JOIN_TOKEN`. The compose file has a default for
+  local development only; set your own (`openssl rand -hex 32`) for anything
+  else.
+- The coordinator healthcheck is a TCP probe of the gRPC port. Node
+  `depends_on` uses `service_healthy`.
+- mTLS between coordinator and nodes is active. The coordinator writes its CA
+  certificate to `./state/ca.pem`; without `HELION_SECRETSTORE_KEK` the CA is
+  new at every start, so restart the nodes after the coordinator.
 - JWT authentication is required on all API endpoints except `/healthz` and `/readyz`.
-  The root token is written to `HELION_TOKEN_FILE` (default `/var/lib/helion/root-token`,
-  mode `0600`). Save it before the container restarts.
+  The root token is written to `./state/root-token` (`HELION_TOKEN_FILE`, mode
+  `0600`).
+- Upgrading from the Go images: see [upgrade-rust-images.md](upgrade-rust-images.md).
 
 ## E2E test overlay
 

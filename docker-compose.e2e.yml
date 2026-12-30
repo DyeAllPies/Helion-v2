@@ -21,9 +21,6 @@ volumes:
 
 services:
   coordinator:
-    # Override the base compose's Go image (Dockerfile.coordinator) with the
-    # Rust coordinator, matching node1/node2's Dockerfile.node-full-rust
-    # override below — see #181.
     build:
       context: .
       dockerfile: Dockerfile.coordinator-rust
@@ -33,18 +30,6 @@ services:
     ports:
       - "127.0.0.1:9090:9090"   # gRPC
       - "127.0.0.1:8080:8080"   # HTTP API
-    # Feature 39 — the base compose healthcheck is
-    # `wget http://127.0.0.1:9090/healthz`, which under TLS-on E2E
-    # tries plain HTTP against the mTLS gRPC listener and logs
-    # "TLS handshake error: client sent an HTTP request to an HTTPS
-    # server" every 10 s. BusyBox wget (bundled in alpine) has no
-    # --cacert flag, so there's no clean way to probe the real TLS
-    # endpoint from inside the container without bundling curl.
-    # Dependents here use `service_started` (see the iris overlay
-    # comment), so the healthcheck isn't load-bearing — disabling
-    # it silences the noise without changing boot semantics.
-    healthcheck:
-      disable: true
     environment:
       - HELION_SCHEDULER=roundrobin
       - HELION_ROTATE_TOKEN=false
@@ -115,11 +100,8 @@ services:
       start_period: 3s
 
   node1:
-    # Override: standalone Rust node agent (crates/helion-node), no Go
-    # process anywhere — see #161. Both node1 and node2 now run this image;
-    # the previous Go-vs-Rust-runtime split (node1 = Go, node2 = Go+Rust
-    # runtime via Dockerfile.node-rust) is gone now that the full stack is
-    # Rust-only per #122.
+    # The same image as the base file; this overlay adds the E2E token and
+    # the MinIO artifact store.
     build:
       context: .
       dockerfile: Dockerfile.node-full-rust

@@ -3,12 +3,10 @@
 #
 # Starts the Rust runtime in the background, waits for the socket, then
 # execs the Rust helion-node agent (no Go process anywhere in this image).
-# Mirrors entrypoint-node-rust.sh's wait-for-socket handshake, but the
-# foreground process is helion-node instead of the Go node agent, and node
-# flags are built from env vars since helion-node takes CLI args, not env
-# vars (only --ca-cert has a clap `env = "HELION_CA_CERT"` fallback).
+# Node flags are built from env vars since helion-node takes CLI args, not
+# env vars (a few flags, such as --ca-cert, have a clap `env` fallback).
 #
-# The Go node image's env contract:
+# Env read here (the Go node image's names are kept):
 #   HELION_COORDINATOR       default coordinator:9090
 #   HELION_NODE_ID           default node-<hostname>-<PORT>, made a valid id
 #                            (the Go default host:port is refused for its ':')
@@ -53,7 +51,15 @@ fi
 
 NODE_ID="${HELION_NODE_ID:-}"
 if [ -z "$NODE_ID" ]; then
-  NODE_ID=$(printf 'node-%s-%s' "$(hostname)" "$PORT" | tr -c 'a-zA-Z0-9-' '-' | cut -c1-63 | sed 's/-*$//')
+  FULL_ID=$(printf 'node-%s-%s' "$(hostname)" "$PORT" | tr -c 'a-zA-Z0-9-' '-')
+  if [ "${#FULL_ID}" -le 63 ]; then
+    NODE_ID=$(printf '%s' "$FULL_ID" | sed 's/-*$//')
+  else
+    # A cut alone gives names that differ only near the end the same id, so
+    # keep a checksum of the whole name (at most 10 digits).
+    SUM=$(printf '%s' "$FULL_ID" | cksum | cut -d' ' -f1)
+    NODE_ID="$(printf '%s' "$FULL_ID" | cut -c1-52 | sed 's/-*$//')-$SUM"
+  fi
 fi
 ADVERTISE="${HELION_ADVERTISE_ADDRESS:-${HELION_NODE_ADDR:-$(hostname):$PORT}}"
 

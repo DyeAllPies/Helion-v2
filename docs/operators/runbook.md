@@ -13,8 +13,8 @@ security subsystem. For the threat model and architecture, see [security/](../se
 
 | Variable | Default | Description |
 |---|---|---|
-| `HELION_RATE_LIMIT_RPS` | `10` | Per-node rate limit (jobs/second) |
-| `HELION_AUDIT_TTL` | `7776000` (90 days) | Audit event TTL in seconds; `0` = no expiry |
+| `HELION_RATE_LIMIT_RPS` | `10` | Per-node rate limit (jobs/second). Go build only; the Rust coordinator's heartbeat limit is fixed at 10/s |
+| `HELION_AUDIT_TTL` | `7776000` (90 days) | Audit event TTL in seconds; `0` = no expiry. Go build only; fixed at 90 days in the Rust coordinator |
 | `HELION_TOKEN_FILE` | `/var/lib/helion/root-token` | Path where root token is written (mode `0600`) |
 | `HELION_ROTATE_TOKEN` | `true` | Rotate root token on every restart |
 
@@ -63,8 +63,9 @@ new root token by restarting the coordinator against an empty BadgerDB.
 
 ### Rate limit hit immediately
 
-The burst is exhausted or the rate is set too low. Increase `HELION_RATE_LIMIT_RPS` and
-restart the coordinator.
+The burst is exhausted or the rate is set too low. In the Go build, increase
+`HELION_RATE_LIMIT_RPS` and restart the coordinator; the Rust coordinator's per-node
+limit is fixed.
 
 ### Node rejected with Unauthenticated
 

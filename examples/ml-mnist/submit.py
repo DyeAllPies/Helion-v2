@@ -144,7 +144,7 @@ def _mint_workflow_token(api_url: str, admin_token: str, wf_id: str,
 def _inject_api_env(spec: "dict[str, Any]", api_url: str, token: str) -> None:
     """Inject HELION_API_URL + HELION_TOKEN + HELION_CA_FILE into
     every workflow job's env so in-workflow scripts can call back to
-    the coordinator over TLS. Go runtime does not forward node-agent
+    the coordinator over TLS. The runtime does not forward node-agent
     env to subprocess jobs; the submitter owns credential plumbing.
 
     HELION_CA_FILE is stamped to `/app/state/ca.pem` unconditionally:
@@ -154,12 +154,10 @@ def _inject_api_env(spec: "dict[str, Any]", api_url: str, token: str) -> None:
     compare.py's `_ssl_context()` falls back to the system trust
     store.
 
-    Also injects a minimal PATH so the Rust subprocess runtime —
-    which env_clear()s before spawn (see crates/helion-runtime executor) —
-    can resolve `python` on nodes whose container images install
-    it at /usr/local/bin. Without this, jobs pinned via
-    node_selector to the Rust-runtime node fail with
-    `exec failed: No such file or directory`.
+    Also injects a minimal PATH: the runtime env_clear()s before spawn
+    (see crates/helion-runtime executor), so a job otherwise has none
+    for the programs it starts itself. The job's own bare command is
+    found on the runtime's PATH without it.
     """
     jobs = spec.get("jobs", [])
     for job in jobs:
@@ -207,8 +205,8 @@ def _serve_job_body(model_name: str, model_version: str) -> "dict[str, Any]":
             "health_path": "/healthz",
             "health_initial_ms": 2000,
         },
-        # Pin to the Go runtime: uvicorn needs Python, which the Rust
-        # runtime node doesn't have. Consistent with the iris submitter.
+        # `runtime=go` is only a scheduling label (node1 and node2 in the
+        # iris overlay). Consistent with the iris submitter.
         "node_selector": {"runtime": "go"},
     }
 

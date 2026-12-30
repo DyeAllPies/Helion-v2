@@ -99,9 +99,8 @@ a terminal state.
 
 ```bash
 # 1. Start the cluster with the iris overlay. The overlay swaps
-#    both nodes to Dockerfile.node-python (ships iris pip deps)
-#    and injects HELION_API_URL / HELION_TOKEN from the shared
-#    state volume.
+#    node1 and node2 to Dockerfile.node-python (ships iris pip deps)
+#    and adds a third node, node-rust, on the same image.
 COMPOSE_PROFILES=analytics,ml docker compose \
   -f docker-compose.yml \
   -f docker-compose.e2e.yml \
