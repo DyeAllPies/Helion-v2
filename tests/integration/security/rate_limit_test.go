@@ -164,25 +164,26 @@ func TestRateLimitConfigurable(t *testing.T) {
 }
 
 func TestRateLimitLoadTest(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping load test in short mode")
-	}
-
 	limiter := ratelimit.NewNodeLimiter()
 	nodeID := "test-node-load"
-	ctx := context.Background()
 
 	// Submit 100 jobs/s for 10 seconds = 1000 total requests
 	// With default 10 jobs/s limit, we expect ~100 to succeed
 	allowed := 0
 	rejected := 0
 
+	// The time of each request is passed in as a context deadline, which
+	// AllowN reads as "now", so a paused process cannot change the count.
+	const (
+		requests = 1000
+		interval = 10 * time.Millisecond
+	)
 	start := time.Now()
-	end := start.Add(10 * time.Second)
 
-	// Submit requests as fast as possible
-	for time.Now().Before(end) {
-		err := limiter.Allow(ctx, nodeID)
+	for i := 0; i < requests; i++ {
+		ctx, cancel := context.WithDeadline(context.Background(), start.Add(time.Duration(i)*interval))
+		err := limiter.AllowN(ctx, nodeID, 1)
+		cancel()
 		if err == nil {
 			allowed++
 		} else {
@@ -190,7 +191,7 @@ func TestRateLimitLoadTest(t *testing.T) {
 		}
 	}
 
-	duration := time.Since(start)
+	duration := requests * interval
 	t.Logf("Load test over %v: Allowed: %d, Rejected: %d", duration, allowed, rejected)
 
 	// Over 10 seconds at 10 jobs/s, we expect ~100 allowed
