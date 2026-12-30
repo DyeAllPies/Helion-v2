@@ -7,13 +7,14 @@
 
 import { ComponentFixture, TestBed, fakeAsync, tick } from '@angular/core/testing';
 import { provideAnimations } from '@angular/platform-browser/animations';
-import { Observable, of, throwError } from 'rxjs';
+import { BehaviorSubject, Observable, of, throwError } from 'rxjs';
 
 import {
   AnalyticsDashboardComponent, formatBucketLabel, formatHourLabel,
   bucketKey, enumerateBuckets,
 } from './analytics-dashboard.component';
 import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
 import {
   AnalyticsThroughputResponse,
   AnalyticsNodeReliabilityRow,
@@ -116,6 +117,7 @@ describe('AnalyticsDashboardComponent', () => {
       providers: [
         provideAnimations(),
         { provide: ApiService, useValue: apiSpy },
+        { provide: AuthService, useValue: { isAdmin$: of(true) } },
       ],
     }).compileComponents();
 
@@ -611,6 +613,7 @@ describe('AnalyticsDashboardComponent federated cluster toggles (#42/#43)', () =
       providers: [
         provideAnimations(),
         { provide: ApiService, useValue: apiSpy },
+        { provide: AuthService, useValue: { isAdmin$: of(true) } },
       ],
     }).compileComponents();
     fixture   = TestBed.createComponent(AnalyticsDashboardComponent);
@@ -646,6 +649,75 @@ describe('AnalyticsDashboardComponent federated cluster toggles (#42/#43)', () =
   });
 });
 
+describe('AnalyticsDashboardComponent admin-only panels', () => {
+  let fixture:   ComponentFixture<AnalyticsDashboardComponent>;
+  let component: AnalyticsDashboardComponent;
+  let apiSpy:    jasmine.SpyObj<ApiService>;
+  let isAdmin$:  BehaviorSubject<boolean>;
+
+  async function create(admin: boolean): Promise<void> {
+    apiSpy = mkApiSpy();
+    apiSpy.getAnalyticsSubmissionHistory.and.returnValue(of({
+      rows: [{
+        id: '1', submitted_at: new Date().toISOString(), actor: 'alice', source: 'cli',
+        kind: 'job', resource_id: 'j1', dry_run: false, accepted: true,
+      }],
+      total: 1,
+    }));
+    apiSpy.getAnalyticsAuthEvents.and.returnValue(of({
+      rows: [{ occurred_at: new Date().toISOString(), event_type: 'login', actor: 'alice' }],
+      total: 1,
+    }));
+    isAdmin$ = new BehaviorSubject(admin);
+    await TestBed.configureTestingModule({
+      imports: [AnalyticsDashboardComponent],
+      providers: [
+        provideAnimations(),
+        { provide: ApiService, useValue: apiSpy },
+        { provide: AuthService, useValue: { isAdmin$ } },
+      ],
+    }).compileComponents();
+    fixture   = TestBed.createComponent(AnalyticsDashboardComponent);
+    component = fixture.componentInstance;
+    fixture.detectChanges();
+  }
+
+  const text = (): string => (fixture.nativeElement as HTMLElement).textContent ?? '';
+
+  afterEach(() => fixture.destroy());
+
+  it('non-admin makes neither call, shows neither panel, no error, loading clears', async () => {
+    await create(false);
+    expect(apiSpy.getAnalyticsSubmissionHistory).not.toHaveBeenCalled();
+    expect(apiSpy.getAnalyticsAuthEvents).not.toHaveBeenCalled();
+    expect(text()).not.toContain('SUBMISSION HISTORY — LAST');
+    expect(text()).not.toContain('AUTH EVENTS — LAST');
+    expect(component.error).toBe('');
+    expect(component.loading).toBeFalse();
+  });
+
+  it('admin loads and shows both panels', async () => {
+    await create(true);
+    expect(text()).toContain('SUBMISSION HISTORY — LAST');
+    expect(text()).toContain('AUTH EVENTS — LAST');
+  });
+
+  it('losing the admin role clears both panels', async () => {
+    await create(true);
+    isAdmin$.next(false);
+    fixture.detectChanges();
+    expect(text()).not.toContain('SUBMISSION HISTORY — LAST');
+    expect(text()).not.toContain('AUTH EVENTS — LAST');
+  });
+
+  it('destroy unsubscribes from the role', async () => {
+    await create(true);
+    expect(isAdmin$.observed).toBeTrue();
+    fixture.destroy();
+    expect(isAdmin$.observed).toBeFalse();
+  });
+});
+
 // #177 — the five federation/* bucketed-panel endpoints should be polled
 // alongside federation-aggregate once clusters are enrolled, and the
 // tagged node-reliability rows should filter the same way federatedRows
@@ -671,6 +743,7 @@ describe('AnalyticsDashboardComponent federated bucketed panels (#173/#177)', ()
       providers: [
         provideAnimations(),
         { provide: ApiService, useValue: apiSpy },
+        { provide: AuthService, useValue: { isAdmin$: of(true) } },
       ],
     }).compileComponents();
     fixture   = TestBed.createComponent(AnalyticsDashboardComponent);
@@ -710,6 +783,7 @@ describe('AnalyticsDashboardComponent quick-range → bucket mapping', () => {
       providers: [
         provideAnimations(),
         { provide: ApiService, useValue: apiSpy },
+        { provide: AuthService, useValue: { isAdmin$: of(true) } },
       ],
     }).compileComponents();
     fixture   = TestBed.createComponent(AnalyticsDashboardComponent);
@@ -883,6 +957,7 @@ describe('AnalyticsDashboardComponent zero-fill', () => {
       providers: [
         provideAnimations(),
         { provide: ApiService, useValue: apiSpy },
+        { provide: AuthService, useValue: { isAdmin$: of(true) } },
       ],
     }).compileComponents();
     fixture   = TestBed.createComponent(AnalyticsDashboardComponent);

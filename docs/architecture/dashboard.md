@@ -217,6 +217,7 @@ PostgreSQL) and renders:
 - **Node reliability table** — Material table with failure rates and stale counts
 - **Retry effectiveness** — card grid: first-attempt vs retried outcomes
 - **Workflow outcomes** — stacked bar chart: success/failure per day
+- **Submission history and auth events** — tables, loaded and shown for admins only
 
 All views share a date-range picker (default: last 7 days). Charts use Chart.js with
 the same dark theme as the operational metrics page.

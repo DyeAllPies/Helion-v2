@@ -211,7 +211,10 @@ Six read-only endpoints, all authenticated, querying PostgreSQL:
 | `GET /api/analytics/retry-effectiveness` | Retried vs first-attempt outcomes |
 | `GET /api/analytics/queue-wait` | Avg/p95 pending→running wait per hour |
 | `GET /api/analytics/workflow-outcomes` | Workflow success/failure by day |
-| `GET /api/analytics/events` | Paginated raw event query with type filter |
+| `GET /api/analytics/events` | Paginated raw event query with type filter. Admin only |
+
+`GET /api/analytics/submission-history` and `GET /api/analytics/auth-events`
+are admin only too.
 
 Time-range endpoints accept `from` and `to` query parameters (RFC 3339).
 Default range: last 7 days.
@@ -224,7 +227,7 @@ as the rest of the authenticated API surface:
 
 | Control | Details |
 |---|---|
-| JWT auth | `authMiddleware` — 401 if missing/invalid Bearer token |
+| JWT auth | `authMiddleware` — 401 if missing/invalid Bearer token. `events`, `submission-history` and `auth-events` also take `adminMiddleware` (403 `admin_required`) |
 | Per-subject rate limit | Token bucket: `analyticsQueryRate=5 rps`, `analyticsQueryBurst=60`. Sized to cover the dashboard's 7 parallel panels polling every 2 s (dev) / 5 s (prod) with headroom for rapid navigation. Returns **429 Too Many Requests** when exceeded. Bucket keyed on JWT subject. |
 | Time-range bounds | `analyticsMaxRange = 365 * 24h`. Rejects inverted, malformed, or oversized ranges with **400 Bad Request**. |
 | Pagination bounds | `analyticsMaxLimit = 1000`. `limit` query param is clamped; negative values fall back to default 100. |

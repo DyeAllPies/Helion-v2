@@ -7,10 +7,14 @@
 //   GET /api/analytics/retry-effectiveness — retry vs first-attempt outcomes
 //   GET /api/analytics/queue-wait          — pending → running wait times
 //   GET /api/analytics/workflow-outcomes   — workflow success/failure by day
-//   GET /api/analytics/events             — paginated raw event query
+//   GET /api/analytics/events             — paginated raw event query (admin)
+//   GET /api/analytics/submission-history — per-operator submissions (admin)
+//   GET /api/analytics/auth-events        — logins and auth failures (admin)
 //
 // Security stack (matches /admin/* and operational handlers):
 //   1. authMiddleware      — JWT Bearer required; 401 on missing/invalid.
+//      events, submission-history and auth-events hold every user's data,
+//      so they also take adminMiddleware (403 `admin_required`).
 //   2. analyticsQueryAllow — per-subject token bucket (0.5 rps, burst 10)
 //                            to prevent DoS via expensive percentile queries.
 //   3. Input bounds        — time range capped at 365 days, limit capped at
@@ -77,13 +81,13 @@ func (s *Server) SetAnalyticsDB(db AnalyticsDB) {
 	s.mux.HandleFunc("GET /api/analytics/retry-effectiveness", s.authMiddleware(s.handleAnalyticsRetryEffectiveness))
 	s.mux.HandleFunc("GET /api/analytics/queue-wait", s.authMiddleware(s.handleAnalyticsQueueWait))
 	s.mux.HandleFunc("GET /api/analytics/workflow-outcomes", s.authMiddleware(s.handleAnalyticsWorkflowOutcomes))
-	s.mux.HandleFunc("GET /api/analytics/events", s.authMiddleware(s.handleAnalyticsEvents))
+	s.mux.HandleFunc("GET /api/analytics/events", s.authMiddleware(s.adminMiddleware(s.handleAnalyticsEvents)))
 
 	// Feature 28 — unified sink endpoints. Every handler rides the
 	// same authMiddleware + analyticsQueryAllow limiter + time-range
 	// parser as the above. Routes live in handlers_analytics_unified.go.
-	s.mux.HandleFunc("GET /api/analytics/submission-history", s.authMiddleware(s.handleAnalyticsSubmissionHistory))
-	s.mux.HandleFunc("GET /api/analytics/auth-events", s.authMiddleware(s.handleAnalyticsAuthEvents))
+	s.mux.HandleFunc("GET /api/analytics/submission-history", s.authMiddleware(s.adminMiddleware(s.handleAnalyticsSubmissionHistory)))
+	s.mux.HandleFunc("GET /api/analytics/auth-events", s.authMiddleware(s.adminMiddleware(s.handleAnalyticsAuthEvents)))
 	s.mux.HandleFunc("GET /api/analytics/unschedulable", s.authMiddleware(s.handleAnalyticsUnschedulable))
 	s.mux.HandleFunc("GET /api/analytics/registry-growth", s.authMiddleware(s.handleAnalyticsRegistryGrowth))
 	s.mux.HandleFunc("GET /api/analytics/service-probe", s.authMiddleware(s.handleAnalyticsServiceProbe))

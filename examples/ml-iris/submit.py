@@ -114,8 +114,8 @@ def _mint_workflow_token(api_url: str, admin_token: str, wf_id: str,
         writes, /admin/* refuses it too, and it may read jobs only
         within its own workflow (see the KindJob rule in
         internal/authz/authz.go). Endpoints that check only that a
-        token is valid (/nodes, the analytics events and the dataset
-        upload URL among them) still accept it.
+        token is valid (/nodes and the dataset upload URL among them)
+        still accept it.
       - Has `subject: workflow:<id>` — audit-log entries name the
         workflow in the actor column. The subject confines nothing:
         the token can do what an admin can, /admin/* included (mint

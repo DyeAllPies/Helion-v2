@@ -21,6 +21,7 @@ import { MatTableModule } from '@angular/material/table';
 import { MatSortModule } from '@angular/material/sort';
 
 import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
 import {
   AnalyticsThroughputRow,
   AnalyticsNodeReliabilityRow,
@@ -718,7 +719,12 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
   wfCompletedData:   number[] = [];
   wfFailedData:      number[] = [];
 
-  constructor(private api: ApiService) {}
+  // Submission history and auth events cover every user, so the server gives
+  // them to admins only.
+  private isAdmin = false;
+  private roleSub?: Subscription;
+
+  constructor(private api: ApiService, private auth: AuthService) {}
 
   ngOnInit(): void {
     const now = new Date();
@@ -726,6 +732,14 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
     weekAgo.setDate(weekAgo.getDate() - 7);
     this.fromDate = this.toDateStr(weekAgo);
     this.toDate   = this.toDateStr(now);
+    // Before startPolling(), so the first reload() knows the role.
+    this.roleSub = this.auth.isAdmin$.subscribe(admin => {
+      this.isAdmin = admin;
+      if (!admin) {
+        this.submissionRows = [];
+        this.authEventRows  = [];
+      }
+    });
     this.startPolling();
     this.loadFederationClusters();
   }
@@ -733,6 +747,7 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     this.pollSub?.unsubscribe();
     this.federationPollSub?.unsubscribe();
+    this.roleSub?.unsubscribe();
   }
 
   /**
@@ -918,7 +933,7 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
 
     const { from, to, bucket } = this.currentRange();
 
-    let pending = 7;
+    let pending = this.isAdmin ? 7 : 5;
     const done = () => {
       if (--pending === 0) {
         this.loading     = false;
@@ -963,16 +978,18 @@ export class AnalyticsDashboardComponent implements OnInit, OnDestroy {
       error: fail('workflow outcomes'),
     });
 
-    // Feature 28 — unified sink panels.
-    this.api.getAnalyticsSubmissionHistory(from, to, { limit: 50 }).subscribe({
-      next: resp => { this.submissionRows = resp.rows ?? []; done(); },
-      error: fail('submission history'),
-    });
+    // Feature 28 — unified sink panels, admin only.
+    if (this.isAdmin) {
+      this.api.getAnalyticsSubmissionHistory(from, to, { limit: 50 }).subscribe({
+        next: resp => { this.submissionRows = resp.rows ?? []; done(); },
+        error: fail('submission history'),
+      });
 
-    this.api.getAnalyticsAuthEvents(from, to, { limit: 100 }).subscribe({
-      next: resp => { this.authEventRows = resp.rows ?? []; done(); },
-      error: fail('auth events'),
-    });
+      this.api.getAnalyticsAuthEvents(from, to, { limit: 100 }).subscribe({
+        next: resp => { this.authEventRows = resp.rows ?? []; done(); },
+        error: fail('auth events'),
+      });
+    }
   }
 
   // ── Data processors ────────────────────────────────────────────────────

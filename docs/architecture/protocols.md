@@ -170,9 +170,9 @@ successful query audits as `analytics.query`.
 | `GET` | `/api/analytics/retry-effectiveness` | Retried vs first-attempt outcomes |
 | `GET` | `/api/analytics/queue-wait` | Avg / p95 pending → running wait per hour |
 | `GET` | `/api/analytics/workflow-outcomes` | Workflow success / failure by day |
-| `GET` | `/api/analytics/events` | Paginated raw event query with type filter. Job output in `job.log` rows is admin-only; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that) |
-| `GET` | `/api/analytics/submission-history` | Feature 28 — per-operator submission history (accepted, rejected, dry-run) |
-| `GET` | `/api/analytics/auth-events` | Feature 28 — logins, token mints, auth failures, rate-limits |
+| `GET` | `/api/analytics/events` | Paginated raw event query with type filter. Admin only; owners read their own job output through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that) |
+| `GET` | `/api/analytics/submission-history` | Feature 28 — per-operator submission history (accepted, rejected, dry-run). Admin only |
+| `GET` | `/api/analytics/auth-events` | Feature 28 — logins, token mints, auth failures, rate-limits. Admin only |
 | `GET` | `/api/analytics/unschedulable` | Feature 28 — selector-driven capacity gap |
 | `GET` | `/api/analytics/registry-growth` | Feature 28 — dataset + model register/delete counts by day |
 | `GET` | `/api/analytics/service-probe` | Feature 28 — service readiness transitions (ready ↔ unhealthy ↔ gone) |

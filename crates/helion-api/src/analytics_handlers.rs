@@ -13,6 +13,9 @@
 //! Go original rides both `analyticsQueryAllow` and `adminMiddleware`, not
 //! one instead of the other.
 //!
+//! `events`, `submission-history` and `auth-events` hold every user's data, so
+//! they take the same role check plus the WebAuthn tier.
+//!
 //! SQL text/parameter binding for every query below is a direct port of the
 //! Go original — untested against a live Postgres in this session (no local
 //! instance available), same caveat #114 already tracks for `pg_sink.rs`.
@@ -36,7 +39,9 @@ use sqlx::{FromRow, PgPool};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
-use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
+use crate::auth::{
+    authz_check, webauthn_tier_check, AuthState, AuthenticatedClaims, AuthenticatedPrincipal,
+};
 use crate::rate_limit::RateLimiter;
 
 /// Mirrors `analyticsMaxRange` (365 days).
@@ -60,6 +65,9 @@ pub struct AnalyticsApiState {
     pub audit: Option<Arc<AuditLogger>>,
     /// Per-subject token bucket, mirrors `analyticsQueryAllow` (#118).
     pub rate_limiter: Arc<RateLimiter>,
+    /// Whether the admin-only per-user routes also demand a WebAuthn-backed
+    /// session, as the other admin routes do.
+    pub webauthn_tier: helion_webauthn::Tier,
     /// Clusters enrolled for the `federation/*` routes (#42). Filled from
     /// the sealed enrollment store (`federation_enrollment`) at boot and
     /// swapped in place on every admin enroll/rotate/remove, so each
@@ -172,6 +180,7 @@ impl AnalyticsApiState {
                 ANALYTICS_QUERY_RATE,
                 ANALYTICS_QUERY_BURST,
             )),
+            webauthn_tier: helion_webauthn::Tier::Off,
             clusters: Arc::new(crate::federation_enrollment::EnrolledClusters::empty()),
             http: FederationHttp::new(false),
         }
@@ -185,6 +194,12 @@ impl AnalyticsApiState {
         clusters: Arc<crate::federation_enrollment::EnrolledClusters>,
     ) -> Self {
         self.clusters = clusters;
+        self
+    }
+
+    /// Sets the WebAuthn tier of the admin-only per-user routes.
+    pub fn with_webauthn_tier(mut self, tier: helion_webauthn::Tier) -> Self {
+        self.webauthn_tier = tier;
         self
     }
 
@@ -208,6 +223,26 @@ impl AnalyticsApiState {
                 "analytics query rate limit exceeded",
             ))
         }
+    }
+
+    /// Admits only an admin, under the WebAuthn tier, to a route that returns
+    /// every user's data. `path` names the route in the tier's audit row.
+    #[allow(clippy::result_large_err)] // as `rate_check`
+    async fn admin_read_gate(
+        &self,
+        principal: &Principal,
+        auth_method: &str,
+        path: &str,
+    ) -> Result<(), axum::response::Response> {
+        authz_check(principal, Action::Admin, &Resource::system())?;
+        webauthn_tier_check(
+            self.webauthn_tier,
+            self.audit.as_ref(),
+            principal,
+            auth_method,
+            path,
+        )
+        .await
     }
 }
 
@@ -719,25 +754,21 @@ struct EventRow {
     workflow_id: Option<String>,
 }
 
-/// Removes the output text from `job.log` rows unless the caller is an admin:
-/// this route checks no owner, so it would otherwise show every job's output.
-/// The rows themselves stay, so paging is the same for every caller.
-fn redact_job_log_output(rows: &mut [EventRow], is_admin: bool) {
-    for row in rows {
-        if !is_admin && row.event_type == helion_events::topics::JOB_LOG {
-            if let Some(data) = row.data.as_object_mut() {
-                data.remove("data");
-            }
-        }
-    }
-}
-
 async fn events(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
+    if let Err(resp) = state
+        .admin_read_gate(&principal, &auth_method, "/api/analytics/events")
+        .await
+    {
         return resp;
     }
     let (from, to) = match parse_time_range(&params) {
@@ -791,11 +822,10 @@ async fn events(
         .bind(offset)
     };
 
-    let mut rows: Vec<EventRow> = match query.fetch_all(&state.db).await {
+    let rows: Vec<EventRow> = match query.fetch_all(&state.db).await {
         Ok(r) => r,
         Err(e) => return internal_error("events", e),
     };
-    redact_job_log_output(&mut rows, principal.is_admin());
     ok_json(
         json!({"from": rfc3339(from), "to": rfc3339(to), "limit": limit, "offset": offset, "data": rows}),
     )
@@ -829,10 +859,23 @@ struct SubmissionHistoryResponse {
 
 async fn submission_history(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
+    if let Err(resp) = state
+        .admin_read_gate(
+            &principal,
+            &auth_method,
+            "/api/analytics/submission-history",
+        )
+        .await
+    {
         return resp;
     }
     let (from, to) = match parse_time_range(&params) {
@@ -932,10 +975,19 @@ struct AuthEventRow {
 
 async fn auth_events(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
+        return resp;
+    }
+    if let Err(resp) = state
+        .admin_read_gate(&principal, &auth_method, "/api/analytics/auth-events")
+        .await
+    {
         return resp;
     }
     let (from, to) = match parse_time_range(&params) {
@@ -2431,34 +2483,109 @@ mod tests {
         assert_ne!(status("admin").await, StatusCode::FORBIDDEN);
     }
 
-    #[test]
-    fn stream_logs_event_rows_redacted_for_non_admin() {
-        let row = |event_type: &str| EventRow {
-            id: "1".into(),
-            event_type: event_type.into(),
-            timestamp: OffsetDateTime::UNIX_EPOCH,
-            data: json!({"job_id": "j", "data": "out"}),
-            job_id: Some("j".into()),
-            node_id: None,
-            workflow_id: None,
-        };
-        let rows = || {
-            [
-                row(helion_events::topics::JOB_LOG),
-                row(helion_events::topics::JOB_COMPLETED),
-            ]
-        };
-        let full = json!({"job_id": "j", "data": "out"});
+    const USER_DATA_PATHS: [&str; 3] = [
+        "/api/analytics/events",
+        "/api/analytics/auth-events",
+        "/api/analytics/submission-history",
+    ];
 
-        let mut seen = rows();
-        redact_job_log_output(&mut seen, false);
-        assert_eq!(seen[0].data, json!({"job_id": "j"}));
-        assert_eq!(seen[1].data, full);
+    /// A state whose pool connects to nothing, so a request that passes the
+    /// gate fails at the query, with a real audit log.
+    fn gate_state(
+        dir: &std::path::Path,
+    ) -> (
+        AnalyticsApiState,
+        Arc<helion_auth::TokenManager>,
+        Arc<AuditLogger>,
+    ) {
+        let auth_store =
+            Arc::new(helion_persistence::Store::open(dir.join("auth-db")).expect("open"));
+        let tokens = Arc::new(helion_auth::TokenManager::new(auth_store, None).unwrap());
+        let audit_store =
+            Arc::new(helion_persistence::Store::open(dir.join("audit")).expect("open"));
+        let audit = Arc::new(AuditLogger::new(audit_store, None));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/db")
+            .unwrap();
+        let auth = AuthState {
+            tokens: tokens.clone(),
+            groups: None,
+        };
+        let state = AnalyticsApiState::new(pool, auth, Some(audit.clone()));
+        (state, tokens, audit)
+    }
 
-        let mut seen = rows();
-        redact_job_log_output(&mut seen, true);
-        assert_eq!(seen[0].data, full);
-        assert_eq!(seen[1].data, full);
+    async fn get_as(
+        app: Router,
+        tokens: &helion_auth::TokenManager,
+        role: &str,
+        path: &str,
+    ) -> axum::response::Response {
+        use tower::ServiceExt as _;
+
+        let token = tokens
+            .generate_token(role, role, helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let request = axum::http::Request::get(path)
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        app.oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn user_data_routes_are_admin_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, tokens, audit) = gate_state(dir.path());
+        let layer_audit = audit.clone();
+        // The layer the coordinator puts around every router.
+        let app = router(state).layer(axum::middleware::from_fn(move |req, next| {
+            let audit = layer_audit.clone();
+            async move { crate::auth::auth_audit_scope(audit, req, next).await }
+        }));
+
+        for path in USER_DATA_PATHS {
+            for role in ["user", "job", "node", "viewer"] {
+                let response = get_as(app.clone(), &tokens, role, path).await;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{role} {path}");
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["code"], "admin_required", "{role} {path}");
+            }
+            let response = get_as(app.clone(), &tokens, "admin", path).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "admin {path}"
+            );
+        }
+
+        let rows = audit
+            .query_events(helion_audit::Query {
+                event_type: Some(helion_audit::EventType::AuthzDeny),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 12);
+
+        // The totals stay open to every signed-in user.
+        let response = get_as(app, &tokens, "user", "/api/analytics/throughput").await;
+        assert_ne!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn user_data_routes_require_webauthn_when_tier_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, tokens, _audit) = gate_state(dir.path());
+        let app = router(state.with_webauthn_tier(helion_webauthn::Tier::On));
+
+        for path in USER_DATA_PATHS {
+            let response = get_as(app.clone(), &tokens, "admin", path).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
     }
 
     #[test]

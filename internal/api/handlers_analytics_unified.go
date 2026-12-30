@@ -3,7 +3,9 @@
 // Feature 28 — read-side endpoints for the unified analytics sink.
 //
 // Every handler rides:
-//   - authMiddleware (added by SetAnalyticsDB route registration)
+//   - authMiddleware (added by SetAnalyticsDB route registration), plus
+//     adminMiddleware on submission-history and auth-events, which cover
+//     every user's submissions and sign-ins
 //   - analyticsPreflight (rate limiter + time-range parse +
 //     `analytics.query` audit event)
 //   - the same `from` / `to` RFC3339 query params the existing

@@ -1030,7 +1030,8 @@ async fn main() -> Result<()> {
         let analytics_state =
             AnalyticsApiState::new(pool.clone(), auth_state.clone(), Some(audit.clone()))
                 .with_clusters(enrolled_clusters.clone())
-                .with_pqc_required(pqc_required);
+                .with_pqc_required(pqc_required)
+                .with_webauthn_tier(cfg.webauthn_tier);
         app = app.merge(analytics_router(analytics_state));
         tracing::info!("analytics query routes mounted");
     }

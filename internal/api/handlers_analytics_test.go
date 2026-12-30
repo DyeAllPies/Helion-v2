@@ -14,6 +14,7 @@ import (
 
 	"github.com/DyeAllPies/Helion-v2/internal/api"
 	"github.com/DyeAllPies/Helion-v2/internal/audit"
+	"github.com/DyeAllPies/Helion-v2/internal/auth"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -73,6 +74,56 @@ func doGet(t *testing.T, srv *api.Server, path string) *httptest.ResponseRecorde
 	rr := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	return rr
+}
+
+// The per-user routes return every user's events, sign-ins and submissions.
+func TestAnalyticsUserRoutes_AdminOnly(t *testing.T) {
+	ctx := context.Background()
+	tm, err := auth.NewTokenManager(ctx, newTokenStore(), nil)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	store := newAuditStore()
+	srv := api.NewServer(newMockJobStore(), nil, nil, audit.NewLogger(store, 0), tm, nil, nil, nil)
+	srv.SetAnalyticsDB(&mockAnalyticsDB{rows: &mockRows{}})
+
+	for _, path := range []string{
+		"/api/analytics/events",
+		"/api/analytics/submission-history",
+		"/api/analytics/auth-events",
+	} {
+		if rr := doWithToken(srv, "GET", path, "", adminToken(t, tm)); rr.Code != http.StatusOK {
+			t.Errorf("admin %s: want 200, got %d: %s", path, rr.Code, rr.Body.String())
+		}
+		for _, role := range []string{"user", "job", "node", "viewer"} {
+			tok, err := tm.GenerateToken(ctx, "caller-"+role, role, time.Minute)
+			if err != nil {
+				t.Fatalf("GenerateToken %s: %v", role, err)
+			}
+			rr := doWithToken(srv, "GET", path, "", tok)
+			if rr.Code != http.StatusForbidden {
+				t.Errorf("%s %s: want 403, got %d: %s", role, path, rr.Code, rr.Body.String())
+				continue
+			}
+			var body api.ForbiddenResponse
+			if err := json.NewDecoder(rr.Body).Decode(&body); err != nil {
+				t.Fatalf("%s %s: decode: %v", role, path, err)
+			}
+			if body.Code != "admin_required" {
+				t.Errorf("%s %s: code %q", role, path, body.Code)
+			}
+		}
+	}
+	if !hasAuditEvent(t, store, audit.EventAuthzDeny) {
+		t.Error("no authz_deny row")
+	}
+	user, err := tm.GenerateToken(ctx, "caller-user", "user", time.Minute)
+	if err != nil {
+		t.Fatalf("GenerateToken user: %v", err)
+	}
+	if rr := doWithToken(srv, "GET", "/api/analytics/throughput", "", user); rr.Code != http.StatusOK {
+		t.Errorf("user throughput: want 200, got %d: %s", rr.Code, rr.Body.String())
+	}
 }
 
 // ── Handler tests ────────────────────────────────────────────────────────

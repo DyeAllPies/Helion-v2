@@ -54,11 +54,11 @@ data grows.
 | Body | `{"error":"analytics query rate limit exceeded"}` |
 | Keyed on | JWT `sub` claim |
 
-Sizing: the dashboard loads 7 panels in parallel and polls every 2 s (dev)
-/ 5 s (prod), ~3.5 rps steady per viewer. Burst 60 absorbs rapid
-navigation; sustained 5 rps keeps polling headroom while staying well
-under what a DoS attack would need. Rate-limited requests are rejected
-BEFORE audit so abusive traffic doesn't flood the audit log. See
+Sizing: for an admin the dashboard loads 7 panels in parallel (5 for other
+roles) and polls every 2 s (dev) / 5 s (prod), ~3.5 rps steady per admin
+viewer. Burst 60 absorbs rapid navigation; sustained 5 rps keeps polling
+headroom while staying well under what a DoS attack would need.
+Rate-limited requests are rejected BEFORE audit so abusive traffic doesn't flood the audit log. See
 `internal/api/middleware.go:analyticsQueryAllow`.
 
 ### Registry API rate limiting
@@ -130,6 +130,9 @@ On missing or invalid token: `401 Unauthorized`.
 |---|---|---|
 | `POST /admin/nodes/{id}/revoke` | Required | Revoke a node certificate |
 | `GET /audit` | Required, role `admin` | Query audit log |
+| `GET /api/analytics/events` | Required, role `admin` | Raw analytics events |
+| `GET /api/analytics/auth-events` | Required, role `admin` | Logins, token mints, auth failures, rate-limits |
+| `GET /api/analytics/submission-history` | Required, role `admin` | Per-operator submission history |
 | `GET /ws/events` | Role `admin`, token in the first frame | Live event stream; a non-admin gets `auth_error`, then close code 4003 |
 | `GET /healthz` | None | Liveness probe |
 | `GET /readyz` | None | Readiness probe — 200 after BadgerDB open + node registered |
@@ -137,7 +140,10 @@ On missing or invalid token: `401 Unauthorized`.
 | `GET /metrics/prometheus` | None by default (opt-in token) | Prometheus text-exposition scrape endpoint — see below |
 
 The audit log and the event stream cover every user's activity, so user, job
-and node tokens are refused on both (403 `admin_required` on `/audit`).
+and node tokens are refused on both (403 `admin_required` on `/audit`). The
+three `/api/analytics` routes above hold every user's events, sign-ins and
+submissions, so user, job and node tokens are refused there too (403
+`admin_required`); the totals routes stay open to any valid token.
 
 ### `GET /metrics/prometheus` auth decision (#147)
 
