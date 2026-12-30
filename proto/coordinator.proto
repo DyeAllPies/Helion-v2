@@ -237,7 +237,7 @@ message LogChunk {
   uint64 seq     = 4; // chunk sequence number for ordering on reassembly
   google.protobuf.Timestamp sent_at = 5;
   // DispatchRequest.run_id of the run that printed this chunk. 0 = not given
-  // (Go node, older agent).
+  // (older agent).
   int64 run_id = 6;
 }
 

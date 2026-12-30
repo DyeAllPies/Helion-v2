@@ -222,6 +222,23 @@ impl Logger {
         )
     }
 
+    /// Records a refused `report` (result, log or service event) from a node
+    /// an earlier attempt of the job was placed on. Its own type, so that late
+    /// traffic does not raise the security-violation alert.
+    pub fn log_stale_node_report(
+        &self,
+        node_id: &str,
+        job_id: &str,
+        report: &str,
+    ) -> Result<Event> {
+        self.log(
+            EventType::StaleNodeReport,
+            node_id,
+            serde_json::json!({ "job_id": job_id, "report": report }),
+            None,
+        )
+    }
+
     /// Records a feature-17 inference-service readiness flip. Edge-triggered
     /// — one row per ready/unhealthy transition, not one per probe tick.
     #[allow(clippy::too_many_arguments)]

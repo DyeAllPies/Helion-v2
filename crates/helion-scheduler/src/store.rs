@@ -632,7 +632,7 @@ impl JobStore {
         let backup = job.clone();
         job.set_status(JobStatus::Pending);
         job.attempt = 0;
-        job.node_id = None;
+        job.unpin();
         job.backend_handle.clear();
         job.backend_finished = false;
         if let Some(s) = job.spec.as_mut() {
@@ -703,7 +703,7 @@ impl JobStore {
         let delay = retry::next_retry_delay(policy.as_ref(), failed_attempt, jitter_fraction);
 
         job.set_status(JobStatus::Pending);
-        job.node_id = None;
+        job.unpin();
         job.backend_handle.clear();
         job.backend_finished = false;
         if let Some(s) = job.spec.as_mut() {
@@ -822,7 +822,7 @@ impl JobStore {
 
         let backup = job.clone();
         job.set_status(JobStatus::Pending);
-        job.node_id = None;
+        job.unpin();
         job.backend_handle.clear();
         job.backend_finished = false;
         if let Some(s) = job.spec.as_mut() {
@@ -1228,6 +1228,59 @@ mod tests {
         store
             .transition(id, JobStatus::Completed, TransitionOptions::default())
             .expect("-> completed");
+    }
+
+    #[test]
+    fn every_unpin_keeps_the_node_it_was_on() {
+        let (_dir, store) = open_temp();
+        let pin = |id: &str| {
+            store
+                .transition(
+                    id,
+                    JobStatus::Dispatching,
+                    TransitionOptions {
+                        node_id: Some("node-1".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .expect("-> dispatching");
+        };
+
+        let mut record = JobRecord::new("retry");
+        record.retry_policy = Some(
+            RetryPolicy {
+                max_attempts: 3,
+                ..Default::default()
+            }
+            .into(),
+        );
+        store.submit_record(record).unwrap();
+        pin("retry");
+        for status in [JobStatus::Running, JobStatus::Failed] {
+            store
+                .transition("retry", status, TransitionOptions::default())
+                .unwrap();
+        }
+        assert!(store.retry_if_eligible("retry", 0.0));
+
+        store.submit("rerun").unwrap();
+        drive_to_completed(&store, "rerun");
+        store.reset_for_rerun("rerun").unwrap();
+
+        store.submit("requeue").unwrap();
+        pin("requeue");
+        store.reset_to_pending("requeue").unwrap();
+
+        for id in ["retry", "rerun", "requeue"] {
+            let job = store.get(id).unwrap();
+            assert_eq!(job.node_id, None, "{id}");
+            assert!(job.ran_on_earlier_attempt("node-1"), "{id}");
+            assert!(!job.ran_on_earlier_attempt("node-2"), "{id}");
+        }
+
+        pin("requeue");
+        store.reset_to_pending("requeue").unwrap();
+        assert_eq!(store.get("requeue").unwrap().past_nodes.len(), 1);
     }
 
     // ── happy path ───────────────────────────────────────────────────

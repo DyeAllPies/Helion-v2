@@ -23,6 +23,7 @@ pub enum EventType {
     CoordinatorStart,
     CoordinatorStop,
     SecurityViolation,
+    StaleNodeReport,
     JobDryRun,
     JobPriorityEdit,
     WorkflowSubmit,
@@ -114,6 +115,7 @@ impl EventType {
             Self::CoordinatorStart => "coordinator_start",
             Self::CoordinatorStop => "coordinator_stop",
             Self::SecurityViolation => "security_violation",
+            Self::StaleNodeReport => "stale_node_report",
             Self::JobDryRun => "job_dry_run",
             Self::JobPriorityEdit => "job_priority_edit",
             Self::WorkflowSubmit => "workflow_submit",
@@ -188,6 +190,7 @@ mod tests {
         assert_eq!(EventType::DatasetRegister.as_str(), "dataset.registered");
         assert_eq!(EventType::ServiceReady.as_str(), "service.ready");
         assert_eq!(EventType::AuthzDeny.as_str(), "authz_deny");
+        assert_eq!(EventType::StaleNodeReport.as_str(), "stale_node_report");
         assert_eq!(
             EventType::FederationClusterRejected.as_str(),
             "federation.cluster_rejected"

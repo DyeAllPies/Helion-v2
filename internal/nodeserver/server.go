@@ -217,7 +217,7 @@ func (s *Server) Dispatch(ctx context.Context, req *pb.DispatchRequest) (*pb.Dis
 		bgCtx := context.Background()
 		handedOff = true
 		go s.probeService(bgCtx, req.JobId, req.Service)
-		go s.runAndReportService(bgCtx, req.JobId, runReq, prepared, startedAt, release)
+		go s.runAndReportService(bgCtx, req.JobId, req.RunId, runReq, prepared, startedAt, release)
 		return &pb.DispatchAck{JobId: req.JobId, Accepted: true}, nil
 	}
 
@@ -259,7 +259,7 @@ func (s *Server) Dispatch(ctx context.Context, req *pb.DispatchRequest) (*pb.Dis
 
 	// Stream stdout + stderr back to the coordinator.
 	if s.client != nil && (len(result.Stdout) > 0 || len(result.Stderr) > 0) {
-		if lerr := s.client.StreamLogs(ctx, req.JobId, s.nodeID, result.Stdout, result.Stderr); lerr != nil {
+		if lerr := s.client.StreamLogs(ctx, req.JobId, s.nodeID, req.RunId, result.Stdout, result.Stderr); lerr != nil {
 			s.log.Warn("StreamLogs failed", slog.String("job_id", req.JobId), slog.Any("err", lerr))
 		}
 	}
@@ -293,6 +293,7 @@ func (s *Server) Dispatch(ctx context.Context, req *pb.DispatchRequest) (*pb.Dis
 func (s *Server) runAndReportService(
 	ctx context.Context,
 	jobID string,
+	runID int64,
 	runReq runtime.RunRequest,
 	prepared *staging.Prepared,
 	startedAt time.Time,
@@ -331,7 +332,7 @@ func (s *Server) runAndReportService(
 	)
 
 	if s.client != nil && (len(result.Stdout) > 0 || len(result.Stderr) > 0) {
-		if lerr := s.client.StreamLogs(ctx, jobID, s.nodeID, result.Stdout, result.Stderr); lerr != nil {
+		if lerr := s.client.StreamLogs(ctx, jobID, s.nodeID, runID, result.Stdout, result.Stderr); lerr != nil {
 			s.log.Warn("StreamLogs failed (service)", slog.String("job_id", jobID), slog.Any("err", lerr))
 		}
 	}

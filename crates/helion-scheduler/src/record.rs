@@ -450,6 +450,11 @@ pub struct JobRecord {
     /// written before this field existed.
     #[prost(int64, optional, tag = "22")]
     pub retry_after_nanos: Option<i64>,
+    /// Nodes an earlier attempt was pinned to, each once. Kept across retry,
+    /// re-run and requeue so that late traffic from one is told apart from a
+    /// false claim. Older records decode it empty.
+    #[prost(string, repeated, tag = "23")]
+    pub past_nodes: Vec<String>,
 }
 
 impl JobRecord {
@@ -490,6 +495,7 @@ impl JobRecord {
             stage_dir: None,
             run_id: None,
             retry_after_nanos: None,
+            past_nodes: Vec::new(),
         }
     }
 
@@ -505,6 +511,19 @@ impl JobRecord {
     pub fn with_owner(mut self, owner_principal: impl Into<String>) -> Self {
         self.owner_principal = owner_principal.into();
         self
+    }
+
+    /// Clears the node pin, keeping the node in `past_nodes`.
+    pub fn unpin(&mut self) {
+        if let Some(node) = self.node_id.take() {
+            if !self.past_nodes.contains(&node) {
+                self.past_nodes.push(node);
+            }
+        }
+    }
+
+    pub fn ran_on_earlier_attempt(&self, node_id: &str) -> bool {
+        self.past_nodes.iter().any(|n| n == node_id)
     }
 
     pub fn status(&self) -> JobStatus {

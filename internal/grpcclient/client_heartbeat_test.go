@@ -167,8 +167,40 @@ func TestStreamLogs_AcceptingServer_ReturnsNil(t *testing.T) {
 	c := newClient(t, addr, coordBundle, "logs-ok-node")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := c.StreamLogs(ctx, "job-logs-ok", "logs-ok-node", []byte("out"), []byte("err")); err != nil {
+	if err := c.StreamLogs(ctx, "job-logs-ok", "logs-ok-node", 0, []byte("out"), []byte("err")); err != nil {
 		t.Errorf("StreamLogs: want nil, got %v", err)
+	}
+}
+
+func TestStreamLogs_ChunksNameTheRun(t *testing.T) {
+	coordBundle, err := auth.NewCoordinatorBundle()
+	if err != nil {
+		t.Fatalf("NewCoordinatorBundle: %v", err)
+	}
+	received := make(chan []int64, 1)
+	fc := &fakeCoord{
+		logsHandler: func(stream grpc.ClientStreamingServer[pb.LogChunk, pb.Ack]) error {
+			var runs []int64
+			for {
+				chunk, err := stream.Recv()
+				if err != nil {
+					received <- runs
+					return stream.SendAndClose(&pb.Ack{})
+				}
+				runs = append(runs, chunk.GetRunId())
+			}
+		},
+	}
+	addr := startFakeCoord(t, coordBundle, fc)
+	c := newClient(t, addr, coordBundle, "logs-run-node")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := c.StreamLogs(ctx, "job-logs-run", "logs-run-node", 7, []byte("out"), []byte("err")); err != nil {
+		t.Fatalf("StreamLogs: %v", err)
+	}
+	if runs := <-received; len(runs) != 2 || runs[0] != 7 || runs[1] != 7 {
+		t.Errorf("run ids: got %v want [7 7]", runs)
 	}
 }
 
@@ -203,7 +235,7 @@ func TestStreamLogs_OpenAfterClose_ReturnsError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	err = c.StreamLogs(ctx, "j", "closed-logs-node", []byte("x"), nil)
+	err = c.StreamLogs(ctx, "j", "closed-logs-node", 0, []byte("x"), nil)
 	if err == nil {
 		t.Error("StreamLogs after Close: want error, got nil")
 	}

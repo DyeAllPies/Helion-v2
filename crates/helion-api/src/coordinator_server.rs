@@ -56,7 +56,7 @@ use helion_proto::{
     RegisterResponse, ServiceEvent,
 };
 use helion_scheduler::join_policy::JoinPolicy;
-use helion_scheduler::record::{ArtifactBindingRecord, ArtifactOutputRecord};
+use helion_scheduler::record::{ArtifactBindingRecord, ArtifactOutputRecord, JobRecord};
 use helion_scheduler::registry::{HeartbeatCapacity, NodeRegistry, RegisterAuth, RegistryError};
 use helion_scheduler::service_registry::{ServiceEndpoint, ServiceRegistry};
 use helion_scheduler::status::JobStatus;
@@ -278,6 +278,24 @@ impl CoordinatorServer {
     pub fn stream_registry(&self) -> StreamRegistry {
         StreamRegistry {
             streams: Arc::clone(&self.streams),
+        }
+    }
+
+    /// Audits a report refused because the job is not pinned to `node_id`, the
+    /// certificate's node. A node an earlier attempt was placed on is only
+    /// late, so it is recorded as stale; any other is a security violation,
+    /// which shares the SIEM/alert path of Seccomp / OOMKilled.
+    fn audit_refused_report(&self, job: &JobRecord, node_id: &str, report: &str, violation: &str) {
+        let Some(audit) = &self.audit else {
+            return;
+        };
+        let logged = if job.ran_on_earlier_attempt(node_id) {
+            audit.log_stale_node_report(node_id, &job.id, report)
+        } else {
+            audit.log_security_violation(node_id, &job.id, violation)
+        };
+        if let Err(err) = logged {
+            tracing::warn!(error = %err, "audit refused report failed");
         }
     }
 }
@@ -698,7 +716,7 @@ impl CoordinatorService for CoordinatorServer {
     /// Mirrors `Server.ReportResult`: pins the reporting node, runs the
     /// dispatching->running waypoint transition the state machine requires
     /// before landing on a terminal status, then completed/failed, audits
-    /// security violations, gives the job a chance to retry, and (if not
+    /// refused reports and security violations, gives the job a chance to retry, and (if not
     /// retried) notifies the workflow system before acking.
     async fn report_result(&self, request: Request<JobResult>) -> Result<Response<Ack>, Status> {
         // The gate comes first, before any lookup (no existence oracle).
@@ -711,21 +729,14 @@ impl CoordinatorService for CoordinatorServer {
         // A job's node_id is pinned at dispatch time. A node reporting a
         // result for a job pinned to a *different* node is either a stale
         // retry after reassignment or a compromised node attempting to
-        // poison another node's job — reject either way. A job with no pin
+        // poison another node's job — reject either way, and audit which of
+        // the two it was (`audit_refused_report`). A job with no pin
         // is refused too (fail closed). The comparison is with the
         // certificate's node id, never the message's.
         match &job.node_id {
             Some(pinned) if pinned == &cn => {}
             Some(_) => {
-                if let Some(audit) = &self.audit {
-                    // Security-violation channel so this surfaces on the
-                    // same SIEM/alert path as Seccomp / OOMKilled.
-                    let violation =
-                        audit.log_security_violation(&cn, &result.job_id, "node_id_mismatch");
-                    if let Err(err) = violation {
-                        tracing::warn!(error = %err, "audit node_id mismatch failed");
-                    }
-                }
+                self.audit_refused_report(&job, &cn, "result", "node_id_mismatch");
                 return Err(Status::permission_denied(format!(
                     "job {} was dispatched to a different node",
                     result.job_id
@@ -864,7 +875,7 @@ impl CoordinatorService for CoordinatorServer {
     /// pass for a newer run's. The name is the node's claim: run ids are
     /// dispatch times, so one later than the record's run (for a job with no
     /// run yet, later than now) is a run not issued, and it is not believed.
-    /// Such a chunk, and one naming no run (Go node, older agent), is filed
+    /// Such a chunk, and one naming no run (older agent), is filed
     /// under the run the record names when it arrives. If another node has
     /// the job, the chunk is refused.
     ///
@@ -894,13 +905,7 @@ impl CoordinatorService for CoordinatorServer {
             match &job.node_id {
                 Some(pinned) if pinned == &cn => {}
                 Some(_) => {
-                    if let Some(audit) = &self.audit {
-                        let violation =
-                            audit.log_security_violation(&cn, &chunk.job_id, "node_id_mismatch");
-                        if let Err(err) = violation {
-                            tracing::warn!(error = %err, "audit node_id mismatch failed");
-                        }
-                    }
+                    self.audit_refused_report(&job, &cn, "log", "node_id_mismatch");
                     tracing::warn!(
                         job_id = %chunk.job_id,
                         node_id = %cn,
@@ -1023,17 +1028,15 @@ impl CoordinatorService for CoordinatorServer {
         // service-registry record inherits it.
         let mut owner_principal = String::new();
         if let Ok(job) = self.jobs.get(&evt.job_id) {
-            // A `None` pin is a mismatch too (fail closed).
+            // A `None` pin is a mismatch too (fail closed), and is audited, so
+            // a late event after a retry is recorded as stale.
             if job.node_id.as_deref() != Some(cn.as_str()) {
-                if let Some(audit) = &self.audit {
-                    if let Err(err) = audit.log_security_violation(
-                        &cn,
-                        &evt.job_id,
-                        "service_event_node_id_mismatch",
-                    ) {
-                        tracing::warn!(error = %err, "audit node mismatch failed");
-                    }
-                }
+                self.audit_refused_report(
+                    &job,
+                    &cn,
+                    "service_event",
+                    "service_event_node_id_mismatch",
+                );
                 return Err(Status::permission_denied(format!(
                     "service event for job {} was reported by the wrong node",
                     evt.job_id
@@ -1835,6 +1838,149 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(services.get("job-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn report_service_event_audits_a_node_that_never_ran_the_job_as_a_violation() {
+        let (dir, jobs) = open_store();
+        submit_dispatching(&jobs, "job-1", "node-1");
+        let audit = open_audit(dir.path());
+        let server = CoordinatorServer::new(jobs)
+            .with_services(Arc::new(ServiceRegistry::new()))
+            .with_audit(audit.clone());
+
+        let err = server
+            .report_service_event(peer(
+                Request::new(ServiceEvent {
+                    job_id: "job-1".into(),
+                    node_id: "node-2".into(),
+                    ..Default::default()
+                }),
+                Some("node-2"),
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].event_type,
+            helion_audit::EventType::SecurityViolation
+        );
+    }
+
+    /// Fails `job-1`'s first attempt on `node-1` and retries it.
+    fn retry_off_node_1(jobs: &JobStore) {
+        for status in [Status_::Running, Status_::Failed] {
+            jobs.transition("job-1", status, TransitionOptions::default())
+                .unwrap();
+        }
+        assert!(jobs.retry_if_eligible("job-1", 0.0));
+    }
+
+    fn dispatch_to_node_2(jobs: &JobStore) {
+        jobs.transition(
+            "job-1",
+            Status_::Dispatching,
+            TransitionOptions {
+                node_id: Some("node-2".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    /// The audit log holds `count` events, all of them stale node reports.
+    fn assert_stale_reports(audit: &AuditLogger, count: usize) {
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), count);
+        for event in events {
+            assert_eq!(event.event_type, helion_audit::EventType::StaleNodeReport);
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_logs_audits_an_earlier_attempts_node_as_stale() {
+        let (dir, jobs) = open_store();
+        submit_retryable(&jobs);
+        retry_off_node_1(&jobs);
+        dispatch_to_node_2(&jobs);
+        let audit = open_audit(dir.path());
+        let logs = Arc::new(helion_logstore::MemLogStore::default());
+        let server = CoordinatorServer::new(jobs)
+            .with_audit(audit.clone())
+            .with_log_store(logs.clone());
+        let mut client = serve_heartbeat(server).await;
+
+        let err = client
+            .stream_logs(tokio_stream::iter(vec![chunk("job-1", 1, b"late")]))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(logs.get("job-1").unwrap().is_empty());
+        assert_stale_reports(&audit, 1);
+    }
+
+    #[tokio::test]
+    async fn report_result_audits_an_earlier_attempts_node_as_stale() {
+        let (dir, jobs) = open_store();
+        submit_retryable(&jobs);
+        retry_off_node_1(&jobs);
+        dispatch_to_node_2(&jobs);
+        let audit = open_audit(dir.path());
+        let server = CoordinatorServer::new(jobs).with_audit(audit.clone());
+
+        let err = server
+            .report_result(peer(
+                Request::new(JobResult {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    success: true,
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert_stale_reports(&audit, 1);
+    }
+
+    #[tokio::test]
+    async fn report_service_event_audits_an_earlier_attempts_node_as_stale() {
+        let (dir, jobs) = open_store();
+        submit_retryable(&jobs);
+        retry_off_node_1(&jobs);
+        let audit = open_audit(dir.path());
+        let services = Arc::new(ServiceRegistry::new());
+        let server = CoordinatorServer::new(jobs.clone())
+            .with_services(services.clone())
+            .with_audit(audit.clone());
+        let late = || {
+            peer(
+                Request::new(ServiceEvent {
+                    job_id: "job-1".into(),
+                    node_id: "node-1".into(),
+                    ready: true,
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            )
+        };
+
+        // Unpinned first, then pinned to another node.
+        let err = server.report_service_event(late()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert_stale_reports(&audit, 1);
+
+        dispatch_to_node_2(&jobs);
+        let err = server.report_service_event(late()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert_stale_reports(&audit, 2);
         assert!(services.get("job-1").is_none());
     }
 

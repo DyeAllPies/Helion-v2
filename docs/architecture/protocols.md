@@ -111,7 +111,7 @@ ones. A workflow job's id is `{workflow_id}/{name}`.
 | `GET` | `/jobs` | Bearer | List jobs (paginated, sorted newest-first, filterable by status) |
 | `GET` | `/jobs/{id}` | Bearer | Get single job |
 | `POST` | `/jobs/{id}/cancel` | Bearer | Cancel a non-terminal job |
-| `GET` | `/jobs/{id}/logs` | Bearer | Retrieve stored job stdout/stderr (`?tail=N`). The Rust coordinator returns one run: `?run_id=` picks another, `runs` lists those stored. The Go coordinator returns every stored chunk. The Rust coordinator files a chunk under the run the node names (`LogChunk.run_id`), unless that run is later than the job's current one, and under the current run if none is named. The Go node names none and releases its job claim before it sends output, so output of an old run that arrives after the same node has the job again is filed under the newer run |
+| `GET` | `/jobs/{id}/logs` | Bearer | Retrieve stored job stdout/stderr (`?tail=N`). The Rust coordinator returns one run: `?run_id=` picks another, `runs` lists those stored. The Go coordinator returns every stored chunk. The Rust coordinator files a chunk under the run the node names (`LogChunk.run_id`), unless that run is later than the job's current one, and under the current run if none is named. Both nodes name the run; a node built before it did names none, so its late output can be filed under the newer run |
 | `POST` | `/workflows` | Bearer | Submit workflow DAG `{id, name, priority, jobs}` (`?dry_run=true`) |
 | `GET` | `/workflows` | Bearer | List workflows (paginated) |
 | `GET` | `/workflows/{id}` | Bearer | Get workflow with job statuses |

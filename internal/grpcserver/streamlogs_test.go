@@ -37,7 +37,7 @@ func TestStreamLogs_StoresChunks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	err = client.StreamLogs(ctx, "log-job-1", "log-node",
+	err = client.StreamLogs(ctx, "log-job-1", "log-node", 0,
 		[]byte("stdout data"), []byte("stderr data"))
 	if err != nil {
 		t.Fatalf("StreamLogs: %v", err)
@@ -80,7 +80,7 @@ func TestStreamLogs_EmptyPayload_NoEntries(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	err = client.StreamLogs(ctx, "empty-log-job", "log-empty-node", nil, nil)
+	err = client.StreamLogs(ctx, "empty-log-job", "log-empty-node", 0, nil, nil)
 	if err != nil {
 		t.Fatalf("StreamLogs: %v", err)
 	}

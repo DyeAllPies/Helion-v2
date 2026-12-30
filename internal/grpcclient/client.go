@@ -181,8 +181,9 @@ func (c *Client) ReportServiceEvent(ctx context.Context, evt *pb.ServiceEvent) e
 }
 
 // StreamLogs sends captured stdout and stderr for a completed job to the
-// coordinator.  Each non-empty slice is sent as one LogChunk.
-func (c *Client) StreamLogs(ctx context.Context, jobID, nodeID string, stdout, stderr []byte) error {
+// coordinator.  Each non-empty slice is sent as one LogChunk.  runID names the
+// run that printed the output, so that late output is not filed under a newer one.
+func (c *Client) StreamLogs(ctx context.Context, jobID, nodeID string, runID int64, stdout, stderr []byte) error {
 	stream, err := c.Client.StreamLogs(ctx)
 	if err != nil {
 		return fmt.Errorf("open StreamLogs: %w", err)
@@ -199,6 +200,7 @@ func (c *Client) StreamLogs(ctx context.Context, jobID, nodeID string, stdout, s
 			NodeId: nodeID,
 			Data:   data,
 			Seq:    seq,
+			RunId:  runID,
 		})
 	}
 

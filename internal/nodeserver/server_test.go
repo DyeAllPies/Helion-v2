@@ -677,6 +677,18 @@ type gatedCoordinator struct {
 	reports   atomic.Int32
 	reporting chan struct{}
 	proceed   chan struct{}
+	// chunkRuns gets the RunId of each log chunk received.
+	chunkRuns chan int64
+}
+
+func (c *gatedCoordinator) StreamLogs(stream grpc.ClientStreamingServer[pb.LogChunk, pb.Ack]) error {
+	for {
+		chunk, err := stream.Recv()
+		if err != nil {
+			return stream.SendAndClose(&pb.Ack{Ok: true})
+		}
+		c.chunkRuns <- chunk.GetRunId()
+	}
 }
 
 func (c *gatedCoordinator) ReportResult(ctx context.Context, _ *pb.JobResult) (*pb.Ack, error) {
@@ -706,7 +718,11 @@ func newReportingServer(t *testing.T, rt runtime.Runtime) (*Server, *gatedCoordi
 	if err != nil {
 		t.Fatalf("ServerCredentials: %v", err)
 	}
-	coord := &gatedCoordinator{reporting: make(chan struct{}), proceed: make(chan struct{})}
+	coord := &gatedCoordinator{
+		reporting: make(chan struct{}),
+		proceed:   make(chan struct{}),
+		chunkRuns: make(chan int64, 8),
+	}
 	gs := grpc.NewServer(grpc.Creds(creds))
 	pb.RegisterCoordinatorServiceServer(gs, coord)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -838,5 +854,44 @@ func TestDispatch_RunID(t *testing.T) {
 				t.Errorf("runs: got %d want 1", got)
 			}
 		})
+	}
+}
+
+// ── output names its run ──────────────────────────────────────────────────────
+
+// outputRuntime returns at once with something on stdout.
+type outputRuntime struct{}
+
+func (outputRuntime) Run(context.Context, runtime.RunRequest) (runtime.RunResult, error) {
+	return runtime.RunResult{Stdout: []byte("out")}, nil
+}
+func (outputRuntime) Cancel(string) error { return nil }
+func (outputRuntime) Close() error        { return nil }
+
+func TestDispatch_OutputNamesItsRun(t *testing.T) {
+	srv, coord, proceed := newReportingServer(t, outputRuntime{})
+	proceed()
+	req := &pb.DispatchRequest{JobId: "run-output", Command: "cmd", RunId: 7}
+
+	receive(t, dispatchAsync(context.Background(), srv, req), "the ack")
+	if got := receive(t, coord.chunkRuns, "a log chunk"); got != 7 {
+		t.Errorf("chunk run id: got %d want 7", got)
+	}
+}
+
+func TestDispatch_ServiceOutputNamesItsRun(t *testing.T) {
+	srv, coord, proceed := newReportingServer(t, outputRuntime{})
+	proceed()
+	// Port 0 starts no prober.
+	req := &pb.DispatchRequest{
+		JobId:   "run-output-svc",
+		Command: "cmd",
+		RunId:   7,
+		Service: &pb.ServiceSpec{HealthPath: "/healthz"},
+	}
+
+	receive(t, dispatchAsync(context.Background(), srv, req), "the ack")
+	if got := receive(t, coord.chunkRuns, "a log chunk"); got != 7 {
+		t.Errorf("chunk run id: got %d want 7", got)
 	}
 }

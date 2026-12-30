@@ -151,7 +151,7 @@ func TestStreamLogs_ServerNotImplemented_ReturnsError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	err := c.StreamLogs(ctx, "job-1", "log-node", []byte("stdout data"), []byte("stderr data"))
+	err := c.StreamLogs(ctx, "job-1", "log-node", 0, []byte("stdout data"), []byte("stderr data"))
 	// Unimplemented is the expected gRPC status — the call itself must not panic.
 	if err == nil {
 		t.Log("StreamLogs returned nil (server may have a no-op impl)")
@@ -166,7 +166,7 @@ func TestStreamLogs_EmptyPayloads_SkipsSend(t *testing.T) {
 	defer cancel()
 
 	// Empty stdout and stderr — send() will skip both, so only CloseAndRecv is called.
-	err := c.StreamLogs(ctx, "job-2", "log-node2", nil, nil)
+	err := c.StreamLogs(ctx, "job-2", "log-node2", 0, nil, nil)
 	// Again, expect Unimplemented but no panic.
 	if err == nil {
 		t.Log("StreamLogs returned nil (server may have a no-op impl)")
