@@ -131,7 +131,8 @@ const (
 //     leaked job token cannot mint more tokens or revoke nodes.
 //     Where a handler checks authz, the role may only read and
 //     list its own workflow's jobs; it cannot write registry
-//     entries, so the example submitters mint "admin" instead.
+//     entries, so the example submitters mint "admin" instead. It
+//     also gets no dataset upload link (#288).
 //     Handlers that check only the token still accept it.
 var validRoles = map[string]bool{"admin": true, "node": true, "job": true}
 

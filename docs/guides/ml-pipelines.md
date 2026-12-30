@@ -559,10 +559,10 @@ If `/admin/tokens` refuses the mint, the submitter's own token is
 injected instead.
 
 The `job` role exists (`/admin/tokens` accepts it). The
-authorization policy refuses it registry writes, `/admin/*` refuses
-it too, and it may read jobs only within its own workflow; endpoints
-that check only that a token is valid (`/nodes` and the dataset upload
-URL among them) still accept it. The example scripts do not use it because
+authorization policy refuses it registry writes and dataset upload
+links, `/admin/*` refuses it too, and it may read jobs only within its
+own workflow; endpoints that check only that a token is valid (`/nodes`
+among them) still accept it. The example scripts do not use it because
 register/compare need to write registry entries.
 
 ### Output attestation (coordinator-side)

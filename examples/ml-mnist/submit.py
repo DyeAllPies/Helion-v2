@@ -108,10 +108,10 @@ def _mint_workflow_token(api_url: str, admin_token: str, wf_id: str,
     GET /workflows/{id} for lineage AND POST /api/models to write the
     winner + runner-up entries. The `job` role exists, and
     /admin/tokens accepts it, but the authorization policy refuses it
-    registry writes, /admin/* refuses it too, and it may read jobs
-    only within its own workflow. Endpoints that check only that a
-    token is valid (/nodes and the dataset upload URL among them)
-    still accept it.
+    registry writes and dataset upload links, /admin/* refuses it too,
+    and it may read jobs only within its own workflow. Endpoints that
+    check only that a token is valid (/nodes among them) still accept
+    it.
 
     The token is injected into the env of every job of the workflow,
     and each job can do with it what an admin can, /admin/* included

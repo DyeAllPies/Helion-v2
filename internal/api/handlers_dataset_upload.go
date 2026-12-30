@@ -27,6 +27,11 @@
 // datasets too large for one PUT, see the multipart-init/-part/-complete/
 // -abort endpoints below (issue #45), which follow the same
 // presign-vs-proxy split per backend.
+//
+// The two routes that issue a link or session token require ActionWrite on
+// a dataset the caller would own, the rule POST /api/datasets applies, so
+// job and node tokens are refused before anything is minted (#288). The
+// proxy and part routes are gated by the token those two issue.
 
 package api
 
@@ -41,6 +46,8 @@ import (
 	"time"
 
 	"github.com/DyeAllPies/Helion-v2/internal/artifacts"
+	"github.com/DyeAllPies/Helion-v2/internal/authz"
+	"github.com/DyeAllPies/Helion-v2/internal/principal"
 	"github.com/DyeAllPies/Helion-v2/internal/registry"
 )
 
@@ -188,6 +195,12 @@ func (s *Server) handleDatasetUploadURL(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := registry.ValidateVersion(req.Version); err != nil {
 		writeError(w, http.StatusBadRequest, "version: "+err.Error())
+		return
+	}
+
+	// #288: the rule dataset registration uses, so job and node tokens get no link.
+	uploadRes := authz.DatasetResource(req.Name+"/"+req.Version, principal.FromContext(r.Context()).ID)
+	if !s.authzCheck(w, r, authz.ActionWrite, uploadRes) {
 		return
 	}
 
@@ -357,6 +370,12 @@ func (s *Server) handleDatasetMultipartInit(w http.ResponseWriter, r *http.Reque
 	// requiring at least 2 here keeps the two endpoints from overlapping.
 	if req.Parts < 2 || req.Parts > artifacts.MaxMultipartParts {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("parts: must be between 2 and %d", artifacts.MaxMultipartParts))
+		return
+	}
+
+	// #288: the rule dataset registration uses, so job and node tokens get no link.
+	initRes := authz.DatasetResource(req.Name+"/"+req.Version, principal.FromContext(r.Context()).ID)
+	if !s.authzCheck(w, r, authz.ActionWrite, initRes) {
 		return
 	}
 

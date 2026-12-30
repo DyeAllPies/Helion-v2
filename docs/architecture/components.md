@@ -316,7 +316,9 @@ other:
   `Server.artifactStore == nil`, and those endpoints 404 with
   `"artifact store is not configured on this coordinator"`
   (`internal/api/handlers_dataset_upload.go`'s `artifactStoreConfigured`)
-  rather than failing further in.
+  rather than failing further in. `/upload-url` and `/multipart-init`
+  require `write` on a dataset the caller would own, so job and node
+  tokens get no upload link.
 
 `POST /api/datasets` / `POST /api/models` (the registry's
 metadata-only registration calls) do **not** depend on either store

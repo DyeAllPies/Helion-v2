@@ -284,10 +284,10 @@ env of **every job** of the workflow. What that means:
   valid after that.
 
 The `job` role exists (`/admin/tokens` accepts it). The
-authorization policy refuses it registry writes, `/admin/*` refuses
-it too, and it may read jobs only within its own workflow; endpoints
-that check only that a token is valid (`/nodes` and the dataset upload
-URL among them) still accept it. This script does not use it because
+authorization policy refuses it registry writes and dataset upload
+links, `/admin/*` refuses it too, and it may read jobs only within its
+own workflow; endpoints that check only that a token is valid (`/nodes`
+among them) still accept it. This script does not use it because
 `register.py` needs to write registry entries.
 
 If `/admin/tokens` refuses the mint, the submitter's own token is

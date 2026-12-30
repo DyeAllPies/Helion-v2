@@ -289,7 +289,7 @@ mutate or read a resource load it from the store, construct an
 |---|---|
 | `read` | `GET /jobs/{id}`, `/workflows/{id}`, `/api/datasets/.../{name}/{version}` |
 | `list` | `GET /jobs`, `/workflows`, `/api/datasets`, `/api/models`, `/api/services` |
-| `write` | `POST /jobs`, `/workflows`, `/api/datasets`, `/api/models` |
+| `write` | `POST /jobs`, `/workflows`, `/api/datasets`, `/api/models`, `/api/datasets/upload-url`, `/api/datasets/multipart-init` |
 | `cancel` | `POST /jobs/{id}/cancel`, `DELETE /workflows/{id}` |
 | `delete` | `DELETE /api/datasets/...`, `DELETE /api/models/...` |
 | `reveal` | `POST /admin/jobs/{id}/reveal-secret` |
@@ -350,6 +350,15 @@ NOT audit — the filter is expected behaviour, not a security event.
 A scope-push-down (store-level owner filter) is deferred until
 deployments hit the filter-in-memory cliff (>10k active resources).
 Tracked in [GitHub issue #33](https://github.com/DyeAllPies/Helion-v2/issues/33).
+
+### Dataset upload links
+
+`POST /api/datasets/upload-url` and `/multipart-init` require `write` on
+a dataset the caller would own, the rule `POST /api/datasets` applies.
+Job and node tokens get a 403 and an `authz_deny` row. The proxy and
+`multipart-part`, `-complete` and `-abort` routes are gated by the token
+those two issue. A token presented with a verified operator client
+certificate is that operator, whatever its role, so it gets a link.
 
 ### DisableAuth + dev mode
 

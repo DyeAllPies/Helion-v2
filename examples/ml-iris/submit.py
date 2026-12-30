@@ -111,11 +111,10 @@ def _mint_workflow_token(api_url: str, admin_token: str, wf_id: str,
         (read lineage) and POST /api/datasets + /api/models (write
         registry entries). The `job` role exists, and /admin/tokens
         accepts it, but the authorization policy refuses it registry
-        writes, /admin/* refuses it too, and it may read jobs only
-        within its own workflow (see the KindJob rule in
-        internal/authz/authz.go). Endpoints that check only that a
-        token is valid (/nodes and the dataset upload URL among them)
-        still accept it.
+        writes and dataset upload links, /admin/* refuses it too, and it
+        may read jobs only within its own workflow (see the KindJob rule
+        in internal/authz/authz.go). Endpoints that check only that a
+        token is valid (/nodes among them) still accept it.
       - Has `subject: workflow:<id>` — audit-log entries name the
         workflow in the actor column. The subject confines nothing:
         the token can do what an admin can, /admin/* included (mint

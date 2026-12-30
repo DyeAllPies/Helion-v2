@@ -45,7 +45,10 @@
 //! `AuthenticatedPrincipal` (JWT bearer) for the two `POST .../init` routes
 //! exactly as Go's `registryPreflight` does; the proxy PUT routes remain
 //! token-gated only, matching Go's comment that a single-use upload token
-//! already encodes the same authorization a bearer token would.
+//! already encodes the same authorization a bearer token would. Both POST
+//! routes require `Action::Write` on a dataset the caller would own, the rule
+//! dataset registration applies, so job and node tokens are refused before
+//! anything is minted (#288).
 
 use std::io;
 use std::sync::Arc;
@@ -62,11 +65,12 @@ use helion_artifacts::{
     ArtifactError, CompletedPart, KeyUrier, LocalStore, Multiparter, PartPutter, Presigner, S3Store,
 };
 use helion_audit::{EventType, Logger as AuditLogger};
+use helion_authz::{Action, Resource};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio_util::io::StreamReader;
 
-use crate::auth::{AuthState, AuthenticatedPrincipal};
+use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
 use crate::cluster_handlers::rfc3339_from_nanos;
 
 /// Mirrors `uploadURLTTL`: bounds how long a minted single-shot upload
@@ -382,6 +386,10 @@ async fn upload_url(
     if let Err(resp) = validate_name_version(&req.name, &req.version) {
         return resp;
     }
+    let upload_res = Resource::dataset(format!("{}/{}", req.name, req.version), principal.id());
+    if let Err(resp) = authz_check(&principal, Action::Write, &upload_res) {
+        return resp;
+    }
     let key = dataset_upload_key(&req.name, &req.version);
     let expires_at = rfc3339_from_nanos(now_plus_nanos(UPLOAD_URL_TTL));
     let actor = principal.id();
@@ -526,6 +534,10 @@ async fn multipart_init(
                 helion_artifacts::MAX_MULTIPART_PARTS
             ),
         );
+    }
+    let init_res = Resource::dataset(format!("{}/{}", req.name, req.version), principal.id());
+    if let Err(resp) = authz_check(&principal, Action::Write, &init_res) {
+        return resp;
     }
     let Some(tokens) = &state.upload_tokens else {
         return error_response(
@@ -765,6 +777,8 @@ mod tests {
         let tokens = Arc::new(helion_auth::TokenManager::new(auth_store, None).unwrap());
         let upload_tokens =
             Arc::new(helion_persistence::Store::open(dir.path().join("upload-tokens")).unwrap());
+        let audit_store =
+            Arc::new(helion_persistence::Store::open(dir.path().join("audit")).unwrap());
         let state = ArtifactApiState {
             backend: ArtifactBackend::Local(Arc::new(local)),
             upload_tokens: Some(upload_tokens),
@@ -772,7 +786,7 @@ mod tests {
                 tokens: Arc::clone(&tokens),
                 groups: None,
             },
-            audit: None,
+            audit: Some(Arc::new(AuditLogger::new(audit_store, None))),
         };
         (dir, state, tokens)
     }
@@ -782,6 +796,22 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, router(state)).await.unwrap();
+        });
+        addr
+    }
+
+    /// [`spawn`] inside the audit scope the coordinator puts around every
+    /// router: an `authz_deny` row is written only there.
+    async fn spawn_audited(state: ArtifactApiState) -> SocketAddr {
+        let audit = state.audit.clone().expect("state carries a logger");
+        let app = router(state).layer(axum::middleware::from_fn(move |req, next| {
+            let audit = audit.clone();
+            async move { crate::auth::auth_audit_scope(audit, req, next).await }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
         });
         addr
     }
@@ -1094,5 +1124,136 @@ mod tests {
             assert_expiry(&part["expires_at"], MULTIPART_UPLOAD_TTL, before, after);
             assert!(part.get("expires_at_nanos").is_none());
         }
+    }
+
+    /// A refused caller gets 403 with `code`, nothing is minted or created,
+    /// and the only audit row is the deny (#288).
+    async fn assert_link_refused(
+        route: &str,
+        request: serde_json::Value,
+        subject: &str,
+        role: &str,
+        code: &str,
+    ) {
+        let (dir, state, tokens) = open_state_local().await;
+        let token = tokens
+            .generate_token(subject, role, helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let upload_tokens = state.upload_tokens.clone().unwrap();
+        let audit = state.audit.clone().unwrap();
+        let addr = spawn_audited(state).await;
+
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/api/datasets/{route}"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], code);
+
+        assert!(upload_tokens.scan_raw(b"upload:", 0).unwrap().is_empty());
+        let multipart = dir.path().join("artifacts").join(".multipart");
+        assert!(!multipart.exists() || std::fs::read_dir(multipart).unwrap().next().is_none());
+
+        let rows = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_type, EventType::AuthzDeny);
+        assert_eq!(rows[0].details["code"], code);
+        assert_eq!(rows[0].details["action"], "write");
+        assert_eq!(rows[0].details["resource_id"], "iris/v1");
+    }
+
+    async fn assert_link_allowed(route: &str, request: serde_json::Value, role: &str) {
+        let (_dir, state, tokens) = open_state_local().await;
+        let token = tokens
+            .generate_token("alice", role, helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn_audited(state).await;
+
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/api/datasets/{route}"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    fn url_request() -> serde_json::Value {
+        serde_json::json!({"name": "iris", "version": "v1"})
+    }
+
+    fn init_request() -> serde_json::Value {
+        serde_json::json!({"name": "iris", "version": "v1", "parts": 2})
+    }
+
+    #[tokio::test]
+    async fn upload_url_refuses_job_token() {
+        assert_link_refused(
+            "upload-url",
+            url_request(),
+            "workflow:wf-1",
+            "job",
+            "job_scope_mismatch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn upload_url_refuses_node_token() {
+        assert_link_refused(
+            "upload-url",
+            url_request(),
+            "node-1",
+            "node",
+            "node_not_allowed",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn upload_url_allows_user() {
+        assert_link_allowed("upload-url", url_request(), "user").await;
+    }
+
+    #[tokio::test]
+    async fn upload_url_allows_admin() {
+        assert_link_allowed("upload-url", url_request(), "admin").await;
+    }
+
+    #[tokio::test]
+    async fn multipart_init_refuses_job_token() {
+        assert_link_refused(
+            "multipart-init",
+            init_request(),
+            "workflow:wf-1",
+            "job",
+            "job_scope_mismatch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn multipart_init_refuses_node_token() {
+        assert_link_refused(
+            "multipart-init",
+            init_request(),
+            "node-1",
+            "node",
+            "node_not_allowed",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn multipart_init_allows_user() {
+        assert_link_allowed("multipart-init", init_request(), "user").await;
+    }
+
+    #[tokio::test]
+    async fn multipart_init_allows_admin() {
+        assert_link_allowed("multipart-init", init_request(), "admin").await;
     }
 }
