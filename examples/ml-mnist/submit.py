@@ -110,8 +110,8 @@ def _mint_workflow_token(api_url: str, admin_token: str, wf_id: str,
     /admin/tokens accepts it, but the authorization policy refuses it
     registry writes, /admin/* refuses it too, and it may read jobs
     only within its own workflow. Endpoints that check only that a
-    token is valid (/audit, /nodes, the analytics events and the
-    dataset upload URL among them) still accept it.
+    token is valid (/nodes, the analytics events and the dataset
+    upload URL among them) still accept it.
 
     The token is injected into the env of every job of the workflow,
     and each job can do with it what an admin can, /admin/* included

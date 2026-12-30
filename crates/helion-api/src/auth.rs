@@ -60,7 +60,7 @@ pub struct AuthState {
 /// Per-request audit context for the auth path: what Go reads off `s.audit`
 /// and the `*http.Request` in `authMiddleware`/`emitAuthzDeny`.
 #[derive(Clone)]
-struct AuthAuditContext {
+pub(crate) struct AuthAuditContext {
     audit: Arc<AuditLogger>,
     path: String,
     method: String,
@@ -78,6 +78,24 @@ fn with_auth_audit(f: impl FnOnce(&AuthAuditContext)) {
     let _ = AUTH_AUDIT.try_with(f);
 }
 
+/// The current request's audit context, for code that will run outside its
+/// task (a WebSocket upgrade). `None` outside an [`auth_audit_scope`].
+pub(crate) fn capture_auth_audit() -> Option<AuthAuditContext> {
+    AUTH_AUDIT.try_with(Clone::clone).ok()
+}
+
+/// Runs `f` under a context taken by [`capture_auth_audit`], so that what it
+/// denies is persisted as it would be in the request's own task.
+pub(crate) fn with_captured_auth_audit<R>(
+    captured: Option<AuthAuditContext>,
+    f: impl FnOnce() -> R,
+) -> R {
+    match captured {
+        Some(ctx) => AUTH_AUDIT.sync_scope(ctx, f),
+        None => f(),
+    }
+}
+
 /// Router-wide layer that makes the coordinator's audit logger, plus the
 /// request's path, method and peer address, visible to the auth path for the
 /// duration of the request. It backs the persisted `authz_deny`,
@@ -88,7 +106,8 @@ fn with_auth_audit(f: impl FnOnce(&AuthAuditContext)) {
 /// places and `authz_check` is a free function called from about 35 handler
 /// sites, so either would touch all of them. Axum polls the extractors and the
 /// handler inside `next.run`, in the same task, so they all see the scope.
-/// Code that runs in a spawned task (a WebSocket upgrade) does not.
+/// Code that runs in a spawned task (a WebSocket upgrade) does not, unless it
+/// carries the context over with [`capture_auth_audit`].
 pub async fn auth_audit_scope(
     audit: Arc<AuditLogger>,
     req: axum::extract::Request,
@@ -358,7 +377,7 @@ pub(crate) fn check_cert_binding(
 /// `clientCertMiddleware` stamped into the context rather than overwriting
 /// it with a JWT-derived one — the cert CN is strictly stronger identity
 /// than the bearer token's subject claim alone.
-fn principal_from_claims(
+pub(crate) fn principal_from_claims(
     claims: &helion_auth::Claims,
     peer_cert: Option<&VerifiedPeerCert>,
 ) -> Principal {

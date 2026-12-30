@@ -43,6 +43,7 @@ export const routes: Routes = [
       },
       {
         path: 'events',
+        canActivate: [adminGuard],
         loadComponent: () =>
           import('./features/events/event-feed.component').then(m => m.EventFeedComponent),
       },
@@ -53,6 +54,7 @@ export const routes: Routes = [
       },
       {
         path: 'audit',
+        canActivate: [adminGuard],
         loadComponent: () =>
           import('./features/audit/audit-log.component').then(m => m.AuditLogComponent),
       },

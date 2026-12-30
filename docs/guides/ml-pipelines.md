@@ -561,10 +561,10 @@ injected instead.
 The `job` role exists (`/admin/tokens` accepts it). The
 authorization policy refuses it registry writes, `/admin/*` refuses
 it too, and it may read jobs only within its own workflow; endpoints
-that check only that a token is valid (`/audit`, `/nodes`, the
-analytics events and the dataset upload URL among them) still accept
-it. The example scripts do not use it because register/compare need
-to write registry entries.
+that check only that a token is valid (`/nodes`, the analytics events
+and the dataset upload URL among them) still accept it. The example
+scripts do not use it because register/compare need to write registry
+entries.
 
 ### Output attestation (coordinator-side)
 

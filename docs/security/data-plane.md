@@ -44,6 +44,8 @@ log. Design invariant: never updated, never deleted in normal operation.
 
 ### Query API
 
+The query API needs an admin token; other roles get 403.
+
 ```bash
 # Paginated events
 curl -H "Authorization: Bearer $ROOT_TOKEN" \
@@ -220,10 +222,10 @@ Per-job stdout/stderr lives in two stores with well-defined roles:
   Rust coordinator, `job_log_run_entries`) — authoritative long-term home.
   Never pruned by the analytics retention cron. A log line from 6 months ago is
   still queryable by an admin via `GET /api/analytics/job-logs?job_id=…`.
-  Job output is admin-only there, on `/api/analytics/events` and on
-  `/ws/events`; owners read their own through `GET /jobs/{id}/logs` while the
-  log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens
-  that).
+  Job output is admin-only there and on `/api/analytics/events`, and
+  `/ws/events` is admin-only as a whole; owners read their own through
+  `GET /jobs/{id}/logs` while the log cache still holds it (its TTL;
+  `HELION_LOGSTORE_RECONCILE` shortens that).
   A retried or re-run job counts `seq` from 1 again. The Go coordinator keeps
   one text per (job, `seq`), the first it receives, so a later run's output may
   exist only in the cache, until its TTL. The Rust coordinator records the run

@@ -33,8 +33,8 @@
 //! (#104/#107) — see `service_handlers`'s module doc comment.
 //!
 //! [`ws_router`]/[`WsApiState`] (#90) covers the WebSocket surface:
-//! `/ws/events` (live fan-out off the [`helion_events::EventBus`] #110/#111
-//! wired into `dispatch`/the scheduler) and the `/ws/jobs/{id}/logs`
+//! `/ws/events` (admin-only live fan-out off the [`helion_events::EventBus`]
+//! #110/#111 wired into `dispatch`/the scheduler) and the `/ws/jobs/{id}/logs`
 //! not-yet-implemented stub — see `ws_handlers`'s module doc comment for
 //! `/ws/metrics`, still deferred (REST `/metrics` landed in #94; the
 //! WebSocket variant is a separate follow-up).

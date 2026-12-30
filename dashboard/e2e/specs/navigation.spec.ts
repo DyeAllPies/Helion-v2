@@ -20,11 +20,11 @@ test.describe('Sidebar Navigation', () => {
 
   test('all nav items are present for an admin session', async ({ authedPage: page }) => {
     // Admin sees 14 nav items total:
-    //   8 core (Nodes/Jobs/Submit/Workflows/Events/Metrics/Audit/Analytics)
+    //   6 core (Nodes/Jobs/Submit/Workflows/Metrics/Analytics)
     //   4 ML   (Datasets/Models/Services/Pipelines — feature 18)
-    //   2 admin (Operator Certs — feature 32; Secret Policies — #49),
-    //     shown only when isAdmin$
-    // A non-admin session gets 12 (admin links omitted by *ngIf).
+    //   4 admin (Events; Audit; Operator Certs — feature 32; Secret
+    //     Policies — #49), shown only when isAdmin$
+    // A non-admin session gets 10 (admin links omitted by *ngIf).
     const navLinks = page.locator('a.nav-link');
     await expect(navLinks).toHaveCount(14);
 

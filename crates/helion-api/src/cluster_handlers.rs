@@ -10,11 +10,10 @@
 //! ## Authn (#92)
 //!
 //! `/healthz` and `/readyz` stay unauthenticated, matching the Go original
-//! (probes need to work before a caller has a token). `/nodes` and `/audit`
-//! require a valid bearer token — `ResourceKind` has no `Node`/`Audit`
-//! variant in `helion-authz`, so unlike `workflow_handlers` there's no
-//! per-resource `authz_check` to add here, only the authentication gate
-//! these handlers sit behind via `authMiddleware`.
+//! (probes need to work before a caller has a token). `/nodes` requires a
+//! valid bearer token and no more. `/audit` is admin only: it checks
+//! `Action::Admin` on the system resource and then the WebAuthn tier, as the
+//! other admin routes do.
 
 use std::sync::Arc;
 
@@ -24,6 +23,7 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::get;
 use axum::Router;
 use helion_audit::{Event as AuditEvent, EventType, Logger as AuditLogger, Query as AuditQuery};
+use helion_authz::{Action, Resource};
 use helion_metrics::{
     build_registry, ClusterCollector, ClusterMetrics, DurationSource, ExtraJobStatusCounts,
     GpuUsageSource, JobCounter, JobMetrics, JobStatusKind, JobUsageSample, NodeCounter,
@@ -36,7 +36,9 @@ use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::auth::{AuthState, AuthenticatedPrincipal};
+use crate::auth::{
+    authz_check, webauthn_tier_check, AuthState, AuthenticatedClaims, AuthenticatedPrincipal,
+};
 
 #[derive(Clone)]
 pub struct ClusterApiState {
@@ -45,6 +47,8 @@ pub struct ClusterApiState {
     /// `None` mirrors the Go original's `s.audit != nil` guard — `/audit`
     /// 501s rather than panicking when no logger is wired.
     pub audit: Option<Arc<AuditLogger>>,
+    /// WebAuthn enforcement tier (feature 34) for the admin-only `/audit`.
+    pub webauthn_tier: helion_webauthn::Tier,
     /// `None` mirrors the Go original's `s.metrics != nil` guard — `/metrics`
     /// 501s rather than panicking when no job store is wired.
     pub jobs: Option<Arc<JobStore>>,
@@ -412,13 +416,30 @@ struct AuditListResponse {
     size: usize,
 }
 
-/// Lists audit events newest first. The `type` filter is applied to the whole log, and the
+/// Lists audit events newest first, to admins only: the log covers every user's activity. The `type` filter is applied to the whole log, and the
 /// matches are then paged; `total` is the number of matches.
 async fn get_audit(
     State(state): State<ClusterApiState>,
-    AuthenticatedPrincipal(_principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     QueryParams(params): QueryParams<AuditQueryParams>,
 ) -> axum::response::Response {
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/audit",
+    )
+    .await
+    {
+        return resp;
+    }
     let Some(audit) = &state.audit else {
         return audit_error(StatusCode::NOT_IMPLEMENTED, "audit logging not configured")
             .into_response();
@@ -634,6 +655,7 @@ mod tests {
                     groups: None,
                 },
                 audit: None,
+                webauthn_tier: helion_webauthn::Tier::Off,
                 jobs: None,
                 prometheus_scrape_token: None,
             },
@@ -664,6 +686,7 @@ mod tests {
                     groups: None,
                 },
                 audit: Some(audit.clone()),
+                webauthn_tier: helion_webauthn::Tier::Off,
                 jobs: None,
                 prometheus_scrape_token: None,
             },
@@ -693,6 +716,7 @@ mod tests {
                     groups: None,
                 },
                 audit: None,
+                webauthn_tier: helion_webauthn::Tier::Off,
                 jobs: Some(jobs.clone()),
                 prometheus_scrape_token: None,
             },
@@ -869,6 +893,47 @@ mod tests {
         let addr = spawn(state).await;
 
         let resp = reqwest::get(format!("http://{addr}/audit")).await.unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn audit_refuses_non_admin_roles() {
+        let dir = tempdir().unwrap();
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, state, _token, _audit) = auth_state_with_audit(registry);
+        let tokens = state.auth.tokens.clone();
+        let addr = spawn(state).await;
+
+        for role in ["user", "job", "node", "viewer"] {
+            let token = tokens
+                .generate_token("caller", role, helion_auth::TOKEN_EXPIRY)
+                .unwrap();
+            let resp = auth_client(&token)
+                .get(format!("http://{addr}/audit"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 403, "{role}");
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["code"], "admin_required", "{role}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_requires_webauthn_when_tier_is_on() {
+        let dir = tempdir().unwrap();
+        let registry =
+            Arc::new(NodeRegistry::open(dir.path().join("db"), Duration::from_secs(5)).unwrap());
+        let (_auth_dir, mut state, token, _audit) = auth_state_with_audit(registry);
+        state.webauthn_tier = helion_webauthn::Tier::On;
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .get(format!("http://{addr}/audit"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 401);
     }
 

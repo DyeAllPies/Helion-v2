@@ -277,11 +277,12 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		// principal in `ctx`, that principal is preserved when the
 		// ClientCertTier is active: the cert CN is strictly
 		// stronger identity than the JWT alone, so we do NOT
-		// overwrite it with a JWT-derived principal.
+		// overwrite it with a JWT-derived principal. The role
+		// comes from the JWT: the cert carries none.
 		existing := principal.FromContext(ctx)
 		var p *principal.Principal
 		if existing.Kind == principal.KindOperator {
-			p = existing
+			p = principal.Operator(existing.DisplayName, claims.Role)
 		} else {
 			p = resolvePrincipalFromClaims(claims)
 		}
@@ -414,36 +415,44 @@ func (s *Server) adminMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		// requirement. Every OTHER admin endpoint requires a
 		// WebAuthn-backed JWT in `on` tier (401 with audit)
 		// or at least audits in `warn` tier.
-		if s.webauthnTier != wauthn.TierOff && !isWebAuthnBootstrapPath(r.URL.Path) {
+		if !isWebAuthnBootstrapPath(r.URL.Path) {
 			claims, _ := r.Context().Value(claimsContextKey).(*auth.Claims)
-			var subject string
-			if claims != nil {
-				subject = claims.Subject
-			}
-			if claims == nil || claims.AuthMethod != "webauthn" {
-				if s.audit != nil {
-					details := map[string]interface{}{
-						"subject": subject,
-						"path":    r.URL.Path,
-						"remote":  r.RemoteAddr,
-					}
-					if s.webauthnTier == wauthn.TierOn {
-						details["enforced"] = true
-					}
-					if err := s.audit.Log(r.Context(), audit.EventWebAuthnRequired, subject, details); err != nil {
-						logAuditErr(true, "webauthn_required", err)
-					}
-				}
-				if s.webauthnTier == wauthn.TierOn {
-					writeError(w, http.StatusUnauthorized,
-						"WebAuthn-backed JWT required (HELION_AUTH_WEBAUTHN_REQUIRED=on)")
-					return
-				}
-				// `warn` tier: fall through to the handler.
+			if !s.webauthnAdminOK(r, claims) {
+				writeError(w, http.StatusUnauthorized,
+					"WebAuthn-backed JWT required (HELION_AUTH_WEBAUTHN_REQUIRED=on)")
+				return
 			}
 		}
 		next.ServeHTTP(w, r)
 	}
+}
+
+// webauthnAdminOK applies the feature-34 tier to an admin caller and reports
+// whether to serve it. A token not minted by a WebAuthn ceremony is audited in
+// `warn` and `on` tiers and refused only in `on`. Shared by adminMiddleware and
+// the admin-only WebSocket route, which authenticates after the upgrade.
+func (s *Server) webauthnAdminOK(r *http.Request, claims *auth.Claims) bool {
+	if s.webauthnTier == wauthn.TierOff || (claims != nil && claims.AuthMethod == "webauthn") {
+		return true
+	}
+	var subject string
+	if claims != nil {
+		subject = claims.Subject
+	}
+	if s.audit != nil {
+		details := map[string]interface{}{
+			"subject": subject,
+			"path":    r.URL.Path,
+			"remote":  r.RemoteAddr,
+		}
+		if s.webauthnTier == wauthn.TierOn {
+			details["enforced"] = true
+		}
+		if err := s.audit.Log(r.Context(), audit.EventWebAuthnRequired, subject, details); err != nil {
+			logAuditErr(true, "webauthn_required", err)
+		}
+	}
+	return s.webauthnTier != wauthn.TierOn
 }
 
 // isWebAuthnBootstrapPath returns true for routes that must

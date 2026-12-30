@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/DyeAllPies/Helion-v2/internal/api"
 	"github.com/DyeAllPies/Helion-v2/internal/audit"
+	"github.com/DyeAllPies/Helion-v2/internal/auth"
 )
 
 // ── GET /healthz ──────────────────────────────────────────────────────────────
@@ -292,4 +294,58 @@ func TestGetAudit_TypeFilter_PassedToQuery(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", rr.Code)
 	}
+}
+
+func TestGetAudit_AdminOnly(t *testing.T) {
+	ctx := context.Background()
+	tm, err := auth.NewTokenManager(ctx, newTokenStore(), nil)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	store := newAuditStore()
+	srv := api.NewServer(newMockJobStore(), nil, nil, audit.NewLogger(store, 0), tm, nil, nil, nil)
+
+	if rr := doWithToken(srv, "GET", "/audit", "", adminToken(t, tm)); rr.Code != http.StatusOK {
+		t.Errorf("admin: want 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	for _, role := range []string{"user", "job", "node", "viewer"} {
+		tok, err := tm.GenerateToken(ctx, "caller-"+role, role, time.Minute)
+		if err != nil {
+			t.Fatalf("GenerateToken %s: %v", role, err)
+		}
+		rr := doWithToken(srv, "GET", "/audit", "", tok)
+		if rr.Code != http.StatusForbidden {
+			t.Errorf("%s: want 403, got %d: %s", role, rr.Code, rr.Body.String())
+			continue
+		}
+		var body api.ForbiddenResponse
+		if err := json.NewDecoder(rr.Body).Decode(&body); err != nil {
+			t.Fatalf("%s: decode: %v", role, err)
+		}
+		if body.Code != "admin_required" {
+			t.Errorf("%s: code %q", role, body.Code)
+		}
+	}
+	if !hasAuditEvent(t, store, audit.EventAuthzDeny) {
+		t.Error("no authz_deny row")
+	}
+}
+
+// hasAuditEvent reports whether store holds an event of the given type.
+func hasAuditEvent(t *testing.T, store *inMemoryAuditStore, eventType string) bool {
+	t.Helper()
+	entries, err := store.Scan(context.Background(), "audit:", 0)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	for _, raw := range entries {
+		var ev audit.Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatalf("decode audit event: %v", err)
+		}
+		if ev.Type == eventType {
+			return true
+		}
+	}
+	return false
 }

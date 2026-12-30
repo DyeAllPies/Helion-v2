@@ -129,11 +129,15 @@ On missing or invalid token: `401 Unauthorized`.
 | Endpoint | Auth | Description |
 |---|---|---|
 | `POST /admin/nodes/{id}/revoke` | Required | Revoke a node certificate |
-| `GET /audit` | Required | Query audit log |
+| `GET /audit` | Required, role `admin` | Query audit log |
+| `GET /ws/events` | Role `admin`, token in the first frame | Live event stream; a non-admin gets `auth_error`, then close code 4003 |
 | `GET /healthz` | None | Liveness probe |
 | `GET /readyz` | None | Readiness probe — 200 after BadgerDB open + node registered |
 | `GET /metrics` | Required | JSON cluster-metrics snapshot |
 | `GET /metrics/prometheus` | None by default (opt-in token) | Prometheus text-exposition scrape endpoint — see below |
+
+The audit log and the event stream cover every user's activity, so user, job
+and node tokens are refused on both (403 `admin_required` on `/audit`).
 
 ### `GET /metrics/prometheus` auth decision (#147)
 

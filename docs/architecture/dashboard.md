@@ -182,10 +182,10 @@ In `environment.ts` (local dev):
 | GET    | `/jobs/{id}`               | JobDetailComponent      |
 | POST   | `/jobs`                    | (future submit form)    |
 | GET    | `/metrics`                 | ClusterMetricsComponent |
-| GET    | `/audit`                   | AuditLogComponent       |
+| GET    | `/audit`                   | AuditLogComponent (admin only) |
 | WS     | `/ws/jobs/{id}/logs`       | JobDetailComponent      |
 | WS     | `/ws/metrics`              | ClusterMetricsComponent |
-| WS     | `/ws/events`               | EventFeedComponent      |
+| WS     | `/ws/events`               | EventFeedComponent (admin only) |
 | GET    | `/workflows`               | WorkflowListComponent   |
 | GET    | `/workflows/{id}`          | WorkflowDetailComponent |
 | GET    | `/api/analytics/throughput` | AnalyticsDashboardComponent |
@@ -201,6 +201,10 @@ In `environment.ts` (local dev):
 | GET    | `/api/services`            | MlServicesComponent (5 s poll) |
 | GET    | `/workflows/{id}/lineage`  | MlPipelineDetailComponent (DAG) |
 | GET    | `/backends`                | SubmitJobComponent, SubmitDagBuilderComponent (names only) |
+
+The coordinator serves `/audit` and `/ws/events` to admins only, so the
+Events and Audit pages sit behind `adminGuard` and their sidebar links are
+hidden from other roles.
 
 ## Analytics module
 

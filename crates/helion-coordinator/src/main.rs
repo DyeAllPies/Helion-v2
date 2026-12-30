@@ -723,6 +723,7 @@ async fn main() -> Result<()> {
         registry: registry.clone(),
         auth: auth_state.clone(),
         audit: Some(audit.clone()),
+        webauthn_tier: cfg.webauthn_tier,
         jobs: Some(jobs.clone()),
         // #147: unset by default — see docs/security/prometheus-scrape-auth.md
         // for the reviewed decision. Set HELION_PROMETHEUS_SCRAPE_TOKEN to
@@ -794,6 +795,8 @@ async fn main() -> Result<()> {
         auth: auth_state.clone(),
         event_bus: Some(event_bus.clone()),
         registry: Some(registry.clone()),
+        audit: Some(audit.clone()),
+        webauthn_tier: cfg.webauthn_tier,
     };
     let stage_store: Arc<dyn helion_artifacts::Store> = match &artifact_backend {
         ArtifactBackend::Local(s) => s.clone(),

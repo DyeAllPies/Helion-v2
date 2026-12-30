@@ -118,7 +118,7 @@ ones. A workflow job's id is `{workflow_id}/{name}`.
 | `DELETE` | `/workflows/{id}` | Bearer | Cancel a running workflow |
 | `GET` | `/workflows/{id}/lineage` | Bearer | Feature 18 — DAG + job status + ResolvedOutputs + registered models |
 | `GET` | `/nodes` | Bearer | List registered nodes with capacity |
-| `GET` | `/audit` | Bearer | Paginated audit log |
+| `GET` | `/audit` | Bearer (admin) | Paginated audit log |
 | `GET` | `/metrics` | none (Prometheus) | Prometheus text metrics |
 | `POST` | `/admin/nodes/{id}/revoke` | Bearer (admin) | Revoke node registration |
 | `POST` | `/admin/tokens` | Bearer (admin) | Issue scoped JWT `{subject, role, ttl_hours, bind_to_cert_cn?}` |
@@ -192,7 +192,7 @@ keeps them out of server logs, browser history, and `Referer` headers.
 |---|---|
 | `GET /ws/jobs/{id}/logs` | Live log stream for one job |
 | `GET /ws/metrics` | Live cluster metrics |
-| `GET /ws/events` | Event stream (client subscribes with topic patterns). `job.log` events carry job output and are admin-only; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that) |
+| `GET /ws/events` | Event stream (client subscribes with topic patterns). Admin only: any other role gets `auth_error`, then close code 4003. `job.log` events carry job output; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that) |
 
 ## 4. Event bus (internal)
 

@@ -447,3 +447,38 @@ func pemBlock(s string) (*pemBlockT, string) {
 }
 
 type pemBlockT struct{ Bytes []byte }
+
+// proxyCertHeaders is what the loopback TLS proxy sends for a verified
+// operator cert.
+var proxyCertHeaders = map[string]string{
+	"X-SSL-Client-Verify": "SUCCESS",
+	"X-SSL-Client-S-DN":   "CN=alice@ops,O=Helion",
+}
+
+func TestGetAudit_ClientCertAdmin(t *testing.T) {
+	srv, tm, _, _ := newOpCertServer(t)
+	srv.SetClientCertTier(api.ClientCertOn)
+	userTok, err := tm.GenerateToken(context.Background(), "bob", "user", time.Minute)
+	if err != nil {
+		t.Fatalf("token: %v", err)
+	}
+	for _, c := range []struct {
+		name, token string
+		want        int
+	}{
+		{"admin", adminToken(t, tm), http.StatusOK},
+		{"user", userTok, http.StatusForbidden},
+	} {
+		req := httptest.NewRequest("GET", "/audit", nil)
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		for k, v := range proxyCertHeaders {
+			req.Header.Set(k, v)
+		}
+		req.RemoteAddr = "127.0.0.1:12345"
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != c.want {
+			t.Errorf("%s with cert: want %d, got %d: %s", c.name, c.want, rr.Code, rr.Body.String())
+		}
+	}
+}

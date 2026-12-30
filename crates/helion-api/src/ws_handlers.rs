@@ -11,6 +11,12 @@
 //! string, unlike [`crate::auth::AuthenticatedPrincipal`]'s header-based
 //! extractor, which can't run before the WebSocket upgrade completes.
 //!
+//! `/ws/events` is admin only: the bus carries every owner's events, job
+//! output included, and the route filters nothing by owner. After the token
+//! check and before `auth_ok` it applies the admin authz check and the
+//! WebAuthn tier; a caller who is not an admin gets `auth_error`
+//! (`code: admin_required`) and close code 4003.
+//!
 //! `/ws/metrics` (#116) ports `handleMetricsStream`: after auth, pushes a
 //! `helion-metrics::ClusterMetrics` snapshot every 5 seconds, same interval
 //! as the Go original's `time.NewTicker(5 * time.Second)`. Unlike the Go
@@ -36,6 +42,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
+use helion_audit::Logger as AuditLogger;
+use helion_authz::{Action, Resource};
 use helion_events::EventBus;
 use helion_metrics::{
     ClusterMetrics, JobCounter, JobStatusKind, NodeCounter, Provider as MetricsProvider,
@@ -48,7 +56,10 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::auth::{check_cert_binding, AuthState};
+use crate::auth::{
+    authz_check, capture_auth_audit, check_cert_binding, principal_from_claims,
+    webauthn_tier_check, with_captured_auth_audit, AuthAuditContext, AuthState,
+};
 use crate::cluster_handlers::MetricsResponse;
 use crate::mtls::{MaybeVerifiedPeerCert, VerifiedPeerCert};
 
@@ -65,6 +76,10 @@ pub struct WsApiState {
     /// to build a `helion_metrics::Provider`, same split as
     /// `cluster_handlers::ClusterApiState`).
     pub registry: Option<Arc<NodeRegistry>>,
+    /// Where `/ws/events` records a WebAuthn-tier miss. `None` records nothing.
+    pub audit: Option<Arc<AuditLogger>>,
+    /// WebAuthn enforcement tier (feature 34) for the admin-only `/ws/events`.
+    pub webauthn_tier: helion_webauthn::Tier,
 }
 
 /// Adapts [`JobStore`] to [`JobCounter`]. See `cluster_handlers`'s
@@ -124,12 +139,24 @@ struct WsAuthMsg {
     token: String,
 }
 
-/// Mirrors `wsAuthenticateConn`: reads the first frame, validates it as an
-/// auth frame, and replies accordingly. Returns the token's claims on success
-/// (caller should continue using `socket`), `None` on failure (caller should
-/// stop — the close frame has already been sent). Also enforces the token's
-/// cert-CN binding against the connection's verified peer cert.
+/// Mirrors `wsAuthenticateConn`: [`verify_first_frame`], then `auth_ok`.
 async fn authenticate(
+    socket: &mut WebSocket,
+    auth: &AuthState,
+    peer_cert: Option<&VerifiedPeerCert>,
+) -> Option<helion_auth::Claims> {
+    let claims = verify_first_frame(socket, auth, peer_cert).await?;
+    let _ = socket.send(text_json(json!({"type": "auth_ok"}))).await;
+    Some(claims)
+}
+
+/// Reads the first frame and validates it as an auth frame, without replying
+/// `auth_ok`, so that a route with an authorization check can refuse first.
+/// Returns the token's claims on success (caller should continue using
+/// `socket`), `None` on failure (caller should stop — the close frame has
+/// already been sent). Also enforces the token's cert-CN binding against the
+/// connection's verified peer cert.
+async fn verify_first_frame(
     socket: &mut WebSocket,
     auth: &AuthState,
     peer_cert: Option<&VerifiedPeerCert>,
@@ -157,8 +184,54 @@ async fn authenticate(
         return reject(socket, "authentication failed").await;
     }
 
-    let _ = socket.send(text_json(json!({"type": "auth_ok"}))).await;
     Some(claims)
+}
+
+/// Go's `wsAdmitAdmin`: the admin authz check and the WebAuthn tier, applied to
+/// a socket whose token arrived after the upgrade. On refusal the `auth_error`
+/// and close frames have been sent. `captured` carries the request's audit
+/// context into the upgrade task, so the `authz_deny` row is written.
+async fn admit_admin(
+    socket: &mut WebSocket,
+    state: &WsApiState,
+    claims: &helion_auth::Claims,
+    peer_cert: Option<&VerifiedPeerCert>,
+    captured: Option<AuthAuditContext>,
+) -> bool {
+    let principal = principal_from_claims(claims, peer_cert);
+    let denied = with_captured_auth_audit(captured, || {
+        authz_check(&principal, Action::Admin, &Resource::system()).is_err()
+    });
+    if denied {
+        let _ = socket
+            .send(text_json(json!({
+                "type": "auth_error",
+                "message": "forbidden",
+                "code": "admin_required",
+            })))
+            .await;
+        let _ = socket
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 4003,
+                reason: "forbidden".into(),
+            })))
+            .await;
+        return false;
+    }
+    let refused = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &claims.auth_method,
+        "/ws/events",
+    )
+    .await
+    .is_err();
+    if refused {
+        reject(socket, "WebAuthn-backed JWT required").await;
+        return false;
+    }
+    true
 }
 
 async fn reject(socket: &mut WebSocket, message: &str) -> Option<helion_auth::Claims> {
@@ -228,13 +301,18 @@ async fn handle_event_stream(
         return (StatusCode::NOT_IMPLEMENTED, "event system not enabled").into_response();
     };
 
+    // The upgrade task does not see the request's task-local.
+    let captured = capture_auth_audit();
+
     ws.on_upgrade(move |mut socket| async move {
-        let Some(claims) = authenticate(&mut socket, &state.auth, peer_cert.as_ref()).await else {
+        let peer_cert = peer_cert.as_ref();
+        let Some(claims) = verify_first_frame(&mut socket, &state.auth, peer_cert).await else {
             return;
         };
-        // Job output is shown to admins only: the bus carries every job's, and
-        // this route checks no owner.
-        let is_admin = claims.role == "admin";
+        if !admit_admin(&mut socket, &state, &claims, peer_cert, captured).await {
+            return;
+        }
+        let _ = socket.send(text_json(json!({"type": "auth_ok"}))).await;
 
         let Some(Ok(Message::Text(raw))) = socket.recv().await else {
             return;
@@ -265,9 +343,6 @@ async fn handle_event_stream(
             tokio::select! {
                 event = sub.recv() => {
                     let Some(event) = event else { return };
-                    if event.topic == helion_events::topics::JOB_LOG && !is_admin {
-                        continue;
-                    }
                     let Ok(payload) = serde_json::to_string(&event) else { continue };
                     if socket.send(Message::Text(payload.into())).await.is_err() {
                         return;
@@ -408,6 +483,8 @@ mod tests {
             },
             event_bus: None,
             registry: None,
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         let addr = spawn_with_peer(state, peer).await;
 
@@ -498,6 +575,8 @@ mod tests {
             },
             event_bus: None,
             registry: None,
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         let addr = spawn_with_peer(state, None).await;
 
@@ -533,6 +612,8 @@ mod tests {
             },
             event_bus: None,
             registry: None,
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         let addr = spawn(state).await;
 
@@ -562,6 +643,8 @@ mod tests {
             },
             event_bus: None,
             registry: None,
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         let addr = spawn(state).await;
 
@@ -595,6 +678,8 @@ mod tests {
             },
             event_bus: None,
             registry: None,
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         let addr = spawn(state).await;
 
@@ -626,6 +711,8 @@ mod tests {
             },
             event_bus: None,
             registry: None,
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         let addr = spawn(state).await;
 
@@ -644,7 +731,7 @@ mod tests {
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
         let token = tokens
-            .generate_token("user-1", "user", Duration::from_secs(60))
+            .generate_token("root", "admin", Duration::from_secs(60))
             .unwrap();
         let bus = EventBus::new(0);
         let state = WsApiState {
@@ -655,6 +742,8 @@ mod tests {
             },
             event_bus: Some(bus.clone()),
             registry: None,
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         let addr = spawn(state).await;
 
@@ -699,76 +788,170 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_logs_event_output_is_admin_only() {
+    async fn event_stream_delivers_job_log_to_admins() {
         let dir = tempfile::tempdir().unwrap();
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
-        let user = tokens
-            .generate_token("user-1", "user", Duration::from_secs(60))
-            .unwrap();
-        let admin = tokens
+        let token = tokens
             .generate_token("root", "admin", Duration::from_secs(60))
             .unwrap();
         let bus = EventBus::new(0);
-        let state = WsApiState {
+        let addr = spawn(events_state(jobs, tokens, bus.clone())).await;
+
+        let mut ws = dial_events(addr, &token).await;
+        assert!(next_text(&mut ws).await.contains("auth_ok"));
+        ws.send(TMessage::Text(json!({"subscribe": ["*"]}).to_string()))
+            .await
+            .unwrap();
+        assert!(next_text(&mut ws).await.contains("subscribed"));
+
+        bus.publish(helion_events::Event::new(
+            helion_events::topics::JOB_LOG,
+            json!({"job_id": "1"}),
+        ));
+        assert!(next_text(&mut ws).await.contains("job.log"));
+    }
+
+    type Client = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    fn events_state(jobs: Arc<JobStore>, tokens: Arc<TokenManager>, bus: EventBus) -> WsApiState {
+        WsApiState {
             jobs,
             auth: AuthState {
                 tokens,
                 groups: None,
             },
-            event_bus: Some(bus.clone()),
+            event_bus: Some(bus),
             registry: None,
-        };
-        let addr = spawn(state).await;
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
+        }
+    }
 
-        let mut sockets = Vec::new();
-        for token in [user, admin] {
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
-                .await
-                .unwrap();
-            ws.send(TMessage::Text(
-                json!({"type": "auth", "token": token}).to_string(),
-            ))
+    /// Connects to `/ws/events` and sends the auth frame.
+    async fn dial_events(addr: std::net::SocketAddr, token: &str) -> Client {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
             .await
             .unwrap();
-            assert!(ws
-                .next()
-                .await
-                .unwrap()
-                .unwrap()
-                .into_text()
-                .unwrap()
-                .contains("auth_ok"));
-            ws.send(TMessage::Text(json!({"subscribe": ["*"]}).to_string()))
-                .await
-                .unwrap();
-            assert!(ws
-                .next()
-                .await
-                .unwrap()
-                .unwrap()
-                .into_text()
-                .unwrap()
-                .contains("subscribed"));
-            sockets.push(ws);
-        }
+        ws.send(TMessage::Text(
+            json!({"type": "auth", "token": token}).to_string(),
+        ))
+        .await
+        .unwrap();
+        ws
+    }
 
-        // Give the subscriptions a beat to register before publishing.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        for topic in [helion_events::topics::JOB_LOG, "job.completed"] {
-            bus.publish(helion_events::Event::new(topic, json!({"job_id": "1"})));
-        }
+    async fn next_frame(ws: &mut Client) -> TMessage {
+        tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("no frame")
+            .unwrap()
+            .unwrap()
+    }
 
-        for (ws, first) in sockets.iter_mut().zip(["job.completed", "job.log"]) {
-            let received = tokio::time::timeout(Duration::from_secs(2), ws.next())
-                .await
-                .expect("no event")
-                .unwrap()
-                .unwrap()
-                .into_text()
+    async fn next_text(ws: &mut Client) -> String {
+        next_frame(ws).await.into_text().unwrap()
+    }
+
+    #[tokio::test]
+    async fn event_stream_refuses_non_admin_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_jdir, jobs) = open_store();
+        let tokens = token_manager(dir.path());
+        let bus = EventBus::new(0);
+        let addr = spawn(events_state(jobs, tokens.clone(), bus.clone())).await;
+
+        for role in ["user", "job", "node", "viewer"] {
+            let token = tokens
+                .generate_token("caller", role, Duration::from_secs(60))
                 .unwrap();
-            assert!(received.contains(first), "{received}");
+            let mut ws = dial_events(addr, &token).await;
+
+            let body: serde_json::Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+            assert_eq!(body["type"], "auth_error", "{role}");
+            assert_eq!(body["message"], "forbidden", "{role}");
+            assert_eq!(body["code"], "admin_required", "{role}");
+            let TMessage::Close(Some(frame)) = next_frame(&mut ws).await else {
+                panic!("{role}: expected a close frame with a code");
+            };
+            assert_eq!(u16::from(frame.code), 4003, "{role}");
+
+            let _ = ws
+                .send(TMessage::Text(json!({"subscribe": ["*"]}).to_string()))
+                .await;
+            bus.publish(helion_events::Event::new(
+                "job.completed",
+                json!({"job_id": "1"}),
+            ));
+            let after = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+            assert!(
+                !matches!(after, Ok(Some(Ok(TMessage::Text(_))))),
+                "{role}: {after:?}"
+            );
+            assert_eq!(bus.subscriber_count(), 0, "{role}");
         }
+    }
+
+    #[tokio::test]
+    async fn event_stream_refusal_is_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_jdir, jobs) = open_store();
+        let tokens = token_manager(dir.path());
+        let token = tokens
+            .generate_token("user-1", "user", Duration::from_secs(60))
+            .unwrap();
+        let audit_store =
+            Arc::new(helion_persistence::Store::open(dir.path().join("audit")).expect("open"));
+        let audit = Arc::new(AuditLogger::new(audit_store, None));
+        let layer_audit = audit.clone();
+        // The layer the coordinator puts around every router.
+        let app = router(events_state(jobs, tokens, EventBus::new(0))).layer(
+            axum::middleware::from_fn(move |req, next| {
+                let audit = layer_audit.clone();
+                async move { crate::auth::auth_audit_scope(audit, req, next).await }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut ws = dial_events(addr, &token).await;
+        // The check has run once the server answers.
+        next_frame(&mut ws).await;
+
+        let rows = audit
+            .query_events(helion_audit::Query {
+                event_type: Some(helion_audit::EventType::AuthzDeny),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn event_stream_requires_webauthn_when_tier_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_jdir, jobs) = open_store();
+        let tokens = token_manager(dir.path());
+        let token = tokens
+            .generate_token("root", "admin", Duration::from_secs(60))
+            .unwrap();
+        let mut state = events_state(jobs, tokens, EventBus::new(0));
+        state.webauthn_tier = helion_webauthn::Tier::On;
+        let addr = spawn(state).await;
+
+        let mut ws = dial_events(addr, &token).await;
+        let body: serde_json::Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+        assert_eq!(body["type"], "auth_error");
+        assert_eq!(body["message"], "WebAuthn-backed JWT required");
+        let TMessage::Close(Some(frame)) = next_frame(&mut ws).await else {
+            panic!("expected a close frame with a code");
+        };
+        assert_eq!(u16::from(frame.code), 4001);
     }
 
     #[tokio::test]
@@ -777,7 +960,7 @@ mod tests {
         let (_jdir, jobs) = open_store();
         let tokens = token_manager(dir.path());
         let token = tokens
-            .generate_token("user-1", "user", Duration::from_secs(60))
+            .generate_token("root", "admin", Duration::from_secs(60))
             .unwrap();
         let bus = EventBus::new(0);
         let state = WsApiState {
@@ -788,6 +971,8 @@ mod tests {
             },
             event_bus: Some(bus),
             registry: None,
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         let addr = spawn(state).await;
 
@@ -835,6 +1020,8 @@ mod tests {
             },
             event_bus: None,
             registry: None,
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         let addr = spawn(state).await;
 
@@ -874,6 +1061,8 @@ mod tests {
             },
             event_bus: None,
             registry: Some(registry),
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
         };
         let addr = spawn(state).await;
 

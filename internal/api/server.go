@@ -31,7 +31,7 @@
 //     GET  /jobs
 //     GET  /nodes
 //     GET  /metrics          (JSON fallback when Prometheus handler not set)
-//     GET  /audit
+//     GET  /audit            (admin only)
 //     POST   /admin/nodes/{id}/revoke
 //     POST   /admin/tokens
 //     DELETE /admin/tokens/{jti}
@@ -668,7 +668,7 @@ func (s *Server) registerRoutes() {
 	} else {
 		s.mux.HandleFunc("GET /metrics", s.authMiddleware(s.handleGetMetrics))
 	}
-	s.mux.HandleFunc("GET /audit", s.authMiddleware(s.handleGetAudit))
+	s.mux.HandleFunc("GET /audit", s.authMiddleware(s.adminMiddleware(s.handleGetAudit)))
 	// Feature 19 follow-up: node revocation is an admin-only operation
 	// (takes a node offline cluster-wide). Pre-existing wiring used
 	// only authMiddleware, which let any authenticated caller — node

@@ -208,9 +208,7 @@ export class ShellComponent {
     // alongside the two resource-list views it produces.
     { path: '/submit',    label: 'Submit',    icon: 'add_circle_outline' },
     { path: '/workflows', label: 'Workflows', icon: 'account_tree'  },
-    { path: '/events',  label: 'Events',  icon: 'bolt'          },
     { path: '/metrics', label: 'Metrics', icon: 'show_chart'    },
-    { path: '/audit',     label: 'Audit',     icon: 'receipt_long'  },
     { path: '/analytics', label: 'Analytics', icon: 'insights'      },
     // Feature 18 — ML. Three sub-views live under /ml/*; sidebar
     // links straight to the Datasets view as the landing page.
@@ -223,6 +221,9 @@ export class ShellComponent {
   // Feature 32 — admin-only links. Rendered conditionally via
   // isAdmin$ in the template. Non-admins never see them.
   readonly adminNavItems: NavItem[] = [
+    // The server refuses /ws/events and /audit to every other role.
+    { path: '/events',  label: 'Events',  icon: 'bolt'          },
+    { path: '/audit',     label: 'Audit',     icon: 'receipt_long'  },
     { path: '/admin/operator-certs', label: 'Operator Certs', icon: 'verified_user' },
     // Issue #49 — group->key secret ACL policy management.
     { path: '/admin/secret-policies', label: 'Secret Policies', icon: 'key' },
