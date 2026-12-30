@@ -7,11 +7,28 @@
 # foreground process is helion-node instead of the Go node agent, and node
 # flags are built from env vars since helion-node takes CLI args, not env
 # vars (only --ca-cert has a clap `env = "HELION_CA_CERT"` fallback).
+#
+# The Go node image's env contract:
+#   HELION_COORDINATOR       default coordinator:9090
+#   HELION_NODE_ID           default node-<hostname>-<PORT>, made a valid id
+#                            (the Go default host:port is refused for its ':')
+#   HELION_ADVERTISE_ADDRESS else HELION_NODE_ADDR, else <hostname>:<PORT>
+#   HELION_WORK_ROOT         per-job working directory root
+#   HELION_KEEP_WORKDIR=1    keep per-job working directories
+#   HELION_ALLOWED_COMMANDS  refused: the Rust runtime has no allowlist
+#   HELION_TOTAL_GPUS        default: the count nvidia-smi lists, if it runs
+#   HELION_NO_STAGING=true|1 disable artifact staging
 
 set -e
 
 SOCKET="${HELION_RUNTIME_SOCKET:-/run/helion/runtime.sock}"
 PORT="${PORT:-8080}"
+
+# Starting anyway would drop the operator's restriction silently.
+if [ -n "${HELION_ALLOWED_COMMANDS:-}" ]; then
+  echo "FATAL: HELION_ALLOWED_COMMANDS is not enforced by the Rust runtime; unset it."
+  exit 1
+fi
 
 echo "Starting Rust runtime (socket: $SOCKET)..."
 helion-runtime --socket "$SOCKET" &
@@ -34,16 +51,32 @@ if [ ! -S "$SOCKET" ]; then
   exit 1
 fi
 
-set -- --listen "0.0.0.0:${PORT}" --runtime-socket "$SOCKET" --node-id "${HELION_NODE_ID:?HELION_NODE_ID required}"
+NODE_ID="${HELION_NODE_ID:-}"
+if [ -z "$NODE_ID" ]; then
+  NODE_ID=$(printf 'node-%s-%s' "$(hostname)" "$PORT" | tr -c 'a-zA-Z0-9-' '-' | cut -c1-63 | sed 's/-*$//')
+fi
+ADVERTISE="${HELION_ADVERTISE_ADDRESS:-${HELION_NODE_ADDR:-$(hostname):$PORT}}"
 
-if [ -n "${HELION_COORDINATOR:-}" ]; then
-  set -- "$@" --coordinator-addr "$HELION_COORDINATOR"
+GPUS="${HELION_TOTAL_GPUS:-}"
+if [ -z "$GPUS" ] && command -v nvidia-smi >/dev/null 2>&1; then
+  # A failing nvidia-smi prints its error on stdout, so count only on success.
+  if out=$(nvidia-smi --list-gpus 2>/dev/null); then
+    GPUS=$(printf '%s\n' "$out" | grep -c . || true)
+  fi
 fi
-if [ -n "${HELION_ADVERTISE_ADDRESS:-}" ]; then
-  set -- "$@" --advertise-address "$HELION_ADVERTISE_ADDRESS"
+
+set -- --listen "0.0.0.0:${PORT}" --runtime-socket "$SOCKET" --node-id "$NODE_ID" \
+  --coordinator-addr "${HELION_COORDINATOR:-coordinator:9090}" \
+  --advertise-address "$ADVERTISE"
+
+if [ -n "$GPUS" ]; then
+  set -- "$@" --total-gpus "$GPUS"
 fi
-if [ -n "${HELION_TOTAL_GPUS:-}" ]; then
-  set -- "$@" --total-gpus "$HELION_TOTAL_GPUS"
+if [ -n "${HELION_WORK_ROOT:-}" ]; then
+  set -- "$@" --stage-work-root "$HELION_WORK_ROOT"
+fi
+if [ "${HELION_KEEP_WORKDIR:-}" = "1" ]; then
+  set -- "$@" --keep-workdir
 fi
 if [ "${HELION_NO_STAGING:-}" = "true" ] || [ "${HELION_NO_STAGING:-}" = "1" ]; then
   set -- "$@" --no-staging

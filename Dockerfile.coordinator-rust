@@ -45,7 +45,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp target/release/helion-coordinator /build/helion-coordinator-bin
 
 FROM debian:bookworm-slim
-RUN apt-get update -y && apt-get install -y --no-install-recommends ca-certificates \
+RUN apt-get update -y && apt-get install -y --no-install-recommends ca-certificates netcat-openbsd \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 # The uid and gid are the same in every image that shares /app/state,
@@ -53,6 +53,11 @@ WORKDIR /app
 RUN groupadd -g 101 helion && useradd -u 100 -g 101 -M helion
 COPY --from=builder /build/helion-coordinator-bin /usr/local/bin/helion-coordinator
 RUN mkdir -p /app/state /app/artifacts && chown helion:helion /app/state /app/artifacts
+
+# The Go coordinator served REST over TLS by default. The Rust one serves plain
+# HTTP when the tier is off, so the image keeps TLS on; set it to off for plain
+# HTTP.
+ENV HELION_REST_CLIENT_CERT_REQUIRED=warn
 
 USER helion
 EXPOSE 9090 8080

@@ -43,6 +43,8 @@ services:
       - HELION_TOKEN_FILE=/app/state/root-token
       - HELION_CA_FILE=/app/state/ca.pem
       - HELION_ARTIFACTS_PATH=/app/state/artifacts
+      # The image defaults to TLS; the curl above is plain http.
+      - HELION_REST_CLIENT_CERT_REQUIRED=off
       # #218: a new node is admitted by this token, set on the coordinator and
       # on each node. Development only; generate with `openssl rand -hex 32`.
       - HELION_NODE_JOIN_TOKEN=e2e-dev-join-token-0123456789abcdef0123456789abcdef

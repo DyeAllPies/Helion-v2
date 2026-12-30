@@ -12,8 +12,11 @@ use std::process::Command;
 pub fn gather_node_labels() -> HashMap<String, String> {
     let mut labels = HashMap::new();
 
-    labels.insert("os".to_string(), std::env::consts::OS.to_string());
-    labels.insert("arch".to_string(), std::env::consts::ARCH.to_string());
+    labels.insert("os".to_string(), go_os(std::env::consts::OS).to_string());
+    labels.insert(
+        "arch".to_string(),
+        go_arch(std::env::consts::ARCH).to_string(),
+    );
     if let Some(gpu) = probe_gpu_model() {
         labels.insert("gpu".to_string(), gpu);
     }
@@ -31,6 +34,25 @@ pub fn gather_node_labels() -> HashMap<String, String> {
     }
 
     labels
+}
+
+/// The Go name (`GOARCH`) of a Rust `ARCH` value, so a `node_selector` such as
+/// `arch: amd64` matches both node agents.
+fn go_arch(arch: &str) -> &str {
+    match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        other => other,
+    }
+}
+
+/// The Go name (`GOOS`) of a Rust `OS` value.
+fn go_os(os: &str) -> &str {
+    match os {
+        "macos" => "darwin",
+        other => other,
+    }
 }
 
 /// Best-effort GPU model probe via `nvidia-smi`. Any failure (command
@@ -62,12 +84,22 @@ mod tests {
         let labels = gather_node_labels();
         assert_eq!(
             labels.get("os").map(String::as_str),
-            Some(std::env::consts::OS)
+            Some(go_os(std::env::consts::OS))
         );
         assert_eq!(
             labels.get("arch").map(String::as_str),
-            Some(std::env::consts::ARCH)
+            Some(go_arch(std::env::consts::ARCH))
         );
+    }
+
+    #[test]
+    fn go_arch_uses_the_go_names() {
+        assert_eq!(go_arch("x86_64"), "amd64");
+        assert_eq!(go_arch("aarch64"), "arm64");
+        assert_eq!(go_arch("x86"), "386");
+        assert_eq!(go_arch("riscv64"), "riscv64");
+        assert_eq!(go_os("macos"), "darwin");
+        assert_eq!(go_os("linux"), "linux");
     }
 
     #[test]

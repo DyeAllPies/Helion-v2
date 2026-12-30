@@ -450,9 +450,49 @@ fn limits_refused(job_id: &str, detail: &str) -> RunResponse {
     }
 }
 
+/// The program to start for `command`. The child's environment is cleared to
+/// the job's own, so a bare name such as `python` would not be found in
+/// /usr/local/bin unless the job set PATH. The Go runner (`exec.Command`)
+/// looks the name up on the agent's own PATH, and jobs written for it rely on
+/// that. A command with a `/`, or a job that sets PATH, is left as written, as
+/// is a name found in no absolute entry of `agent_path`.
+fn resolve_program(
+    command: &str,
+    job_sets_path: bool,
+    agent_path: Option<&std::ffi::OsStr>,
+) -> std::path::PathBuf {
+    if job_sets_path || command.contains('/') {
+        return command.into();
+    }
+    agent_path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(command))
+        .find(|candidate| is_executable_file(candidate))
+        .unwrap_or_else(|| command.into())
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    meta.is_file()
+}
+
 /// The job's command, without the Linux child-side setup.
 fn build_command(req: &RunRequest) -> std::process::Command {
-    let mut cmd = std::process::Command::new(&req.command);
+    let mut cmd = std::process::Command::new(resolve_program(
+        &req.command,
+        req.env.contains_key("PATH"),
+        std::env::var_os("PATH").as_deref(),
+    ));
     cmd.args(&req.args);
     cmd.env_clear();
     for (k, v) in &req.env {
@@ -571,6 +611,55 @@ fn seccomp_kill_reason(output: &std::process::Output) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temp directory holding an executable file named `tool`.
+    fn dir_with_tool(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("helion-rt-path-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir tmp");
+        let tool = dir.join("tool");
+        std::fs::write(&tool, "#!/bin/sh\n").expect("write tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod tool");
+        }
+        dir
+    }
+
+    #[test]
+    fn resolves_a_bare_name_on_the_agent_path() {
+        let dir = dir_with_tool("resolve");
+        let found = resolve_program("tool", false, Some(dir.as_os_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, dir.join("tool"));
+    }
+
+    #[test]
+    fn keeps_the_name_when_the_job_sets_path() {
+        let dir = dir_with_tool("job-path");
+        let found = resolve_program("tool", true, Some(dir.as_os_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, std::path::Path::new("tool"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn build_command_resolves_a_bare_name() {
+        let req = RunRequest {
+            job_id: "test-bare-name".into(),
+            command: "sh".into(),
+            args: vec![],
+            env: Default::default(),
+            timeout_seconds: 5,
+            limits: None,
+            working_dir: String::new(),
+            is_service: false,
+        };
+        let cmd = build_command(&req);
+        let program = std::path::Path::new(cmd.get_program());
+        assert!(program.is_absolute(), "program: {program:?}");
+    }
 
     #[test]
     fn executor_new() {
