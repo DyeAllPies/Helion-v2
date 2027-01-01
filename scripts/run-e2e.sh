@@ -21,6 +21,7 @@
 # Prerequisites:
 #   - Docker + Docker Compose
 #   - Node.js + npm
+#   - Go (the version in go.mod), for the live-MinIO tests
 #   - Dashboard dependencies installed:  cd dashboard && npm ci
 #   - Playwright browsers installed:  cd dashboard && npx playwright install chromium
 
@@ -139,11 +140,10 @@ done
 # e2e run.
 #
 # Tests that run here:
-#   - TestS3_LiveIntegration            (internal/artifacts)
-#   - TestLiveS3ArtifactRoundtrip       (tests/integration — added in
-#                                        this same commit; covers the
-#                                        node-agent → Stager → MinIO
-#                                        path end-to-end)
+#   - TestS3_LiveIntegration  (internal/artifacts)
+#   - every TestLiveS3* test  (tests/integration: store round-trip,
+#                              VerifyStore probe, large object,
+#                              streaming verify, Stager upload)
 
 log "Running live-MinIO artifact-store tests..."
 (
@@ -155,9 +155,9 @@ log "Running live-MinIO artifact-store tests..."
   export MINIO_TEST_SSL=0
   export HELION_TEST_MINIO=1
   go test -count=1 -timeout 60s \
-      ./internal/artifacts/ -run TestS3_LiveIntegration \
-      ./tests/integration/ -run TestLiveS3Artifact || EXIT_CODE=$?
-)
+      -run '^(TestS3_LiveIntegration|TestLiveS3)' \
+      ./internal/artifacts/ ./tests/integration/
+) || EXIT_CODE=$?
 if [ "${EXIT_CODE:-0}" -ne 0 ]; then
   log "Live-MinIO artifact tests failed (exit $EXIT_CODE); continuing to Playwright so we get the full report."
 fi
