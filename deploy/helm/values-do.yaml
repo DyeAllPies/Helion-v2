@@ -34,6 +34,7 @@ coordinator:
     className: nginx
     annotations:
       kubernetes.io/ingress.class: nginx
+      nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
       # Uncomment for automatic Let's Encrypt TLS via cert-manager:
       # cert-manager.io/cluster-issuer: letsencrypt-prod
     host: helion.example.com   # override at install time
@@ -52,11 +53,6 @@ coordinator:
       cpu: 500m
       memory: 512Mi
 
-  securityContext:
-    runAsNonRoot: true
-    runAsUser: 1000
-    fsGroup: 1000
-
   serviceAccount:
     create: true
     annotations: {}
@@ -73,7 +69,7 @@ node:
       memory: 64Mi
     limits:
       cpu: 250m
-      memory: 256Mi
+      memory: 1Gi
 
   serviceAccount:
     create: true

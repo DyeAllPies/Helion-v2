@@ -1,5 +1,15 @@
 ## Helion v2 Helm chart default values
 
+# The chart holds no secret value: you create two Secrets yourself.
+auth:
+  # Secret with keys `join-token` (at least 32 visible ASCII characters) and
+  # `secretstore-kek` (64 hex characters). Empty means `<fullname>-secrets`,
+  # which is `helion-secrets` for a release named helion:
+  #   kubectl create secret generic helion-secrets \
+  #     --from-literal=join-token="$(openssl rand -hex 32)" \
+  #     --from-literal=secretstore-kek="$(openssl rand -hex 32)"
+  existingSecret: ""
+
 coordinator:
   image:
     repository: helion-coordinator
@@ -11,14 +21,16 @@ coordinator:
   service:
     grpcPort: 9090
     httpPort: 8080
+    annotations: {}
 
   env:
-    dbPath: /var/lib/helion/db
+    # Must stay under /app/state, where the coordinator's volume is mounted;
+    # the root filesystem is read-only.
+    dbPath: /app/state/db
     grpcAddr: "0.0.0.0:9090"
     httpAddr: "0.0.0.0:8080"
     heartbeatSec: "10"
     scheduler: "round-robin"
-    rateLimitRps: "10"
 
   persistence:
     enabled: true
@@ -26,6 +38,8 @@ coordinator:
     size: 1Gi
     accessMode: ReadWriteOnce
 
+  # The coordinator serves REST over HTTPS, so the ingress controller must
+  # speak HTTPS to the backend.
   ingress:
     enabled: false
     className: ""
@@ -41,19 +55,20 @@ coordinator:
       cpu: 500m
       memory: 512Mi
 
-  # Pod-level securityContext. fsGroup is needed so the PVC for BadgerDB
-  # is writable by the non-root user; seccompProfile applies to all
-  # containers in the pod unless overridden.
+  # Pod-level securityContext. The uid and gid are the image's. fsGroup is
+  # needed so the PVC for the redb store is writable by the non-root user;
+  # seccompProfile applies to all containers in the pod unless overridden.
   securityContext:
     runAsNonRoot: true
-    runAsUser: 1000
-    fsGroup: 1000
+    runAsUser: 100
+    runAsGroup: 101
+    fsGroup: 101
     seccompProfile:
       type: RuntimeDefault
 
-  # Container-level securityContext. readOnlyRootFilesystem is safe
-  # because the coordinator only writes to its PVC mount; an emptyDir
-  # is mounted at /tmp so anything the Go stdlib writes there still works.
+  # Container-level securityContext. With readOnlyRootFilesystem the
+  # coordinator writes to its state volume at /app/state; an emptyDir is
+  # mounted at /tmp for temporary files.
   # See AUDIT 2026-04-11-01/M3.
   containerSecurityContext:
     readOnlyRootFilesystem: true
@@ -100,25 +115,38 @@ node:
 
   env:
     port: "8080"
-    allowIsolation: "false"
 
+  # Secret with the key `ca.pem`, the coordinator's CA certificate. Empty
+  # means `<fullname>-ca`. The CA exists only after the coordinator's first
+  # start, and node pods stay in ContainerCreating until the Secret exists:
+  #   kubectl exec deploy/helion-coordinator -- cat /app/state/ca.pem > ca.pem
+  #   kubectl create secret generic helion-ca --from-file=ca.pem
+  caSecret:
+    name: ""
+
+  # Jobs run inside the node pod, so the memory limit covers them too. A job
+  # that asks for resource limits is refused, since the pod has no writable
+  # cgroup v2 tree.
   resources:
     requests:
       cpu: 100m
       memory: 64Mi
     limits:
       cpu: 500m
-      memory: 256Mi
+      memory: 1Gi
 
-  # Pod-level securityContext. See AUDIT 2026-04-11-01/M3.
+  # Pod-level securityContext. The uid and gid are the image's.
+  # See AUDIT 2026-04-11-01/M3.
   securityContext:
     runAsNonRoot: true
-    runAsUser: 1000
+    runAsUser: 100
+    runAsGroup: 101
+    fsGroup: 101
     seccompProfile:
       type: RuntimeDefault
 
-  # Container-level securityContext. The node agent is stateless per
-  # invocation; read-only root is fine with an emptyDir at /tmp.
+  # Container-level securityContext. The root filesystem is read-only; the
+  # node writes to emptyDirs at /tmp, /run/helion and /app/artifacts.
   containerSecurityContext:
     readOnlyRootFilesystem: true
     allowPrivilegeEscalation: false

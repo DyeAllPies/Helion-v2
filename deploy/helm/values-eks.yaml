@@ -34,6 +34,12 @@ coordinator:
       alb.ingress.kubernetes.io/target-type: ip
       alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
       alb.ingress.kubernetes.io/ssl-redirect: "443"
+      # The coordinator accepts TLS 1.3 only. The ALB takes its backend TLS
+      # policy from the listener policy, so the listener needs a TLS 1.3 one.
+      alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      alb.ingress.kubernetes.io/backend-protocol: HTTPS
+      alb.ingress.kubernetes.io/healthcheck-protocol: HTTPS
+      alb.ingress.kubernetes.io/healthcheck-path: /healthz
     host: helion.example.com   # override at install time
     tls: []                    # ALB handles TLS via ACM; cert-manager not needed
 
@@ -44,11 +50,6 @@ coordinator:
     limits:
       cpu: 1000m
       memory: 1Gi
-
-  securityContext:
-    runAsNonRoot: true
-    runAsUser: 1000
-    fsGroup: 1000
 
   serviceAccount:
     create: true
@@ -71,7 +72,7 @@ node:
       memory: 128Mi
     limits:
       cpu: 500m
-      memory: 512Mi
+      memory: 1Gi
 
   serviceAccount:
     create: true

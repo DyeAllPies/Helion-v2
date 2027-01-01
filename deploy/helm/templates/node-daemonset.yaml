@@ -47,33 +47,66 @@ spec:
               containerPort: {{ .Values.node.env.port | int }}
               protocol: TCP
           env:
-            - name: PORT
-              value: {{ .Values.node.env.port | quote }}
-            - name: HELION_COORDINATOR
-              value: {{ include "helion.coordinator.address" . | quote }}
-            - name: HELION_ALLOW_ISOLATION
-              value: {{ .Values.node.env.allowIsolation | quote }}
-            # Expose the node's own pod IP so it can advertise its address to the coordinator
+            # First: $(POD_IP) below expands only a variable defined earlier.
             - name: POD_IP
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            - name: PORT
+              value: {{ .Values.node.env.port | quote }}
+            - name: HELION_COORDINATOR
+              value: {{ include "helion.coordinator.address" . | quote }}
+            # The pod name, not the host name: the identity file lives as long
+            # as the pod, and a known id cannot re-register without it.
+            - name: HELION_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: HELION_ADVERTISE_ADDRESS
+              value: "$(POD_IP):{{ .Values.node.env.port }}"
+            - name: HELION_CA_CERT
+              value: /etc/helion/ca/ca.pem
+            - name: HELION_NODE_IDENTITY_FILE
+              value: /run/helion/node-identity.pem
+            - name: HELION_NODE_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helion.authSecretName" . }}
+                  key: join-token
+          # TCP only: the listener is mTLS and has no gRPC health service.
           livenessProbe:
-            grpc:
-              port: {{ .Values.node.env.port | int }}
+            tcpSocket:
+              port: http
             initialDelaySeconds: 10
             periodSeconds: 15
             failureThreshold: 3
           resources:
             {{- toYaml .Values.node.resources | nindent 12 }}
           volumeMounts:
-            # Writable scratch for the Go stdlib's temp files so that
-            # readOnlyRootFilesystem can be enforced. See AUDIT 2026-04-11-01/M3.
+            # Writable scratch for temporary files and job working directories
+            # so that readOnlyRootFilesystem can be enforced.
+            # See AUDIT 2026-04-11-01/M3.
             - name: tmp
               mountPath: /tmp
+            # Runtime socket and node identity file.
+            - name: run
+              mountPath: /run/helion
+            # The local artifact store writes under the working directory /app.
+            - name: artifacts
+              mountPath: /app/artifacts
+            - name: ca
+              mountPath: /etc/helion/ca
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: run
+          emptyDir: {}
+        - name: artifacts
+          emptyDir: {}
+        - name: ca
+          secret:
+            secretName: {{ include "helion.caSecretName" . }}
       {{- with .Values.node.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}

@@ -80,6 +80,20 @@ Node ServiceAccount name.
 {{- end }}
 
 {{/*
+Name of the operator-created Secret with the join token and the secretstore KEK.
+*/}}
+{{- define "helion.authSecretName" -}}
+{{- default (printf "%s-secrets" (include "helion.fullname" .)) .Values.auth.existingSecret }}
+{{- end }}
+
+{{/*
+Name of the operator-created Secret with the coordinator's CA certificate.
+*/}}
+{{- define "helion.caSecretName" -}}
+{{- default (printf "%s-ca" (include "helion.fullname" .)) .Values.node.caSecret.name }}
+{{- end }}
+
+{{/*
 Coordinator service DNS name (used by nodes to discover coordinator).
 */}}
 {{- define "helion.coordinator.address" -}}

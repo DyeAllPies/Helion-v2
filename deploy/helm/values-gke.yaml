@@ -28,6 +28,11 @@ coordinator:
     size: 10Gi
     accessMode: ReadWriteOnce
 
+  # The GCE load balancer must speak HTTPS to the coordinator.
+  service:
+    annotations:
+      cloud.google.com/app-protocols: '{"http":"HTTPS"}'
+
   ingress:
     enabled: true
     className: gce
@@ -46,11 +51,6 @@ coordinator:
     limits:
       cpu: 1000m
       memory: 1Gi
-
-  securityContext:
-    runAsNonRoot: true
-    runAsUser: 1000
-    fsGroup: 1000
 
   serviceAccount:
     create: true
@@ -71,7 +71,7 @@ node:
       memory: 128Mi
     limits:
       cpu: 500m
-      memory: 512Mi
+      memory: 1Gi
 
   serviceAccount:
     create: true

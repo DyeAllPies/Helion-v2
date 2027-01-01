@@ -8,7 +8,7 @@ metadata:
     app.kubernetes.io/component: coordinator
 spec:
   replicas: {{ .Values.coordinator.replicaCount }}
-  # BadgerDB is single-writer; recreate avoids two pods holding the PVC simultaneously
+  # The redb store is single-writer; recreate avoids two pods holding the PVC simultaneously
   strategy:
     type: Recreate
   selector:
@@ -39,36 +39,53 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "helion.fullname" . }}
+          env:
+            - name: HELION_NODE_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helion.authSecretName" . }}
+                  key: join-token
+            # Seals the persisted CA, so a restart keeps the same CA.
+            - name: HELION_SECRETSTORE_KEK
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helion.authSecretName" . }}
+                  key: secretstore-kek
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
+              scheme: HTTPS
             initialDelaySeconds: 10
             periodSeconds: 15
             failureThreshold: 3
+          # Not /readyz: it answers 503 until a node is registered, which would
+          # leave the Service without endpoints, so no node could register.
           readinessProbe:
             httpGet:
-              path: /readyz
+              path: /healthz
               port: http
+              scheme: HTTPS
             initialDelaySeconds: 5
             periodSeconds: 10
             failureThreshold: 3
           resources:
             {{- toYaml .Values.coordinator.resources | nindent 12 }}
           volumeMounts:
-            # Writable scratch for the Go stdlib's temp files so that
+            # Writable scratch for temporary files so that
             # readOnlyRootFilesystem can be enforced. See AUDIT 2026-04-11-01/M3.
             - name: tmp
               mountPath: /tmp
-            {{- if .Values.coordinator.persistence.enabled }}
+            # Database, root token, CA certificate and artifacts.
             - name: db
-              mountPath: {{ .Values.coordinator.env.dbPath }}
-            {{- end }}
+              mountPath: /app/state
       volumes:
         - name: tmp
           emptyDir: {}
-        {{- if .Values.coordinator.persistence.enabled }}
         - name: db
+          {{- if .Values.coordinator.persistence.enabled }}
           persistentVolumeClaim:
             claimName: {{ include "helion.fullname" . }}-coordinator-db
-        {{- end }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}

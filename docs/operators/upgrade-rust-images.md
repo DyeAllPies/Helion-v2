@@ -75,5 +75,8 @@
 
 ## Kubernetes
 
-`deploy/helm` is scaffolding and has not been adapted to these images: the node
-pod needs a writable `/run/helion`, a CA file, a join token and a node id.
+The chart in `deploy/helm` is written for these images but has not been installed
+on a cluster. You create two Secrets, and copy the CA certificate into the second
+after the coordinator's first start: see
+[the chart's README](../../deploy/helm/README.md). The Go release's data is not
+migrated.

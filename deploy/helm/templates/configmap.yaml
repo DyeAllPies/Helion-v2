@@ -11,4 +11,6 @@ data:
   HELION_HTTP_ADDR: {{ .Values.coordinator.env.httpAddr | quote }}
   HELION_HEARTBEAT_SEC: {{ .Values.coordinator.env.heartbeatSec | quote }}
   HELION_SCHEDULER: {{ .Values.coordinator.env.scheduler | quote }}
-  HELION_RATE_LIMIT_RPS: {{ .Values.coordinator.env.rateLimitRps | quote }}
+  HELION_TOKEN_FILE: /app/state/root-token
+  HELION_CA_FILE: /app/state/ca.pem
+  HELION_ARTIFACTS_PATH: /app/state/artifacts
