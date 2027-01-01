@@ -113,6 +113,15 @@ or `federation.cluster_removed`, with details carrying `name`,
 certificate) only. Tokens appear in no response, error message, log line or
 audit detail.
 
+With `HELION_AUTH_WEBAUTHN_REQUIRED=on`, a coordinator's `federation-export`
+refuses a token that did not come from a WebAuthn login (401). A caller whose
+enrolled token is not WebAuthn-minted therefore cannot read a peer that runs
+that tier, and `federation-aggregate` on the caller reports that peer under
+`cluster_errors`. The `federation/*` panels read the peer's open totals routes
+and are not affected. A WebAuthn token lives 15 minutes, so such a peer cannot
+be kept federated through `federation-export`; the tier also applies to the
+calling coordinator's own federation routes. This has not been run.
+
 The `POST /admin/secretstore/rotate` sweep also rewraps every cluster token
 not under the active KEK version, under the store's write lock, then
 reloads the live list, and counts each in `rewrapped_envelopes` and

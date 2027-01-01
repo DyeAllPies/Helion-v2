@@ -7,14 +7,11 @@
 //!
 //! ## Narrower than the Go original
 //!
-//! `federation-export` still gets its admin gate
-//! (`authz_check(Action::Admin, Resource::system())`, mirroring Go's
-//! `adminMiddleware`) *in addition to* the shared rate limiter below — the
-//! Go original rides both `analyticsQueryAllow` and `adminMiddleware`, not
-//! one instead of the other.
-//!
-//! `events`, `submission-history` and `auth-events` hold every user's data, so
-//! they take the same role check plus the WebAuthn tier.
+//! Every admin-only route here (`job-logs`, the federation routes, `events`,
+//! `submission-history` and `auth-events`) takes the admin role check plus the
+//! WebAuthn tier through `admin_read_gate`. `federation-export` also rides the
+//! shared rate limiter below: the Go original rides both `analyticsQueryAllow`
+//! and `adminMiddleware`, not one instead of the other.
 //!
 //! SQL text/parameter binding for every query below is a direct port of the
 //! Go original — untested against a live Postgres in this session (no local
@@ -65,7 +62,7 @@ pub struct AnalyticsApiState {
     pub audit: Option<Arc<AuditLogger>>,
     /// Per-subject token bucket, mirrors `analyticsQueryAllow` (#118).
     pub rate_limiter: Arc<RateLimiter>,
-    /// Whether the admin-only per-user routes also demand a WebAuthn-backed
+    /// Whether the admin-only routes also demand a WebAuthn-backed
     /// session, as the other admin routes do.
     pub webauthn_tier: helion_webauthn::Tier,
     /// Clusters enrolled for the `federation/*` routes (#42). Filled from
@@ -197,7 +194,7 @@ impl AnalyticsApiState {
         self
     }
 
-    /// Sets the WebAuthn tier of the admin-only per-user routes.
+    /// Sets the WebAuthn tier of the admin-only routes.
     pub fn with_webauthn_tier(mut self, tier: helion_webauthn::Tier) -> Self {
         self.webauthn_tier = tier;
         self
@@ -225,8 +222,8 @@ impl AnalyticsApiState {
         }
     }
 
-    /// Admits only an admin, under the WebAuthn tier, to a route that returns
-    /// every user's data. `path` names the route in the tier's audit row.
+    /// Admits only an admin, under the WebAuthn tier, to an admin-only
+    /// analytics route. `path` names the route in the tier's audit row.
     #[allow(clippy::result_large_err)] // as `rate_check`
     async fn admin_read_gate(
         &self,
@@ -1307,14 +1304,20 @@ struct JobLogRow {
 
 async fn job_logs(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
     // Job output: this route checks no owner, so admins only.
-    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+    if let Err(resp) = state
+        .admin_read_gate(&principal, &auth_method, "/api/analytics/job-logs")
+        .await
+    {
         return resp;
     }
     audit_query(
@@ -1465,13 +1468,19 @@ struct RemoteFederationExportResponse {
 /// land.
 async fn federation_export(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+    if let Err(resp) = state
+        .admin_read_gate(&principal, &auth_method, "/api/analytics/federation-export")
+        .await
+    {
         return resp;
     }
 
@@ -1665,13 +1674,23 @@ fn merge_cluster_rows(batches: Vec<(String, Vec<FederationExportRow>)>) -> Vec<C
 /// active.
 async fn federation_aggregate(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+    if let Err(resp) = state
+        .admin_read_gate(
+            &principal,
+            &auth_method,
+            "/api/analytics/federation-aggregate",
+        )
+        .await
+    {
         return resp;
     }
     let clusters = state.clusters.snapshot();
@@ -1737,9 +1756,19 @@ struct FederationClustersResponse {
 /// `base_url`/`bearer_token` in the response — those stay server-side.
 async fn federation_clusters(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
-    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+    if let Err(resp) = state
+        .admin_read_gate(
+            &principal,
+            &auth_method,
+            "/api/analytics/federation-clusters",
+        )
+        .await
+    {
         return resp;
     }
     let clusters = state.clusters.snapshot();
@@ -1815,13 +1844,23 @@ fn merge_throughput_rows(batches: Vec<(String, Vec<ThroughputRow>)>) -> Vec<Thro
 
 async fn throughput_federation_aggregate(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+    if let Err(resp) = state
+        .admin_read_gate(
+            &principal,
+            &auth_method,
+            "/api/analytics/federation/throughput",
+        )
+        .await
+    {
         return resp;
     }
     let clusters = state.clusters.snapshot();
@@ -1925,13 +1964,23 @@ fn merge_queue_wait_rows(batches: Vec<(String, Vec<QueueWaitRow>)>) -> Vec<Queue
 
 async fn queue_wait_federation_aggregate(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+    if let Err(resp) = state
+        .admin_read_gate(
+            &principal,
+            &auth_method,
+            "/api/analytics/federation/queue-wait",
+        )
+        .await
+    {
         return resp;
     }
     let clusters = state.clusters.snapshot();
@@ -2024,13 +2073,23 @@ fn merge_workflow_outcome_rows(
 
 async fn workflow_outcomes_federation_aggregate(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+    if let Err(resp) = state
+        .admin_read_gate(
+            &principal,
+            &auth_method,
+            "/api/analytics/federation/workflow-outcomes",
+        )
+        .await
+    {
         return resp;
     }
     let clusters = state.clusters.snapshot();
@@ -2130,12 +2189,22 @@ fn merge_retry_effectiveness_rows(
 
 async fn retry_effectiveness_federation_aggregate(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+    if let Err(resp) = state
+        .admin_read_gate(
+            &principal,
+            &auth_method,
+            "/api/analytics/federation/retry-effectiveness",
+        )
+        .await
+    {
         return resp;
     }
     let clusters = state.clusters.snapshot();
@@ -2201,12 +2270,22 @@ struct ClusterTaggedNodeReliabilityRow {
 
 async fn node_reliability_federation_aggregate(
     State(state): State<AnalyticsApiState>,
-    AuthenticatedPrincipal(principal): AuthenticatedPrincipal,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
 ) -> axum::response::Response {
     if let Err(resp) = state.rate_check(&principal) {
         return resp;
     }
-    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+    if let Err(resp) = state
+        .admin_read_gate(
+            &principal,
+            &auth_method,
+            "/api/analytics/federation/node-reliability",
+        )
+        .await
+    {
         return resp;
     }
     let clusters = state.clusters.snapshot();
