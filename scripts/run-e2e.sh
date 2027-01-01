@@ -10,13 +10,18 @@
 #
 # What it does:
 #   1. Builds and starts the cluster (coordinator + 2 nodes)
-#   2. Waits for coordinator healthy + at least 1 node registered
-#   3. Runs Playwright E2E tests against ng serve on :4200
+#   2. Exports the coordinator's CA to logs/e2e-ca.pem, then waits (over
+#      HTTPS) for coordinator healthy + at least 1 node registered
+#   3. Runs CI's non-ML Playwright specs (dashboard's `e2e:non-ml` script)
+#      against ng serve on :4200. Extra arguments are appended to that list:
+#      use them for flags such as --headed or --ui; a spec name does not
+#      narrow the run.
 #   4. Tears down the cluster (always, even on failure)
 #
 # Prerequisites:
 #   - Docker + Docker Compose
 #   - Node.js + npm
+#   - Dashboard dependencies installed:  cd dashboard && npm ci
 #   - Playwright browsers installed:  cd dashboard && npx playwright install chromium
 
 set -euo pipefail
@@ -24,6 +29,18 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 COMPOSE_FILES="-f $ROOT_DIR/docker-compose.yml -f $ROOT_DIR/docker-compose.e2e.yml"
 EXIT_CODE=0
+
+# The E2E coordinator listens on HTTPS. Every curl pins the self-signed CA
+# exported to $CA_PEM (copied out of the coordinator container below). It
+# lives under logs/, not state/, which is the base compose's data mount.
+API_URL="https://localhost:8080"
+CA_PEM="$ROOT_DIR/logs/e2e-ca.pem"
+CURL_TLS=(--cacert "$CA_PEM")
+# Windows curl uses Schannel, which cannot fetch a revocation list for
+# a private CA and so fails the handshake. The flag skips only that
+# unavailable check; the certificate is still verified against $CA_PEM.
+case "$(curl -V)" in *Schannel*) CURL_TLS+=(--ssl-revoke-best-effort) ;; esac
+api_curl() { curl "${CURL_TLS[@]}" "$@"; }
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -56,14 +73,30 @@ COMPOSE_PROFILES=analytics,ml docker compose $COMPOSE_FILES up -d --build
 
 # ── 2. Wait for coordinator healthy ─────────────────────────────────────────
 
+log "Exporting coordinator CA to $CA_PEM..."
+# Success needs docker exec itself to succeed, so a file left by an earlier
+# run is never accepted.
+for i in $(seq 1 30); do
+  if MSYS_NO_PATHCONV=1 docker exec helion-coordinator cat /app/state/ca.pem > "$CA_PEM" 2>/dev/null && [ -s "$CA_PEM" ]; then
+    break
+  fi
+  if [ "$i" -eq 30 ]; then
+    COMPOSE_PROFILES=analytics,ml docker compose $COMPOSE_FILES logs
+    fail "Coordinator CA not written after 60s"
+  fi
+  sleep 2
+done
+# The Playwright cluster fixture reads the CA from here.
+export E2E_CA_FILE="$CA_PEM"
+
 log "Waiting for coordinator healthz..."
 for i in $(seq 1 30); do
-  if curl -sf http://127.0.0.1:8080/healthz > /dev/null 2>&1; then
+  if api_curl -sf "$API_URL/healthz" > /dev/null 2>&1; then
     log "Coordinator is healthy."
     break
   fi
   if [ "$i" -eq 30 ]; then
-    docker compose $COMPOSE_FILES logs
+    COMPOSE_PROFILES=analytics,ml docker compose $COMPOSE_FILES logs
     fail "Coordinator not healthy after 60s"
   fi
   sleep 2
@@ -77,20 +110,19 @@ TOKEN=$(docker exec helion-coordinator cat //app/state/root-token)
 export E2E_TOKEN="$TOKEN"
 log "Waiting for healthy nodes..."
 for i in $(seq 1 20); do
-  HEALTHY=$(curl -sf -H "Authorization: Bearer $TOKEN" \
-    http://127.0.0.1:8080/nodes 2>/dev/null \
-    | python3 -c "
-import sys,json
-d=json.load(sys.stdin)
-nodes=d.get('nodes',d) if isinstance(d,dict) else d
-print(sum(1 for n in nodes if n.get('healthy') or n.get('health')=='healthy'))
-" 2>/dev/null || echo 0)
+  HEALTHY=$(api_curl -sf -H "Authorization: Bearer $TOKEN" \
+    "$API_URL/nodes" 2>/dev/null \
+    | node -e '
+const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const nodes = Array.isArray(d) ? d : d.nodes || [];
+console.log(nodes.filter((n) => n.healthy || n.health === "healthy").length);
+' 2>/dev/null || echo 0)
   if [ "$HEALTHY" -ge 1 ]; then
     log "$HEALTHY healthy node(s) registered."
     break
   fi
   if [ "$i" -eq 20 ]; then
-    docker compose $COMPOSE_FILES logs
+    COMPOSE_PROFILES=analytics,ml docker compose $COMPOSE_FILES logs
     fail "No healthy nodes after 60s"
   fi
   sleep 3
@@ -135,8 +167,8 @@ fi
 log "Running Playwright E2E tests..."
 cd "$ROOT_DIR/dashboard"
 
-# Pass through any flags (--headed, --ui, etc.)
-npx playwright test "$@" || EXIT_CODE=$?
+# CI's non-ML spec list; flags (--headed, --ui, etc.) are appended to it.
+npm run e2e:non-ml -- "$@" || EXIT_CODE=$?
 
 if [ "$EXIT_CODE" -eq 0 ]; then
   log "All E2E tests passed."

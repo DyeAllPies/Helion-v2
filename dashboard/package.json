@@ -9,6 +9,7 @@
     "test": "ng test",
     "lint": "ng lint",
     "e2e": "npx playwright test",
+    "e2e:non-ml": "npx playwright test admin-operator-certs analytics audit events jobs login metrics navigation nodes observability security-rest workflows",
     "e2e:ui": "npx playwright test --ui",
     "e2e:headed": "npx playwright test --headed",
     "e2e:report": "npx playwright show-report"

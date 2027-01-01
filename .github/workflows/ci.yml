@@ -479,20 +479,9 @@ jobs:
         # overlay; MinIO runs under the `ml` profile) so ml-* specs
         # would fail against it. The e2e-iris + e2e-mnist jobs below
         # own the ML coverage on the Python-capable iris overlay.
-        run: |
-          npx playwright test \
-            admin-operator-certs \
-            analytics \
-            audit \
-            events \
-            jobs \
-            login \
-            metrics \
-            navigation \
-            nodes \
-            observability \
-            security-rest \
-            workflows
+        # The list itself is the `e2e:non-ml` script in
+        # dashboard/package.json, shared with scripts/run-e2e.sh.
+        run: npm run e2e:non-ml
 
       - name: Upload Playwright report
         if: always()
