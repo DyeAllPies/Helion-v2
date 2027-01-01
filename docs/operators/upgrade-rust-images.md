@@ -66,12 +66,24 @@
 - `HELION_EXTRA_SANS` stops startup.
 - `HELION_RATE_LIMIT_RPS` is not read.
 - `HELION_SCHEDULER=resource-aware` is refused.
-- `HELION_ANALYTICS_PII_MODE` is not read: analytics stores actors unhashed.
-- `HELION_ANALYTICS_RETENTION_DAYS` is not read: no retention cron runs.
-- `HELION_AUDIT_TTL` is not read: audit events expire after 90 days.
-- `HELION_CA_CERT_TTL_DAYS` is not read: the CA lasts 730 days.
-- `HELION_NODE_CERT_TTL_HOURS` is not read: node certificates last 24 hours.
-- `HELION_ENV_DENYLIST_EXCEPTIONS` is not read: there are no overrides.
+- `HELION_ANALYTICS_PII_MODE=hash_actor` with `HELION_ANALYTICS_PII_SALT` is
+  honoured by the server and `analytics backfill`; any value but `hash_actor`,
+  `off` or empty stops startup. It hashes the actor and operator_cn columns;
+  `events.data` and `workflow_outcomes.owner_principal` still hold the raw name,
+  as with the Go coordinator.
+- `HELION_ANALYTICS_RETENTION_DAYS` is honoured (up to 36500; 0 or negative
+  means off; anything else stops startup).
+- `HELION_AUDIT_TTL` is read: seconds or `<n>d`, `0` never expires, default 90
+  days, up to 36500 days; it applies to events written from then on. The Go
+  coordinator did not read it (90 days fixed), whatever its docs said.
+- `HELION_NODE_CERT_TTL_HOURS` is honoured (1 to 87600; else startup stops).
+  The coordinator's own first certificate after a start still lasts 24 hours.
+  A stored node record still lives 24 hours, so even with a longer certificate,
+  a node that kept running through a coordinator outage of more than 24 hours is
+  not restored and must register again.
+- `HELION_ENV_DENYLIST_EXCEPTIONS` is honoured; a malformed rule stops startup.
+- `HELION_CA_CERT_TTL_DAYS` set to a non-empty value other than `730` stops
+  startup; the CA lasts 730 days.
 
 ## Kubernetes
 

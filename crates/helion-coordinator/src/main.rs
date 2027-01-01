@@ -256,7 +256,6 @@ async fn coordinator_renewal_loop(
     }
 }
 
-const AUDIT_RETENTION: Duration = Duration::from_secs(90 * 24 * 3600);
 const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// A failed sweep only delays reclaiming space, so it is logged and the next
@@ -415,6 +414,10 @@ async fn main() -> Result<()> {
         // node enrols again; keeping the ids "known" would lock them all out.
         registry.clear_enrolled_after_new_ca();
     }
+    // Set before the CA is shared, so Register and the renewal loop issue with
+    // the configured lifetime. The coordinator's first certificate was already
+    // issued with 24 h by the bundle load; later renewals use this.
+    bundle.ca.set_node_cert_ttl(cfg.node_cert_ttl);
     // Wires ML-DSA out-of-band verification + coordinator-signed cert
     // issuance into Register — see `NodeRegistry::set_ca`'s doc comment.
     registry.set_ca(bundle.ca.clone());
@@ -471,9 +474,12 @@ async fn main() -> Result<()> {
     // ── Audit log ─────────────────────────────────────────────────────
     let audit_store = Arc::new(Store::open(db_root.join("audit")).context("open audit store")?);
     let audit = Arc::new(
-        AuditLogger::new(audit_store.clone(), Some(AUDIT_RETENTION))
+        AuditLogger::new(audit_store.clone(), cfg.audit_ttl)
             .with_signer(audit_signer.clone()),
     );
+    if cfg.audit_ttl.is_none() {
+        tracing::info!("HELION_AUDIT_TTL=0: audit events never expire");
+    }
     match &audit_signer {
         Some(signer) => {
             let pk = signer.public_keys();
@@ -758,7 +764,7 @@ async fn main() -> Result<()> {
         jobs: jobs.clone(),
         auth: auth_state.clone(),
         audit: Some(audit.clone()),
-        env_denylist_exceptions: Vec::new(),
+        env_denylist_exceptions: cfg.env_denylist_exceptions.clone(),
         secret_policy: Some(secret_policy_store.clone()),
         // Mirrors Go's `revealSecretAllow` (1 reveal / 5s, burst 3).
         reveal_secret_limiter: Arc::new(helion_api::RateLimiter::new(0.2, 3.0)),
@@ -773,7 +779,7 @@ async fn main() -> Result<()> {
         auth: auth_state.clone(),
         audit: Some(audit.clone()),
         secret_policy: Some(secret_policy_store.clone()),
-        env_denylist_exceptions: Vec::new(),
+        env_denylist_exceptions: cfg.env_denylist_exceptions.clone(),
         events: Some(Arc::new(event_bus.clone())),
         event_counters: Some(event_counters.clone()),
         backends: backend_registry.clone(),
@@ -868,6 +874,7 @@ async fn main() -> Result<()> {
     // its background task (see that type's doc comment) — kept alive here
     // and stopped explicitly alongside the other background tasks below.
     let mut reconciler_handle: Option<helion_logstore::ReconcilerHandle> = None;
+    let mut retention_handle: Option<helion_analytics::retention::RetentionHandle> = None;
     if let Some(analytics_cfg) = &cfg.analytics {
         tracing::info!("analytics: connecting to PostgreSQL");
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -887,8 +894,7 @@ async fn main() -> Result<()> {
             flush_interval: analytics_cfg.flush_interval,
             buffer_limit: analytics_cfg.buffer_limit,
         };
-        let pg_sink =
-            helion_analytics::PgSink::new(pool.clone(), helion_analytics::PiiConfig::default());
+        let pg_sink = helion_analytics::PgSink::new(pool.clone(), analytics_cfg.pii.clone());
         let mut sink = helion_analytics::Sink::new(pg_sink, sink_cfg);
         sink.start(&event_bus);
         analytics_sink = Some(sink);
@@ -896,8 +902,22 @@ async fn main() -> Result<()> {
         tracing::info!(
             batch_size = sink_cfg.batch_size,
             buffer_limit = sink_cfg.buffer_limit,
+            pii_mode = if analytics_cfg.pii.mode.is_empty() {
+                "off"
+            } else {
+                analytics_cfg.pii.mode.as_str()
+            },
             "analytics pipeline enabled"
         );
+
+        if analytics_cfg.retention_days > 0 {
+            retention_handle =
+                helion_analytics::retention::spawn(pool.clone(), analytics_cfg.retention_days);
+            tracing::info!(
+                retention_days = analytics_cfg.retention_days,
+                "analytics retention cron enabled"
+            );
+        }
 
         // ── Log-store reconciler (feature 28, #133) ──────────────────────
         // Only meaningful once the analytics DB is up, since it confirms
@@ -1246,6 +1266,9 @@ async fn main() -> Result<()> {
     renewal_task.abort();
     drop(expiry_sweeper);
     if let Some(handle) = reconciler_handle {
+        handle.stop().await;
+    }
+    if let Some(handle) = retention_handle {
         handle.stop().await;
     }
     if let Some(mut sink) = analytics_sink {

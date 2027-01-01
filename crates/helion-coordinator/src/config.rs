@@ -10,6 +10,14 @@ use std::time::Duration;
 
 use helion_secretstore::KeyRing;
 
+/// How long an audit event lives when `HELION_AUDIT_TTL` is unset.
+const DEFAULT_AUDIT_TTL: Duration = Duration::from_secs(90 * 86_400);
+/// Upper bound for the audit TTL and the analytics retention, in days. The
+/// expiry stamp is i64 nanoseconds, so an unbounded value would wrap.
+const MAX_RETENTION_DAYS: u64 = 36_500;
+/// Upper bound for `HELION_NODE_CERT_TTL_HOURS` (ten years).
+const MAX_NODE_CERT_TTL_HOURS: u64 = 87_600;
+
 /// Coordinator startup configuration, read once from the process
 /// environment. Fields not yet wired by this binary (groups, secret
 /// policy, webhooks, operator-cert revocation — none of these have a Rust
@@ -82,6 +90,15 @@ pub struct Config {
     /// `HELION_ALLOW_OPEN_REGISTRATION` (open, development only) or neither
     /// (closed). Both set, or an invalid token, is fatal. Not `Debug` on purpose.
     pub join_policy: helion_scheduler::join_policy::JoinPolicy,
+    /// `HELION_AUDIT_TTL`: lifetime of each audit event written from now on.
+    /// `None` means events never expire.
+    pub audit_ttl: Option<Duration>,
+    /// `HELION_ENV_DENYLIST_EXCEPTIONS`: per-node overrides of the
+    /// dangerous-env denylist. Empty means no override.
+    pub env_denylist_exceptions: Vec<helion_api::EnvDenylistException>,
+    /// `HELION_NODE_CERT_TTL_HOURS`: lifetime of the certificates the CA
+    /// issues after startup.
+    pub node_cert_ttl: Duration,
 }
 
 pub struct WebauthnConfig {
@@ -95,6 +112,9 @@ pub struct AnalyticsConfig {
     pub batch_size: usize,
     pub flush_interval: Duration,
     pub buffer_limit: usize,
+    pub pii: helion_analytics::PiiConfig,
+    /// `0` runs no retention cron.
+    pub retention_days: i64,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -141,6 +161,87 @@ fn env_positive_f64(key: &str, default: f64, min: f64) -> anyhow::Result<f64> {
         },
         _ => Ok(default),
     }
+}
+
+/// Reads a variable whose bad values must stop startup: unset or empty is
+/// `None`, and a non-UTF-8 value is an error rather than read as unset.
+fn env_value(key: &str) -> anyhow::Result<Option<String>> {
+    match env::var(key) {
+        Ok(v) if !v.is_empty() => Ok(Some(v)),
+        Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("invalid value for {key}: not UTF-8"),
+    }
+}
+
+/// Reads `HELION_ANALYTICS_PII_MODE` and `HELION_ANALYTICS_PII_SALT`. Any mode
+/// other than `hash_actor` or `off` is refused: the sink would store names in
+/// plaintext while the operator believes they are hashed.
+pub(crate) fn analytics_pii_from_env() -> anyhow::Result<helion_analytics::PiiConfig> {
+    const KEY: &str = "HELION_ANALYTICS_PII_MODE";
+    let mode = match env_value(KEY)? {
+        None => String::new(),
+        Some(v) if v == "off" => String::new(),
+        Some(v) if v == helion_analytics::PII_MODE_HASH_ACTOR => v,
+        Some(v) => anyhow::bail!(
+            "invalid value for {KEY}: {v:?} (accepted: {:?} or \"off\")",
+            helion_analytics::PII_MODE_HASH_ACTOR
+        ),
+    };
+    let salt = env_value("HELION_ANALYTICS_PII_SALT")?.unwrap_or_default();
+    if mode == helion_analytics::PII_MODE_HASH_ACTOR && salt.is_empty() {
+        tracing::warn!(
+            "HELION_ANALYTICS_PII_SALT is empty: unsalted actor hashes can be brute-forced"
+        );
+    }
+    Ok(helion_analytics::PiiConfig { mode, salt })
+}
+
+/// Reads `HELION_AUDIT_TTL`: `<n>` seconds or `<n>d` days, `0` for no expiry.
+fn audit_ttl_from_env() -> anyhow::Result<Option<Duration>> {
+    const KEY: &str = "HELION_AUDIT_TTL";
+    let Some(raw) = env_value(KEY)? else {
+        return Ok(Some(DEFAULT_AUDIT_TTL));
+    };
+    let secs = match raw.strip_suffix('d') {
+        Some(days) => days.parse::<u64>().ok().and_then(|d| d.checked_mul(86_400)),
+        None => raw.parse::<u64>().ok(),
+    };
+    match secs {
+        Some(0) => Ok(None),
+        Some(n) if n <= MAX_RETENTION_DAYS * 86_400 => Ok(Some(Duration::from_secs(n))),
+        _ => anyhow::bail!(
+            "invalid value for {KEY}: {raw:?} (seconds or <n>d, at most {MAX_RETENTION_DAYS} days; 0 never expires)"
+        ),
+    }
+}
+
+/// Reads `HELION_ANALYTICS_RETENTION_DAYS`; `0` or negative disables it.
+fn retention_days_from_env() -> anyhow::Result<i64> {
+    const KEY: &str = "HELION_ANALYTICS_RETENTION_DAYS";
+    let Some(raw) = env_value(KEY)? else {
+        return Ok(0);
+    };
+    match raw.parse::<i64>() {
+        Ok(n) if n <= MAX_RETENTION_DAYS as i64 => Ok(n.max(0)),
+        _ => anyhow::bail!(
+            "invalid value for {KEY}: {raw:?} (an integer of days, at most {MAX_RETENTION_DAYS})"
+        ),
+    }
+}
+
+/// Reads `HELION_NODE_CERT_TTL_HOURS`.
+fn node_cert_ttl_from_env() -> anyhow::Result<Duration> {
+    const KEY: &str = "HELION_NODE_CERT_TTL_HOURS";
+    let hours = match env_value(KEY)? {
+        None => helion_pqcrypto::ca::DEFAULT_NODE_TTL_HOURS as u64,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(n) if (1..=MAX_NODE_CERT_TTL_HOURS).contains(&n) => n,
+            _ => anyhow::bail!(
+                "invalid value for {KEY}: {raw:?} (an integer of hours from 1 to {MAX_NODE_CERT_TTL_HOURS})"
+            ),
+        },
+    };
+    Ok(Duration::from_secs(hours * 3600))
 }
 
 /// Parses `HELION_NODE_PINS`: `nodeID1:sha256hex,nodeID2:sha256hex,...`.
@@ -216,6 +317,20 @@ impl Config {
             );
         }
 
+        // The CA lifetime is not configurable here. Only the default is
+        // accepted, so nobody believes they shortened or lengthened it.
+        let ca_ttl_days = helion_pqcrypto::ca::DEFAULT_CA_TTL_DAYS.to_string();
+        if env_value("HELION_CA_CERT_TTL_DAYS")?.is_some_and(|v| v != ca_ttl_days) {
+            anyhow::bail!(
+                "HELION_CA_CERT_TTL_DAYS is set, but this coordinator fixes the CA lifetime at \
+                 {ca_ttl_days} days. Unset it."
+            );
+        }
+
+        // Read even with analytics off, so a bad value never passes silently.
+        let pii = analytics_pii_from_env()?;
+        let retention_days = retention_days_from_env()?;
+
         let analytics = match env::var("HELION_ANALYTICS_DSN") {
             Ok(dsn) if !dsn.is_empty() => Some(AnalyticsConfig {
                 dsn,
@@ -224,6 +339,8 @@ impl Config {
                     env_int("HELION_ANALYTICS_FLUSH_MS", 500).max(1) as u64,
                 ),
                 buffer_limit: env_int("HELION_ANALYTICS_BUFFER", 10_000).max(1) as usize,
+                pii,
+                retention_days,
             }),
             _ => None,
         };
@@ -273,6 +390,20 @@ impl Config {
         let join_policy =
             helion_scheduler::join_policy::JoinPolicy::from_env().map_err(anyhow::Error::msg)?;
 
+        let audit_ttl = audit_ttl_from_env()?;
+        let node_cert_ttl = node_cert_ttl_from_env()?;
+        let env_denylist_exceptions = match env_value("HELION_ENV_DENYLIST_EXCEPTIONS")? {
+            Some(raw) => helion_api::parse_env_denylist_exceptions(&raw)
+                .map_err(|err| anyhow::anyhow!("HELION_ENV_DENYLIST_EXCEPTIONS: {err}"))?,
+            None => Vec::new(),
+        };
+        if !env_denylist_exceptions.is_empty() {
+            tracing::warn!(
+                rules = env_denylist_exceptions.len(),
+                "env denylist exceptions configured"
+            );
+        }
+
         Ok(Config {
             db_path,
             grpc_addr,
@@ -292,6 +423,9 @@ impl Config {
             global_rate_limit_rps,
             global_rate_limit_burst,
             join_policy,
+            audit_ttl,
+            env_denylist_exceptions,
+            node_cert_ttl,
         })
     }
 }

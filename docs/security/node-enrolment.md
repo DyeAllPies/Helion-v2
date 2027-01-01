@@ -39,7 +39,7 @@ enrolment, the node record and the certificate pin, and closes a live
 heartbeat stream; the node then enrols again with the join token. It does
 not invalidate an earlier certificate: that certificate is accepted again
 once the id is enrolled again, until it expires
-(24 hours; `HELION_NODE_CERT_TTL_HOURS` is Go build only). A node whose key may be
+(24 hours by default, set by `HELION_NODE_CERT_TTL_HOURS`). A node whose key may be
 stolen is revoked, never forgotten; a revoked id cannot be reused.
 
 **Revocation that cannot be saved.** If the revocation cannot be saved,

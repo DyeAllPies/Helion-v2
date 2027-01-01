@@ -51,6 +51,8 @@ pub async fn run(argv: &[String]) -> Result<usize> {
     let pg_dsn = pg_dsn.context(
         "analytics backfill: no Postgres DSN — set HELION_ANALYTICS_DSN or pass --pg-dsn=<dsn>",
     )?;
+    // The backfill writes actor columns, so it hashes exactly as the server does.
+    let pii = crate::config::analytics_pii_from_env()?;
 
     tracing::info!(db_path = %db_path, "analytics backfill: opening audit store");
     let db_root = std::path::Path::new(&db_path);
@@ -70,7 +72,7 @@ pub async fn run(argv: &[String]) -> Result<usize> {
         tracing::info!(count = applied, "analytics backfill: migrations applied");
     }
 
-    let sink = helion_analytics::PgSink::new(pool, helion_analytics::PiiConfig::default());
+    let sink = helion_analytics::PgSink::new(pool, pii);
     let processed = helion_analytics::backfill::backfill(&audit, &sink)
         .await
         .context("analytics backfill failed")?;

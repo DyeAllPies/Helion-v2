@@ -76,8 +76,7 @@ regex-matching error strings.
 
 For legitimate needs (e.g. a dedicated GPU node pool that needs
 `LD_LIBRARY_PATH` for CUDA dlopen), the coordinator accepts a whitelist
-via `HELION_ENV_DENYLIST_EXCEPTIONS` at startup (Go build only: the Rust
-coordinator does not read it, so it has no overrides):
+via `HELION_ENV_DENYLIST_EXCEPTIONS` at startup:
 
 ```
 HELION_ENV_DENYLIST_EXCEPTIONS=role=gpu:LD_LIBRARY_PATH

@@ -233,7 +233,9 @@ reconciler freed. A job that was retried or re-run depends on the coordinator.
   subjects (accountability). The analytics store can hash subjects
   via `HELION_ANALYTICS_PII_MODE=hash_actor` for privacy-minded
   deployments — dashboards still get per-subject trends via
-  consistent hashing, but a PG dump doesn't expose raw identities.
+  consistent hashing. Only the actor and operator_cn columns are
+  hashed: `events.data` and `workflow_outcomes.owner_principal` still
+  hold the raw name, so a PG dump still exposes it (#297).
 
 ### Configuration knobs
 

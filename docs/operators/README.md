@@ -51,8 +51,8 @@ the exact section that owns the feature.
 
 | Variable | Component | Default | Description |
 |---|---|---|---|
-| `HELION_CA_CERT_TTL_DAYS` | Coordinator (Go build only) | `730` | Internal CA certificate lifetime. Fixed at 730 days in the Rust coordinator. |
-| `HELION_NODE_CERT_TTL_HOURS` | Coordinator (Go build only) | `24` | Node certificate lifetime (renewed on each Register). Fixed at 24 hours in the Rust coordinator. |
+| `HELION_CA_CERT_TTL_DAYS` | Coordinator | `730` | Internal CA certificate lifetime, fixed at 730 days: any other non-empty value stops startup. |
+| `HELION_NODE_CERT_TTL_HOURS` | Coordinator | `24` | Node certificate lifetime (renewed on each Register), 1 to 87600; anything else stops startup. The coordinator's own first certificate after a start lasts 24 hours. |
 | `HELION_NODE_PINS` | Coordinator | _(unset)_ | Pre-configured cert pins `nodeID:sha256hex,…`; applies to a certificate a Register carries. |
 | `HELION_CA_FILE` | All | _(unset)_ | Path to the coordinator CA PEM for in-cluster TLS. |
 | `HELION_EXTRA_SANS` | Coordinator | _(unset)_ | Go coordinator only. Comma-separated extra names added to its certificate. The Rust coordinator refuses to start when it is set: its certificate carries `helion-coordinator` (or `HELION_COORDINATOR_IDENTITY`), `localhost`, `127.0.0.1` and `::1`, and clients must use one of those names. |
@@ -88,11 +88,12 @@ To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order i
 
 | Variable | Component | Default | Description |
 |---|---|---|---|
-| `HELION_AUDIT_TTL` | Coordinator (Go build only) | `90d` | Audit log TTL. `0` disables expiry. Fixed at 90 days in the Rust coordinator. |
+| `HELION_AUDIT_TTL` | Coordinator | `90d` | Audit log TTL: seconds or `<n>d`, up to 36500 days; `0` disables expiry. Applies to events written from then on. |
 | `HELION_ANALYTICS_DSN` | Coordinator | _(unset)_ | PostgreSQL DSN; when set, enables the analytics pipeline and the `/api/analytics/*` surface. |
 | `HELION_ANALYTICS_FLUSH_MS` | Coordinator | `500` | Sink batch-flush interval. E2E cluster pins this to `200` for snappy assertions. |
-| `HELION_ANALYTICS_PII_MODE` | Coordinator (Go build only) | _(unset)_ | `hash_actor` hashes JWT subjects in analytics actor columns. The Rust coordinator does not read it and stores them unhashed. See [security/data-plane.md § 6](../security/data-plane.md#6-analytics-pii-mode-feature-28). |
-| `HELION_ANALYTICS_RETENTION_DAYS` | Coordinator (Go build only) | `0` | Retention cron over feature-28 tables (excluding `job_log_entries` and `job_log_run_entries`). `0` disables. The Rust coordinator runs no retention cron. |
+| `HELION_ANALYTICS_PII_MODE` | Coordinator | _(unset)_ | `hash_actor` hashes JWT subjects in analytics actor columns, in the server and `analytics backfill`; `off` or empty stores them unhashed, and any other value stops startup. See [security/data-plane.md § 6](../security/data-plane.md#6-analytics-pii-mode-feature-28). |
+| `HELION_ANALYTICS_PII_SALT` | Coordinator | _(unset)_ | Salt for `hash_actor`. Empty is accepted with a warning, but unsalted hashes can be brute-forced. |
+| `HELION_ANALYTICS_RETENTION_DAYS` | Coordinator | `0` | Retention cron over feature-28 tables (excluding `job_log_entries` and `job_log_run_entries`), up to 36500 days. `0` or negative disables; a non-integer or larger value stops startup. |
 | `HELION_LOGSTORE_RECONCILE` | Coordinator | _(unset)_ | Opt-in to the PG-confirm-then-delete Badger log reconciler. The Rust coordinator's frees a chunk that names its run only when PostgreSQL holds a row for that run written since the chunk. |
 | `HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN` | Coordinator | `5` | MinAge safety margin on the reconciler. |
 
@@ -138,4 +139,4 @@ To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order i
 
 | Variable | Component | Default | Description |
 |---|---|---|---|
-| `HELION_ENV_DENYLIST_EXCEPTIONS` | Coordinator (Go build only) | _(unset)_ | Per-node denylist overrides; the Rust coordinator has none. See [security/runtime.md § 2](../security/runtime.md#2-dangerous-env-denylist-feature-25). |
+| `HELION_ENV_DENYLIST_EXCEPTIONS` | Coordinator | _(unset)_ | Per-node denylist overrides; a malformed rule stops startup. See [security/runtime.md § 2](../security/runtime.md#2-dangerous-env-denylist-feature-25). |

@@ -61,7 +61,8 @@ Limits of the Rust node path: a coordinator restart without
 `HELION_SECRETSTORE_KEK` mints a new CA, which a running node does not
 trust, so the node refuses dispatch until it is restarted (fail closed, the
 same outcome as its heartbeat channel; #193 is deferred). Coordinator and
-node certificates live 24 h; each side replaces its own at half of the
+node certificates live 24 h by default, set by `HELION_NODE_CERT_TTL_HOURS`
+(the coordinator's first certificate after a start always lasts 24 h); each side replaces its own at half of the
 remaining life, for new connections in both directions, with no restart and
 no open connection dropped. A node renews by registering again, so a revoked
 node cannot. A failed renewal retries every 60 s on the old certificate. Tests

@@ -14,7 +14,7 @@ security subsystem. For the threat model and architecture, see [security/](../se
 | Variable | Default | Description |
 |---|---|---|
 | `HELION_RATE_LIMIT_RPS` | `10` | Per-node rate limit (jobs/second). Go build only; the Rust coordinator's heartbeat limit is fixed at 10/s |
-| `HELION_AUDIT_TTL` | `7776000` (90 days) | Audit event TTL in seconds; `0` = no expiry. Go build only; fixed at 90 days in the Rust coordinator |
+| `HELION_AUDIT_TTL` | `7776000` (90 days) | Audit event TTL in seconds or `<n>d`, up to 36500 days; `0` = no expiry |
 | `HELION_TOKEN_FILE` | `/var/lib/helion/root-token` | Path where root token is written (mode `0600`) |
 | `HELION_ROTATE_TOKEN` | `true` | Rotate root token on every restart |
 
