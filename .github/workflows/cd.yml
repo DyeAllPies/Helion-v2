@@ -2,7 +2,8 @@ name: CD
 
 # Triggers on semver tags (e.g. v1.2.3).
 # Pipeline: CI checks → build & push images → helm deploy to test cluster.
-# All three jobs must pass; failure in any stage aborts and Helm rolls back.
+# All three jobs must pass; failure in any stage aborts. Helm rolls back only a
+# failed upgrade: a first install (no helion-ca Secret yet) is not rolled back.
 on:
   push:
     tags:
@@ -108,7 +109,13 @@ jobs:
 
   # ── 3. Helm deploy ─────────────────────────────────────────────────────────
   # Runs helm upgrade --install against the test cluster.
-  # --atomic rolls back automatically if pods don't become ready within 5m.
+  # An upgrade (helion-ca present) runs with --atomic, which rolls back if pods
+  # don't become ready within 5m. A first install cannot wait on the release,
+  # because node pods need helion-ca and that comes from the running
+  # coordinator; it is not rolled back.
+  #
+  # The KUBE_CONFIG account needs to get and create Secrets, and to exec into
+  # pods, in the helion namespace.
   #
   # Required GitHub secrets:
   #   DOCKERHUB_USERNAME   Docker Hub username (already used by CI)
@@ -139,27 +146,57 @@ jobs:
         run: |
           kubectl create namespace helion --dry-run=client -o yaml | kubectl apply -f -
 
+      # Created once and never rewritten: the key seals the coordinator's state.
+      - name: Create auth Secret if absent
+        run: |
+          found="$(kubectl get secret helion-secrets -n helion --ignore-not-found -o name)"
+          if [ -z "$found" ]; then
+            ca="$(kubectl get secret helion-ca -n helion --ignore-not-found -o name)"
+            if [ -n "$ca" ]; then
+              echo "helion-ca exists but helion-secrets is gone: restore helion-secrets, or delete helion-ca if the state volume is gone too." >&2
+              exit 1
+            fi
+            join_token="$(openssl rand -hex 32)"
+            kek="$(openssl rand -hex 32)"
+            kubectl create secret generic helion-secrets -n helion \
+              --from-literal=join-token="$join_token" \
+              --from-literal=secretstore-kek="$kek"
+          fi
+
       - name: Helm upgrade --install
         env:
           VERSION: ${{ needs.build-push.outputs.version }}
         run: |
-          helm upgrade --install helion ./deploy/helm \
-            --namespace helion \
-            --set coordinator.image.repository=${{ env.COORDINATOR_IMAGE }} \
-            --set coordinator.image.tag=${VERSION} \
-            --set coordinator.image.pullPolicy=Always \
-            --set node.image.repository=${{ env.NODE_IMAGE }} \
-            --set node.image.tag=${VERSION} \
-            --set node.image.pullPolicy=Always \
-            --atomic \
-            --timeout 5m \
-            --wait
+          args=(
+            helion ./deploy/helm
+            --namespace helion
+            --set coordinator.image.repository=${{ env.COORDINATOR_IMAGE }}
+            --set coordinator.image.tag=${VERSION}
+            --set coordinator.image.pullPolicy=Always
+            --set node.image.repository=${{ env.NODE_IMAGE }}
+            --set node.image.tag=${VERSION}
+            --set node.image.pullPolicy=Always
+          )
+          ca="$(kubectl get secret helion-ca -n helion --ignore-not-found -o name)"
+          if [ -n "$ca" ]; then
+            helm upgrade --install "${args[@]}" --atomic --wait --timeout 5m
+          else
+            # First install: node pods wait for helion-ca, so waiting on the
+            # release here would time out and roll it back.
+            helm upgrade --install "${args[@]}"
+            kubectl rollout status deploy/helion-coordinator -n helion --timeout=5m
+            kubectl exec -n helion deploy/helion-coordinator -- cat /app/state/ca.pem > ca.pem
+            grep -q 'BEGIN CERTIFICATE' ca.pem
+            kubectl create secret generic helion-ca -n helion --from-file=ca.pem
+            kubectl rollout status ds/helion-node -n helion --timeout=5m
+          fi
 
       - name: Smoke test — coordinator healthz
         run: |
-          # Port-forward and hit /healthz to confirm the pod is live.
+          # Verify against the CA the nodes trust, so a stale helion-ca fails here.
+          kubectl get secret helion-ca -n helion -o jsonpath='{.data.ca\.pem}' | base64 -d > ca.pem
           kubectl port-forward -n helion svc/helion-coordinator 18080:8080 &
           PF_PID=$!
-          sleep 3
-          curl -sf http://localhost:18080/healthz
-          kill $PF_PID
+          trap 'kill "$PF_PID"' EXIT
+          curl -sSf --retry 10 --retry-delay 2 --retry-connrefused \
+            --cacert ca.pem https://localhost:18080/healthz

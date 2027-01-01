@@ -19,10 +19,11 @@ look like:
 
 **The chart has never been installed against a real Kubernetes
 cluster.** Helion runs under Docker Compose locally and under
-GitHub Actions CI; no deployment pipeline exists, and no CI job
-exercises `helm install` or `kubectl apply` against these
-manifests. The manifests are kept as a reference for what
-production would look like, not as a supported install path.
+GitHub Actions CI. `.github/workflows/cd.yml` deploys the chart on
+a `v*` tag; those steps have not been run against a cluster, and no
+CI job lints or dry-runs the chart. The manifests are kept as a
+reference for what production would look like, not as a supported
+install path.
 
 Treat them as:
 
@@ -72,6 +73,18 @@ docker build -f Dockerfile.coordinator-rust -t helion-coordinator:latest .
 docker build -f Dockerfile.node-full-rust -t helion-node:latest .
 kind load docker-image helion-coordinator:latest helion-node:latest
 ```
+
+### Deploying with cd.yml
+
+The workflow creates `helion-secrets` and `helion-ca` in the `helion`
+namespace when they are absent, and never rewrites either.
+
+- Keep a copy of `helion-secrets`. If it is lost while the state volume
+  remains, restore it before deploying: a new key cannot open what the
+  old one sealed.
+- The workflow stops when `helion-ca` exists without `helion-secrets`.
+- If the state volume is deleted, delete `helion-ca` too, or the nodes
+  trust the old CA.
 
 ### A test job
 
