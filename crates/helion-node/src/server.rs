@@ -327,6 +327,14 @@ async fn send_logs_with(
     }
 }
 
+/// Whether the run succeeded, the only case in which its outputs are
+/// uploaded. A job that ran and failed has an empty `error`, and looking
+/// for its outputs would replace its exit code and kill reason with a
+/// staging error.
+fn succeeded(run: &RunResponse) -> bool {
+    run.error.is_empty() && run.exit_code == 0 && run.kill_reason.is_empty()
+}
+
 /// Sends a run's `ReportResult`. No timeout: cutting it off would lose the
 /// result.
 async fn report_result_with(
@@ -444,16 +452,15 @@ async fn run_and_report_service(
     running_jobs.fetch_sub(1, Ordering::SeqCst);
     let _ = done.send(());
 
-    // Finalize runs on both success and failure so the working directory
-    // is always cleaned up; it only uploads outputs when the runtime
-    // call succeeded with a clean exit.
+    // Finalize runs either way so the working directory is cleaned up; it
+    // uploads outputs only when `succeeded` holds.
     let mut outputs = Vec::new();
     if let Some(p) = prepared {
         let Some(stager) = &stager else {
             tracing::error!(job_id = %job_id, "staging finalize (service): stager missing for prepared job");
             return;
         };
-        let run_succeeded = matches!(&result, Ok(r) if r.error.is_empty());
+        let run_succeeded = matches!(&result, Ok(r) if succeeded(r));
         match stager.finalize(p, run_succeeded).await {
             Ok(resolved) => outputs = resolved,
             Err(e) => {
@@ -654,13 +661,12 @@ impl Server {
         let result = self.runtime.run(run_req).await;
         self.running_jobs.fetch_sub(1, Ordering::SeqCst);
 
-        // Finalize runs on both success and failure so the working
-        // directory is always cleaned up; it only uploads outputs when
-        // the runtime call succeeded with a clean exit.
+        // Finalize runs either way so the working directory is cleaned up;
+        // it uploads outputs only when `succeeded` holds.
         let mut outputs = Vec::new();
         if let Some(p) = prepared {
             let stager = self.stager.as_ref().expect("prepared implies stager");
-            let run_succeeded = matches!(&result, Ok(r) if r.error.is_empty());
+            let run_succeeded = matches!(&result, Ok(r) if succeeded(r));
             match stager.finalize(p, run_succeeded).await {
                 Ok(resolved) => outputs = resolved,
                 Err(e) => {

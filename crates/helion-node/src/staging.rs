@@ -406,9 +406,12 @@ impl Stager {
         Ok(prepared)
     }
 
-    /// Uploads every declared output (unless `run_succeeded` is false,
-    /// in which case it only cleans up) and returns the resolved URIs.
-    /// Always consumes `prepared`, tearing down its working directory.
+    /// Uploads every declared output and returns the resolved URIs. With
+    /// `run_succeeded` false it uploads nothing and returns none: pass true
+    /// only for a run with no runtime error, exit code 0 and no kill reason.
+    /// A declared output that cannot be uploaded, a missing one included, is
+    /// an error. Always consumes `prepared`, removing its working directory
+    /// unless the stager keeps workdirs.
     pub async fn finalize(
         &self,
         prepared: Prepared,
