@@ -52,7 +52,7 @@ import { EventFrame } from '../../shared/models';
     .page-title { font-family: var(--font-ui); font-size: 20px; letter-spacing: 0.1em; color: #e8edf2; margin: 0 0 4px; }
     .page-sub   { font-size: 11px; color: var(--color-muted); margin: 0; }
 
-    .status-live { color: var(--color-success); }
+    .status-live { color: var(--color-healthy); }
     .status-off  { color: var(--color-error); }
 
     .clear-btn {
@@ -88,11 +88,11 @@ import { EventFrame } from '../../shared/models';
       padding: 6px 12px;
       border-bottom: 1px solid var(--color-border);
       align-items: baseline;
-
-      &--job   { border-left: 3px solid var(--color-info); }
-      &--node  { border-left: 3px solid var(--color-warn); }
-      &--workflow { border-left: 3px solid var(--color-accent); }
     }
+
+    .event-row--job   { border-left: 3px solid var(--color-info); }
+    .event-row--node  { border-left: 3px solid var(--color-warning); }
+    .event-row--workflow { border-left: 3px solid var(--color-accent); }
 
     .event-time { color: var(--color-muted); min-width: 90px; }
     .event-type { color: var(--color-info); min-width: 140px; font-weight: 600; }

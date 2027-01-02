@@ -77,7 +77,7 @@ import { DatasetRegisterRequest } from '../../shared/models';
   styles: [`
     .full { width: 100%; margin-bottom: 8px; display: block; }
     .hint { font-size: 12px; color: var(--color-muted); margin-bottom: 16px; }
-    .switch-link { cursor: pointer; color: var(--color-primary, #1976d2); text-decoration: underline; }
+    .switch-link { cursor: pointer; color: var(--color-accent); text-decoration: underline; }
     .tag-error {
       color: var(--color-error);
       font-size: 11px;

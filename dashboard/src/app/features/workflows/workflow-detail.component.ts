@@ -210,13 +210,15 @@ import { Workflow } from '../../shared/models';
       border-radius: var(--radius-sm);
       padding: 14px;
       transition: border-color 0.15s;
-
-      &--completed { border-left: 3px solid var(--color-success); }
-      &--failed, &--timeout, &--lost { border-left: 3px solid var(--color-error); }
-      &--running { border-left: 3px solid var(--color-info); }
-      &--pending { border-left: 3px solid var(--color-muted); }
-      &--dispatching { border-left: 3px solid var(--color-warn); }
     }
+
+    .job-card--completed { border-left: 3px solid var(--color-completed); }
+    .job-card--failed { border-left: 3px solid var(--color-failed); }
+    .job-card--timeout { border-left: 3px solid var(--color-timeout); }
+    .job-card--lost { border-left: 3px solid var(--color-lost); }
+    .job-card--running { border-left: 3px solid var(--color-running); }
+    .job-card--pending { border-left: 3px solid var(--color-pending); }
+    .job-card--dispatching { border-left: 3px solid var(--color-dispatching); }
 
     .job-card__header {
       display: flex;
@@ -269,7 +271,7 @@ import { Workflow } from '../../shared/models';
       letter-spacing: 0.06em;
       padding: 2px 6px;
       border-radius: 2px;
-      color: var(--color-warn);
+      color: var(--color-warning);
       background: rgba(255,179,0,0.1);
     }
 
