@@ -295,16 +295,20 @@ Cross-job data flow is mediated by the coordinator as trust boundary
   job, uploaded by the coordinator itself. The resolver reads it back at
   dispatch.
 - `attest_outputs` drops a reported output whose name is undeclared or
-  repeated, whose URI is not `file://` or `s3://`, or does not end in
-  `/jobs/{job_id}/{declared local_path}`. It does not check which store,
-  bucket or prefix precedes that suffix.
+  repeated, whose URI is not `file://` or `s3://` or does not end in
+  `/jobs/{job_id}/{declared local_path}`, or which carries no SHA-256. It does
+  not check which store, bucket or prefix precedes that suffix. An undeclared
+  name, a wrong suffix and a missing SHA-256 also write a security-violation
+  audit event. The reporting job still completes; a job that reads a dropped
+  output through `from` fails at dispatch.
 - When the resolved input carries a SHA-256, whoever stages the downstream
   input (the node stager, or the coordinator for a compute-backend job)
   verifies the bytes against it (`get_and_verify_to`) before they are
   visible. The digest is the one recorded with the output (as the node
-  reported it, or as the coordinator computed it for a compute-backend job);
-  an output reported with an empty digest is downloaded unverified. A
-  store-side change after the digest was recorded is caught.
+  reported it, or as the coordinator computed it for a compute-backend job).
+  A store-side change after the digest was recorded is caught. An input with
+  no SHA-256 (one the submitter gave by `uri` without one, or an output
+  recorded before such reports were dropped) is size-capped and not verified.
 
 See
 [guides/ml-pipelines.md § 9](../guides/ml-pipelines.md#9-security-model--token-scoping-and-attestation)

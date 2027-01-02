@@ -389,7 +389,8 @@ const MAX_REPORTED_NAME_LEN: usize = 64;
 const MAX_REPORTED_LOCAL_PATH: usize = 512;
 
 /// Outcome of [`attest_outputs`]: the outputs to store and the audit strings
-/// for entries that looked like an attack rather than a malformed report.
+/// for dropped entries that are more than a shape error, such as an undeclared
+/// name, another key or a missing checksum.
 struct Attested {
     kept: Vec<ArtifactOutputRecord>,
     violations: Vec<&'static str>,
@@ -425,6 +426,9 @@ fn reported_output_is_well_formed(o: &helion_proto::ArtifactOutput) -> bool {
 /// output at another file under its own prefix. The reported report is
 /// untrusted: declared outputs come from the stored record. A suffix match
 /// cannot tell which store the uri points at (`uri_has_key` is a suffix match); that limit is shared with Go.
+///
+/// A report with no checksum is dropped: every node sends one, and without it
+/// the downstream download cannot be verified.
 fn attest_outputs(
     job_id: &str,
     declared: &[ArtifactBindingRecord],
@@ -460,15 +464,16 @@ fn attest_outputs(
             out.violations.push("output_prefix_mismatch");
             continue;
         }
+        if o.sha256.is_empty() {
+            tracing::warn!(job_id, name = %o.name, reason = "no checksum", "dropping reported output");
+            out.violations.push("output_checksum_missing");
+            continue;
+        }
         out.kept.push(ArtifactOutputRecord {
             name: o.name.clone(),
             uri: o.uri.clone(),
             size: o.size,
-            sha256: if o.sha256.is_empty() {
-                None
-            } else {
-                Some(o.sha256.clone())
-            },
+            sha256: Some(o.sha256.clone()),
         });
     }
     out
@@ -2702,6 +2707,7 @@ mod tests {
             name: name.to_string(),
             uri: uri.to_string(),
             size: 3,
+            sha256: "ab".repeat(32),
             ..Default::default()
         }
     }

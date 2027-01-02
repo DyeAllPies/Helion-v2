@@ -340,10 +340,10 @@ An unknown backend name fails startup.
 Node outputs go under key `jobs/<job-id>/<local-path>` (so
 `s3://<bucket>/jobs/...` with S3). Attestation (`attest_outputs` in
 [coordinator_server.rs](../../crates/helion-api/src/coordinator_server.rs)) keeps
-only an output the job declared whose URI ends with
+only an output the job declared, with a SHA-256, whose URI ends with
 `/jobs/<job-id>/<declared local_path>`. Others are dropped while the report itself
-is accepted; an undeclared name or a wrong key is also recorded as a security
-violation.
+is accepted; an undeclared name, a wrong key or a missing SHA-256 is also recorded
+as a security violation.
 
 A workflow id and a standalone job id are one namespace (a workflow
 job's id is `<workflow id>/<name>`), so `POST /jobs` and
