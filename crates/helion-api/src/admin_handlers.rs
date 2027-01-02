@@ -276,6 +276,7 @@ async fn issue_token(
 
     let actor = principal.id();
     if !state.token_issue_limiter.allow(&actor) {
+        crate::auth::publish_auth_rate_limit();
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "token issuance rate limit exceeded",
@@ -347,6 +348,9 @@ async fn issue_token(
             );
         }
     }
+
+    // After the audit write, so a withheld token announces no mint.
+    crate::auth::publish_token_mint(&req.subject, &req.role, ttl_hours);
 
     (
         StatusCode::CREATED,

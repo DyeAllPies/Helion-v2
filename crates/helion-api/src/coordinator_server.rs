@@ -108,7 +108,8 @@ pub struct CoordinatorServer {
     /// `None` mirrors `s.onJobCompleted != nil` — workflow notification is
     /// optional for the same reason.
     workflows: Option<Arc<WorkflowStore>>,
-    /// `None` publishes no `artifact.uploaded` events.
+    /// `None` publishes no `artifact.uploaded`, `job.log` or
+    /// `service.probe_transition` events.
     event_bus: Option<EventBus>,
     /// `None` mirrors `s.services == nil` — `ReportServiceEvent` acks and
     /// drops the payload (with a warning) when no registry is wired,
@@ -227,8 +228,8 @@ impl CoordinatorServer {
         self
     }
 
-    /// Attaches an `EventBus`, enabling `artifact.uploaded` and `job.log`
-    /// publishing.
+    /// Attaches an `EventBus`, enabling `artifact.uploaded`, `job.log` and
+    /// `service.probe_transition` publishing.
     pub fn with_event_bus(mut self, bus: EventBus) -> Self {
         self.event_bus = Some(bus);
         self
@@ -1047,10 +1048,6 @@ impl CoordinatorService for CoordinatorServer {
     /// `ServiceRegistry` (which will back `GET /api/services/{id}` once
     /// that REST handler is ported), drives the `ServeReady` transition on
     /// the first healthy probe, and audits the readiness flip.
-    ///
-    /// Deferred from the Go original: the analytics-mirror `eventBus`
-    /// publish (no `internal/events` equivalent exists in Rust yet — see
-    /// issue #100).
     async fn report_service_event(
         &self,
         request: Request<ServiceEvent>,
@@ -1174,6 +1171,19 @@ impl CoordinatorService for CoordinatorServer {
             ) {
                 tracing::warn!(error = %err, "audit service event failed");
             }
+        }
+
+        // The node reports only on a readiness change, so each accepted report
+        // is one transition.
+        if let Some(bus) = &self.event_bus {
+            bus.publish(helion_events::Event::new(
+                topics::SERVICE_PROBE_TRANSITION,
+                serde_json::json!({
+                    "job_id": evt.job_id,
+                    "new_state": if evt.ready { "ready" } else { "unhealthy" },
+                    "consecutive_fails": evt.consecutive_failures,
+                }),
+            ));
         }
 
         Ok(Response::new(Ack { ok: true }))

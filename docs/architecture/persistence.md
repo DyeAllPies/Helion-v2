@@ -219,10 +219,10 @@ reconciler freed. For a job that was retried or re-run:
   cached copy is long gone, but PG has the job's output (of a job run more
   than once, per run and `seq`).
 - "Who logged in during the breach window?" → **audit log** (within its TTL)
-  and **analytics** `auth_events`. Today only the Go coordinator writes
-  `auth_events` rows, so on the shipped images use the audit log. It records
-  failed auth, authz denials, token issue/revoke and WebAuthn logins, but not
-  each successful token login.
+  and **analytics** `auth_events`. `auth_events` has rows only when
+  `HELION_ANALYTICS_DSN` is set, and none for WebSocket first-message auth. The
+  audit log records failed auth, authz denials, token issue/revoke and WebAuthn
+  logins, but not each successful token login.
 
 ### Compromise semantics
 
@@ -274,8 +274,7 @@ reconciler freed. For a job that was retried or re-run:
   - `artifact_transfers.job_id`, `uri`
   - `service_probe_events.job_id`
   - `job_log_entries` and `job_log_run_entries`: `job_id`, `data`
-  - `auth_events.user_agent`, `reason` (rows only the Go coordinator
-    writes today)
+  - `auth_events.user_agent`, `reason`
 
   IP addresses are not hashed, and node ids and addresses stay raw in
   the `node_id` and `address` columns.

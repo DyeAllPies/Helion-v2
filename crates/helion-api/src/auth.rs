@@ -35,6 +35,15 @@
 //! [`AuthState`] because `AuthState` is built as a literal in about 60 places
 //! and [`authz_check`] has no state and about 35 call sites. An audit write
 //! failure is logged and never changes the HTTP response.
+//!
+//! ## Auth events
+//!
+//! Where [`auth_events_scope`] is composed, the REST auth path publishes
+//! `auth.ok` and `auth.fail` on the event bus, and token issuance publishes
+//! `auth.token_mint` and `auth.rate_limit`, for analytics and webhooks.
+//! Without the scope (unit-test routers, the WebSocket upgrade task) the
+//! publishers are no-ops. No event carries a token, `Authorization` header or
+//! error text.
 
 use crate::mtls::{MaybeVerifiedPeerCert, VerifiedPeerCert};
 use axum::extract::{FromRef, FromRequestParts};
@@ -42,6 +51,7 @@ use axum::http::{header, request::Parts, StatusCode};
 use axum::response::{IntoResponse, Json};
 use helion_audit::{EventType, Logger as AuditLogger};
 use helion_authz::{Action, DenyError, Principal, Resource, ResourceKind};
+use helion_events::topics::{self, auth_fail_reason};
 use helion_groups::GroupStore;
 use serde::Serialize;
 use serde_json::json;
@@ -127,6 +137,146 @@ pub async fn auth_audit_scope(
     AUTH_AUDIT.scope(ctx, next.run(req)).await
 }
 
+/// Per-request context for the `auth.*` events: what Go reads off the
+/// `*http.Request` in its `recordAuth*` helpers.
+struct AuthEventContext {
+    bus: helion_events::EventBus,
+    remote_addr: String,
+    user_agent: String,
+    path: String,
+    /// Set once the caller authenticates, so that events published later by
+    /// the handler can name who acted.
+    subject: std::sync::OnceLock<String>,
+}
+
+tokio::task_local! {
+    static AUTH_EVENTS: AuthEventContext;
+}
+
+/// Router-wide layer that makes the event bus, plus the request's peer
+/// address, user agent and path, visible to the auth path for the duration of
+/// the request. A task-local for the same reason as [`auth_audit_scope`], and
+/// separate from it so that either can be composed alone.
+pub async fn auth_events_scope(
+    bus: helion_events::EventBus,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let remote_addr = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.to_string())
+        .unwrap_or_default();
+    let user_agent = crate::job_handlers::truncate_ua(
+        req.headers()
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+    );
+    let ctx = AuthEventContext {
+        bus,
+        remote_addr,
+        user_agent,
+        // Never the query string, which can carry secrets.
+        path: req.uri().path().to_string(),
+        subject: std::sync::OnceLock::new(),
+    };
+    AUTH_EVENTS.scope(ctx, next.run(req)).await
+}
+
+/// Runs `f` with the current request's event context; a no-op outside an
+/// [`auth_events_scope`].
+fn with_auth_events(f: impl FnOnce(&AuthEventContext)) {
+    let _ = AUTH_EVENTS.try_with(f);
+}
+
+fn publish_auth_ok(subject: &str) {
+    with_auth_events(|ctx| {
+        // A second set would only repeat the same caller.
+        let _ = ctx.subject.set(subject.to_string());
+        ctx.bus.publish(helion_events::Event::new(
+            topics::AUTH_OK,
+            json!({
+                "actor": subject,
+                "remote_ip": ctx.remote_addr,
+                "user_agent": ctx.user_agent,
+            }),
+        ));
+    });
+}
+
+/// `reason` is one of the [`auth_fail_reason`] constants, never error text,
+/// which could echo parts of the credential.
+fn publish_auth_fail(reason: &str, actor: &str) {
+    with_auth_events(|ctx| {
+        ctx.bus.publish(helion_events::Event::new(
+            topics::AUTH_FAIL,
+            json!({
+                "reason": reason,
+                "actor": actor,
+                "remote_ip": ctx.remote_addr,
+                "user_agent": ctx.user_agent,
+            }),
+        ));
+    });
+}
+
+/// Publishes `auth.token_mint` for an issued token; the token itself is not a
+/// parameter, so it cannot reach the event.
+pub(crate) fn publish_token_mint(subject: &str, role: &str, ttl_hours: u64) {
+    with_auth_events(|ctx| {
+        ctx.bus.publish(helion_events::Event::new(
+            topics::AUTH_TOKEN_MINT,
+            json!({
+                "actor": ctx.subject.get().map(String::as_str).unwrap_or(""),
+                "subject": subject,
+                "role": role,
+                "ttl_hours": ttl_hours,
+            }),
+        ));
+    });
+}
+
+pub(crate) fn publish_auth_rate_limit() {
+    with_auth_events(|ctx| {
+        ctx.bus.publish(helion_events::Event::new(
+            topics::AUTH_RATE_LIMIT,
+            json!({
+                "actor": ctx.subject.get().map(String::as_str).unwrap_or(""),
+                "path": ctx.path,
+                "remote_ip": ctx.remote_addr,
+            }),
+        ));
+    });
+}
+
+/// Maps a token validation error onto an [`auth_fail_reason`], as Go's
+/// `classifyAuthFailure` does by substring. The extra words are how
+/// `jsonwebtoken` spells a malformed token. The decode errors are tested first
+/// because their text can quote the caller's own token, which must not pick
+/// the reason by saying "expired" or "revoked". `revoked` is tested before the
+/// signature words because the revoked message also says "invalid".
+fn classify_auth_failure(message: &str) -> &'static str {
+    const UNDECODABLE: [&str; 3] = ["base64", "json error", "utf-8"];
+    const MALFORMED: [&str; 3] = ["invalidtoken", "malformed", "format"];
+    let msg = message.to_lowercase();
+    if UNDECODABLE.iter().any(|word| msg.contains(word)) {
+        auth_fail_reason::INVALID_FORMAT
+    } else if msg.contains("expired") {
+        auth_fail_reason::EXPIRED
+    } else if msg.contains("revoked") {
+        auth_fail_reason::REVOKED
+    } else if msg.contains("invalidsignature")
+        || (msg.contains("invalid") && msg.contains("signature"))
+    {
+        auth_fail_reason::INVALID_SIGNATURE
+    } else if MALFORMED.iter().any(|word| msg.contains(word)) {
+        auth_fail_reason::INVALID_FORMAT
+    } else {
+        auth_fail_reason::INVALID_SIGNATURE
+    }
+}
+
 #[derive(Serialize)]
 struct ErrorResponse {
     error: String,
@@ -154,6 +304,7 @@ async fn authenticate(
 ) -> Result<helion_auth::Claims, axum::response::Response> {
     let missing_header = || {
         audit_auth_failure("missing authorization header");
+        publish_auth_fail(auth_fail_reason::MISSING_TOKEN, "");
         unauthorized("missing or invalid authorization header")
     };
     let header_value = parts
@@ -168,6 +319,7 @@ async fn authenticate(
     auth_state.tokens.validate_token(token).map_err(|err| {
         tracing::warn!(error = %err, "token validation failed");
         audit_auth_failure(&err.to_string());
+        publish_auth_fail(classify_auth_failure(&err.to_string()), "");
         unauthorized("authentication failed")
     })
 }
@@ -230,6 +382,7 @@ where
                 .await
                 .unwrap();
         check_cert_binding(&claims, peer_cert.as_ref())?;
+        publish_auth_ok(&claims.sub);
         let principal = principal_from_claims(&claims, peer_cert.as_ref());
         Ok(AuthenticatedPrincipal(populate_groups(
             principal,
@@ -262,6 +415,7 @@ where
                 .await
                 .unwrap();
         check_cert_binding(&claims, peer_cert.as_ref())?;
+        publish_auth_ok(&claims.sub);
         let principal = principal_from_claims(&claims, peer_cert.as_ref());
         Ok(AuthenticatedClaims {
             principal: populate_groups(principal, &auth_state),
@@ -362,6 +516,7 @@ pub(crate) fn check_cert_binding(
             tracing::error!(error = %err, "token_cert_cn_mismatch audit write failed");
         }
     });
+    publish_auth_fail(auth_fail_reason::INVALID_SIGNATURE, &claims.sub);
     Err(unauthorized("authentication failed"))
 }
 

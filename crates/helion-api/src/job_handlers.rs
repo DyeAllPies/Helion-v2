@@ -298,7 +298,7 @@ fn submission_source_from_ua(ua: &str) -> &'static str {
 /// the analytics pipeline (defence in depth — the sink truncates too).
 /// Truncates on a char boundary since Go's byte-slice truncation has no
 /// UTF-8 equivalent risk in Rust's `String`.
-fn truncate_ua(ua: &str) -> String {
+pub(crate) fn truncate_ua(ua: &str) -> String {
     const MAX: usize = 256;
     if ua.len() <= MAX {
         return ua.to_string();

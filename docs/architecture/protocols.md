@@ -172,9 +172,7 @@ Mounted only when `HELION_ANALYTICS_DSN` is set. All require a Bearer token
 and share a per-subject limit of 5 rps, burst 60 (see
 [security/auth.md § 2](../security/auth.md#2-rate-limiting)). Every
 successful query audits as `analytics.query`. The Rust coordinator publishes
-no `auth.*`, `service.probe_transition` or `node.*` event, so `auth-events`
-and `service-probe` get no rows from it and `node-reliability` no live node
-events.
+no `node.*` event, so `node-reliability` gets no live node events.
 
 | Method | Path | Description |
 |---|---|---|
@@ -220,9 +218,12 @@ in-memory pub/sub. Topics use dot-notation. The Rust coordinator publishes:
   `model.registered`, `model.deleted`, `artifact.uploaded`,
   `artifact.downloaded`, `ml.resolve_failed`
 - submissions: `submission.recorded`
+- sign-ins: `auth.ok` (one per authenticated REST request), `auth.fail`,
+  `auth.rate_limit` (only `POST /admin/tokens`), `auth.token_mint`. WebSocket
+  first-message auth publishes no `auth.*`
+- services: `service.probe_transition`
 
-The `node.*`, `auth.*` and `service.probe_transition` names are defined in
-`topics.rs` but nothing publishes them.
+The `node.*` names are defined in `topics.rs` but nothing publishes them.
 
 The subscribers are:
 

@@ -1079,6 +1079,12 @@ async fn main() -> Result<()> {
         let auth_audit = auth_audit.clone();
         async move { helion_api::auth_audit_scope(auth_audit, req, next).await }
     }));
+    // The auth.* events for the same path; see helion_api::auth_events_scope's doc.
+    let auth_bus = event_bus.clone();
+    app = app.layer(axum::middleware::from_fn(move |req, next| {
+        let auth_bus = auth_bus.clone();
+        async move { helion_api::auth_events_scope(auth_bus, req, next).await }
+    }));
     // Feature 27 (#155) — the app-layer half of ClientCertTier enforcement
     // (401 on cert-less requests in `on`, audit-log in `warn`/`on`),
     // composed once around the whole router rather than threaded through
