@@ -218,7 +218,7 @@ or the `legacy:` sentinel for pre-feature-36 records).
 
 | Type | Stamped by |
 |---|---|
-| `JobRecord` | `submit_job` stamps the caller's principal ID at create. The jobs a workflow materialises get no owner, so only an admin, or a `role=job` token of that workflow (read and list), can reach them. |
+| `JobRecord` | `submit_job` stamps the caller's principal ID at create. The jobs a workflow materialises get the workflow's owner. One stored by an earlier Rust build has no owner, so only an admin, or a `role=job` token of that workflow (read and list), can reach it. |
 | `Workflow` | Submit stamps the caller's principal ID. |
 | `Dataset` / `Model` | `register_dataset` / `register_model`. |
 | `ServiceEndpoint` | `report_service_event` copies the owning job's `owner_principal` into the registry entry. |

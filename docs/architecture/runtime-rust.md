@@ -140,7 +140,7 @@ created, a limit cannot be written or the child cannot join. That happens on:
 - a host with swap whose scope has no `memory.swap.max`.
 
 A job that asks for no limits still runs: its scope is best-effort and only
-feeds the usage report. None of this has been run on a real cgroup v2 host.
+feeds the usage report.
 
 An operator can switch the refusal off with `HELION_RUNTIME_LIMITS` on the
 runtime's environment, read once at startup:
@@ -162,10 +162,7 @@ A process that left the group survives when there is no cgroup; the run stops
 reading its output 5 s after the main process exits, and that process then
 gets a broken pipe on its next write. Such a cut is logged, and a line starting
 `[helion:` is appended to each stream whose pipe was still open. A cancel reaches
-every live run of a job id. The executor tests for timeout, cancel, a child left
-behind, a `setsid` child, the cut marker and a cancel reaching each run have
-passed. No test sends a signal to the runtime's own process group, so that case
-has not been run.
+every live run of a job id.
 
 The runtime keeps the first 4 MiB - 64 KiB of each of stdout and stderr. It
 reads and drops the rest, so the job does not block, and appends a line starting

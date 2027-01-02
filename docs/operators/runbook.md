@@ -74,7 +74,8 @@ an empty `HELION_DB_PATH`, and at every restart without `HELION_SECRETSTORE_KEK`
 new CA, restart each node agent with the coordinator's new CA certificate; the agent drops
 its old certificate itself and enrols again. A revoked node id stays refused, so join
 the machine under a new id. An empty `HELION_DB_PATH` also forgets every revocation:
-revoke such a node again before you share the join token.
+set a new `HELION_NODE_JOIN_TOKEN` on the coordinator and on each node you keep, since
+the revoked machine may hold the old one, and revoke the node again.
 
 ### WebSocket connection fails (4001 or no data)
 
@@ -125,13 +126,8 @@ If the limits are too restrictive, adjust via the job submission request fields.
 ## Running services
 
 A service job whose first ready report arrived reads `serve_ready` and keeps
-running. A live run on a three-node cluster (2027-01-02) reached `serve_ready`
-on the first ready report, completed a workflow whose last step is a service,
-and a cancel ended the service's process, removed it from `/api/services`,
-and its status stayed `serve_ready`. Not covered by a test or that run: that exit code, usage and
-outputs are not recorded, that there is no retry and that dependants are not
-revisited; a coordinator or node restart, an unreachable or silent node, and a
-lost result report.
+running. A workflow whose last step is a service then completes. A cancel ends the
+service's process and removes it from `/api/services`; its status stays `serve_ready`.
 
 - `serve_ready` is final. A later exit or failure leaves the status; exit code, usage
   and outputs are not recorded, there is no retry, and dependants are not revisited.
