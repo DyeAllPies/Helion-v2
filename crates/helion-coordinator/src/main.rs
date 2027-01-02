@@ -1189,9 +1189,9 @@ async fn main() -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // The loop computes yesterday's root at each UTC midnight, as the Go
-    // coordinator does. It stops when this sender is sent or dropped, so the
-    // sender is held until shutdown.
+    // The loop computes yesterday's root 60 seconds after each UTC midnight.
+    // It stops when this sender is sent or dropped, so the sender is held
+    // until shutdown.
     let (daily_root_stop_tx, daily_root_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let daily_root_task = {
         let daily_root_audit = audit.clone();

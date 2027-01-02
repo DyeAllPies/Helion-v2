@@ -11,9 +11,9 @@
 //!
 //! `/healthz` and `/readyz` stay unauthenticated, matching the Go original
 //! (probes need to work before a caller has a token). `/nodes` requires a
-//! valid bearer token and no more. `/audit` is admin only: it checks
-//! `Action::Admin` on the system resource and then the WebAuthn tier, as the
-//! other admin routes do.
+//! valid bearer token and no more. `/audit` and `/audit/verify` are admin only:
+//! they check `Action::Admin` on the system resource and then the WebAuthn
+//! tier, as the other admin routes do.
 
 use std::sync::Arc;
 
@@ -219,6 +219,7 @@ pub fn router(state: ClusterApiState) -> Router {
         .route("/readyz", get(readyz))
         .route("/nodes", get(list_nodes))
         .route("/audit", get(get_audit))
+        .route("/audit/verify", get(verify_audit))
         .route("/metrics", get(get_metrics))
         .route("/metrics/prometheus", get(get_metrics_prometheus))
         .with_state(state)
@@ -505,6 +506,79 @@ async fn get_audit(
         size,
     })
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditVerifyParams {
+    allow_unsigned: Option<String>,
+}
+
+/// Verifies the daily audit roots on request, to admins only. It runs here because the
+/// coordinator holds the store's exclusive lock and the signer's keys. A broken log is still a
+/// 200: the check ran, and the report says what it found.
+async fn verify_audit(
+    State(state): State<ClusterApiState>,
+    AuthenticatedClaims {
+        principal,
+        auth_method,
+    }: AuthenticatedClaims,
+    QueryParams(params): QueryParams<AuditVerifyParams>,
+) -> axum::response::Response {
+    if let Err(resp) = authz_check(&principal, Action::Admin, &Resource::system()) {
+        return resp;
+    }
+    if let Err(resp) = webauthn_tier_check(
+        state.webauthn_tier,
+        state.audit.as_ref(),
+        &principal,
+        &auth_method,
+        "/audit/verify",
+    )
+    .await
+    {
+        return resp;
+    }
+    let Some(audit) = state.audit.clone() else {
+        return audit_error(StatusCode::NOT_IMPLEMENTED, "audit logging not configured")
+            .into_response();
+    };
+
+    let allow_unsigned = match params.allow_unsigned.as_deref() {
+        None | Some("") | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            return audit_error(
+                StatusCode::BAD_REQUEST,
+                "allow_unsigned must be true or false",
+            )
+            .into_response()
+        }
+    };
+
+    // The check reads the whole log, so it runs off the async workers.
+    let checked =
+        tokio::task::spawn_blocking(move || audit.verify_audit_log(allow_unsigned)).await;
+    let report = match checked {
+        Ok(Ok(report)) => report,
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "verify audit log failed");
+            return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                .into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "verify audit log task failed");
+            return audit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                .into_response();
+        }
+    };
+    if !report.valid {
+        tracing::warn!(
+            date = report.broken_at.as_deref().unwrap_or_default(),
+            reason = report.reason.as_deref().unwrap_or_default(),
+            "audit log verification failed"
+        );
+    }
+    Json(report).into_response()
 }
 
 /// The wire form of [`ClusterMetrics`] for `/metrics` and `/ws/metrics`: Go and the dashboard

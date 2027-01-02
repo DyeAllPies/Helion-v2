@@ -42,6 +42,10 @@ impl Logger {
         self.signer.as_ref()
     }
 
+    pub(crate) fn ttl(&self) -> Option<Duration> {
+        self.ttl
+    }
+
     pub(crate) fn store(&self) -> &Arc<Store> {
         &self.store
     }

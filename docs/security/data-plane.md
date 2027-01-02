@@ -84,6 +84,51 @@ legacy bare string (user ID, "system", "unknown") for back-compat;
 `Event.Principal` + `Event.PrincipalKind` carry the typed identity. Dashboards
 filter on the typed fields; pre-feature-35 tooling keeps reading `Actor`.
 
+### Verifying the chain
+
+`GET /audit/verify` checks the daily roots against the stored events, on
+request and with an admin token. This route has not been built or run.
+
+```bash
+curl -H "Authorization: Bearer $ROOT_TOKEN" \
+  "https://helion-coordinator:8443/audit/verify"
+```
+
+| Field | Meaning |
+|---|---|
+| `valid` | `true` when every root passed |
+| `broken_at`, `reason` | The first bad day and why; absent when valid. A missing root is reported at the day after it |
+| `days_checked` | Roots that passed, expired days included |
+| `expired_days` | Days whose events could not be checked because some may have expired |
+| `days_without_root` | Past days that have events and no root; listed, not a failure |
+| `unsigned_days` | Roots accepted without a signature |
+| `signatures_checked`, `signatures_required` | Whether signatures were verified, and whether an unsigned root fails |
+| `last_root` | Date of the newest root |
+
+With a KEK, signatures are required. `?allow_unsigned=true` is for a log whose
+first days were recorded before the KEK was set: it accepts unsigned roots only
+before the first signed one. With it, someone who strips the signatures of the
+earliest roots can rewrite all but the last of those days and pass; if every
+signature is stripped, all of them. Without a KEK nothing is signed, so anyone
+who can write the files can rebuild the chain and pass.
+
+What a passing check cannot prove:
+
+- A day is listed in `expired_days` once its start is older than
+  `HELION_AUDIT_TTL` and it holds fewer events than its root counted. Any event
+  of that day, including ones up to a day younger than the TTL, can then have
+  been edited, deleted or replaced.
+- After the TTL is raised or set to 0, days that expired under the old value can
+  read as mismatched. The check stops there, so later days are not checked until
+  the old TTL is set again.
+- Deleting the newest roots is not detected: compare `last_root` with
+  yesterday. The next root computed chains over the gap, so look at
+  `days_without_root` too.
+- Today, and any day without a root, is not covered.
+- A rollback of all files to an older copy passes.
+- The answer comes from the running coordinator, so it says nothing against
+  someone who controls that process or host.
+
 ## 2. Actor attribution
 
 When a request carries a valid JWT, `claims.Subject` is extracted and recorded

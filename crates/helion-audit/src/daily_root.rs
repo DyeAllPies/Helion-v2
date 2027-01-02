@@ -11,6 +11,8 @@
 //! Roots are stored under `audit_root:<YYYY-MM-DD>` via the same store the
 //! events themselves use.
 
+use std::collections::{BTreeMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use time::macros::format_description;
 use time::{Date, Duration as TimeDuration, OffsetDateTime};
@@ -92,6 +94,38 @@ pub struct ChainVerifyResult {
     /// Roots accepted without a signature (stored before signing began).
     #[serde(default)]
     pub unsigned_days: usize,
+}
+
+/// The outcome of [`Logger::verify_audit_log`]: every check made per day.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AuditVerifyReport {
+    pub valid: bool,
+    /// Date of the first failing root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broken_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Roots that passed, expired days included.
+    pub days_checked: usize,
+    /// Days whose events could not be checked because some may have expired.
+    pub expired_days: Vec<String>,
+    /// Past days that have events but no root, so nothing covers them.
+    pub days_without_root: Vec<String>,
+    /// Roots accepted without a signature.
+    pub unsigned_days: usize,
+    pub signatures_checked: bool,
+    pub signatures_required: bool,
+    /// Date of the newest persisted root.
+    pub last_root: Option<String>,
+}
+
+impl AuditVerifyReport {
+    fn broken(mut self, date: &str, reason: String) -> Self {
+        self.valid = false;
+        self.broken_at = Some(date.to_string());
+        self.reason = Some(reason);
+        self
+    }
 }
 
 fn leaves_for_day(logger: &Logger, date: Date) -> Result<(Vec<Vec<u8>>, Vec<crate::event::Event>)> {
@@ -255,6 +289,153 @@ impl Logger {
         Ok(res)
     }
 
+    /// Checks every persisted daily root, oldest first: the chain link, the
+    /// signature (when a signer is set) and the root rebuilt from the stored
+    /// events. Stops at the first failure. Persists nothing.
+    ///
+    /// `allow_unsigned` accepts unsigned roots before the first signed one,
+    /// for a log that began before signing did.
+    ///
+    /// The TTL an event was written with is not recorded, so whether a day's
+    /// events have expired is decided from the current TTL. After the TTL is
+    /// raised or set to 0, days that expired under the old value can therefore
+    /// read as mismatched.
+    pub fn verify_audit_log(&self, allow_unsigned: bool) -> Result<AuditVerifyReport> {
+        let keys = self.signer().map(|s| s.public_keys());
+        let mut report = AuditVerifyReport {
+            signatures_checked: keys.is_some(),
+            signatures_required: keys.is_some() && !allow_unsigned,
+            ..Default::default()
+        };
+
+        // Read first, so every event a root counted is already committed when the scan starts.
+        let roots = self.all_daily_roots()?;
+
+        // One pass over the log: per UTC day, each event's timestamp and leaf.
+        let mut days: BTreeMap<String, Vec<(i64, Vec<u8>)>> = BTreeMap::new();
+        let mut encode_error = None;
+        self.store()
+            .scan_raw_rev(helion_persistence::PREFIX_AUDIT.as_bytes(), |data| {
+                let Ok(event) = serde_json::from_slice::<crate::event::Event>(data) else {
+                    return true;
+                };
+                let Ok(at) =
+                    OffsetDateTime::from_unix_timestamp_nanos(i128::from(event.timestamp))
+                else {
+                    return true;
+                };
+                match serde_json::to_vec(&event) {
+                    Ok(bytes) => {
+                        days.entry(format_day(at.date()))
+                            .or_default()
+                            .push((event.timestamp, sha256(&bytes)));
+                        true
+                    }
+                    Err(e) => {
+                        encode_error = Some(e);
+                        false
+                    }
+                }
+            })?;
+        if let Some(e) = encode_error {
+            return Err(Error::Encode(e));
+        }
+        // The same order as `leaves_for_day`: newest first, then a stable sort.
+        for events in days.values_mut() {
+            events.sort_by_key(|(timestamp, _)| *timestamp);
+        }
+        // Taken after the scan, so an event that expired during it counts as expired.
+        let now = crate::logger::now_nanos();
+
+        report.last_root = roots.last().map(|dr| dr.date.clone());
+
+        let today = format_day(
+            OffsetDateTime::from_unix_timestamp_nanos(i128::from(now))
+                .expect("i64 nanos are in range")
+                .date(),
+        );
+        let rooted: HashSet<&str> = roots.iter().map(|dr| dr.date.as_str()).collect();
+        report.days_without_root = days
+            .keys()
+            .filter(|day| **day < today && !rooted.contains(day.as_str()))
+            .cloned()
+            .collect();
+
+        let mut prev_root = String::new();
+        let mut signed_seen = false;
+        for dr in &roots {
+            if dr.previous_root_hash != prev_root {
+                return Ok(report.broken(
+                    &dr.date,
+                    "previous_root_hash does not match prior day's root \
+                     (a root is missing or was changed)"
+                        .to_string(),
+                ));
+            }
+            match keys {
+                Some(keys) if dr.signature.is_some() => {
+                    if let Err(e) = verify_root_signature(dr, keys) {
+                        return Ok(
+                            report.broken(&dr.date, format!("signature does not verify: {e}"))
+                        );
+                    }
+                    signed_seen = true;
+                }
+                Some(_) if report.signatures_required => {
+                    return Ok(report
+                        .broken(&dr.date, "unsigned root, signatures required".to_string()));
+                }
+                Some(_) if signed_seen => {
+                    return Ok(report
+                        .broken(&dr.date, "unsigned root after signing began".to_string()));
+                }
+                _ => {
+                    if dr.signature.is_none() {
+                        report.unsigned_days += 1;
+                    }
+                }
+            }
+            let Ok(date) = parse_day(&dr.date) else {
+                return Ok(report.broken(&dr.date, "root has an invalid date".to_string()));
+            };
+
+            let day = format_day(date);
+            let mut leaves: Vec<Vec<u8>> = days
+                .get(&day)
+                .map(|events| events.iter().map(|(_, leaf)| leaf.clone()).collect())
+                .unwrap_or_default();
+            let stored = leaves.len();
+            if leaves.is_empty() {
+                leaves.push(sha256(day.as_bytes()));
+            }
+            // The count is compared too: `merkle_root` repeats the last node of an odd layer,
+            // so a copy of the last event can give the same root.
+            if stored != dr.event_count || hex::encode(merkle_root(&leaves)?) != dr.root {
+                // Fewer events than the root counted, on a day old enough for one to expire.
+                let may_have_expired = stored < dr.event_count
+                    && self.ttl().is_some_and(|ttl| {
+                        let ttl = i64::try_from(ttl.as_nanos()).unwrap_or(i64::MAX);
+                        day_bounds_nanos(date).0.saturating_add(ttl) <= now
+                    });
+                if !may_have_expired {
+                    return Ok(report.broken(
+                        &dr.date,
+                        format!(
+                            "events do not match the root ({stored} stored, root counted {})",
+                            dr.event_count
+                        ),
+                    ));
+                }
+                report.expired_days.push(dr.date.clone());
+            }
+
+            report.days_checked += 1;
+            prev_root = dr.root.clone();
+        }
+        report.valid = true;
+        Ok(report)
+    }
+
     /// Recomputes a day's Merkle root from its current raw events WITHOUT
     /// persisting it — used by [`Logger::verify_root_chain`]'s recompute mode
     /// so a verify call never mutates stored state.
@@ -308,8 +489,8 @@ pub fn verify_event_proof(proof: &EventProof, expected_root_hex: &str) -> Result
     ))
 }
 
-/// Computes and persists yesterday's daily root once per day (first at the
-/// next UTC midnight, then every 24h) until `shutdown` resolves. Yesterday
+/// Computes and persists yesterday's daily root once per day (first 60s after
+/// the next UTC midnight, then every 24h) until `shutdown` resolves. Yesterday
 /// rather than "today so far" so the root covers a day's events in full
 /// instead of racing new writes still landing under today's date.
 pub async fn run_daily_root_loop(
@@ -319,10 +500,13 @@ pub async fn run_daily_root_loop(
     loop {
         let now = OffsetDateTime::now_utc();
         let next_midnight = (now.date() + TimeDuration::days(1)).midnight().assume_utc();
-        let until_midnight = (next_midnight - now).unsigned_abs();
+        // An event stamped just before midnight can commit after it. Reading the
+        // day 60s late keeps such an event in the root; one left out would make
+        // verification report that day for ever.
+        let until_run = (next_midnight + TimeDuration::seconds(60) - now).unsigned_abs();
 
         tokio::select! {
-            _ = tokio::time::sleep(until_midnight) => {
+            _ = tokio::time::sleep(until_run) => {
                 let yesterday = OffsetDateTime::now_utc() - TimeDuration::days(1);
                 match logger.compute_daily_root(yesterday) {
                     Ok(dr) => tracing::info!(

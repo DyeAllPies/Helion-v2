@@ -236,8 +236,8 @@ reconciler freed. For a job that was retried or re-run:
   a key sealed in the `auth` file, so an attacker who can write the files but
   does not hold the KEK cannot re-sign a rewritten root. A verifier accepts an
   unsigned root only before the first signed one, and only when it does not
-  require signatures; the coordinator itself runs no such check. Events expire
-  by TTL.
+  require signatures. [`GET /audit/verify`](../security/data-plane.md#verifying-the-chain)
+  runs the check on request; nothing runs it on its own. Events expire by TTL.
 - **PII handling differs.** The audit log always stores raw actor
   subjects (accountability). The analytics store can hash subjects
   via `HELION_ANALYTICS_PII_MODE=hash_actor` for privacy-minded

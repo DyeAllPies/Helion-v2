@@ -16,7 +16,9 @@ mod signing;
 
 pub mod daily_root;
 
-pub use daily_root::{verify_event_proof, ChainVerifyResult, DailyRoot, EventProof};
+pub use daily_root::{
+    verify_event_proof, AuditVerifyReport, ChainVerifyResult, DailyRoot, EventProof,
+};
 pub use error::{Error, Result};
 pub use event::Event;
 pub use event_type::EventType;

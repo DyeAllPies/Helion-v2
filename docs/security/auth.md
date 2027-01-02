@@ -130,6 +130,7 @@ On missing or invalid token: `401 Unauthorized`.
 |---|---|---|
 | `POST /admin/nodes/{id}/revoke` | Required | Revoke a node certificate |
 | `GET /audit` | Required, role `admin` | Query audit log |
+| `GET /audit/verify` | Required, role `admin` | Verify the daily audit roots |
 | `GET /api/analytics/events` | Required, role `admin` | Raw analytics events |
 | `GET /api/analytics/auth-events` | Required, role `admin` | Logins, token mints, auth failures, rate-limits |
 | `GET /api/analytics/submission-history` | Required, role `admin` | Per-operator submission history |

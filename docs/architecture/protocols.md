@@ -119,6 +119,7 @@ ones. A workflow job's id is `{workflow_id}/{name}`.
 | `GET` | `/workflows/{id}/lineage` | Bearer | Feature 18 — DAG + job status + ResolvedOutputs + registered models |
 | `GET` | `/nodes` | Bearer | List registered nodes with capacity |
 | `GET` | `/audit` | Bearer (admin) | Paginated audit log |
+| `GET` | `/audit/verify` | Bearer (admin) | Verify the daily audit roots; reports the first bad day |
 | `GET` | `/metrics` | none (Prometheus) | Prometheus text metrics |
 | `POST` | `/admin/nodes/{id}/revoke` | Bearer (admin) | Revoke node registration |
 | `POST` | `/admin/tokens` | Bearer (admin) | Issue scoped JWT `{subject, role, ttl_hours, bind_to_cert_cn?}` |
