@@ -305,6 +305,17 @@ impl JobStore {
             .collect()
     }
 
+    /// `Lost` jobs that still take one of their backend's in-flight slots
+    /// ([`crate::backend::holds_lost_slot`]).
+    pub fn lost_slot_holders(&self) -> Vec<JobRecord> {
+        let now = SystemTime::now();
+        let jobs = self.jobs.read().expect("jobs lock poisoned");
+        jobs.values()
+            .filter(|j| crate::backend::holds_lost_slot(j, now))
+            .cloned()
+            .collect()
+    }
+
     /// Mirrors `GetJobsByStatus`/`CountByStatus`.
     pub fn jobs_by_status(&self, status: JobStatus) -> Vec<JobRecord> {
         let jobs = self.jobs.read().expect("jobs lock poisoned");
@@ -635,6 +646,7 @@ impl JobStore {
         job.unpin();
         job.backend_handle.clear();
         job.backend_finished = false;
+        job.backend_slot_released = false;
         if let Some(s) = job.spec.as_mut() {
             if !s.backend.is_empty() {
                 s.resolved_outputs.clear();
@@ -706,6 +718,7 @@ impl JobStore {
         job.unpin();
         job.backend_handle.clear();
         job.backend_finished = false;
+        job.backend_slot_released = false;
         if let Some(s) = job.spec.as_mut() {
             if !s.backend.is_empty() {
                 s.resolved_outputs.clear();
@@ -825,6 +838,7 @@ impl JobStore {
         job.unpin();
         job.backend_handle.clear();
         job.backend_finished = false;
+        job.backend_slot_released = false;
         if let Some(s) = job.spec.as_mut() {
             if !s.backend.is_empty() {
                 s.resolved_outputs.clear();
@@ -950,6 +964,37 @@ impl JobStore {
 
         // The handle text stays out of the audit line on purpose.
         self.append_audit("job.backend_finished", id, "outputs pending");
+        Ok(true)
+    }
+
+    /// Frees the in-flight slot of a `Lost` backend job whose run is known
+    /// ended or never existed. Returns `Ok(false)` without writing unless the
+    /// job is `Lost`, is still the attempt with `dispatched_at` (see
+    /// [`JobStore::set_backend_handle`]) and has not been released, so news of
+    /// an old attempt never frees the slot of a newer one.
+    pub fn release_lost_slot(&self, id: &str, dispatched_at: Option<i64>) -> Result<bool> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        if job.status() != JobStatus::Lost
+            || job.dispatched_at_nanos != dispatched_at
+            || job.backend_slot_released
+        {
+            return Ok(false);
+        }
+
+        job.backend_slot_released = true;
+
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persist_job(&key, job) {
+            job.backend_slot_released = false;
+            return Err(err);
+        }
+        drop(jobs);
+
+        self.append_audit("job.backend_slot_released", id, "released");
         Ok(true)
     }
 

@@ -11,6 +11,10 @@
 //! while other backends and node jobs go on. Within equal priority, backend
 //! jobs are submitted bigger request first; node jobs keep their order. A
 //! pending job that already holds a backend handle is never submitted again.
+//! A job marked Lost after reaching Dispatching also keeps its slot, until a
+//! poll of its handle reports the run ended, the cancel of the orphan run
+//! succeeds, the submit task ends without calling `submit`, or
+//! [`LOST_SLOT_HOLD`](helion_scheduler::backend::LOST_SLOT_HOLD) has passed.
 //!
 //! A retried job stays pending, and out of every pass, until its
 //! `retry_after_nanos`.
@@ -42,7 +46,7 @@ use std::time::Duration;
 use crate::backend_stage::{self, BackendStager, StageError};
 
 use helion_events::{topics, Event, EventBus};
-use helion_scheduler::backend::{BackendRegistry, BackendStatus};
+use helion_scheduler::backend::{BackendRegistry, BackendStatus, ComputeBackend};
 use helion_scheduler::node_record::NodeRecord;
 use helion_scheduler::recovery::{DispatchError, NodeDispatcher};
 use helion_scheduler::scheduler::{Scheduler, SchedulerError};
@@ -192,6 +196,27 @@ struct PollErrors {
     count: u32,
     first: std::time::Instant,
     last_err: String,
+}
+
+/// One backend `poll` on a blocking thread, bounded by
+/// `BACKEND_CALL_TIMEOUT`.
+async fn poll_with_timeout(
+    backend: Arc<dyn ComputeBackend>,
+    handle: String,
+) -> Result<BackendStatus, String> {
+    let polled = tokio::time::timeout(
+        BACKEND_CALL_TIMEOUT,
+        tokio::task::spawn_blocking(move || backend.poll(&handle)),
+    )
+    .await;
+    match polled {
+        Ok(Ok(r)) => r,
+        Ok(Err(join_err)) => Err(format!("poll task failed: {join_err}")),
+        Err(_) => Err(format!(
+            "poll timed out after {}s",
+            BACKEND_CALL_TIMEOUT.as_secs()
+        )),
+    }
 }
 
 /// Retry and workflow tail of a job that just reached terminal `target`.
@@ -487,6 +512,7 @@ impl DispatchLoop {
                 .spec
                 .as_ref()
                 .is_some_and(|s| !s.inputs.is_empty() || !s.outputs.is_empty());
+            let mut submit_called = false;
             let staged = if has_bindings {
                 match (&stager, &dirs) {
                     (Some(st), Some(d)) => rt.block_on(st.stage_in(d, &job)),
@@ -519,11 +545,14 @@ impl DispatchLoop {
                         }
                         None => Ok(()),
                     };
-                    let submitted = recorded.and_then(|()| match backend.submit(&submit_job) {
-                        Ok(handle) if handle.is_empty() => {
-                            Err("backend returned an empty handle".to_string())
+                    let submitted = recorded.and_then(|()| {
+                        submit_called = true;
+                        match backend.submit(&submit_job) {
+                            Ok(handle) if handle.is_empty() => {
+                                Err("backend returned an empty handle".to_string())
+                            }
+                            other => other,
                         }
-                        other => other,
                     });
                     let failure = match submitted {
                         Ok(handle) => {
@@ -538,6 +567,10 @@ impl DispatchLoop {
                                     tracing::warn!(job_id = %job.id, backend = %name, handle, "job left Dispatching while submitting; cancelling the orphan run");
                                     if let Err(e) = backend.cancel(&handle) {
                                         tracing::error!(job_id = %job.id, backend = %name, handle, err = %e, "cancel of orphan backend run failed; the run may still be live");
+                                    } else if let Err(err) =
+                                        jobs.release_lost_slot(&job.id, dispatched_at)
+                                    {
+                                        tracing::warn!(job_id = %job.id, backend = %name, %err, "releasing the lost job's slot failed");
                                     }
                                     None
                                 }
@@ -571,6 +604,13 @@ impl DispatchLoop {
                     Err(err) => {
                         tracing::debug!(job_id = %job.id, backend = %name, %err, "failing the job after a submit failure did not apply");
                     }
+                }
+            }
+            // No run exists (cancelled during stage-in, say), so nothing else
+            // would free a Lost job's slot before the hold ends.
+            if !submit_called {
+                if let Err(err) = jobs.release_lost_slot(&job.id, dispatched_at) {
+                    tracing::warn!(job_id = %job.id, backend = %name, %err, "releasing the lost job's slot failed");
                 }
             }
         });
@@ -637,24 +677,7 @@ impl DispatchLoop {
             }
 
             let handle = job.backend_handle.clone();
-            let polled = {
-                let handle = handle.clone();
-                tokio::time::timeout(
-                    BACKEND_CALL_TIMEOUT,
-                    tokio::task::spawn_blocking(move || backend.poll(&handle)),
-                )
-                .await
-            };
-            let result = match polled {
-                Ok(Ok(r)) => r,
-                Ok(Err(join_err)) => Err(format!("poll task failed: {join_err}")),
-                Err(_) => Err(format!(
-                    "poll timed out after {}s",
-                    BACKEND_CALL_TIMEOUT.as_secs()
-                )),
-            };
-
-            match result {
+            match poll_with_timeout(backend, handle.clone()).await {
                 Ok(status) => {
                     errors.remove(&job.id);
                     self.apply_backend_status(&job.id, &handle, status);
@@ -693,6 +716,44 @@ impl DispatchLoop {
                 .map(|j| (j.id.clone(), j.backend_handle.clone()))
                 .collect();
             map.retain(|k, _| live.contains(k));
+        }
+
+        self.poll_lost_slots().await;
+    }
+
+    /// Polls the `Lost` jobs that still hold a slot of a capped backend, and
+    /// frees the slot of each run that has ended. The job stays `Lost`: no
+    /// status change and no output upload. A poll error keeps the slot.
+    async fn poll_lost_slots(&self) {
+        let Some(registry) = self.backends.as_ref() else {
+            return;
+        };
+        for job in self.jobs.lost_slot_holders() {
+            let Some(name) = job.spec.as_ref().map(|s| s.backend.as_str()) else {
+                continue;
+            };
+            if job.backend_handle.is_empty() || registry.max_in_flight(name).is_none() {
+                continue;
+            }
+            let Some(backend) = registry.get(name) else {
+                continue;
+            };
+            match poll_with_timeout(backend, job.backend_handle.clone()).await {
+                Ok(
+                    BackendStatus::Succeeded | BackendStatus::Failed(_) | BackendStatus::Cancelled,
+                ) => {
+                    if let Err(err) = self
+                        .jobs
+                        .release_lost_slot(&job.id, job.dispatched_at_nanos)
+                    {
+                        tracing::warn!(job_id = %job.id, backend = name, %err, "poll: releasing the lost job's slot failed");
+                    }
+                }
+                Ok(BackendStatus::Pending | BackendStatus::Running) => {}
+                Err(e) => {
+                    tracing::debug!(job_id = %job.id, backend = name, err = %e, "poll: lost job poll failed, slot kept");
+                }
+            }
         }
     }
 
@@ -944,6 +1005,13 @@ impl DispatchLoop {
         self.scheduler
             .set_node_usage(compute_node_usage(&non_terminal));
         let mut in_flight = helion_scheduler::backend::count_in_flight(&non_terminal);
+        // Lost jobs that still hold a slot, read after the snapshot above: a
+        // job going Lost in between is counted twice for one pass, never zero
+        // times.
+        let lost = self.jobs.lost_slot_holders();
+        for (name, count) in helion_scheduler::backend::count_in_flight(&lost) {
+            *in_flight.entry(name).or_insert(0) += count;
+        }
 
         let eligible = self.build_eligible_set();
 

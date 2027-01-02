@@ -8,14 +8,21 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::record::JobRecord;
+use crate::record::{system_time_to_nanos, JobRecord};
 use crate::status::JobStatus;
 
 /// Longest accepted backend name, in bytes.
 pub const MAX_BACKEND_NAME_LEN: usize = 64;
+
+/// Longest a `Lost` job keeps its in-flight slot. A backend may never confirm
+/// that the run ended (a purged run, an unreachable backend, no stored
+/// handle), so the slot is freed after this; a run longer than it can put the
+/// backend over the cap.
+pub const LOST_SLOT_HOLD: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// State of a job as reported by a backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,13 +135,28 @@ impl BackendRegistry {
     }
 }
 
+/// Whether `job`, marked `Lost`, still takes an in-flight slot at `now`: a
+/// backend job that reached Dispatching (so the backend may run it), whose run
+/// is not known ended, marked Lost less than [`LOST_SLOT_HOLD`] ago.
+pub fn holds_lost_slot(job: &JobRecord, now: SystemTime) -> bool {
+    let has_backend = job.spec.as_ref().is_some_and(|s| !s.backend.is_empty());
+    let hold = LOST_SLOT_HOLD.as_nanos() as i64;
+    has_backend
+        && job.status() == JobStatus::Lost
+        && job.dispatched_at_nanos.is_some()
+        && !job.backend_slot_released
+        && job
+            .finished_at_nanos
+            .is_some_and(|t| system_time_to_nanos(now).saturating_sub(t) < hold)
+}
+
 /// Jobs in flight per backend name: those with a non-empty `spec.backend`
-/// whose status is Scheduled, Dispatching or Running. Counted from the
-/// records, so the count survives a restart and no counter is held anywhere.
-/// A job marked Lost while the backend may still run it stops counting, so
-/// the cap can be exceeded on the backend by those runs.
+/// whose status is Scheduled, Dispatching or Running, and `Lost` ones that
+/// [`holds_lost_slot`]. Counted from the records, so the count survives a
+/// restart and no counter is held anywhere.
 pub fn count_in_flight(jobs: &[JobRecord]) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
+    let now = SystemTime::now();
     for job in jobs {
         let Some(spec) = job.spec.as_ref() else {
             continue;
@@ -145,7 +167,8 @@ pub fn count_in_flight(jobs: &[JobRecord]) -> HashMap<String, usize> {
         if matches!(
             job.status(),
             JobStatus::Scheduled | JobStatus::Dispatching | JobStatus::Running
-        ) {
+        ) || holds_lost_slot(job, now)
+        {
             *counts.entry(spec.backend.clone()).or_insert(0) += 1;
         }
     }

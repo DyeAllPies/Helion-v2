@@ -217,7 +217,23 @@ the error. A job lookup with `errors` or without a `jobs` list is a failure, not
 
 `HELION_SLURM_MAX_IN_FLIGHT` is passed to the dispatch loop (#60), which
 enforces it. It counts this backend's jobs that are scheduled, dispatching or
-running. A job marked lost stops counting while Slurm may still run it.
+running.
+
+A job marked lost after it was sent to Slurm keeps counting until one of these:
+
+- a poll shows its run finished, failed or cancelled;
+- the cancel of a run left over from submit succeeds;
+- the submit ends without sending anything (a stage-in cut short);
+- 24 hours pass since it was marked lost.
+
+After the 24 hours Slurm may hold more runs than the cap. A job with no stored
+handle cannot be polled, so unless one of the two submit cases frees it, it
+waits out the 24 hours. A purged job whose end cannot be confirmed waits them
+out too. Re-running the workflow step drops the hold before the old run is
+known to have ended: the submit lookup reuses a live run of that job, but
+another job can take the slot first.
+
+None of this hold has been compiled or tested.
 
 ## Not run
 

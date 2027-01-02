@@ -455,6 +455,11 @@ pub struct JobRecord {
     /// false claim. Older records decode it empty.
     #[prost(string, repeated, tag = "23")]
     pub past_nodes: Vec<String>,
+    /// The run of a `Lost` backend job is known ended (or never existed), so
+    /// the job no longer takes an in-flight slot. Cleared when the job goes
+    /// back to Pending. Older records decode false.
+    #[prost(bool, tag = "24")]
+    pub backend_slot_released: bool,
 }
 
 impl JobRecord {
@@ -496,6 +501,7 @@ impl JobRecord {
             run_id: None,
             retry_after_nanos: None,
             past_nodes: Vec::new(),
+            backend_slot_released: false,
         }
     }
 
@@ -555,7 +561,7 @@ impl JobRecord {
     }
 }
 
-fn system_time_to_nanos(t: std::time::SystemTime) -> i64 {
+pub(crate) fn system_time_to_nanos(t: std::time::SystemTime) -> i64 {
     t.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
