@@ -3036,4 +3036,169 @@ mod tests {
         server.register(request("node-2")).await.unwrap();
         assert!(registry.lookup("node-2").is_some());
     }
+
+    // ── services reported from `Dispatching` (#304, #302) ────────────
+
+    /// `job-1`, a service job, `Dispatching` on `node-1`.
+    fn submit_service(jobs: &JobStore) {
+        let record = helion_scheduler::record::JobRecord::new("job-1").with_spec(
+            helion_scheduler::record::JobSpec {
+                service: Some(helion_scheduler::record::ServiceSpecRecord {
+                    port: 8080,
+                    health_path: "/healthz".into(),
+                    health_initial_ms: 0,
+                }),
+                ..Default::default()
+            },
+        );
+        jobs.submit_record(record).unwrap();
+        dispatch_to_node_1(jobs);
+    }
+
+    fn service_event(ready: bool) -> Request<ServiceEvent> {
+        peer(
+            Request::new(ServiceEvent {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                node_address: "10.0.0.4".into(),
+                port: 8080,
+                ready,
+                ..Default::default()
+            }),
+            Some("node-1"),
+        )
+    }
+
+    fn service_result(error: &str) -> Request<JobResult> {
+        peer(
+            Request::new(JobResult {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                success: error.is_empty(),
+                error: error.to_string(),
+                ..Default::default()
+            }),
+            Some("node-1"),
+        )
+    }
+
+    /// A server with a service registry, whose `job-1` a ready report has
+    /// taken from `Dispatching` to `serve_ready`.
+    async fn ready_service(jobs: &Arc<JobStore>) -> (CoordinatorServer, Arc<ServiceRegistry>) {
+        submit_service(jobs);
+        let services = Arc::new(ServiceRegistry::new());
+        let server = CoordinatorServer::new(jobs.clone()).with_services(services.clone());
+        server
+            .report_service_event(service_event(true))
+            .await
+            .unwrap();
+        (server, services)
+    }
+
+    #[tokio::test]
+    async fn ready_report_moves_a_dispatching_service_to_serve_ready() {
+        let (_dir, jobs) = open_store();
+        submit_service(&jobs);
+        assert_eq!(jobs.get("job-1").unwrap().status(), Status_::Dispatching);
+        let server =
+            CoordinatorServer::new(jobs.clone()).with_services(Arc::new(ServiceRegistry::new()));
+
+        server
+            .report_service_event(service_event(true))
+            .await
+            .unwrap();
+
+        assert_eq!(jobs.get("job-1").unwrap().status(), Status_::ServeReady);
+    }
+
+    #[tokio::test]
+    async fn late_ready_report_does_not_list_an_ended_service_again() {
+        let (_dir, jobs) = open_store();
+        let (server, services) = ready_service(&jobs).await;
+        assert!(services.get("job-1").is_some());
+
+        server.report_result(service_result("")).await.unwrap();
+        assert!(services.get("job-1").is_none(), "listed after the result");
+
+        server
+            .report_service_event(service_event(true))
+            .await
+            .unwrap();
+        assert!(services.get("job-1").is_none(), "listed by a late report");
+    }
+
+    #[tokio::test]
+    async fn result_for_a_running_service_marks_it_ended() {
+        let (_dir, jobs) = open_store();
+        let (server, _services) = ready_service(&jobs).await;
+        assert_eq!(jobs.running_services().len(), 1);
+
+        let ack = server
+            .report_result(service_result(""))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(ack.ok);
+        assert!(jobs.running_services().is_empty());
+        assert_eq!(jobs.get("job-1").unwrap().status(), Status_::ServeReady);
+    }
+
+    #[tokio::test]
+    async fn oom_kill_of_a_running_service_is_audited() {
+        let (dir, jobs) = open_store();
+        let (server, _services) = ready_service(&jobs).await;
+        let audit = open_audit(dir.path());
+        let server = server.with_audit(audit.clone());
+
+        server
+            .report_result(service_result("OOMKilled"))
+            .await
+            .unwrap();
+
+        let events = audit.query_events(helion_audit::Query::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].event_type,
+            helion_audit::EventType::SecurityViolation
+        );
+        assert_eq!(events[0].details["violation"], "OOMKilled");
+    }
+
+    #[test]
+    fn attest_drops_an_output_with_no_checksum() {
+        let mut unsummed = reported("OUT", OUT_URI);
+        unsummed.sha256 = String::new();
+
+        let out = attest_outputs("job-1", &[declared("OUT", "out.bin")], &[unsummed]);
+
+        assert!(out.kept.is_empty());
+        assert_eq!(out.violations, ["output_checksum_missing"]);
+    }
+
+    #[tokio::test]
+    async fn probe_transition_is_published_for_ready_and_unhealthy_reports() {
+        let (_dir, jobs) = open_store();
+        submit_service(&jobs);
+        let bus = EventBus::new(0);
+        let mut sub = bus.subscribe([topics::SERVICE_PROBE_TRANSITION]);
+        let server = CoordinatorServer::new(jobs)
+            .with_services(Arc::new(ServiceRegistry::new()))
+            .with_event_bus(bus.clone());
+
+        for (ready, state) in [(true, "ready"), (false, "unhealthy")] {
+            server
+                .report_service_event(service_event(ready))
+                .await
+                .unwrap();
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+                .await
+                .expect("no service.probe_transition event")
+                .unwrap();
+            assert_eq!(
+                event.data,
+                serde_json::json!({"job_id": "job-1", "new_state": state, "consecutive_fails": 0})
+            );
+        }
+    }
 }

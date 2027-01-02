@@ -909,4 +909,80 @@ mod tests {
         assert_eq!(post_node_1(state, &tokens, "admin", "revoke").await, 500);
         assert!(registry.is_revoked("node-1"));
     }
+
+    // ── token events (#313) ──────────────────────────────────────────
+
+    /// [`router`] publishing auth events, and a subscription to them.
+    async fn spawn_with_events(state: AdminApiState) -> (SocketAddr, helion_events::Subscription) {
+        let bus = helion_events::EventBus::new(0);
+        let sub = bus.subscribe(["*"]);
+        let app = crate::auth::tests::with_events(router(state), &bus);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (addr, sub)
+    }
+
+    async fn mint(client: &reqwest::Client, addr: SocketAddr) -> reqwest::Response {
+        client
+            .post(format!("http://{addr}/admin/tokens"))
+            .json(&serde_json::json!({"subject": "e2e-node", "role": "node", "ttl_hours": 1}))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn issue_token_publishes_token_mint_without_the_token() {
+        let (_dir, state, tokens, _registry) = open_state();
+        let root = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let (addr, mut sub) = spawn_with_events(state).await;
+
+        let resp = mint(&auth_client(&root), addr).await;
+        assert_eq!(resp.status(), 201);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let minted = body["token"].as_str().unwrap().to_string();
+
+        let events = crate::auth::tests::published(&mut sub, &root).await;
+        for event in &events {
+            assert!(!event.data.to_string().contains(&minted), "{}", event.topic);
+        }
+        let mints: Vec<_> = events
+            .iter()
+            .filter(|e| e.topic == helion_events::topics::AUTH_TOKEN_MINT)
+            .collect();
+        assert_eq!(mints.len(), 1);
+        assert_eq!(
+            mints[0].data,
+            serde_json::json!({"actor": "root", "subject": "e2e-node", "role": "node", "ttl_hours": 1})
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_token_publishes_auth_rate_limit_on_429() {
+        let (_dir, mut state, tokens, _registry) = open_state();
+        // Burst 1, so the second mint is refused.
+        state.token_issue_limiter = Arc::new(RateLimiter::new(0.001, 1.0));
+        let root = tokens
+            .generate_token("root", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let (addr, mut sub) = spawn_with_events(state).await;
+        let client = auth_client(&root);
+
+        assert_eq!(mint(&client, addr).await.status(), 201);
+        assert_eq!(mint(&client, addr).await.status(), 429);
+
+        let events = crate::auth::tests::published(&mut sub, &root).await;
+        let limited: Vec<_> = events
+            .iter()
+            .filter(|e| e.topic == helion_events::topics::AUTH_RATE_LIMIT)
+            .collect();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].data["actor"], "root");
+        assert_eq!(limited[0].data["path"], "/admin/tokens");
+    }
 }

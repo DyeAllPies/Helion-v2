@@ -626,7 +626,7 @@ pub fn authz_check(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn claims(role: &str) -> helion_auth::Claims {
@@ -845,5 +845,164 @@ mod tests {
             }
             Err(_) => panic!("unbound token without a cert must be accepted"),
         }
+    }
+
+    // ── auth events (#313) ───────────────────────────────────────────
+
+    /// `router` inside [`auth_events_scope`], publishing on `bus`.
+    pub(crate) fn with_events(router: axum::Router, bus: &helion_events::EventBus) -> axum::Router {
+        let bus = bus.clone();
+        router.layer(axum::middleware::from_fn(move |req, next| {
+            auth_events_scope(bus.clone(), req, next)
+        }))
+    }
+
+    /// Every event published so far. Fails if one of them holds
+    /// `request_token` or a `Bearer` header value.
+    pub(crate) async fn published(
+        sub: &mut helion_events::Subscription,
+        request_token: &str,
+    ) -> Vec<helion_events::Event> {
+        let mut events = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(50), sub.recv()).await
+        {
+            let data = event.data.to_string();
+            assert!(!data.contains("Bearer "), "header in {}", event.topic);
+            assert!(
+                request_token.is_empty() || !data.contains(request_token),
+                "request token in {}",
+                event.topic
+            );
+            events.push(event);
+        }
+        events
+    }
+
+    /// Sends one request to `path`, authenticated by `token` when it is not
+    /// empty, and returns the status and what was published.
+    async fn send(
+        state: &AuthState,
+        path: &str,
+        token: &str,
+    ) -> (StatusCode, Vec<helion_events::Event>) {
+        use tower::ServiceExt;
+
+        let router = axum::Router::new()
+            .route(
+                "/principal",
+                axum::routing::get(|_: AuthenticatedPrincipal| async {}),
+            )
+            .route(
+                "/claims",
+                axum::routing::get(|_: AuthenticatedClaims| async {}),
+            )
+            .with_state(state.clone());
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe(["*"]);
+        let mut request = axum::http::Request::builder().uri(path);
+        if !token.is_empty() {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = with_events(router, &bus)
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        (response.status(), published(&mut sub, token).await)
+    }
+
+    async fn assert_one_auth_ok(path: &str) {
+        let (_dir, state) = token_state();
+        let token = state
+            .tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+
+        let (status, events) = send(&state, path, &token).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].topic, topics::AUTH_OK);
+        assert_eq!(events[0].data["actor"], "alice");
+    }
+
+    #[tokio::test]
+    async fn auth_ok_is_published_once_by_the_principal_extractor() {
+        assert_one_auth_ok("/principal").await;
+    }
+
+    #[tokio::test]
+    async fn auth_ok_is_published_once_by_the_claims_extractor() {
+        assert_one_auth_ok("/claims").await;
+    }
+
+    async fn assert_one_auth_fail(state: &AuthState, token: &str, reason: &str, actor: &str) {
+        let (status, events) = send(state, "/principal", token).await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].topic, topics::AUTH_FAIL);
+        assert_eq!(events[0].data["reason"], reason);
+        assert_eq!(events[0].data["actor"], actor);
+    }
+
+    #[tokio::test]
+    async fn auth_fail_for_a_missing_token() {
+        let (_dir, state) = token_state();
+        assert_one_auth_fail(&state, "", "missing_token", "").await;
+    }
+
+    #[tokio::test]
+    async fn auth_fail_for_an_expired_token() {
+        let (_dir, state) = token_state();
+        let token = state
+            .tokens
+            .generate_token("alice", "admin", std::time::Duration::ZERO)
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        assert_one_auth_fail(&state, &token, "expired", "").await;
+    }
+
+    #[tokio::test]
+    async fn auth_fail_for_a_revoked_token() {
+        let (_dir, state) = token_state();
+        let token = state
+            .tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let jti = state.tokens.validate_token(&token).unwrap().jti;
+        state.tokens.revoke_token(&jti).unwrap();
+
+        assert_one_auth_fail(&state, &token, "revoked", "").await;
+    }
+
+    #[tokio::test]
+    async fn auth_fail_for_a_malformed_token() {
+        let (_dir, state) = token_state();
+        assert_one_auth_fail(&state, "abc", "invalid_format", "").await;
+    }
+
+    #[tokio::test]
+    async fn auth_fail_for_a_certificate_mismatch() {
+        let (_dir, state) = token_state();
+        let token = bound_token(&state);
+        assert_one_auth_fail(&state, &token, "invalid_signature", "alice").await;
+    }
+
+    /// The decode error quotes the header's `alg`, which the caller wrote.
+    #[tokio::test]
+    async fn auth_fail_reason_is_not_picked_by_the_token_header() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+
+        let (_dir, state) = token_state();
+        let token = format!(
+            "{}.{}.c2ln",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"expired","typ":"JWT"}"#),
+            URL_SAFE_NO_PAD.encode("{}"),
+        );
+
+        assert_one_auth_fail(&state, &token, "invalid_format", "").await;
     }
 }
