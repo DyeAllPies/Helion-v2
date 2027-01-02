@@ -232,6 +232,12 @@ pub fn root_signing_bytes(root: &DailyRoot, key_id: &str) -> Result<Vec<u8>> {
     field(&mut out, key_id.as_bytes());
     out.extend_from_slice(&(root.chain_index as u64).to_be_bytes());
     out.extend_from_slice(&(root.event_count as u64).to_be_bytes());
+    // Appended only for a late root, so an on-time root signs the same bytes as
+    // one stored before the mark existed.
+    if let Some(at) = root.late_written_at {
+        field(&mut out, b"late");
+        out.extend_from_slice(&at.to_be_bytes());
+    }
     Ok(out)
 }
 

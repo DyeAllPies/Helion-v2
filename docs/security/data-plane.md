@@ -101,6 +101,7 @@ curl -H "Authorization: Bearer $ROOT_TOKEN" \
 | `days_checked` | Roots that passed, expired days included |
 | `expired_days` | Days whose events could not be checked because some may have expired |
 | `days_without_root` | Past days that have events and no root; listed, not a failure |
+| `late_days` | Days whose root was written late; their events were open to change until then. Listed, not a failure |
 | `unsigned_days` | Roots accepted without a signature |
 | `signatures_checked`, `signatures_required` | Whether signatures were verified, and whether an unsigned root fails |
 | `last_root` | Date of the newest root |
@@ -112,6 +113,15 @@ earliest roots can rewrite all but the last of those days and pass; if every
 signature is stripped, all of them. Without a KEK nothing is signed, so anyone
 who can write the files can rebuild the chain and pass.
 
+The coordinator fills missing roots at start and after each UTC midnight,
+oldest first, and only for days after the newest root: an earlier one could not
+be added without rewriting later signed roots. A failed day is retried every 5
+minutes, and later days wait for it. A root written late is marked
+(`late_written_at`, covered by the signature) and proves nothing about edits
+made before it was written. Without a KEK nothing signs the mark, so it can be
+removed. An older coordinator binary cannot verify the signature of a late
+root.
+
 What a passing check cannot prove:
 
 - A day is listed in `expired_days` once its start is older than
@@ -122,8 +132,8 @@ What a passing check cannot prove:
   read as mismatched. The check stops there, so later days are not checked until
   the old TTL is set again.
 - Deleting the newest roots is not detected: compare `last_root` with
-  yesterday. The next root computed chains over the gap, so look at
-  `days_without_root` too.
+  yesterday. The next run writes roots again for the deleted days that still
+  have events, over whatever is stored then, and they show in `late_days`.
 - Today, and any day without a root, is not covered.
 - A rollback of all files to an older copy passes.
 - The answer comes from the running coordinator, so it says nothing against

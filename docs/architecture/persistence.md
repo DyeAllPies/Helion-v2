@@ -234,9 +234,10 @@ reconciler freed. For a job that was retried or re-run:
   the files under `HELION_DB_PATH` puts audit history, job state and keys in
   play — treat it as a security incident. With a KEK, daily roots are signed by
   a key sealed in the `auth` file, so an attacker who can write the files but
-  does not hold the KEK cannot re-sign a rewritten root. A verifier accepts an
-  unsigned root only before the first signed one, and only when it does not
-  require signatures. [`GET /audit/verify`](../security/data-plane.md#verifying-the-chain)
+  does not hold the KEK cannot re-sign a rewritten root. An attacker who deletes
+  the newest roots can have the running coordinator sign those days again,
+  marked late. A verifier accepts an unsigned root only before the first signed
+  one, and only when it does not require signatures. [`GET /audit/verify`](../security/data-plane.md#verifying-the-chain)
   runs the check on request; nothing runs it on its own. Events expire by TTL.
 - **PII handling differs.** The audit log always stores raw actor
   subjects (accountability). The analytics store can hash subjects

@@ -11,7 +11,8 @@
 //! Roots are stored under `audit_root:<YYYY-MM-DD>` via the same store the
 //! events themselves use.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use time::macros::format_description;
@@ -25,6 +26,15 @@ use crate::signing::{verify_root_signature, AuditPublicKeys};
 const DAILY_ROOT_PREFIX: &str = "audit_root:";
 const DAY_FORMAT: &[time::format_description::FormatItem<'static>] =
     format_description!("[year]-[month]-[day]");
+
+/// How long after midnight a day is read. An event stamped just before midnight
+/// can commit after it, and one left out of the root would make verification
+/// report that day for ever.
+const SETTLE_DELAY: TimeDuration = TimeDuration::seconds(60);
+/// A root written more than this after its day ended is marked late.
+const ON_TIME_LIMIT: TimeDuration = TimeDuration::seconds(120);
+/// How soon a failed pass is tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 
 fn daily_root_key(day: &str) -> Vec<u8> {
     format!("{DAILY_ROOT_PREFIX}{day}").into_bytes()
@@ -64,6 +74,11 @@ pub struct DailyRoot {
     /// Hybrid signature over the root; absent for unsigned roots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<crate::signing::RootSignature>,
+    /// Unix nanos at which a late root was written; the day's events were open
+    /// to change until then. `None` for a root written on time and for roots
+    /// stored before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_written_at: Option<i64>,
 }
 
 /// An inclusion proof that a specific event was part of the day's Merkle
@@ -109,8 +124,13 @@ pub struct AuditVerifyReport {
     pub days_checked: usize,
     /// Days whose events could not be checked because some may have expired.
     pub expired_days: Vec<String>,
-    /// Past days that have events but no root, so nothing covers them.
+    /// Past days that have events but no root, so nothing covers them: today's
+    /// run has not made it yet, or the day is older than the newest root and so
+    /// is never filled.
     pub days_without_root: Vec<String>,
+    /// Days whose root was written late; their events were open to change until
+    /// then. Listed, not a failure.
+    pub late_days: Vec<String>,
     /// Roots accepted without a signature.
     pub unsigned_days: usize,
     pub signatures_checked: bool,
@@ -162,10 +182,25 @@ impl Logger {
     /// recompute mode uses this to detect tampering with raw events after
     /// the fact.
     pub fn compute_daily_root(&self, date: OffsetDateTime) -> Result<DailyRoot> {
+        self.compute_daily_root_at(date, OffsetDateTime::now_utc())
+    }
+
+    /// [`Logger::compute_daily_root`] with the write time given, which decides
+    /// whether the root is marked late.
+    fn compute_daily_root_at(
+        &self,
+        date: OffsetDateTime,
+        written_at: OffsetDateTime,
+    ) -> Result<DailyRoot> {
         let day = date.date();
         let (leaves, events) = leaves_for_day(self, day)?;
         let root = merkle_root(&leaves)?;
         let (prev_hash, chain_index) = self.latest_root_before(&format_day(day))?;
+
+        let written_at = written_at.unix_timestamp_nanos() as i64;
+        let on_time_until = day_bounds_nanos(day)
+            .1
+            .saturating_add(ON_TIME_LIMIT.whole_nanoseconds() as i64);
 
         let mut dr = DailyRoot {
             date: format_day(day),
@@ -174,6 +209,8 @@ impl Logger {
             chain_index,
             event_count: events.len(),
             signature: None,
+            // Set before signing, so the signature covers the mark.
+            late_written_at: (written_at > on_time_until).then_some(written_at),
         };
         if let Some(s) = self.signer() {
             dr.signature = Some(s.sign_root(&dr)?);
@@ -181,6 +218,78 @@ impl Logger {
         let data = serde_json::to_vec(&dr).map_err(Error::Encode)?;
         self.store().put_raw(&daily_root_key(&dr.date), &data)?;
         Ok(dr)
+    }
+
+    /// Writes the missing roots of closed days newer than the newest persisted
+    /// root, oldest first, and returns them. With no root at all, every closed
+    /// day with events is filled.
+    ///
+    /// A day older than the newest root is left without one: inserting it would
+    /// break the next root's chain link unless later roots were rewritten. For
+    /// the same reason the first failure ends the pass, since writing a later
+    /// day would lock the failed one out. An existing record is never
+    /// overwritten, even one that does not decode.
+    pub fn write_missing_daily_roots(&self, now: OffsetDateTime) -> Result<Vec<DailyRoot>> {
+        // A day still settling, and today, are not touched.
+        let last_closed = format_day((now - SETTLE_DELAY).date() - TimeDuration::days(1));
+        let newest = self.all_daily_roots()?.pop().map(|dr| dr.date);
+
+        let mut candidates = self.event_days()?;
+        // Yesterday gets a root even with no events.
+        candidates.insert(last_closed.clone());
+
+        let mut missing = Vec::new();
+        for day in candidates.into_iter().filter(|day| *day <= last_closed) {
+            match self.store().get_raw(&daily_root_key(&day)) {
+                Ok(_) => {}
+                Err(helion_persistence::Error::NotFound) => missing.push(day),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let (passed_over, to_write): (Vec<String>, Vec<String>) = missing
+            .into_iter()
+            .partition(|day| newest.as_ref().is_some_and(|newest| day <= newest));
+        if let Some(oldest) = passed_over.first() {
+            tracing::warn!(
+                count = passed_over.len(),
+                oldest = %oldest,
+                "audit days older than the newest root have no root and are not filled"
+            );
+        }
+
+        let mut written = Vec::with_capacity(to_write.len());
+        for day in to_write {
+            let date = parse_day(&day)?.midnight().assume_utc();
+            let dr = self.compute_daily_root_at(date, now)?;
+            tracing::info!(
+                date = %dr.date,
+                event_count = dr.event_count,
+                chain_index = dr.chain_index,
+                late = dr.late_written_at.is_some(),
+                "audit daily root computed"
+            );
+            written.push(dr);
+        }
+        Ok(written)
+    }
+
+    /// Every UTC day that has at least one stored audit event.
+    fn event_days(&self) -> Result<BTreeSet<String>> {
+        let mut days = BTreeSet::new();
+        self.store()
+            .scan_raw_rev(helion_persistence::PREFIX_AUDIT.as_bytes(), |data| {
+                // Undecodable rows are skipped, as `verify_audit_log` does.
+                let Ok(event) = serde_json::from_slice::<crate::event::Event>(data) else {
+                    return true;
+                };
+                if let Ok(at) =
+                    OffsetDateTime::from_unix_timestamp_nanos(i128::from(event.timestamp))
+                {
+                    days.insert(format_day(at.date()));
+                }
+                true
+            })?;
+        Ok(days)
     }
 
     /// Returns the root hash + chain index to chain a new root for `day`
@@ -319,8 +428,7 @@ impl Logger {
                 let Ok(event) = serde_json::from_slice::<crate::event::Event>(data) else {
                     return true;
                 };
-                let Ok(at) =
-                    OffsetDateTime::from_unix_timestamp_nanos(i128::from(event.timestamp))
+                let Ok(at) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(event.timestamp))
                 else {
                     return true;
                 };
@@ -361,6 +469,12 @@ impl Logger {
             .cloned()
             .collect();
 
+        report.late_days = roots
+            .iter()
+            .filter(|dr| dr.late_written_at.is_some())
+            .map(|dr| dr.date.clone())
+            .collect();
+
         let mut prev_root = String::new();
         let mut signed_seen = false;
         for dr in &roots {
@@ -382,12 +496,14 @@ impl Logger {
                     signed_seen = true;
                 }
                 Some(_) if report.signatures_required => {
-                    return Ok(report
-                        .broken(&dr.date, "unsigned root, signatures required".to_string()));
+                    return Ok(
+                        report.broken(&dr.date, "unsigned root, signatures required".to_string())
+                    );
                 }
                 Some(_) if signed_seen => {
-                    return Ok(report
-                        .broken(&dr.date, "unsigned root after signing began".to_string()));
+                    return Ok(
+                        report.broken(&dr.date, "unsigned root after signing began".to_string())
+                    );
                 }
                 _ => {
                     if dr.signature.is_none() {
@@ -489,35 +605,43 @@ pub fn verify_event_proof(proof: &EventProof, expected_root_hex: &str) -> Result
     ))
 }
 
-/// Computes and persists yesterday's daily root once per day (first 60s after
-/// the next UTC midnight, then every 24h) until `shutdown` resolves. Yesterday
-/// rather than "today so far" so the root covers a day's events in full
-/// instead of racing new writes still landing under today's date.
+/// The next instant of the form midnight + [`SETTLE_DELAY`] strictly after `now`.
+fn next_run_after(now: OffsetDateTime) -> OffsetDateTime {
+    let today = now.date().midnight().assume_utc() + SETTLE_DELAY;
+    if now < today {
+        today
+    } else {
+        today + TimeDuration::days(1)
+    }
+}
+
+/// Writes the missing daily roots at start, then [`SETTLE_DELAY`] after each UTC
+/// midnight, until `shutdown` resolves. The start-up pass catches up days the
+/// coordinator was not running to close. Days are filled oldest first, and only
+/// those newer than the newest root (see
+/// [`Logger::write_missing_daily_roots`]). A failed pass is retried after
+/// [`RETRY_AFTER`], or at the next scheduled run if that is sooner.
 pub async fn run_daily_root_loop(
     logger: &Logger,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
     loop {
+        let failed = match logger.write_missing_daily_roots(OffsetDateTime::now_utc()) {
+            Ok(_) => false,
+            Err(err) => {
+                tracing::error!(error = %err, "audit daily root computation failed");
+                true
+            }
+        };
+
         let now = OffsetDateTime::now_utc();
-        let next_midnight = (now.date() + TimeDuration::days(1)).midnight().assume_utc();
-        // An event stamped just before midnight can commit after it. Reading the
-        // day 60s late keeps such an event in the root; one left out would make
-        // verification report that day for ever.
-        let until_run = (next_midnight + TimeDuration::seconds(60) - now).unsigned_abs();
+        let mut wait = (next_run_after(now) - now).unsigned_abs();
+        if failed {
+            wait = wait.min(RETRY_AFTER);
+        }
 
         tokio::select! {
-            _ = tokio::time::sleep(until_run) => {
-                let yesterday = OffsetDateTime::now_utc() - TimeDuration::days(1);
-                match logger.compute_daily_root(yesterday) {
-                    Ok(dr) => tracing::info!(
-                        date = %dr.date,
-                        event_count = dr.event_count,
-                        chain_index = dr.chain_index,
-                        "audit daily root computed"
-                    ),
-                    Err(err) => tracing::error!(error = %err, "audit daily root computation failed"),
-                }
-            }
+            _ = tokio::time::sleep(wait) => {}
             _ = &mut shutdown => return,
         }
     }

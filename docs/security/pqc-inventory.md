@@ -86,7 +86,8 @@ Audit root signing (#207): the classical half is Ed25519 (aws-lc-rs), chosen
 seed-only and deterministic like the ML-DSA key, not the TLS CA key. The
 ML-DSA half runs at `HELION_PQC_DSA`. Both sign the same bytes: domain
 `helion-audit-daily-root-v1`, then date, root, previous root hash and key id,
-each length-prefixed, then chain index and event count. Custody: both seeds
+each length-prefixed, then chain index and event count. A late root also signs
+the label `late`, length-prefixed, and the write time. Custody: both seeds
 are sealed as one blob under the secretstore KEK in the auth store, never in
 the audit store; no `HELION_SECRETSTORE_KEK` means no key and unsigned roots,
 as for the CA. Public keys: the `AuditPublicKeys` JSON is stored in the auth
