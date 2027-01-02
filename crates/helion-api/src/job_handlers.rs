@@ -241,22 +241,34 @@ struct SubmitRequest {
     backend: String,
 }
 
-/// Shared with `workflow_handlers::submit_workflow` (#170) — both routes
-/// mirror the same `ParseDryRunParam`.
+/// Shared by job and workflow submit and by dataset and model registration.
 #[derive(Deserialize, Default)]
 pub(crate) struct SubmitQuery {
     #[serde(default)]
     dry_run: Option<String>,
 }
 
-/// Mirrors `ParseDryRunParam`: accepts `?dry_run=true|1` (case-insensitive),
-/// rejects any other non-empty value.
+/// Mirrors `ParseDryRunParam`: `1`/`true`/`yes` are truthy, `0`/`false`/`no`/empty
+/// are falsy (all case-insensitive), an absent parameter is false and anything
+/// else is an error. Every submit and register endpoint uses it, so they cannot
+/// disagree on a value.
 pub(crate) fn parse_dry_run(q: &SubmitQuery) -> Result<bool, String> {
     match q.dry_run.as_deref() {
         None => Ok(false),
-        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => Ok(true),
-        Some(v) if v.eq_ignore_ascii_case("false") || v == "0" || v.is_empty() => Ok(false),
-        Some(_) => Err("dry_run must be true or false".into()),
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes") => {
+            Ok(true)
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("false")
+                || v == "0"
+                || v.eq_ignore_ascii_case("no")
+                || v.is_empty() =>
+        {
+            Ok(false)
+        }
+        Some(v) => Err(format!(
+            "dry_run: expected 1/true/yes/0/false/no, got {v:?}"
+        )),
     }
 }
 

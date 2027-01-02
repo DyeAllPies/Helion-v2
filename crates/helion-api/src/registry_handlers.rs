@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::auth::{authz_check, AuthState, AuthenticatedPrincipal};
-use crate::job_handlers::created_at_rfc3339;
+use crate::job_handlers::{created_at_rfc3339, parse_dry_run, SubmitQuery};
 use crate::rate_limit::RateLimiter;
 
 /// Mirrors Go's `registryQueryRate`/`registryQueryBurst` (2 rps, burst 30).
@@ -216,33 +216,6 @@ fn parse_page_size(q: &PageQuery) -> (usize, usize) {
         _ => 20,
     };
     (page, size)
-}
-
-#[derive(Deserialize, Default)]
-struct SubmitQuery {
-    #[serde(default)]
-    dry_run: Option<String>,
-}
-
-/// Mirrors `ParseDryRunParam`.
-fn parse_dry_run(q: &SubmitQuery) -> Result<bool, String> {
-    match q.dry_run.as_deref() {
-        None => Ok(false),
-        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes") => {
-            Ok(true)
-        }
-        Some(v)
-            if v.eq_ignore_ascii_case("false")
-                || v == "0"
-                || v.eq_ignore_ascii_case("no")
-                || v.is_empty() =>
-        {
-            Ok(false)
-        }
-        Some(v) => Err(format!(
-            "dry_run: expected 1/true/yes/0/false/no, got {v:?}"
-        )),
-    }
 }
 
 #[derive(Serialize)]

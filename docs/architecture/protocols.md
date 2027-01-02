@@ -101,10 +101,9 @@ durable write or dispatch. A job or workflow dry run still publishes
 model dry run publishes nothing. Dry-run emits a distinct audit event
 (`job_dry_run`, `workflow_dry_run`, `dataset.dry_run`, `model.dry_run`) so
 reviewers can filter probes from real submissions. Accepted values
-(case-insensitive): every endpoint takes `1`/`true` (truthy) and
-`0`/`false`/empty (falsy); only dataset and model registration also take
-`yes`/`no`, which job and workflow submit answer with `400`. Any other value
-returns `400` so a typo never silently becomes a real submission.
+(case-insensitive), the same on every endpoint: `1`/`true`/`yes` (truthy) and
+`0`/`false`/`no`/empty (falsy). Any other value returns `400` so a typo never
+silently becomes a real submission.
 
 The Rust coordinator refuses, at submit, a job id, workflow id or workflow
 job name that is empty, is over 128 bytes, holds `/`, `\` or a control
