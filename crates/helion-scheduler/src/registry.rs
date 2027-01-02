@@ -51,7 +51,8 @@ use crate::node_record::{sanitise_node_labels, validate_node_id, NodeRecord};
 /// when it renews its certificate, so one that kept running through a
 /// coordinator outage is accepted again only if its record is restored: with a
 /// longer certificate, an outage of more than 24 h still drops the record and
-/// the node must register again. A running
+/// the node must register again: the operator restarts it, since a running
+/// node does not register again by itself before its next renewal. A running
 /// coordinator rewrites the records of the nodes it knows
 /// ([`NodeRegistry::prune_stale_nodes`] the silent ones), so in effect this is
 /// the longest downtime a node is restored after.

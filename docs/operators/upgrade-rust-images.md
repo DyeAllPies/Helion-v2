@@ -68,9 +68,13 @@
 - `HELION_SCHEDULER=resource-aware` is refused.
 - `HELION_ANALYTICS_PII_MODE=hash_actor` with `HELION_ANALYTICS_PII_SALT` is
   honoured by the server and `analytics backfill`; any value but `hash_actor`,
-  `off` or empty stops startup. It hashes the actor and operator_cn columns;
-  `events.data` and `workflow_outcomes.owner_principal` still hold the raw name,
-  as with the Go coordinator.
+  `off` or empty stops startup. It hashes the actor and operator_cn columns,
+  `workflow_outcomes.owner_principal` and the identity fields of `events.data`.
+  The Go coordinator hashes only the actor and operator_cn columns, so the
+  `events.data` and `owner_principal` it wrote keep the raw name. Rows stored
+  before stay as they are, and a name can still appear elsewhere: see the column
+  list in
+  [persistence.md](../architecture/persistence.md#compromise-semantics).
 - `HELION_ANALYTICS_RETENTION_DAYS` is honoured (up to 36500; 0 or negative
   means off; anything else stops startup).
 - `HELION_AUDIT_TTL` is read: seconds or `<n>d`, `0` never expires, default 90
@@ -80,7 +84,8 @@
   The coordinator's own first certificate after a start still lasts 24 hours.
   A stored node record still lives 24 hours, so even with a longer certificate,
   a node that kept running through a coordinator outage of more than 24 hours is
-  not restored and must register again.
+  not restored and must register again: restart it so it registers again, since a
+  running node does not do so by itself before its next renewal.
 - `HELION_ENV_DENYLIST_EXCEPTIONS` is honoured; a malformed rule stops startup.
 - `HELION_CA_CERT_TTL_DAYS` set to a non-empty value other than `730` stops
   startup; the CA lasts 730 days.

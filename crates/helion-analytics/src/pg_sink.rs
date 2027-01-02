@@ -20,15 +20,36 @@ use crate::sink::SinkDb;
 
 /// The canonical string for the hash-actor PII mode (feature 28). Any
 /// other [`PiiConfig::mode`] value — including the default empty
-/// string — leaves actor/operator_cn/remote_ip columns in plaintext.
+/// string — stores identity values in plaintext.
 pub const PII_MODE_HASH_ACTOR: &str = "hash_actor";
 
+/// The top-level event fields that name a person (or a node or service
+/// principal, or a certificate). A new event field that names a person
+/// goes here, so that hash-actor mode hashes it in `events.data`.
+const IDENTITY_KEYS: &[&str] = &[
+    "actor",
+    "owner_principal",
+    "resource_owner",
+    "operator_cn",
+    "common_name",
+    "subject",
+    "bound_to_cert_cn",
+    "required_cn",
+    "observed_cn",
+    "registered_by",
+    "revoked_by",
+];
+
 /// Feature 28 PII-hashing policy. When `mode == PII_MODE_HASH_ACTOR`,
-/// [`PgSink`] writes `sha256(salt || raw)` into the `actor` columns of
-/// feature-28 tables instead of the raw value. An empty `salt` still
-/// hashes (bound-same-actor for trend graphs) but is trivially
-/// brute-forceable against a short subject list — callers should warn
-/// on that combination at startup, same as the Go original's boot log.
+/// [`PgSink`] writes `sha256(salt || raw)` instead of the raw value into
+/// the `actor` and `operator_cn` columns,
+/// `workflow_outcomes.owner_principal` and the identity fields of
+/// `events.data`, and leaves an authz denial's `reason` out of
+/// `events.data`. Other columns and fields, IP addresses among them, are
+/// stored as they arrive. An empty `salt` still hashes
+/// (bound-same-actor for trend graphs) but is trivially brute-forceable
+/// against a short subject list — callers should warn on that
+/// combination at startup, same as the Go original's boot log.
 #[derive(Debug, Clone, Default)]
 pub struct PiiConfig {
     pub mode: String,
@@ -45,6 +66,28 @@ impl PiiConfig {
         hasher.update(self.salt.as_bytes());
         hasher.update(raw.as_bytes());
         hex::encode(hasher.finalize())
+    }
+
+    /// The `events.data` value to store for an event. In hash-actor mode
+    /// each [`IDENTITY_KEYS`] string is hashed as the columns are (top
+    /// level only), and an authz denial loses its `reason`, which quotes
+    /// principal ids.
+    fn stored_event_data(&self, topic: &str, data: &Value) -> Value {
+        let mut stored = data.clone();
+        if self.mode != PII_MODE_HASH_ACTOR {
+            return stored;
+        }
+        if let Some(map) = stored.as_object_mut() {
+            for key in IDENTITY_KEYS {
+                if let Some(Value::String(s)) = map.get_mut(*key) {
+                    *s = self.hash_actor_if_enabled(s);
+                }
+            }
+            if topic == "audit.authz_deny" {
+                map.remove("reason");
+            }
+        }
+        stored
     }
 }
 
@@ -71,7 +114,7 @@ impl SinkDb for PgSink {
             return Ok(());
         }
         let mut tx = self.pool.begin().await?;
-        insert_events(&mut tx, batch).await?;
+        insert_events(&mut tx, &self.pii, batch).await?;
         for evt in batch {
             self.upsert_summary(&mut tx, evt).await?;
         }
@@ -119,6 +162,7 @@ fn log_run_id(data: &Value) -> i64 {
 /// `INSERT ... ON CONFLICT (id) DO NOTHING`.
 async fn insert_events(
     tx: &mut Transaction<'_, Postgres>,
+    pii: &PiiConfig,
     batch: &[BusEvent],
 ) -> Result<(), sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(
@@ -128,7 +172,7 @@ async fn insert_events(
         b.push_bind(event_uuid(&evt.id))
             .push_bind(evt.topic.clone())
             .push_bind(evt.timestamp)
-            .push_bind(evt.data.clone())
+            .push_bind(pii.stored_event_data(&evt.topic, &evt.data))
             .push_bind(extract_str(&evt.data, "job_id"))
             .push_bind(extract_str(&evt.data, "node_id"))
             .push_bind(extract_str(&evt.data, "workflow_id"));
@@ -482,7 +526,9 @@ impl PgSink {
         let job_count = extract_i32(&evt.data, "job_count");
         let success_count = extract_i32(&evt.data, "success_count");
         let failed_count = extract_i32(&evt.data, "failed_count");
-        let owner_principal = opt(extract_str(&evt.data, "owner_principal"));
+        let owner_principal = opt(self
+            .pii
+            .hash_actor_if_enabled(&extract_str(&evt.data, "owner_principal")));
         let failed_job = opt(extract_str(&evt.data, "failed_job"));
 
         let tags = evt

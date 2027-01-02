@@ -233,9 +233,42 @@ reconciler freed. A job that was retried or re-run depends on the coordinator.
   subjects (accountability). The analytics store can hash subjects
   via `HELION_ANALYTICS_PII_MODE=hash_actor` for privacy-minded
   deployments — dashboards still get per-subject trends via
-  consistent hashing. Only the actor and operator_cn columns are
-  hashed: `events.data` and `workflow_outcomes.owner_principal` still
-  hold the raw name, so a PG dump still exposes it (#297).
+  consistent hashing. What is hashed depends on the coordinator:
+  - The Rust coordinator (server and `analytics backfill`) hashes the
+    actor and operator_cn columns,
+    `workflow_outcomes.owner_principal`, and the identity fields of
+    `events.data` (`actor`, `owner_principal`, `resource_owner`,
+    `operator_cn`, `common_name`, `subject`, `bound_to_cert_cn`,
+    `required_cn`, `observed_cn`, `registered_by`, `revoked_by`). A
+    node or service principal in one of these is hashed too. An authz
+    denial's `reason` quotes principal ids, so it is left out of
+    `events.data`. `/api/analytics/ml-runs` then shows the hash as the
+    owner, and `submission-history?actor=` takes the hash.
+  - The Go coordinator hashes only the actor and operator_cn columns;
+    its `events.data` and `owner_principal` keep the raw name.
+  - Rows stored before (by either, or with the mode off) stay as they
+    are. No migration or backfill hashes them; only a later event that
+    upserts the same row, such as a re-run workflow id, replaces it.
+
+  With the mode on, a name can still appear in these columns, which
+  neither coordinator hashes:
+  - `events.data` (every field not listed above: command, path,
+    resource name, URI, id, label, typed or reject reason, tags, error
+    text, user agent; the group-member route carries the principal id
+    in its path), `events.job_id` and `events.workflow_id`
+  - `job_summary.job_id`, `command`, `last_error`
+  - `submission_history.resource_id`, `reject_reason`, `user_agent`
+  - `registry_mutations.name`, `version`, `uri`
+  - `workflow_outcomes.workflow_id`, `failed_job`, `tags`
+  - `unschedulable_events.job_id`, `selector`, `reason`
+  - `artifact_transfers.job_id`, `uri`
+  - `service_probe_events.job_id`
+  - `job_log_entries` and `job_log_run_entries`: `job_id`, `data`
+  - `auth_events.user_agent`, `reason` (rows only the Go coordinator
+    writes today)
+
+  IP addresses are not hashed, and node ids and addresses stay raw in
+  the `node_id` and `address` columns.
 
 ### Configuration knobs
 
@@ -246,8 +279,8 @@ in as their deployment grows.
   Set positive to prune non-log analytics rows older than N days.
   `job_log_entries` and `job_log_run_entries` are excluded regardless.
 - `HELION_ANALYTICS_PII_MODE` — `off` (default) or `hash_actor`.
-  Controls whether actor columns are written as raw strings or
-  SHA-256 hashes.
+  Controls whether identity values are written as raw strings or
+  SHA-256 hashes (which ones: see "Compromise semantics" above).
 - `HELION_ANALYTICS_PII_SALT` — per-install salt prepended to the
   SHA-256. Empty salt logs a WARN at boot; rotating mid-deployment
   breaks per-subject grouping across the rotation boundary
