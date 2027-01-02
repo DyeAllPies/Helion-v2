@@ -21,7 +21,9 @@
 # Prerequisites:
 #   - Docker + Docker Compose
 #   - Node.js + npm
-#   - Go (the version in go.mod), for the live-MinIO tests
+#   - Rust (cargo) and protoc, for the live-MinIO tests. Not needed on Windows
+#     (Git Bash): there they run in Docker through scripts/rust-docker-check.sh,
+#     since helion-node does not build natively
 #   - Dashboard dependencies installed:  cd dashboard && npm ci
 #   - Playwright browsers installed:  cd dashboard && npx playwright install chromium
 
@@ -67,8 +69,8 @@ log "Starting cluster..."
 #   - minio + minio-bootstrap — backs the feature-11 artifact store so
 #     HELION_ARTIFACTS_BACKEND=s3 (set in docker-compose.e2e.yml) has
 #     something to talk to, and the feature-11 live-S3 integration
-#     test (`go test ./internal/artifacts/ -run TestS3_LiveIntegration`
-#     with MINIO_TEST_* set) has a real endpoint.
+#     tests (`cargo test -p helion-artifacts --test s3_live -- --ignored`
+#     with MINIO_TEST_* set) have a real endpoint.
 mkdir -p "$ROOT_DIR/logs"
 COMPOSE_PROFILES=analytics,ml docker compose $COMPOSE_FILES up -d --build
 
@@ -131,19 +133,15 @@ done
 
 # ── 4. Run live-MinIO artifact-store integration tests ─────────────────────
 #
-# Feature 11's live-S3 path (internal/artifacts/s3.go + the Stager's
-# upload loop via internal/staging/) has excellent unit coverage but
-# never talks to a real MinIO in CI unless we point it there explicitly.
-# The --profile ml cluster has MinIO up on 127.0.0.1:9000 with the
-# `helion` bucket pre-created; export the MINIO_TEST_* env that the
-# Go tests look for and run them against it. Adds ~3 s to a full
-# e2e run.
+# The S3Store and the node's Stager upload have unit coverage against fakes
+# only; these ignored tests run them against the cluster's MinIO, which is up
+# on 127.0.0.1:9000 with the `helion` bucket pre-created. Export the
+# MINIO_TEST_* env the tests read. The first run also compiles both crates.
 #
 # Tests that run here:
-#   - TestS3_LiveIntegration  (internal/artifacts)
-#   - every TestLiveS3* test  (tests/integration: store round-trip,
-#                              VerifyStore probe, large object,
-#                              streaming verify, Stager upload)
+#   - crates/helion-artifacts/tests/s3_live.rs (store round-trips, the
+#     VerifyStore probe, a large object, streaming verify)
+#   - helion-node's live_s3 tests (the Stager's upload)
 
 log "Running live-MinIO artifact-store tests..."
 (
@@ -154,9 +152,19 @@ log "Running live-MinIO artifact-store tests..."
   export MINIO_TEST_SECRET=helion-dev-secret
   export MINIO_TEST_SSL=0
   export HELION_TEST_MINIO=1
-  go test -count=1 -timeout 60s \
-      -run '^(TestS3_LiveIntegration|TestLiveS3)' \
-      ./internal/artifacts/ ./tests/integration/
+  cargo_cmd=(cargo)
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      # helion-node needs Unix sockets. In MinIO's network namespace the
+      # endpoint above is the same address.
+      export HELION_RUST_DOCKER_ARGS="--network container:helion-minio -e MINIO_TEST_ENDPOINT -e MINIO_TEST_BUCKET -e MINIO_TEST_ACCESS -e MINIO_TEST_SECRET -e MINIO_TEST_SSL"
+      cargo_cmd=(bash scripts/rust-docker-check.sh)
+      ;;
+  esac
+  status=0
+  "${cargo_cmd[@]}" test --locked -p helion-artifacts --test s3_live -- --ignored || status=$?
+  "${cargo_cmd[@]}" test --locked -p helion-node live_s3 -- --ignored || status=$?
+  exit "$status"
 ) || EXIT_CODE=$?
 if [ "${EXIT_CODE:-0}" -ne 0 ]; then
   log "Live-MinIO artifact tests failed (exit $EXIT_CODE); continuing to Playwright so we get the full report."

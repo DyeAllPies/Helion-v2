@@ -1748,4 +1748,75 @@ mod tests {
             assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
         }
     }
+
+    /// Needs `MINIO_TEST_ENDPOINT`, `_BUCKET`, `_ACCESS`, `_SECRET` and
+    /// `_SSL`; `scripts/run-e2e.sh` sets them.
+    #[tokio::test]
+    #[ignore = "needs a live MinIO"]
+    async fn live_s3_stager_uploads_output_on_finalize() {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let endpoint = var("MINIO_TEST_ENDPOINT");
+        assert!(!endpoint.is_empty(), "MINIO_TEST_ENDPOINT is not set");
+        let bucket = var("MINIO_TEST_BUCKET");
+        let config = helion_artifacts::Config {
+            backend: "s3".into(),
+            local_path: String::new(),
+            s3_endpoint: endpoint,
+            s3_bucket: bucket.clone(),
+            s3_region: String::new(),
+            s3_access_key: var("MINIO_TEST_ACCESS"),
+            s3_secret_key: var("MINIO_TEST_SECRET"),
+            s3_use_ssl: var("MINIO_TEST_SSL") == "1",
+        };
+        let store: Arc<dyn Store> = Arc::from(helion_artifacts::open(&config).await.unwrap());
+        let work_dir = tempfile::tempdir().unwrap();
+        let stager = Stager::new(Arc::clone(&store), work_dir.path().to_path_buf(), false);
+
+        // Unique per run, so reruns do not see each other's objects.
+        let job_id = format!("stager-it-{}-{}", std::process::id(), uuid_like());
+        let failed_id = format!("{job_id}-fail");
+        let outputs = vec![binding("MODEL", "", "out/model.bin", "")];
+        let payload: &[u8] = b"live-stager-s3-artifact-bytes";
+
+        let prepared = stager.prepare(&job_id, "", &[], &outputs).await.unwrap();
+        put_file(&prepared.working_dir.join("out/model.bin"), payload);
+        let resolved = stager.finalize(prepared, true).await;
+
+        let failed = stager.prepare(&failed_id, "", &[], &outputs).await.unwrap();
+        put_file(&failed.working_dir.join("out/model.bin"), payload);
+        let skipped = stager.finalize(failed, false).await;
+
+        // Read and delete everything before asserting, so a failure leaves
+        // no object behind.
+        let uri = Uri(format!("s3://{bucket}/jobs/{job_id}/out/model.bin"));
+        let failed_uri = Uri(format!("s3://{bucket}/jobs/{failed_id}/out/model.bin"));
+        let mut got = Vec::new();
+        let read = match store.get(&uri).await {
+            Ok(mut src) => tokio::io::AsyncReadExt::read_to_end(&mut src, &mut got)
+                .await
+                .map_err(ArtifactError::from),
+            Err(e) => Err(e),
+        };
+        let failed_stat = store.stat(&failed_uri).await;
+        let _ = store.delete(&uri).await;
+        let _ = store.delete(&failed_uri).await;
+
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].uri, uri);
+        read.unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(resolved[0].size, payload.len() as u64);
+        assert_eq!(
+            resolved[0].sha256,
+            "12c8ca4b14a5f410a674894e1401d8cbc996834b6732989765d53821fac58bde",
+        );
+
+        assert!(skipped.unwrap().is_empty(), "a failed run reported outputs");
+        assert!(
+            matches!(failed_stat, Err(ArtifactError::NotFound)),
+            "a failed run uploaded to {}",
+            failed_uri.0
+        );
+    }
 }

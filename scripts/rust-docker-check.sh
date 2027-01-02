@@ -43,6 +43,10 @@
 #   ./scripts/rust-docker-check.sh clippy -p helion-api -- -D warnings
 #   ./scripts/rust-docker-check.sh test -p helion-persistence
 #
+# HELION_RUST_DOCKER_ARGS (empty by default) holds extra `docker run`
+# arguments, split on whitespace, e.g. '--gpus all' or '-e NAME'. The cargo
+# arguments are pasted into a shell command: keep them to simple words.
+#
 # With no args, runs build + clippy + test for the whole workspace: the
 # stages of test-rust-docker.sh, but cached, and with --keep-going (build,
 # clippy) and --no-fail-fast (test) so one run reports every crate. `cargo
@@ -146,7 +150,9 @@ SUMMARY
 )"
 
 echo "==> Running in Docker ($BASE_IMAGE), registry+git shared, target volume $TARGET_VOL"
+read -r -a EXTRA_ARGS <<< "${HELION_RUST_DOCKER_ARGS:-}"
 MSYS_NO_PATHCONV=1 docker run --rm \
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
   -v "$ROOT_DIR":/src \
   -v "$REGISTRY_VOL":/usr/local/cargo/registry \
   -v "$GIT_VOL":/usr/local/cargo/git \

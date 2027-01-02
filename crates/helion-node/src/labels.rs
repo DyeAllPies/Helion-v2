@@ -59,6 +59,17 @@ fn go_os(os: &str) -> &str {
 /// missing, no device, permission denied) means the label is simply
 /// omitted — mirrors `runNvidiaSmi`'s error handling.
 fn probe_gpu_model() -> Option<String> {
+    let text = query_gpu_names()?;
+    let line = text.lines().next()?.trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_string())
+    }
+}
+
+/// What `nvidia-smi` prints when asked for GPU names, one line per device.
+fn query_gpu_names() -> Option<String> {
     let output = Command::new("nvidia-smi")
         .args(["--query-gpu=name", "--format=csv,noheader"])
         .output()
@@ -66,13 +77,7 @@ fn probe_gpu_model() -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().next()?.trim();
-    if line.is_empty() {
-        None
-    } else {
-        Some(line.to_string())
-    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -116,5 +121,19 @@ mod tests {
         let labels = gather_node_labels();
         std::env::remove_var("HELION_LABEL_GPU");
         assert_eq!(labels.get("gpu").map(String::as_str), Some("none"));
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
+    fn real_gpu_model_name_has_no_control_bytes() {
+        let text = query_gpu_names().expect("nvidia-smi failed");
+        assert!(!text.trim().is_empty(), "nvidia-smi reported no GPU model");
+        for name in text.trim().lines().map(str::trim) {
+            assert!(!name.is_empty(), "blank model line in {text:?}");
+            assert!(
+                !name.chars().any(char::is_control),
+                "control byte in model name {name:?}"
+            );
+        }
     }
 }

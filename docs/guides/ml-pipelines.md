@@ -410,10 +410,10 @@ a triage reason:
 **Status:** code-complete on paper, **unverified on real GPU
 hardware.** Every unit test exercises either the CPU-path stub
 or a simulated `nvidia-smi`; the GitHub Actions runners have no
-GPU, so no CI run has ever touched a real device. A
-build-tag-gated harness under `tests/gpu/` exists for a local
-developer with CUDA to sanity-check the real path
-(`go test -tags=gpu ./tests/gpu/...`). Treat the design below as
+GPU, so no CI run has ever touched a real device.
+`scripts/test-gpu.sh` runs an ignored `real_gpu` test of
+`helion-node` for a developer with an NVIDIA GPU to sanity-check
+the real path. Treat the design below as
 "wired correctly" rather than "validated end-to-end."
 
 `resources.gpus` is a first-class scheduler dimension:

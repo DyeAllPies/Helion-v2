@@ -19,10 +19,11 @@ pieces fit together.
 ## Running
 
 ```bash
-# From the repo root — runs only the gpu-tagged tests, nothing else.
+# From the repo root: runs helion-node's Rust `real_gpu` test
+# (crates/helion-node/src/labels.rs), not the Go tests in this directory.
 ./scripts/test-gpu.sh
 
-# Or directly:
+# The Go tests in this directory:
 go test -tags gpu -count=1 ./tests/gpu/...
 ```
 
@@ -30,7 +31,9 @@ Prerequisites:
 
 - A host with at least one NVIDIA GPU.
 - `nvidia-smi` on `$PATH` (ships with the NVIDIA driver).
-- Go 1.21+.
+- For the Go tests: Go 1.21+.
+- For `scripts/test-gpu.sh`: Rust (cargo) and protoc, or on Windows Docker
+  with GPU support.
 
 No CUDA toolkit required — these tests don't compile CUDA code, they
 just verify the coordinator + node + runtime plumbing produces the
