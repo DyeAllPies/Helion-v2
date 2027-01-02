@@ -2,17 +2,16 @@
 > **Scope:** Rust runtime — cgroup v2, seccomp, Unix-socket IPC protocol.
 > **Depth:** reference
 
-# Helion Rust Runtime (`runtime-rust/`)
+# Helion Rust Runtime (`crates/helion-runtime/`)
 
 The Rust runtime is the hardened job-execution backend for the Helion node
 agent. It runs as its own long-lived process next to the node agent,
 listens on a Unix domain socket, and executes jobs inside a cgroup v2 scope
-with a seccomp-bpf syscall allowlist applied to the child.
+where one can be made, with a seccomp-bpf syscall allowlist applied to the
+child.
 
 The shipped node images run the Rust node agent (`crates/helion-node`), which
-always uses this runtime. The Go node agent, whose source is still in the tree,
-defaults to the Go runtime (`internal/runtime/go_runtime.go`) and uses this one
-only when asked to.
+always uses this runtime.
 
 ---
 
@@ -25,32 +24,33 @@ only when asked to.
                                               └─► child process
 ```
 
-The Go node agent chooses a runtime at startup from two env vars:
+`helion-node` takes `--runtime-socket` (default `/run/helion/runtime.sock`; the
+runtime's `--socket` has the same default). The node image's entrypoint
+([entrypoint-node-full-rust.sh](../../scripts/entrypoint-node-full-rust.sh))
+reads `HELION_RUNTIME_SOCKET` and passes it to both. Neither binary reads
+`HELION_RUNTIME_SOCKET` itself.
 
-| Env var                   | Values          | Effect                          |
-| ------------------------- | --------------- | ------------------------------- |
-| `HELION_RUNTIME`          | `go` \| `rust`  | Selects implementation          |
-| `HELION_RUNTIME_SOCKET`   | path            | UDS path when `rust` selected   |
-
-When `rust` is selected, [rust_client.go](../../internal/runtime/rust_client.go)
-dials the socket once per job, writes a `RunRequest` frame, and blocks on
-the `RunResponse`.
+The node agent's client
+([runtime_client.rs](../../crates/helion-node/src/runtime_client.rs)) opens one
+connection per request, writes a `RunRequest` or `CancelRequest` frame and
+reads the one response.
 
 ---
 
 ## 2. Source layout
 
 ```
-runtime-rust/
+crates/helion-runtime/
 ├── Cargo.toml
-├── build.rs              # prost_build — compiles ../proto/runtime.proto
+├── build.rs              # prost_build — compiles ../../proto/runtime.proto
 └── src/
-    ├── main.rs           # socket accept loop, signal handling
+    ├── main.rs           # socket accept loop and peer check
     ├── ipc.rs            # frame I/O + message dispatch
     ├── proto.rs          # include! of prost-generated types
-    ├── executor.rs       # fork/exec, timeout, cancel, kill-reason
+    ├── executor.rs       # spawn, timeout, cancel, kill reason
     ├── cgroups.rs        # cgroup v2 scope lifecycle (Linux only)
-    └── seccomp_filter.rs # static syscall allowlist
+    ├── sandbox.rs        # Landlock, non-dumpable, peer check (Linux only)
+    └── seccomp_filter.rs # syscall allowlist and refusal filters (Linux only)
 ```
 
 Generated proto types land in `$OUT_DIR/helion.rs` and are re-exported via
@@ -60,10 +60,10 @@ Generated proto types land in `$OUT_DIR/helion.rs` and are re-exported via
 
 ## 3. Wire protocol
 
-Defined in [proto/runtime.proto](../../proto/runtime.proto). The Go and Rust
-sides both target proto3 wire encoding; the Go side hand-rolls it with
-`google.golang.org/protobuf/encoding/protowire` to avoid the protoc codegen
-dependency.
+Defined in [proto/runtime.proto](../../proto/runtime.proto). The runtime and
+the node agent each generate the types from it with prost-build
+([runtime build.rs](../../crates/helion-runtime/build.rs),
+[node build.rs](../../crates/helion-node/build.rs)).
 
 Frame:
 
@@ -72,31 +72,44 @@ Frame:
 ```
 
 Message types: `1=RunRequest 2=RunResponse 3=CancelRequest 4=CancelResponse`.
+A connection carries one request and one response. A reader refuses a payload
+over 64 MiB.
 
 ### `RunRequest` fields
 
 | # | Name              | Notes                                              |
 |---|-------------------|----------------------------------------------------|
-| 1 | `job_id`          | Runtime-opaque identifier; echoed in the response  |
-| 2 | `command`         | Absolute path recommended                          |
+| 1 | `job_id`          | Runtime-opaque identifier; echoed in the response; also names the cancel target and the cgroup |
+| 2 | `command`         | A bare name (no `/`) is looked up on the runtime's own `PATH` unless the job's `env` sets `PATH` (`resolve_program`) |
 | 3 | `args`            | Repeated                                           |
 | 4 | `env`             | Child env is cleared first, then this map applied  |
-| 5 | `timeout_seconds` | Wall-clock; `0` → 30 min default                   |
+| 5 | `timeout_seconds` | Wall-clock; `0` or less → 30 min default; ignored when `is_service` is set |
 | 6 | `limits`          | `ResourceLimits` sub-message (cgroup v2)           |
-| 7 | `working_dir`     | Child is `chdir`'d here before exec; empty = agent cwd |
+| 7 | `working_dir`     | Child is `chdir`'d here before exec; empty = the child inherits the runtime's working directory |
+| 8 | `is_service`      | Long-running service job: no timeout; it ends by itself or by cancel |
 
-Field 7 is populated by the staging layer
-([internal/staging](../../internal/staging/staging.go)) with a per-job
-directory so the child process cannot see another job's inputs.
+The node's staging layer
+([staging.rs](../../crates/helion-node/src/staging.rs)) fills field 7 with a
+per-job directory for a job that declares inputs, outputs or a `working_dir`.
+Under the default work root (`helion-jobs` under the OS temp directory) the
+directory does **not** hide one job's files from another: every job may read
+and write `/tmp`, `/var/tmp` and `/dev/shm`. See
+[security/runtime.md](../security/runtime.md).
 
 ### `RunResponse.kill_reason`
 
 Free-form string, one of:
 
-- `""`       — normal exit (code in `exit_code`)
-- `Timeout`  — wall-clock timeout fired, child was SIGKILLed
+- `""`       — normal exit (code in `exit_code`), or a cancelled job, or a job
+  ended by a signal that the values below do not cover (`exit_code` is then -1)
+- `Timeout`  — wall-clock timeout fired, child was SIGKILLed; wins over the
+  other two
 - `OOMKilled` — cgroup memory event observed (`cgroups::was_oom_killed()`)
-- `Seccomp`  — child received SIGSYS (filter default-action)
+- `Seccomp`  — the job's main process got SIGSYS (filter default-action); a
+  child it started that is killed this way does not set it
+
+`error` is set, with exit code -1, when the job was not started or the wait
+failed.
 
 ---
 
@@ -146,11 +159,21 @@ Compiled once per job, installed in the child via `Command::pre_exec` —
 after fork, before exec, at a point where only async-signal-safe syscalls
 (`prctl`) are allowed.
 
-Allowlist is currently **static** and covers basic I/O, memory management,
-and process teardown. Jobs that need unusual syscalls (GPU ioctls, raw
-sockets, perf counters) will be killed with `kill_reason="Seccomp"`. Making
-the filter configurable per-job is expected to land alongside the ML
-pipeline GPU work.
+There are three filters:
+
+- the allowlist, which kills the process on an unlisted call;
+- one that makes `statfs`, `getxattr` and `lgetxattr` return `EOPNOTSUPP`;
+- one that makes `prlimit64` with a non-zero pid return `EPERM`.
+
+The allowlist is **static** and covers file I/O, memory, threads, signals,
+process control and basic sockets. An unlisted call such as `ptrace`,
+`perf_event_open`, `bpf` or `mount` kills the process. `ioctl` and `socket`
+are allowed with no argument check, so this filter does not kill a job for GPU
+ioctls or raw sockets. There is no per-job profile.
+
+`HELION_RUNTIME_SECCOMP=off` (also `0` or `disabled`, any case) on the
+runtime's environment drops all three filters for every job. A filter that
+fails to build refuses the job.
 
 Ordinary shell jobs also need these calls, each added from a trace taken in
 the Debian 12 dev container:
@@ -182,13 +205,17 @@ CI is the first reading.
   agent's staging layer. The runtime receives only the final `working_dir` + env
   and has no awareness of artifact URIs. This keeps the hot path small
   and means artifact backends can change without touching Rust.
-- **Command allowlist**. Enforced upstream in GoRuntime
-  (`HELION_ALLOWED_COMMANDS`) and is not currently mirrored on the Rust
-  path. The Rust binary trusts its caller (the node agent on the same
-  host, over a UDS).
-- **Output size limits**. stdout/stderr are captured fully into memory
-  before being returned — a pathological job can OOM the node agent. Both
-  runtimes share this behaviour; capping is a future hardening task.
+- **Command allowlist**. The runtime has none, and the node image refuses to
+  start with `HELION_ALLOWED_COMMANDS` set. On Linux the runtime drops any
+  connection that is not from its parent process under the same uid (unless
+  `HELION_RUNTIME_SANDBOX=off`), and runs whatever command that caller sends.
+- **Output size limits**. stdout and stderr are held whole in the runtime's
+  memory, so a large output can exhaust it. The node agent refuses a response
+  over the 64 MiB frame limit, so such a job is reported as a dispatch failure
+  without its output. Capping is a future hardening task.
+- **Network isolation**. The Landlock ruleset has no TCP or UDP rule. What the
+  sandbox does cover is in [security/runtime.md](../security/runtime.md)
+  section 6.
 
 ---
 
@@ -206,53 +233,59 @@ The release binary lives at `target/release/helion-runtime`.
 `Dockerfile.node-full-rust` and `Dockerfile.node-python` build it into the same
 image as the Rust node agent.
 
-Run standalone:
+Run the runtime with a node agent, for development only:
 
 ```bash
-HELION_RUNTIME_SOCKET=/tmp/helion-runtime.sock \
-  ./target/release/helion-runtime
+sh -c './target/release/helion-runtime --socket "$HOME/.helion/runtime.sock" &
+  exec env HELION_ALLOW_PLAINTEXT_DISPATCH=1 ./target/release/helion-node \
+    --node-id node-1 --listen 127.0.0.1:9100 --runtime-socket "$HOME/.helion/runtime.sock"'
 ```
 
-Point a node agent at it:
+Keep the socket out of `/tmp`, `/var/tmp` and `/dev`: a job can reach those
+(placement rules in [security/runtime.md](../security/runtime.md) section 6).
+`exec` leaves the node as the runtime's parent, which the peer check requires.
+With no coordinator the node refuses to start unless
+`HELION_ALLOW_PLAINTEXT_DISPATCH=1`, and its listener is then unauthenticated,
+hence the loopback `--listen`. The runtime keeps running after the node stops,
+because the shell started it in the background. This command block has not
+been run.
 
-```bash
-HELION_RUNTIME=rust \
-HELION_RUNTIME_SOCKET=/tmp/helion-runtime.sock \
-  ./helion-node ...
-```
+To run the runtime on its own for another client, set
+`HELION_RUNTIME_SANDBOX=off`, which lifts the peer check and also runs jobs
+with no filesystem sandbox; for development only.
 
 ---
 
 ## 6. Non-Linux behaviour
 
-The executor compiles on macOS/Windows so `cargo test` runs in CI on
-every platform. cgroup + seccomp paths are gated behind
-`#[cfg(target_os = "linux")]`; on other platforms the runtime falls back
-to plain subprocess execution (equivalent to GoRuntime): as there, a job
-that asks for limits (section 4.1) is refused unless
-`HELION_RUNTIME_LIMITS=best-effort`. Do not ship the
-Rust runtime to non-Linux production nodes — the isolation guarantees
-simply aren't there.
+The runtime is Unix only. cgroup, Landlock, seccomp and the peer check are
+gated behind `#[cfg(target_os = "linux")]`; elsewhere the code falls back
+to plain subprocess execution, and a job that asks for limits (section 4.1)
+is refused unless `HELION_RUNTIME_LIMITS=best-effort`. No CI job builds it off
+Linux. Do not ship the Rust runtime to non-Linux production nodes — the
+isolation guarantees simply aren't there.
 
 ---
 
 ## 7. Integration points you need to keep in sync
 
-When changing `proto/runtime.proto` you must update **three** places:
+When changing `proto/runtime.proto` you must check **three** places:
 
 1. The proto file itself.
-2. `internal/runtime/ipc.go` — hand-rolled protowire encoder/decoder.
-   Field numbers must match 1:1.
-3. Rust side regenerates automatically via `build.rs`, but callers
-   (`executor.rs`, `ipc.rs`) must consume any new fields.
+2. The two Rust builds regenerate the types through their `build.rs`, but the
+   users must consume any new fields: in the runtime `executor.rs` and
+   `ipc.rs`; in the node `server.rs` and `runtime_client.rs`.
+3. The runtime's `ipc.rs` states that its frame format and message types must
+   match [internal/runtime/ipc.go](../../internal/runtime/ipc.go), the Go node
+   agent's side, whose source is still in the tree. That file encodes the
+   messages by hand, so a field the Go agent sends or reads also needs its
+   encoder or decoder there, with the same field number.
 
 Matching tests:
 
-- [internal/runtime/ipc_test.go](../../internal/runtime/ipc_test.go) —
-  `TestEncodeRunRequest*` asserts the encoder emits each field.
-- [runtime-rust/src/executor.rs](../../runtime-rust/src/executor.rs) —
-  unit tests under `#[cfg(test)]` cover each observable effect
-  (env, timeout, working_dir, cancel, seccomp kill reason).
+- [crates/helion-runtime/src/executor.rs](../../crates/helion-runtime/src/executor.rs) —
+  unit tests under `#[cfg(test)]` for env, timeout, working_dir, cancel,
+  sandbox and limits.
 
 ---
 
@@ -260,9 +293,9 @@ Matching tests:
 
 These are known gaps, not bugs — documenting so they aren't rediscovered.
 
-- **Per-job seccomp profiles.** Needed before GPU jobs (Feature 10).
+- **Per-job seccomp profiles.** The only switch today is runtime-wide.
 - **Bounded output capture.** A single `sh -c 'yes | head -c 10G'` will
-  currently OOM both runtimes.
+  currently exhaust the runtime's memory.
 - **`node_selector` visibility.** Scheduling is upstream; the runtime
   doesn't need it today, but a future self-attestation flow might.
 - **Structured job metadata.** Adding workflow/trace IDs to `RunRequest`
