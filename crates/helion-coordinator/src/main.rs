@@ -475,8 +475,7 @@ async fn main() -> Result<()> {
     // ── Audit log ─────────────────────────────────────────────────────
     let audit_store = Arc::new(Store::open(db_root.join("audit")).context("open audit store")?);
     let audit = Arc::new(
-        AuditLogger::new(audit_store.clone(), cfg.audit_ttl)
-            .with_signer(audit_signer.clone()),
+        AuditLogger::new(audit_store.clone(), cfg.audit_ttl).with_signer(audit_signer.clone()),
     );
     if cfg.audit_ttl.is_none() {
         tracing::info!("HELION_AUDIT_TTL=0: audit events never expire");

@@ -556,8 +556,7 @@ async fn verify_audit(
     };
 
     // The check reads the whole log, so it runs off the async workers.
-    let checked =
-        tokio::task::spawn_blocking(move || audit.verify_audit_log(allow_unsigned)).await;
+    let checked = tokio::task::spawn_blocking(move || audit.verify_audit_log(allow_unsigned)).await;
     let report = match checked {
         Ok(Ok(report)) => report,
         Ok(Err(err)) => {

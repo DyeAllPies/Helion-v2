@@ -1052,8 +1052,7 @@ impl DispatchLoop {
         // one in between is counted twice for one pass, never zero times.
         let mut holding = non_terminal.clone();
         holding.extend(self.jobs.running_services());
-        self.scheduler
-            .set_node_usage(compute_node_usage(&holding));
+        self.scheduler.set_node_usage(compute_node_usage(&holding));
         let mut in_flight = helion_scheduler::backend::count_in_flight(&non_terminal);
         // Lost jobs that still hold a slot, read after the snapshot above: a
         // job going Lost in between is counted twice for one pass, never zero

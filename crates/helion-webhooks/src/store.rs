@@ -204,8 +204,8 @@ impl WebhookStore {
                 id: record.id.clone(),
                 source,
             })?;
-        record.secret = String::from_utf8(plain)
-            .map_err(|_| WebhookError::SecretNotUtf8(record.id.clone()))?;
+        record.secret =
+            String::from_utf8(plain).map_err(|_| WebhookError::SecretNotUtf8(record.id.clone()))?;
         Ok(record_to_webhook(record))
     }
 

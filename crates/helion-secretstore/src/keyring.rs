@@ -211,8 +211,8 @@ impl KeyRing {
         };
         let mut dek = gcm_open(&kek, &env.wrapped_dek_nonce, &env.wrapped_dek, &[])
             .map_err(|_| Error::EnvelopeCorrupt)?;
-        let plaintext = gcm_open(&dek, &env.nonce, &env.ciphertext, aad)
-            .map_err(|_| Error::EnvelopeCorrupt);
+        let plaintext =
+            gcm_open(&dek, &env.nonce, &env.ciphertext, aad).map_err(|_| Error::EnvelopeCorrupt);
         dek.fill(0);
         plaintext
     }
