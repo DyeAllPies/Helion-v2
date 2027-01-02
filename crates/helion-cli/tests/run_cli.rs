@@ -5,7 +5,9 @@ mod common;
 
 use std::collections::HashSet;
 
-use common::{coordinator_tls, new_ca, recording_router, serve_http, serve_tls, server, Fake};
+use common::{
+    coordinator_tls, new_ca, recording_router, serve_http, serve_tls, server, tls12_only, Fake,
+};
 use common::{issued_reply, JOB_REPLY};
 use helion_cli::run::generate_id;
 
@@ -238,6 +240,20 @@ async fn https_with_helion_ca_file_submits() {
     fake.file("/ca.pem", ca.cert_pem().as_bytes());
     let out = fake.run(&["echo"]).await;
     assert_eq!(out.code, 0, "{}", out.stderr);
+}
+
+#[tokio::test]
+async fn helion_run_refuses_a_tls12_server() {
+    let ca = new_ca();
+    let (router, seen) = recording_router(201, &[], JOB_REPLY);
+    let url = serve_tls(router, tls12_only(&ca)).await;
+    let mut fake = at(&url);
+    fake.env.insert("HELION_CA_FILE", "/ca.pem".into());
+    fake.file("/ca.pem", ca.cert_pem().as_bytes());
+    let out = fake.run(&["echo"]).await;
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(out.stderr.contains("ProtocolVersion"), "{}", out.stderr);
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

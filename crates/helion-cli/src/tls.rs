@@ -1,20 +1,21 @@
 //! The TLS client both programs use, composed from `helion-pqcrypto`'s public
 //! pieces: hybrid key exchange and the ML-DSA co-signature rule, as on the
-//! other Rust TLS paths. `outbound::client_config_for_ca` is not used because
+//! other Rust TLS paths. Both offer TLS 1.3 only, as every link of Helion's own
+//! does. `outbound::client_config_for_ca` is not used because
 //! it takes exactly one CA certificate and always enables TLS 1.2.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use helion_pqcrypto::cosign_tls::{self, CosignPolicy};
-use helion_pqcrypto::outbound::outbound_provider_for;
+use helion_pqcrypto::outbound::{outbound_provider_for, own_link_client_builder};
 use helion_pqcrypto::paramset::{PqcKem, PqcParams};
 use helion_pqcrypto::strict::parse_pqc_required;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme, SupportedProtocolVersion};
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 
 const NO_CERTS: &str = "no certs parsed from CA PEM";
 const MALFORMED: &str = "malformed PEM block in CA PEM";
@@ -72,7 +73,6 @@ pub struct ClientSpec {
     pub ca_pem: Option<Vec<u8>>,
     pub insecure_skip_verify: bool,
     pub pqc: Pqc,
-    pub versions: &'static [&'static SupportedProtocolVersion],
     /// The one proxy to use; `None` connects directly.
     pub proxy: Option<EnvProxy>,
     /// Limit on connecting, the TLS handshake included.
@@ -120,9 +120,7 @@ pub fn new_client(spec: &ClientSpec) -> Result<reqwest::Client, String> {
 
 fn tls_config(spec: &ClientSpec) -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(outbound_provider_for(spec.pqc.kem, spec.pqc.required));
-    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(spec.versions)
-        .map_err(|e| e.to_string())?;
+    let builder = own_link_client_builder(provider.clone()).map_err(|e| e.to_string())?;
     let mut config = if spec.insecure_skip_verify {
         builder
             .dangerous()

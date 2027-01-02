@@ -255,7 +255,6 @@ fn spec(ca_pem: Option<&[u8]>, insecure_skip_verify: bool) -> ClientSpec {
             kem: PqcKem::MlKem768,
             required: false,
         },
-        versions: rustls::DEFAULT_VERSIONS,
         proxy: None,
         connect_timeout: None,
         user_agent: "test".into(),

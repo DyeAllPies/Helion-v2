@@ -9,15 +9,11 @@ use std::path::Path;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
-use rustls::SupportedProtocolVersion;
 use serde::{Deserialize, Serialize};
 
 use crate::flags::{self, FlagError, Flags};
 use crate::tls::{user_agent, ClientSpec, Pqc};
 use crate::{decode_first, error_chain, Deps};
-
-/// The coordinator's REST listener speaks TLS 1.3 only.
-static VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 #[derive(Serialize)]
 struct IssueRequest<'a> {
@@ -170,7 +166,6 @@ async fn issue(flags: &Flags, deps: &mut Deps<'_>) -> Result<(), Failure> {
         ca_pem,
         insecure_skip_verify: flags.insecure_skip_verify,
         pqc,
-        versions: VERSIONS,
         proxy: None,
         connect_timeout: None,
         user_agent: user_agent("issue-op-cert"),

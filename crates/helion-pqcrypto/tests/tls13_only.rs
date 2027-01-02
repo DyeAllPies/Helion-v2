@@ -295,7 +295,8 @@ const PLAIN_TLS_FORMS: &[&str] = &[
     "DEFAULT_VERSIONS",
 ];
 
-/// Third-party clients (not Helion's own links) keep TLS 1.2 on purpose.
+/// Third-party clients (not Helion's own links) keep TLS 1.2 on purpose. The
+/// one builder there for Helion's own links is fixed to TLS 1.3.
 const ALLOWED: &str = "helion-pqcrypto/src/outbound.rs";
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -97,7 +97,6 @@ async fn submit(args: &[OsString], deps: &mut Deps<'_>) -> Result<String, String
         ca_pem,
         insecure_skip_verify: false,
         pqc,
-        versions: rustls::DEFAULT_VERSIONS,
         proxy,
         connect_timeout: Some(CONNECT_TIMEOUT),
         user_agent: user_agent("run"),

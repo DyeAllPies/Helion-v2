@@ -99,6 +99,16 @@ pub fn client_config(pqc_required: bool) -> Result<rustls::ClientConfig> {
     client_config_with_roots(pqc_required, roots)
 }
 
+/// A client config builder over `provider` that offers TLS 1.3 only. Unlike
+/// the rest of this file, it is for Helion's own links, not third parties. The
+/// caller adds the server verification, client auth and ALPN.
+pub fn own_link_client_builder(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>> {
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(crate::ca::TLS13_ONLY)?)
+}
+
 /// The one CA certificate in `raw`, re-encoded from its DER alone, so text
 /// around or inside the block (a pasted key among it) is never stored. `raw`
 /// must hold exactly one `CERTIFICATE` block, within [`MAX_CA_PEM_BYTES`],
