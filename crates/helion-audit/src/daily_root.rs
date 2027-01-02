@@ -12,6 +12,7 @@
 //! events themselves use.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -615,33 +616,64 @@ fn next_run_after(now: OffsetDateTime) -> OffsetDateTime {
     }
 }
 
+/// How long the loop sleeps after a pass that ended at `now`.
+fn wait_after(now: OffsetDateTime, failed: bool) -> Duration {
+    let mut wait = (next_run_after(now) - now).unsigned_abs();
+    if failed {
+        wait = wait.min(RETRY_AFTER);
+    }
+    wait
+}
+
 /// Writes the missing daily roots at start, then [`SETTLE_DELAY`] after each UTC
 /// midnight, until `shutdown` resolves. The start-up pass catches up days the
 /// coordinator was not running to close. Days are filled oldest first, and only
 /// those newer than the newest root (see
 /// [`Logger::write_missing_daily_roots`]). A failed pass is retried after
-/// [`RETRY_AFTER`], or at the next scheduled run if that is sooner.
+/// [`RETRY_AFTER`], or at the next scheduled run if that is sooner. Each pass
+/// reads the whole audit log, so it runs on a blocking thread.
 pub async fn run_daily_root_loop(
-    logger: &Logger,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    logger: &Arc<Logger>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
+    let logger = Arc::clone(logger);
+    let pass = move || {
+        logger
+            .write_missing_daily_roots(OffsetDateTime::now_utc())
+            .map(drop)
+    };
+    run_passes(pass, shutdown).await;
+}
+
+/// The schedule of [`run_daily_root_loop`] around any `pass`. `shutdown` also
+/// ends the wait for a pass in progress; that pass is left to finish on its
+/// blocking thread.
+async fn run_passes<F>(pass: F, mut shutdown: tokio::sync::oneshot::Receiver<()>)
+where
+    F: Fn() -> Result<()> + Send + Sync + 'static,
+{
+    let pass = Arc::new(pass);
     loop {
-        let failed = match logger.write_missing_daily_roots(OffsetDateTime::now_utc()) {
-            Ok(_) => false,
+        let run = Arc::clone(&pass);
+        let task = tokio::task::spawn_blocking(move || run());
+        let joined = tokio::select! {
+            joined = task => joined,
+            _ = &mut shutdown => return,
+        };
+        let failed = match joined {
+            Ok(Ok(())) => false,
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "audit daily root computation failed");
+                true
+            }
             Err(err) => {
                 tracing::error!(error = %err, "audit daily root computation failed");
                 true
             }
         };
 
-        let now = OffsetDateTime::now_utc();
-        let mut wait = (next_run_after(now) - now).unsigned_abs();
-        if failed {
-            wait = wait.min(RETRY_AFTER);
-        }
-
         tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
+            _ = tokio::time::sleep(wait_after(OffsetDateTime::now_utc(), failed)) => {}
             _ = &mut shutdown => return,
         }
     }
@@ -649,10 +681,15 @@ pub async fn run_daily_root_loop(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use helion_persistence::Store;
-    use time::macros::date;
+    use helion_pqcrypto::paramset::PqcDsa;
+    use time::macros::{date, datetime};
+
+    use crate::event::Event;
+    use crate::event_type::EventType;
+    use crate::signing::AuditSigner;
 
     use super::*;
 
@@ -773,5 +810,283 @@ mod tests {
         let day = date!(2026 - 1 - 5);
         assert_eq!(format_day(day), "2026-01-05");
         assert_eq!(parse_day("2026-01-05").unwrap(), day);
+    }
+
+    /// Stores an event stamped `at`, under the key the logger would give it.
+    fn put_event(logger: &Logger, at: OffsetDateTime, id: &str) -> Event {
+        let event = Event {
+            id: id.to_string(),
+            timestamp: at.unix_timestamp_nanos() as i64,
+            event_type: EventType::JobSubmit,
+            actor: "actor".to_string(),
+            principal: None,
+            principal_kind: None,
+            details: serde_json::Value::Null,
+        };
+        store_event(logger, &event);
+        event
+    }
+
+    fn store_event(logger: &Logger, event: &Event) {
+        let key = helion_persistence::audit_key(event.timestamp, &event.id);
+        logger
+            .store()
+            .put_raw(&key, &serde_json::to_vec(event).unwrap())
+            .unwrap();
+    }
+
+    fn delete_event(logger: &Logger, event: &Event) {
+        let key = helion_persistence::audit_key(event.timestamp, &event.id);
+        logger.store().delete(&key).unwrap();
+    }
+
+    fn dates(roots: &[DailyRoot]) -> Vec<&str> {
+        roots.iter().map(|dr| dr.date.as_str()).collect()
+    }
+
+    /// Three events on each of 2026-01-05, -06 and -07, with the three roots
+    /// written on the 8th. Returns the events day by day.
+    fn three_rooted_days(logger: &Logger) -> Vec<Vec<Event>> {
+        let events = [5, 6, 7]
+            .into_iter()
+            .map(|d| {
+                let midnight = date!(2026 - 1 - 1)
+                    .replace_day(d)
+                    .unwrap()
+                    .midnight()
+                    .assume_utc();
+                (1..=3)
+                    .map(|h| {
+                        put_event(
+                            logger,
+                            midnight + TimeDuration::hours(h),
+                            &format!("{d}-{h}"),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let written = logger
+            .write_missing_daily_roots(datetime!(2026-01-08 12:00 UTC))
+            .unwrap();
+        assert_eq!(dates(&written), ["2026-01-05", "2026-01-06", "2026-01-07"]);
+        events
+    }
+
+    #[test]
+    fn missed_days_are_filled_oldest_first_and_marked_late() {
+        let (_dir, logger) = open_temp();
+        for at in [
+            datetime!(2026-01-05 10:00 UTC),
+            datetime!(2026-01-06 10:00 UTC),
+            datetime!(2026-01-07 10:00 UTC),
+        ] {
+            put_event(&logger, at, &at.day().to_string());
+        }
+        let now = datetime!(2026-01-09 12:00 UTC);
+
+        logger.write_missing_daily_roots(now).unwrap();
+
+        let roots = logger.all_daily_roots().unwrap();
+        assert_eq!(
+            dates(&roots),
+            ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"]
+        );
+        let indexes: Vec<usize> = roots.iter().map(|dr| dr.chain_index).collect();
+        assert_eq!(indexes, [0, 1, 2, 3]);
+        let late = Some(now.unix_timestamp_nanos() as i64);
+        assert!(roots.iter().all(|dr| dr.late_written_at == late));
+        assert!(logger.verify_root_chain(true).unwrap().valid);
+    }
+
+    #[test]
+    fn day_older_than_the_newest_root_is_not_filled() {
+        let (_dir, logger) = open_temp();
+        put_event(&logger, datetime!(2026-01-05 10:00 UTC), "a");
+        put_event(&logger, datetime!(2026-01-06 10:00 UTC), "b");
+        logger
+            .compute_daily_root(datetime!(2026-01-06 00:00 UTC))
+            .unwrap();
+        let key = daily_root_key("2026-01-06");
+        let before = logger.store().get_raw(&key).unwrap();
+
+        let written = logger
+            .write_missing_daily_roots(datetime!(2026-01-08 12:00 UTC))
+            .unwrap();
+
+        assert_eq!(dates(&written), ["2026-01-07"]);
+        assert_eq!(
+            dates(&logger.all_daily_roots().unwrap()),
+            ["2026-01-06", "2026-01-07"]
+        );
+        assert_eq!(logger.store().get_raw(&key).unwrap(), before);
+    }
+
+    #[test]
+    fn undecodable_root_record_is_not_overwritten() {
+        let (_dir, logger) = open_temp();
+        logger
+            .compute_daily_root(datetime!(2026-01-05 00:00 UTC))
+            .unwrap();
+        let key = daily_root_key("2026-01-06");
+        logger.store().put_raw(&key, b"not a root").unwrap();
+        put_event(&logger, datetime!(2026-01-06 10:00 UTC), "a");
+
+        let written = logger
+            .write_missing_daily_roots(datetime!(2026-01-07 12:00 UTC))
+            .unwrap();
+
+        assert_eq!(logger.store().get_raw(&key).unwrap(), b"not a root");
+        assert!(written.is_empty(), "{written:?}");
+    }
+
+    #[test]
+    fn day_still_settling_is_not_written() {
+        let (_dir, logger) = open_temp();
+        put_event(&logger, datetime!(2026-01-05 10:00 UTC), "a");
+        put_event(&logger, datetime!(2026-01-06 10:00 UTC), "b");
+
+        let written = logger
+            .write_missing_daily_roots(datetime!(2026-01-07 00:00:30 UTC))
+            .unwrap();
+
+        assert_eq!(dates(&written), ["2026-01-05"]);
+    }
+
+    #[test]
+    fn editing_or_removing_the_late_mark_fails_signature_verification() {
+        let (_dir, logger) = open_temp();
+        let signer = AuditSigner::generate(PqcDsa::MlDsa65).unwrap();
+        let keys = signer.public_keys().clone();
+        let logger = logger.with_signer(Some(Arc::new(signer)));
+        let root = logger
+            .compute_daily_root_at(
+                datetime!(2026-01-05 00:00 UTC),
+                datetime!(2026-01-08 12:00 UTC),
+            )
+            .unwrap();
+        let at = root.late_written_at.expect("written late");
+        assert!(logger.verify_signed_roots(&keys, true).unwrap().valid);
+
+        for mark in [Some(at - 1), None] {
+            let mut edited = root.clone();
+            edited.late_written_at = mark;
+            let data = serde_json::to_vec(&edited).unwrap();
+            logger
+                .store()
+                .put_raw(&daily_root_key(&edited.date), &data)
+                .unwrap();
+
+            let res = logger.verify_signed_roots(&keys, true).unwrap();
+            assert!(!res.valid, "mark {mark:?}: {res:?}");
+            assert!(res.reason.unwrap().contains("signature does not verify"));
+        }
+    }
+
+    #[test]
+    fn audit_log_of_several_clean_days_verifies() {
+        let (_dir, logger) = open_temp();
+        three_rooted_days(&logger);
+
+        let report = logger.verify_audit_log(false).unwrap();
+
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.days_checked, 3);
+        assert!(report.expired_days.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn audit_log_with_an_edited_event_fails() {
+        let (_dir, logger) = open_temp();
+        let mut event = three_rooted_days(&logger)[1][0].clone();
+        event.actor = "someone else".to_string();
+        store_event(&logger, &event);
+
+        let report = logger.verify_audit_log(false).unwrap();
+
+        assert!(!report.valid, "{report:?}");
+        assert_eq!(report.broken_at.as_deref(), Some("2026-01-06"));
+        assert!(report.reason.unwrap().contains("events do not match"));
+    }
+
+    #[test]
+    fn audit_log_with_a_copied_last_event_fails() {
+        let (_dir, logger) = open_temp();
+        let last = three_rooted_days(&logger)[1][2].clone();
+        // The same bytes under a second key; three leaves and that copy hash to
+        // the same Merkle root.
+        let key = helion_persistence::audit_key(last.timestamp, "copy");
+        logger
+            .store()
+            .put_raw(&key, &serde_json::to_vec(&last).unwrap())
+            .unwrap();
+
+        let report = logger.verify_audit_log(false).unwrap();
+
+        assert!(!report.valid, "{report:?}");
+        assert_eq!(report.broken_at.as_deref(), Some("2026-01-06"));
+    }
+
+    #[test]
+    fn audit_log_with_a_deleted_middle_root_fails() {
+        let (_dir, logger) = open_temp();
+        three_rooted_days(&logger);
+        logger
+            .store()
+            .delete(&daily_root_key("2026-01-06"))
+            .unwrap();
+
+        let report = logger.verify_audit_log(false).unwrap();
+
+        assert!(!report.valid, "{report:?}");
+        assert_eq!(report.broken_at.as_deref(), Some("2026-01-07"));
+    }
+
+    #[test]
+    fn missing_event_is_accepted_only_where_it_may_have_expired() {
+        let (_dir, logger) = open_temp();
+        let events = three_rooted_days(&logger);
+        delete_event(&logger, &events[1][0]);
+
+        let short_ttl = Logger::new(logger.store().clone(), Some(Duration::from_nanos(1)));
+        let report = short_ttl.verify_audit_log(false).unwrap();
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.expired_days, ["2026-01-06"]);
+
+        let report = logger.verify_audit_log(false).unwrap();
+        assert!(!report.valid, "{report:?}");
+        assert_eq!(report.broken_at.as_deref(), Some("2026-01-06"));
+    }
+
+    #[test]
+    fn failed_pass_is_retried_before_the_next_run() {
+        let noon = datetime!(2026-01-05 12:00 UTC);
+
+        assert_eq!(wait_after(noon, true), RETRY_AFTER);
+        assert_eq!(wait_after(noon, false), Duration::from_secs(12 * 3600 + 60));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pass_does_not_run_on_the_async_thread() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let go_rx = Mutex::new(go_rx);
+        let pass = move || {
+            started_tx.send(()).unwrap();
+            let got = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            got_tx.send(got.is_ok()).unwrap();
+            Ok(())
+        };
+        let task = tokio::spawn(run_passes(pass, stop_rx));
+
+        started_rx.recv().await.unwrap();
+        // Reached while the pass is still blocked only if this thread is free.
+        go_tx.send(()).unwrap();
+
+        assert_eq!(got_rx.recv().await, Some(true));
+        stop_tx.send(()).unwrap();
+        task.await.unwrap();
     }
 }
