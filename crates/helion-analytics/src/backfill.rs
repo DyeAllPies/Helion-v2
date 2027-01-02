@@ -115,11 +115,11 @@ pub async fn backfill(logger: &AuditLogger, db: &impl SinkDb) -> Result<usize, B
             offset = offset * BATCH_SIZE,
             batch_size = batch.len(),
             total = processed,
-            "analytics backfill: batch inserted"
+            "analytics backfill: batch processed"
         );
     }
 
-    tracing::info!(total_inserted = processed, "analytics backfill: complete");
+    tracing::info!(total_processed = processed, "analytics backfill: complete");
     Ok(processed)
 }
 

@@ -8,6 +8,8 @@
 //! empty-string handling per column — this is a serialization-parity
 //! surface (dashboard queries and the retention cron depend on the
 //! existing column semantics), not a place for "cleaner" defaults.
+//! Exception (#309): `upsert_job_submitted` binds a missing priority as
+//! NULL and then only fills an empty `submitted_at`.
 
 use std::collections::HashSet;
 
@@ -261,6 +263,9 @@ impl PgSink {
         if job_id.is_empty() {
             return Ok(());
         }
+        // An event with no priority was rebuilt from the audit trail, whose
+        // record holds no priority and carries its own time: bind NULL, and
+        // let its time fill an empty `submitted_at` but not replace one.
         sqlx::query(
             r#"
             INSERT INTO job_summary (job_id, command, priority, submitted_at, final_status)
@@ -268,12 +273,20 @@ impl PgSink {
             ON CONFLICT (job_id) DO UPDATE SET
                 command      = COALESCE(EXCLUDED.command, job_summary.command),
                 priority     = COALESCE(EXCLUDED.priority, job_summary.priority),
-                submitted_at = COALESCE(EXCLUDED.submitted_at, job_summary.submitted_at)
+                submitted_at = CASE
+                    WHEN EXCLUDED.priority IS NULL
+                        THEN COALESCE(job_summary.submitted_at, EXCLUDED.submitted_at)
+                    ELSE EXCLUDED.submitted_at
+                END
             "#,
         )
         .bind(job_id)
         .bind(extract_str(&evt.data, "command"))
-        .bind(extract_i32(&evt.data, "priority"))
+        .bind(
+            evt.data
+                .get("priority")
+                .map(|_| extract_i32(&evt.data, "priority")),
+        )
         .bind(evt.timestamp)
         .execute(&mut **tx)
         .await?;
