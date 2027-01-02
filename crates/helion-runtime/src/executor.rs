@@ -644,8 +644,18 @@ fn wait_unreaped(pid: u32) -> bool {
 /// hold a pipe by then.
 const OUTPUT_GRACE: Duration = Duration::from_secs(5);
 
+/// The most a run keeps of each of stdout and stderr, so that a stream fits one
+/// gRPC message (4 MiB default) on its way to the coordinator, and both fit one
+/// IPC frame.
+const OUTPUT_CAP: usize = 4 * 1024 * 1024 - 64 * 1024;
+
 /// Read stdout and stderr to their end. Once `exited` fires, reading stops
 /// after `OUTPUT_GRACE` with what has arrived by then.
+///
+/// Only the first `OUTPUT_CAP` bytes of each stream are kept; the rest is read
+/// and dropped, so the job does not block on a full pipe. Each cut is marked by
+/// a line starting `[helion:` appended to the stream: one giving the number of
+/// bytes dropped at the cap, and one on a pipe still open when reading stopped.
 #[cfg(unix)]
 fn collect_output(
     job_id: &str,
@@ -661,6 +671,8 @@ fn collect_output(
         stderr.map(|p| OwnedFd::from(p).into()),
     ];
     let mut out = [Vec::new(), Vec::new()];
+    let mut dropped = [0u64; 2];
+    let mut grace_cut = false;
     let mut chunk = vec![0u8; 64 * 1024];
     let mut deadline: Option<std::time::Instant> = None;
     while pipes.iter().any(Option::is_some) {
@@ -672,6 +684,7 @@ fn collect_output(
             tracing::warn!(
                 "job {job_id} output cut: a pipe was still open {OUTPUT_GRACE:?} after the job's main process exited"
             );
+            grace_cut = true;
             break;
         }
         // poll(2) ignores a negative fd.
@@ -698,10 +711,29 @@ fn collect_output(
             // One read after a ready poll does not block.
             match pipe.read(&mut chunk) {
                 Ok(0) => pipes[i] = None,
-                Ok(n) => out[i].extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    let kept = n.min(OUTPUT_CAP.saturating_sub(out[i].len()));
+                    out[i].extend_from_slice(&chunk[..kept]);
+                    dropped[i] += (n - kept) as u64;
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
+        }
+    }
+    for (i, stream) in out.iter_mut().enumerate() {
+        if dropped[i] > 0 {
+            let marker = format!(
+                "\n[helion: output cut at {OUTPUT_CAP} bytes; {} more bytes were dropped]\n",
+                dropped[i]
+            );
+            stream.extend_from_slice(marker.as_bytes());
+        }
+        if grace_cut && pipes[i].is_some() {
+            let marker = format!(
+                "\n[helion: stopped reading {OUTPUT_GRACE:?} after the job's main process exited, with this pipe still open; any later output is lost]\n"
+            );
+            stream.extend_from_slice(marker.as_bytes());
         }
     }
     let [stdout, stderr] = out;

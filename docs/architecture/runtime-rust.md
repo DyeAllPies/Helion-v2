@@ -160,9 +160,15 @@ if it ends the runtime, they keep running, with no timeout. What the job
 leaves in the group is killed when its main process exits (service jobs too).
 A process that left the group survives when there is no cgroup; the run stops
 reading its output 5 s after the main process exits, and that process then
-gets a broken pipe on its next write. Output cut this way is logged by the
-runtime but not marked in the response. A cancel reaches every live run of a
-job id. None of the behaviour in this paragraph has been run.
+gets a broken pipe on its next write. Such a cut is logged, and a line starting
+`[helion:` is appended to each stream whose pipe was still open. A cancel reaches
+every live run of a job id. None of the behaviour in this paragraph has been run.
+
+The runtime keeps the first 4 MiB - 64 KiB of each of stdout and stderr. It
+reads and drops the rest, so the job does not block, and appends a line starting
+`[helion:` that says so. The cap keeps each stream within one gRPC message and
+the response within the 64 MiB frame. The coordinator scrubs secrets by exact
+match, so a secret value split by the cut can leave its first part unredacted.
 
 ### 4.2 seccomp-bpf (`seccomp_filter.rs`)
 
@@ -220,10 +226,6 @@ CI is the first reading.
   start with `HELION_ALLOWED_COMMANDS` set. On Linux the runtime drops any
   connection that is not from its parent process under the same uid (unless
   `HELION_RUNTIME_SANDBOX=off`), and runs whatever command that caller sends.
-- **Output size limits**. stdout and stderr are held whole in the runtime's
-  memory, so a large output can exhaust it. The node agent refuses a response
-  over the 64 MiB frame limit, so such a job is reported as a dispatch failure
-  without its output. Capping is a future hardening task.
 - **Network isolation**. The Landlock ruleset has no TCP or UDP rule. What the
   sandbox does cover is in [security/runtime.md](../security/runtime.md)
   section 6.
@@ -305,8 +307,6 @@ Matching tests:
 These are known gaps, not bugs — documenting so they aren't rediscovered.
 
 - **Per-job seccomp profiles.** The only switch today is runtime-wide.
-- **Bounded output capture.** A single `sh -c 'yes | head -c 10G'` will
-  currently exhaust the runtime's memory.
 - **`node_selector` visibility.** Scheduling is upstream; the runtime
   doesn't need it today, but a future self-attestation flow might.
 - **Structured job metadata.** Adding workflow/trace IDs to `RunRequest`
