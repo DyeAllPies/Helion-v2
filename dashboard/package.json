@@ -42,7 +42,7 @@
     "@angular-eslint/template-parser": "^21.0.0",
     "@angular/cli": "^21.2.7",
     "@angular/compiler-cli": "^21.2.8",
-    "@playwright/test": "^1.59.1",
+    "@playwright/test": "^1.66.1",
     "@types/jasmine": "~5.1.0",
     "@typescript-eslint/eslint-plugin": "^8.0.0",
     "@typescript-eslint/parser": "^8.0.0",
