@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/DyeAllPies/Helion-v2/actions/workflows/ci.yml/badge.svg)](https://github.com/DyeAllPies/Helion-v2/actions/workflows/ci.yml)
 
-A minimal distributed job scheduler written in Go — built as a student
+A minimal distributed job scheduler written in Rust — built as a student
 learning project for systems programming, distributed systems theory,
 container orchestration, and production-grade security practices. **Not
 intended for production deployment**; the posture throughout is "better
@@ -30,8 +30,8 @@ a hybrid post-quantum security layer on top of mTLS.
 └──────────────────┬──────────────────────┘
                    │ HTTPS
 ┌──────────────────▼──────────────────────┐
-│             Coordinator (Go)            │
-│  gRPC Server · Scheduler · BadgerDB     │
+│            Coordinator (Rust)           │
+│  gRPC Server · Scheduler · redb         │
 │  REST/WS API · Audit Log · Internal CA  │
 └──────────────────┬──────────────────────┘
                    │ gRPC + mTLS + PQC
@@ -43,7 +43,7 @@ a hybrid post-quantum security layer on top of mTLS.
 └────────────────┘  └────────────────┘
         │                   │
   Runtime interface   Runtime interface
-  (Go subprocess + Rust/cgroup/seccomp)
+   (Rust: cgroup, Landlock, seccomp)
 ```
 
 The deployment target was Kubernetes — coordinator as a `Deployment`,
@@ -57,15 +57,14 @@ scaffolding, not a deployment artefact.
 
 | Concern | Choice | Why |
 |---|---|---|
-| Primary language | Go 1.26 | Native to the K8s / Docker ecosystem; same as etcd, Consul, Prometheus |
-| Runtime | Rust | Memory safety without GC for namespace / cgroup / seccomp code |
+| Primary language | Rust | Memory safety without GC, including in the cgroup / Landlock / seccomp code |
 | Inter-node protocol | gRPC + Protocol Buffers | Typed contracts, bidirectional streaming, mTLS-native |
-| Persistence | BadgerDB | Embedded, ACID, pure Go; swap path to etcd if HA is needed |
+| Persistence | redb | Embedded key-value store; see [architecture/persistence.md](architecture/persistence.md) |
 | Dashboard | Angular 21 | Covers the enterprise framework gap; real WebSocket + auth complexity |
 | Key exchange | ML-KEM / Kyber (NIST FIPS 203) | Hybrid PQC — quantum-resistant from day one |
 | Signatures | ML-DSA / Dilithium (NIST FIPS 204) | Node certificate signing, hybrid with ECDSA |
 | Deployment (planned, untested) | Kubernetes + Helm | Scaffold only — never run against a real cluster |
-| CI/CD | GitHub Actions + Snyk | Build, lint, test (with `-race`), coverage gate, dependency CVE scanning |
+| CI/CD | GitHub Actions + Snyk | Build, lint, test, coverage gates, container image CVE scanning |
 
 ## Start here
 
@@ -73,7 +72,7 @@ Pick a lane based on what you're trying to do:
 
 - **"I want to read how Helion is built"** → [`architecture/`](architecture/).
   Component internals, protocol contracts, persistence, the Rust runtime,
-  the Angular dashboard, and runtime benchmarks.
+  the Angular dashboard, and runtime overhead figures.
 - **"I want to run a cluster"** → [`operators/`](operators/). Environment
   variables, startup checklists, cert rotation runbooks, WebAuthn setup,
   JWT handling, the Docker-Compose workflow.
@@ -93,21 +92,21 @@ items, see [`DOCS-WORKFLOW.md`](DOCS-WORKFLOW.md).
 docker compose up --build
 
 # 2. Build all binaries.
-go build ./...
+cargo build --workspace
 
-# 3. Run the full test suite.
-go test -race -count=1 ./...
+# 3. Run the Rust test suite.
+cargo test --workspace
 
-# 4. Run all local gates before pushing (Go + Rust + Angular + docs-lint).
+# 4. Run all local gates before pushing (Rust + Angular + docs-lint).
 make check
 
 # 5. Add the Playwright E2E suite (use before pushing infra changes).
 make check-full
 ```
 
-CI coverage gates: `internal/` ≥ 85%, `cmd/` ≥ 25%, dashboard 85 / 60 / 85 / 85
-(statements / branches / functions / lines). Failing either tier fails
-the build.
+CI coverage gates: Rust workspace ≥ 85% of lines, `helion-runtime` alone ≥ 85%,
+dashboard 85 / 60 / 85 / 85 (statements / branches / functions / lines). Failing
+any of them fails the build.
 
 ## Status and known constraints
 
@@ -117,19 +116,19 @@ the build.
   production would look like" rather than "what production does look like."
 - **GPU scheduling is code-complete but unverified on real hardware.**
   Feature 15 ships the scheduler's GPU allocator, `CUDA_VISIBLE_DEVICES`
-  pinning, and a build-tag-gated test harness under `tests/gpu/` that
-  exercises `nvidia-smi` when present. GitHub Actions' free tier has no
+  pinning, and `scripts/test-gpu.sh`, which runs the ignored `real_gpu` test of
+  `helion-node` on a host with an NVIDIA GPU. GitHub Actions' free tier has no
   GPU runners. See
   [feature 15 — GPU as a first-class resource](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
-- **Single coordinator replica.** HA requires swapping BadgerDB for etcd
-  — the interface is already designed for it.
-- **Linux-only isolation.** Node agents require Linux for namespace
-  isolation. Cross-compiled binaries run on other OS targets without
-  isolation, suitable for local development.
-- **Resource limits enforced only by the Rust runtime.** `memory_bytes` and
-  `cpu_quota_us` are honoured by `HELION_RUNTIME=rust`. The Go runtime
-  refuses a job that asks for them unless `HELION_RUNTIME_LIMITS=best-effort`,
-  and then runs it without them.
+- **Single coordinator replica.** HA would need a shared store in place of
+  the per-coordinator `redb` files.
+- **Linux-only isolation.** On Linux the Rust runtime isolates a job with
+  cgroup v2, Landlock and seccomp (no Linux namespaces); on other systems jobs
+  run without them.
+- **Resource limits need a writable cgroup v2 hierarchy.** A job asking for
+  `memory_bytes` or `cpu_quota_us` that cannot be applied is refused unless
+  `HELION_RUNTIME_LIMITS=best-effort`, and then runs without them. See
+  [architecture/runtime-rust.md](architecture/runtime-rust.md).
 
 ## Where audits and feature specs live
 

@@ -16,7 +16,7 @@ For the broader security model, see [security/](../security/).
 | Algorithm | HS256 (256-bit secret, auto-generated on first start) |
 | Normal token expiry | 15 minutes |
 | Root token expiry | 10 years |
-| Revocation mechanism | Delete JTI record from BadgerDB |
+| Revocation mechanism | Delete JTI record from the coordinator's store |
 | Revocation latency | < 1 second |
 
 ---
@@ -31,7 +31,7 @@ automation that cannot read the token file on every restart).
 
 This eliminates the "10-year never-expiring token" problem: a token leaked from a prior run
 is invalidated automatically the moment the coordinator restarts. The current root token is
-stored in BadgerDB; if BadgerDB is wiped a new token is generated on the next start.
+stored in the coordinator's store; if that is wiped a new token is generated on the next start.
 
 ---
 
@@ -77,7 +77,7 @@ wscat -c "wss://helion-coordinator:8443/ws/metrics"
 
 ## Revocation
 
-Token revocation works by deleting the JTI record from BadgerDB. `ValidateToken` checks
+Token revocation works by deleting the JTI record from the coordinator's store. `validate_token` checks
 for JTI presence on every call — if the record is absent the token is rejected immediately.
 
 ```bash

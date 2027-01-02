@@ -7,7 +7,7 @@
 Everything that cryptographically protects traffic or data at rest:
 coordinator↔node mTLS, hybrid post-quantum key exchange, the internal CA, node
 and operator certificate lifecycles, revocation (nodes + operator certs), and
-envelope encryption of secret env values in BadgerDB.
+envelope encryption of secret env values in the coordinator's store.
 
 ## 1. mTLS and certificate architecture
 
@@ -20,7 +20,7 @@ All coordinator↔node communication is mutually authenticated via mTLS.
 3. Coordinator's internal CA generates an ECDSA P-256 + ML-DSA-65 key pair,
    signs a certificate for the node, and returns it in `RegisterResponse`.
 4. Node persists the certificate and uses it for all subsequent
-   connections. In the Rust build the node serves TLS 1.3 on its listener
+   connections. The node serves TLS 1.3 on its listener
    with the certificate issued at Register and accepts no dispatch before it
    holds one. The coordinator dials with its own certificate, verifies the
    chain against the cluster CA, and verifies that the certificate's CN is
@@ -29,35 +29,29 @@ All coordinator↔node communication is mutually authenticated via mTLS.
 
 ### Storage
 
-- Coordinator stores DER bytes under `certs/{nodeID}` in BadgerDB (no expiry).
+- Coordinator stores DER bytes under `certs/{nodeID}` in its store (no expiry).
 - Node stores its certificate on the local filesystem.
 
 ### TLS configuration
 
 The two gRPC listeners treat client certificates differently:
 
-- **Coordinator:** `ClientAuth: tls.RequireAnyClientCert`. A certificate is
-  required but is not checked against the internal CA in the handshake, because
-  a joining node has only a self-signed one. Revoked node IDs are checked in a
-  unary interceptor before any RPC handler runs.
-- **Node agent (Go):** `ClientAuth: tls.RequireAndVerifyClientCert`, plus a
-  check that the certificate is the coordinator's (`helion-coordinator`). A
-  self-signed certificate, another node's or an operator's fails the handshake,
-  so only the coordinator can dispatch jobs. Registration refuses
-  `helion-coordinator` as a node ID, in any letter case.
-- **Node agent (Rust):** client certificate required and checked in the
+- **Coordinator:** a client certificate is verified against the internal CA when
+  one is presented, and a connection without one is allowed, because a joining
+  node has none. The handlers refuse every RPC after the first Register without
+  one, and refuse revoked node IDs.
+- **Node agent:** client certificate required and checked in the
   handshake against the cluster CA, and the coordinator's CN and SAN
   (`HELION_COORDINATOR_IDENTITY`) required, so another node's or an
   operator's certificate fails the handshake. Registration refuses the
   configured identity in any letter case. `HELION_PQC_REQUIRED` applies to
   both ends. A plaintext `http://` node address, and a node that never
   received a certificate, are refused unless `HELION_ALLOW_PLAINTEXT_DISPATCH=1`
-  (development only, logs a warning; strict mode wins over it). The Go node
-  is described by its own bullet above and was not changed here. The Rust
+  (development only, logs a warning; strict mode wins over it). The
   registry also refuses a node ID that ends in `-` or is all digits, because
   the ID is the node's TLS name and neither is a valid DNS name.
 
-Limits of the Rust node path: a coordinator restart without
+Limits of the node path: a coordinator restart without
 `HELION_SECRETSTORE_KEK` mints a new CA, which a running node does not
 trust, so the node refuses dispatch until it is restarted (fail closed, the
 same outcome as its heartbeat channel; #193 is deferred). Coordinator and
@@ -89,30 +83,16 @@ is derived from both; breaking the session requires breaking both
 simultaneously.
 
 - Curve ID: `x25519_mlkem768` (`0x6399`)
-- Enabled by default in Go 1.26+
-- Implemented in `internal/pqcrypto/hybrid.go` using the Cloudflare `circl`
-  library (ML-KEM primitives from NIST FIPS 203)
-- Rust build: the key exchange comes from rustls's aws-lc-rs provider (`hybrid_provider()` in `crates/helion-pqcrypto/src/ca.rs`); there is no separate out-of-band ML-KEM module (removed, #209)
+- The key exchange comes from rustls's aws-lc-rs provider (`hybrid_provider()` in `crates/helion-pqcrypto/src/ca.rs`); there is no separate out-of-band ML-KEM module (removed, #209)
 
 **Surfaces covered.** Hybrid-KEM applies to BOTH coordinator-facing
 listeners:
 
-1. **coordinator ↔ node (gRPC, :9090)** — wired since the initial PQC pass
-   via `ServerCredentials()` + `ClientCredentials()` on `auth.Bundle`.
+1. **coordinator ↔ node (gRPC, :9090)**
 2. **coordinator ↔ dashboard / in-workflow scripts (REST + WebSocket, :8080)**
-   — added in feature 23. `api.Server.ServeTLS(addr, cfg)` expects a
-   `*tls.Config` built via `bundle.CA.EnhancedTLSConfig(certPEM, keyPEM)`,
-   the exact same path the gRPC listener uses. Default-on since feature 39
-   retired the `HELION_REST_TLS=off` opt-out.
+   — added in feature 23.
 
-**Strict-mode enforcement.** Set `HELION_PQC_REQUIRED=1` on the
-coordinator to fail startup if `ApplyHybridKEM` silently produced a config
-without the Kyber curve (e.g. on a Go runtime with `GODEBUG=tlskyber=0`).
-Without this flag the coordinator falls back to classical-only curves when
-the runtime does not support Kyber; with the flag it refuses to start,
-guaranteeing the production posture never silently downgrades.
-
-**Strict-mode enforcement (Rust coordinator and node agent).** The Rust
+**Strict-mode enforcement (coordinator and node agent).** The
 coordinator (gRPC and REST listeners) and the node agent honour the same
 `HELION_PQC_REQUIRED` flag. With it set they refuse to start unless the
 rustls configuration in use offers an ML-KEM hybrid group (`X25519MLKEM768`, or `SecP384r1MLKEM1024` when `HELION_PQC_KEM=1024`): the
@@ -129,7 +109,7 @@ since its channel would be plaintext. Every start logs the first offered
 group in a `TLS key-exchange posture` line (`listener`, `first_kx_group`, `hybrid`, `pqc_required`).
 
 Strict mode stays opt-in (default `0`). No production-profile switch exists
-in the crates, the Go default is `0`, and `hybrid_provider()` is installed
+in the crates, and `hybrid_provider()` is installed
 unconditionally, so the flag guards against drift (a ring or classical
 default winning through Cargo feature unification), not a setting. Flipping
 the default is left to production-profile work; this is an inference from the
@@ -137,8 +117,8 @@ repo's consistently opt-in strict knobs.
 
 **Why hybrid PQC at all?** The primary answer is "better safe than sorry."
 Helion is a student learning project, not a production system — but wiring
-hybrid PQC at design time costs relatively little (mostly Go + Chromium's
-existing support; no new servers, no key-management overhead), and building
+hybrid PQC at design time costs relatively little (mostly library and Chromium
+support; no new servers, no key-management overhead), and building
 the habit on a non-production codebase means the same patterns land
 correctly if the project ever is taken to production. The posture is
 safety-by-default.
@@ -162,11 +142,7 @@ tcpdump -i any -w helion.pcap port 50051
 ### ML-DSA node certificate signing
 
 Helion certificates carry two signatures: ECDSA P-256 (classical) **and**
-ML-DSA (NIST FIPS 204; ML-DSA-65 by default). The two builds differ in where
-the ML-DSA signature lives and where it is checked, so each is described
-separately.
-
-#### Rust build
+ML-DSA (NIST FIPS 204; ML-DSA-65 by default).
 
 The ML-DSA half is embedded in the certificate, so the same handshake that
 checks ECDSA can check it. The root carries the CA's ML-DSA public key
@@ -214,7 +190,7 @@ chain, which an attacker who can present a chain controls.
 
 With `HELION_PQC_REQUIRED=0`, the missing-half case is no barrier against
 someone who can forge ECDSA: they simply omit the extension. A node pointed
-at a Go coordinator's CA file, or at a CA file written before the migration,
+at a CA file written by a Go coordinator, or before the migration,
 has a trust anchor without `2.5.29.72`.
 
 **CA migration.** An existing CA gains an ML-DSA key by re-issuing the root
@@ -237,14 +213,6 @@ TLS config over an anchor with no ML-DSA key and the check `Register` and
 renewal make. A raw byte flip is not a test of this: it breaks the ECDSA
 signature first and says nothing about ML-DSA.
 
-#### Go build
-
-The co-signature is verified only at `Register`, out of band, against an
-in-memory map keyed by certificate serial, and only when the request carries a
-certificate (`internal/cluster/registry_register.go`,
-`internal/pqcrypto/mldsa.go`). No TLS handshake checks it. Go puts no ML-DSA
-signature in the certificate, and a restart loses the map.
-
 ## 3. Node revocation
 
 ```bash
@@ -263,10 +231,10 @@ After revocation:
    revocation is also saved. It is lost at a restart only if the save fails,
    and then the admin gets a 500 (see
    [Node enrolment and identity](node-enrolment.md)).
-2. Any subsequent gRPC call from that node is rejected with
-   `Unauthenticated` by the revocation interceptor (checked before any
-   RPC handler runs).
-3. The node must re-register with a new certificate to participate again.
+2. The handlers refuse any later gRPC call from that node with
+   `PermissionDenied`; its heartbeat stream is ended with `Unauthenticated`.
+3. Registration refuses the revoked node ID too, so the machine can join
+   again only under a new node ID.
 4. A `node_revoke` audit event is written.
 5. An active gRPC heartbeat stream closes immediately on revocation via
    a done channel — not just on the next RPC.
@@ -292,23 +260,23 @@ GET  /admin/ca/crl
   → PEM-encoded X.509 CRL, signed by the CA
 ```
 
-All three are admin-only (feature 37 `ActionAdmin`). The CRL export sets
+All three are admin-only (feature 37 `Action::Admin`). The CRL export sets
 `Content-Type: application/x-pem-file` so browser fetches save it
 verbatim.
 
 ### Verification hook
 
-After TLS handshake verifies the chain, `clientCertMiddleware` extracts
+After TLS handshake verifies the chain, `enforce_client_cert_tier` extracts
 the peer's serial and queries the revocation set (O(1) in-memory lookup).
 A revoked cert:
 
 - **`on` tier:** rejected 401 with body `"client certificate is
-  revoked"`. `EventOperatorCertRevokedUsed` records the serial, CN,
+  revoked"`. `operator_cert_revoked_used` records the serial, CN,
   remote addr, `"enforced": true`.
 - **`warn` tier:** request proceeds WITHOUT a stamped Operator principal
   — treated as cert-less, so feature 37 authz refuses any operator-scoped
   action. The event is still recorded (no `enforced` flag) plus
-  `EventOperatorCertMissing` with
+  `operator_cert_missing` with
   `reason: "revoked_cert_treated_as_certless"`.
 
 ### Safety properties
@@ -322,11 +290,11 @@ A revoked cert:
 - **Audit-before-response.** Admin endpoint writes the audit event BEFORE
   sending response. Downed audit sink → 500 and no leak — fail-closed on
   accountability.
-- **O(1) hot-path lookup.** `IsRevoked` is called on every authenticated
+- **O(1) hot-path lookup.** `is_revoked` is called on every authenticated
   request in `warn`/`on` tiers; in-memory cache guarantees a map lookup
   under RWMutex.
-- **Persistent truth.** Every revoke writes through Badger first; cache
-  rebuilt from Badger at startup. No revocation is RAM-only.
+- **Persistent truth.** Every revoke writes through the store first; cache
+  rebuilt from the store at startup. No revocation is RAM-only.
 - **Defensive serial normalisation.** `abcd`, `ABCD`, `0xabcd`, and
   `  AbCd\n` all address the same record. Case / prefix / whitespace
   mismatches between issuance audit lines and admin revoke requests
@@ -382,7 +350,7 @@ Spec: [feature 31 — Cert Revocation CRL OCSP](https://github.com/users/DyeAllP
 
 Feature 26 redacts secret env values on every response path. Feature 29
 scrubs them from log output. Feature 30 closes the last gap: before
-feature 30, the `cpb.Job.Env` map still reached BadgerDB as JSON plaintext,
+feature 30, the job's env map still reached BadgerDB as JSON plaintext,
 so an attacker with filesystem / backup access to the coordinator grepped
 the Badger store for every HF token, AWS key, or API secret.
 
@@ -405,26 +373,26 @@ with 12-byte random nonces.
   envelope fails Decrypt with no plaintext byte output.
 - **Fresh DEK per encrypt.** Two encrypts of the same plaintext produce
   distinct ciphertext.
-- **Nonces from crypto/rand.** 12 random bytes per encrypt; at realistic
+- **Nonces from the OS random source.** 12 random bytes per encrypt; at realistic
   per-value volumes the collision probability is negligible, and the DEK
   is single-use anyway.
-- **Persistence-boundary only.** Encryption in `SaveJob` /
-  `SaveWorkflow`; decryption in `LoadAllJobs` / `LoadAllWorkflows`. Every
-  in-memory reader (dispatch, reveal-secret, log-scrub, response-redaction)
-  keeps working unchanged.
+- **Persistence-boundary only.** The job and workflow stores encrypt at every
+  persist and decrypt when they load (`secret_env` in `helion-scheduler`).
+  Every in-memory reader (dispatch, reveal-secret, log-scrub,
+  response-redaction) keeps working unchanged.
 - **Fail-closed on wrong KEK / tampered bytes.** A Job whose envelope
   cannot be decrypted blocks load: coordinator refuses to start rather
   than silently dropping records.
 - **Legacy records still load.** Pre-feature-30 records with plaintext
-  Env and no `EncryptedEnv` continue to load. The next SaveJob (any state
+  env and no `encrypted_env` continue to load. The next write (any state
   transition) rewrites them under envelope encryption.
 - **No-keyring fallback.** Deployments that don't configure
   `HELION_SECRETSTORE_KEK` still run — secret values persist in plaintext
   exactly as pre-feature-30. Coordinator logs a `WARN` at boot so
   operators see the gap. Production should always configure the KEK.
-- **KEK wipe on drop.** `KeyRing.RemoveKEK` zeros the key bytes before
-  removing them from the map. Best-effort — Go has no guaranteed
-  non-elided erase — but shortens the window a core dump can capture.
+- **KEK wipe on drop.** `KeyRing::remove_kek` zeros the key bytes before
+  removing them from the map. Best-effort — a plain
+  fill, with no guarantee against elision — but shortens the window a core dump can capture.
 
 ### KEK configuration
 

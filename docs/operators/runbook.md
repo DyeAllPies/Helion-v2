@@ -13,7 +13,6 @@ security subsystem. For the threat model and architecture, see [security/](../se
 
 | Variable | Default | Description |
 |---|---|---|
-| `HELION_RATE_LIMIT_RPS` | `10` | Per-node rate limit (jobs/second). Go build only; the Rust coordinator's heartbeat limit is fixed at 10/s |
 | `HELION_AUDIT_TTL` | `7776000` (90 days) | Audit event TTL in seconds or `<n>d`, up to 36500 days; `0` = no expiry |
 | `HELION_TOKEN_FILE` | `/var/lib/helion/root-token` | Path where root token is written (mode `0600`) |
 | `HELION_ROTATE_TOKEN` | `true` | Rotate root token on every restart |
@@ -28,8 +27,9 @@ security subsystem. For the threat model and architecture, see [security/](../se
       ClientHello supported_groups extension.
 - [ ] **Confirm audit logging.** Submit a test job and verify a `job_submit` event appears
       at `GET /audit`.
-- [ ] **Test rate limiting.** Submit burst traffic and confirm `ResourceExhausted` responses
-      and `rate_limit_hit` audit events.
+- [ ] **Test rate limiting.** Send a burst of HTTP requests past the per-IP limit
+      (`HELION_RATE_LIMIT_GLOBAL_BURST`) and confirm `429` responses. This limit writes
+      no audit event; only a node that sends too many heartbeats writes `rate_limit_hit`.
 
 ---
 
@@ -58,19 +58,23 @@ source ~/.helion_env
 
 ### "token revoked or invalid JTI"
 
-The JTI record is absent from BadgerDB (revoked, expired TTL, or DB wiped). Generate a
-new root token by restarting the coordinator against an empty BadgerDB.
+The JTI record is absent from the coordinator's store (revoked, expired TTL, or DB
+wiped). Generate a new root token by restarting the coordinator against an empty `HELION_DB_PATH`.
 
 ### Rate limit hit immediately
 
-The burst is exhausted or the rate is set too low. In the Go build, increase
-`HELION_RATE_LIMIT_RPS` and restart the coordinator; the Rust coordinator's per-node
-limit is fixed.
+A `429` from the HTTP API usually comes from the per-IP limit over all routes; raise
+`HELION_RATE_LIMIT_GLOBAL_RPS` or `HELION_RATE_LIMIT_GLOBAL_BURST` and restart the
+coordinator. The per-node heartbeat limit is fixed at 10/s and cannot be raised.
 
 ### Node rejected with Unauthenticated
 
-The node's certificate may be revoked or the CA has been regenerated (coordinator restarted
-against empty BadgerDB). Delete the node's certificate on disk and let it re-register.
+The node may be revoked, or the coordinator has a new CA: it makes one at a restart with
+an empty `HELION_DB_PATH`, and at every restart without `HELION_SECRETSTORE_KEK`. After a
+new CA, restart each node agent with the coordinator's new CA certificate; the agent drops
+its old certificate itself and enrols again. A revoked node id stays refused, so join
+the machine under a new id. An empty `HELION_DB_PATH` also forgets every revocation:
+revoke such a node again before you share the join token.
 
 ### WebSocket connection fails (4001 or no data)
 
@@ -114,18 +118,20 @@ If the limits are too restrictive, adjust via the job submission request fields.
   it.
 - After a re-run is refused because the node still runs the earlier run, log
   output the earlier run sends afterwards is stored with the new run.
-- Go node agent with the Rust coordinator: staging for a service job runs under
-  the dispatch call, so a broken call stops it; staging for a batch job has no
-  time limit; a cancel does not stop staging on a Go node. On the default
-  `HELION_RUNTIME=go` the node accepts that cancel and ignores it, so the job
-  runs on after staging. With `HELION_RUNTIME=rust` the coordinator repeats it
-  for about a minute, so only a job that stages longer runs on. With the Go
-  coordinator the call's deadline bounds staging.
+- A Go node agent (an image built before the Go source was removed) did not stop
+  staging on a cancel. On its default `HELION_RUNTIME=go` it accepted the cancel
+  and ignored it; on `rust` the coordinator repeated it for about a minute.
 
 ## Running services
 
 A service job whose first ready report arrived reads `serve_ready` and keeps
-running. None of this has been run.
+running. A live run on a three-node cluster (2027-01-02) reached `serve_ready`
+on the first ready report, completed a workflow whose last step is a service,
+and a cancel ended the service's process, removed it from `/api/services`,
+and its status stayed `serve_ready`. Not covered by a test or that run: that exit code, usage and
+outputs are not recorded, that there is no retry and that dependants are not
+revisited; a coordinator or node restart, an unreachable or silent node, and a
+lost result report.
 
 - `serve_ready` is final. A later exit or failure leaves the status; exit code, usage
   and outputs are not recorded, there is no retry, and dependants are not revisited.
@@ -136,8 +142,8 @@ running. None of this has been run.
   restarts, or a result report lost while the coordinator was down, leaves the service
   counted and listed: cancel the job (a second time if the first stopped a process the
   restarted agent no longer tracked).
-- A Go node never confirms that it does not run the job: it answers OK on its default
-  runtime and `NotFound` on `rust`, also when it cannot reach that runtime. A cancel
-  therefore cannot clear such a service there; revoking the node does.
+- A Go node never confirmed that it did not run the job: it answered OK on its
+  default runtime and `NotFound` on `rust`, also when it could not reach that
+  runtime. A cancel did not clear such a service there; revoking the node did.
 - A workflow retry that would reset a running service is refused (409) until the
   service is cancelled and has ended.

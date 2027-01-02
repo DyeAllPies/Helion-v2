@@ -21,23 +21,19 @@ operator-oriented guide:
 
 ## 2. Rate limiting
 
-### Per-node submit limiter
+### Per-node heartbeat limiter
 
 Each node has an independent token-bucket rate limiter in the coordinator.
 
 | Property | Value |
 |---|---|
-| Default rate | 10 jobs/s per node |
+| Default rate | 10 heartbeat messages/s per node, burst 10 |
 | Algorithm | Token bucket (allows short bursts up to the rate limit) |
-| Configuration | `HELION_RATE_LIMIT_RPS` environment variable (Go build only; fixed in the Rust coordinator) |
+| Configuration | None: fixed at 10/s |
 | gRPC status on limit hit | `ResourceExhausted` |
 | Audit event | `rate_limit_hit` |
 
-Applied at two levels:
-
-1. gRPC unary interceptor — `Register` and `ReportResult` RPCs.
-2. Heartbeat handler — streaming RPCs bypass unary interceptors; rate
-   limit is checked per heartbeat message.
+Applied to the heartbeat stream, checked per heartbeat message.
 
 ### Analytics API rate limiting
 
@@ -59,12 +55,12 @@ roles) and polls every 2 s (dev) / 5 s (prod), ~3.5 rps steady per admin
 viewer. Burst 60 absorbs rapid navigation; sustained 5 rps keeps polling
 headroom while staying well under what a DoS attack would need.
 Rate-limited requests are rejected BEFORE audit so abusive traffic doesn't flood the audit log. See
-`internal/api/middleware.go:analyticsQueryAllow`.
+`crates/helion-api/src/analytics_handlers.rs`.
 
 ### Registry API rate limiting
 
 `/api/datasets` and `/api/models` share the same per-subject shape.
-Writes are cheap BadgerDB puts, but an authenticated user could flood the
+Writes are cheap store puts, but an authenticated user could flood the
 audit log or chew through disk.
 
 | Property | Value |
@@ -101,17 +97,6 @@ metadata-only, and coupling the two would require artifact-store
 credentials on the coordinator. Deletion of a dataset also does not
 cascade to models that reference it — lineage becomes soft.
 
-### Load test
-
-```bash
-for i in {1..1000}; do helion-run echo "job $i" & done
-wait
-# First ~10 jobs succeed (burst); sustained rate limited to 10 jobs/s.
-# Check audit:
-curl -H "Authorization: Bearer $ROOT_TOKEN" \
-  "https://helion-coordinator:8443/audit?type=rate_limit_hit"
-```
-
 ## 3. REST API surface
 
 ### Authentication middleware
@@ -136,7 +121,7 @@ On missing or invalid token: `401 Unauthorized`.
 | `GET /api/analytics/submission-history` | Required, role `admin` | Per-operator submission history |
 | `GET /ws/events` | Role `admin`, token in the first frame | Live event stream; a non-admin gets `auth_error`, then close code 4003 |
 | `GET /healthz` | None | Liveness probe |
-| `GET /readyz` | None | Readiness probe — 200 after BadgerDB open + node registered |
+| `GET /readyz` | None | Readiness probe — 200 once the store answers and a node is registered |
 | `GET /metrics` | Required | JSON cluster-metrics snapshot |
 | `GET /metrics/prometheus` | None by default (opt-in token) | Prometheus text-exposition scrape endpoint — see below |
 
@@ -148,8 +133,7 @@ submissions, so user, job and node tokens are refused there too (403
 
 ### `GET /metrics/prometheus` auth decision (#147)
 
-Reviewed 2026-07-20. `/metrics/prometheus` (Rust `helion-api::cluster_handlers`,
-mirrors Go's `promHandler`) serves the same lower-sensitivity data as
+Reviewed 2026-07-20. `/metrics/prometheus` (Rust `helion-api::cluster_handlers`) serves the same lower-sensitivity data as
 `GET /metrics` (job/node counts, health) but ships unauthenticated by
 default, matching most Prometheus exporters — scrape configs don't manage a
 JWT lifecycle.
@@ -169,29 +153,26 @@ requests must send the matching header or get `401`. Left unset by
 default so existing deployments and the assumed topology above are
 unaffected. If the network-topology assumption ever stops holding (e.g.
 this exporter becomes reachable from an untrusted network), set this env
-var rather than relying on topology alone. The Go `promHandler` route is
-unchanged — same accepted-default decision applies there, no code change
-made per this session's Rust-only scope.
+var rather than relying on topology alone.
 
 The per-coordinator mTLS identity review (#172), the cluster enrollment credential storage review (#174) and the cluster enrollment review (#176) are in [federation.md](federation.md).
 
 ## 4. Principal model (feature 35)
 
 Every authenticated request, every gRPC call from a registered node, and
-every coordinator-internal loop carries a typed `*principal.Principal` in
-its Go context. The Principal is the single identity primitive that
+every coordinator-internal loop carries a typed `helion_authz::Principal`. The Principal is the single identity primitive that
 features 36–38 evaluate against.
 
 ### Kinds
 
 | Kind | ID format | How it gets stamped |
 |---|---|---|
-| `user` | `user:<jwt_subject>` | `authMiddleware` after JWT validation for a non-node, non-job role. |
-| `operator` | `operator:<cert_cn>` | `clientCertMiddleware` after verifying a client certificate (feature 27). Wins over JWT resolution — cert is strictly stronger. |
+| `user` | `user:<jwt_subject>` | The REST auth extractors, after JWT validation for a non-node, non-job role. |
+| `operator` | `operator:<cert_cn>` | The REST auth extractors, for a request with a verified client certificate (feature 27). Wins over JWT resolution — cert is strictly stronger. |
 | `node` | `node:<node_id>` | gRPC handlers after the node ID is known (`Register`, `Heartbeat` on first message, `ReportResult`, `ReportServiceEvent`). mTLS handshake verified the cert. |
 | `service` | `service:<name>` | Coordinator-internal loops (`dispatcher`, `workflow_runner`, `retry_loop`, `log_ingester`, `retention`, `log_reconciler`, `coordinator`). Audit helpers default-stamp `service:coordinator`. |
 | `job` | `job:<jwt_subject>` | JWT with `role=job` — workflow-scoped tokens, minted on request via `POST /admin/tokens`. The example `submit.py` scripts mint `role=admin`, not this. |
-| `anonymous` | `anonymous` | Dev-mode when `Server.DisableAuth` is set. Feature 37 denies non-trivial actions on anonymous. |
+| `anonymous` | `anonymous` | No REST request gets it: each needs a valid token. Feature 37 denies non-trivial actions on anonymous. |
 
 ### Safety properties
 
@@ -199,17 +180,15 @@ features 36–38 evaluate against.
   `node:alice`; a user with the same JWT subject produces `user:alice`.
   Collisions across kinds are impossible.
 - **Cert wins over JWT.** When `HELION_REST_CLIENT_CERT_REQUIRED` is
-  active and a verified client cert is present, `authMiddleware` does
-  NOT overwrite the operator principal with a user principal derived
+  active and a verified client cert is present, the principal is the
+  operator, not a user principal derived
   from the accompanying JWT. Cert CN stays primary.
-- **Node never admin.** `Principal.IsAdmin()` returns `false` for
-  `KindNode` regardless of `Role` — guard against a compromised node
-  forging a node-JWT with `role=admin`. Same for `KindService` and
-  `KindAnonymous`.
-- **`FromContext` never returns nil.** A context without a Principal
-  reads back as `Anonymous()`; handlers never need a nil check.
-- **Audit events carry both forms.** `Event.Actor` stays the legacy bare
-  string for back-compat; `Event.Principal` + `Event.PrincipalKind`
+- **Node never admin.** `Principal::is_admin()` returns `false` for
+  `PrincipalKind::Node` regardless of `Role` — guard against a compromised node
+  forging a node-JWT with `role=admin`. Same for the `Service` and
+  `Anonymous` kinds.
+- **Audit events carry both forms.** `actor` stays the legacy bare
+  string for back-compat; `principal` + `principal_kind`
   carry the typed identity.
 
 ### What feature 35 does NOT do
@@ -223,7 +202,7 @@ features 36–38 evaluate against.
 - **No persistence.** Principals are derived from request-scoped auth
   material. Feature 38 adds a lookup to enrich `Principal.Groups`.
 
-See [`internal/principal/principal.go`](../../internal/principal/principal.go)
+See [`principal.rs`](../../crates/helion-authz/src/principal.rs)
 for the types and
 [feature 35 — Principal Model](https://github.com/users/DyeAllPies/projects/4 "Helion project board")
 for the slice reconciliation.
@@ -231,7 +210,7 @@ for the slice reconciliation.
 ## 5. Resource ownership (feature 36)
 
 Every persisted stateful type carries a single authoritative owner field
-— `OwnerPrincipal`, formatted as the feature-35 principal ID that
+— `owner_principal`, formatted as the feature-35 principal ID that
 created it (`user:alice`, `operator:alice@ops`, `service:workflow_runner`,
 or the `legacy:` sentinel for pre-feature-36 records).
 
@@ -239,34 +218,32 @@ or the `legacy:` sentinel for pre-feature-36 records).
 
 | Type | Stamped by |
 |---|---|
-| `cpb.Job` | `handleSubmitJob` stamps `principal.FromContext(ctx).ID` at create. Workflow-materialised jobs inherit `Workflow.OwnerPrincipal`. |
-| `cpb.Workflow` | `handleSubmitWorkflow` stamps `principal.FromContext(ctx).ID`. |
-| `registry.Dataset` / `registry.Model` | `handleRegisterDataset` / `handleRegisterModel`. |
-| `cpb.ServiceEndpoint` | gRPC `ReportServiceEvent` reads the owning `cpb.Job`'s `OwnerPrincipal` and passes it to `services.Upsert` on first `ready`. |
+| `JobRecord` | `submit_job` stamps the caller's principal ID at create. The jobs a workflow materialises get no owner, so only an admin, or a `role=job` token of that workflow (read and list), can reach them. |
+| `Workflow` | Submit stamps the caller's principal ID. |
+| `Dataset` / `Model` | `register_dataset` / `register_model`. |
+| `ServiceEndpoint` | `report_service_event` copies the owning job's `owner_principal` into the registry entry. |
 
 ### Safety properties
 
 - **Immutable after creation.** Every state transition, retry, and
-  cancel path preserves `OwnerPrincipal`. `service:retry_loop` re-driving
+  cancel path preserves `owner_principal`. `service:retry_loop` re-driving
   a failed user job does NOT transfer ownership to the retry loop —
   the loop is the actor in audit, but the owner stays the original
-  submitter. Guarded by
-  `TestOwnerPrincipal_JobSubmitPersistsAndSurvivesTransitions`.
-- **Legacy fail-closed.** Records persisted before feature 36 backfill
-  on load: `SubmittedBy=<sub>` → `user:<sub>`; missing both legacy
-  proxies → `principal.LegacyOwnerID` (`legacy:`). Feature 37 treats
-  `legacy:`-owned resources as admin-only.
+  submitter.
+- **Legacy fail-closed.** A registry record from before feature 36 is
+  backfilled on read: `created_by=<sub>` → `user:<sub>`, else
+  `LEGACY_OWNER_ID` (`legacy:`). A job or workflow record with no owner is
+  refused to every non-admin user and operator; `legacy:`-owned resources are
+  admin-only.
 - **Audit distinguishes actor from owner.** Create-path events
   (`job_submit`, `workflow_dry_run`, `dataset.registered`,
   `model.registered`) include `resource_owner` alongside `actor`.
-- **Back-compat aliases.** `SubmittedBy` on `cpb.Job` and `CreatedBy` on
-  registry types stay on the wire for one release.
+- **Back-compat alias.** `created_by` stays on registry records.
 
 ### What feature 36 does NOT do
 
 - **Not authorization.** Provides the field feature 37 compares against
-  the Principal. Existing RBAC checks (`claims.Subject ==
-  job.SubmittedBy`) remain until feature 37 lands.
+  the Principal.
 - **No ownership transfer.** A `/chown`-style endpoint is deferred
   (tracked in [GitHub issue #32](https://github.com/DyeAllPies/Helion-v2/issues/32));
   feature 38's shares cover real delegation without breaking
@@ -278,10 +255,10 @@ Spec: [feature 36 — Resource Ownership](https://github.com/users/DyeAllPies/pr
 ## 6. Authorization policy (feature 37)
 
 Every authz decision funnels through one function:
-`authz.Allow(principal, action, resource)`. The evaluator is pure,
+`helion_authz::allow(principal, action, resource)`. The evaluator is pure,
 table-driven, and fails closed on every unexpected input. Handlers that
-mutate or read a resource load it from the store, construct an
-`*authz.Resource`, and call `Allow` before serving. Denials produce a
+mutate or read a resource load it from the store, construct a
+`Resource`, and call `allow` before serving. Denials produce a
 403 with a stable machine-readable `code` and emit `authz_deny`.
 
 ### Actions
@@ -298,26 +275,25 @@ mutate or read a resource load it from the store, construct an
 
 ### Rule precedence
 
-1. `nil` Principal → deny (`nil_principal`).
-2. `Kind=user` or `Kind=operator` with `Role=admin` → allow every action
+1. `Kind=user` or `Kind=operator` with `Role=admin` → allow every action
    (break-glass).
-3. `Kind=node` → deny on every REST action. A compromised node's
+2. `Kind=node` → deny on every REST action. A compromised node's
    mTLS-derived JWT cannot stand up fake jobs or read user-owned
    workflows via REST. Nodes still act on the internal gRPC surface.
-4. `Kind=service` → narrow per-service allow-list in
-   `internal/authz/rules.go`. `service:retry_loop` can cancel jobs it's
+3. `Kind=service` → narrow per-service allow-list in
+   `crates/helion-authz/src/rules.rs`. `service:retry_loop` can cancel jobs it's
    retrying; `service:dispatcher` can read/cancel jobs it's dispatching.
    A new service needing an action goes through code review.
-5. `Kind=job` → workflow-scoped tokens may only read jobs belonging to
+4. `Kind=job` → workflow-scoped tokens may only read and list jobs belonging to
    the same workflow (the token's subject IS the workflow ID). No
    write/cancel/delete.
-6. `Kind=user` or `Kind=operator` (non-admin) → allow iff
-   `p.ID == res.OwnerPrincipal` (owner check).
-7. `Kind=anonymous` → deny everywhere.
-8. Unknown kind → deny (`unknown_kind`).
+5. `Kind=user` or `Kind=operator` (non-admin) → allow iff
+   `p.id() == res.owner_principal` (owner check),
+   or a share grants the action.
+6. `Kind=anonymous` → deny everywhere.
 
-Resources with `OwnerPrincipal == "legacy:"` are admin-only. Resources
-of `Kind=system` require admin.
+Before rules 2 to 5: resources of `Kind=system` require admin, and resources
+with `owner_principal == "legacy:"` are admin-only.
 
 ### Denial codes
 
@@ -327,24 +303,23 @@ of `Kind=system` require admin.
 {"error": "forbidden", "code": "not_owner"}
 ```
 
-Codes: `nil_principal`, `nil_resource`, `anonymous_denied`,
-`not_owner`, `legacy_owner_admin_only`, `node_not_allowed`,
-`service_not_allowed`, `job_scope_mismatch`, `admin_required`,
-`system_non_admin_action`, `unknown_kind`.
+Codes: `anonymous_denied`, `not_owner`, `legacy_owner_admin_only`,
+`node_not_allowed`, `service_not_allowed`, `job_scope_mismatch`,
+`admin_required`.
 
 ### Audit emission
 
-Every deny emits `EventAuthzDeny` with the deny code, attempted action,
+Every deny emits `authz_deny` with the deny code, attempted action,
 resource kind + id + owner, requesting principal, and request path. A
 sudden drop in `authz_deny` volume after a deploy is an alert signal —
 the policy engine may have silently widened. Distinct from
-`EventAuthFailure` (401 — bad/missing JWT).
+`auth_failure` (401 — bad/missing JWT).
 
 ### List-endpoint filtering
 
 `list` endpoints (jobs, workflows, datasets, models, services) fetch
 the full matching set and filter per-row through
-`authz.Allow(ActionRead)` before paginating. A non-admin caller sees
+`allow` with `Action::Read` before paginating. A non-admin caller sees
 only their own resources; admin sees everything. Per-row denials do
 NOT audit — the filter is expected behaviour, not a security event.
 
@@ -360,15 +335,6 @@ Job and node tokens get a 403 and an `authz_deny` row. The proxy and
 `multipart-part`, `-complete` and `-abort` routes are gated by the token
 those two issue. A token presented with a verified operator client
 certificate is that operator, whatever its role, so it gets a link.
-
-### DisableAuth + dev mode
-
-`Server.DisableAuth()` stamps a synthetic `dev-admin` Principal on
-every request (`KindUser` with `Role=admin`). Keeps the authz path
-identical between dev and prod — no bypass branches inside the
-evaluator — and produces an unambiguous audit signal
-(`principal == user:dev-admin-disableauth`) if DisableAuth ever leaks
-into a prod binary.
 
 Spec: [feature 37 — Authorization Policy](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
 
@@ -386,27 +352,27 @@ radius on the admin role:
 
 ### Safety properties
 
-- **Non-transitive.** A grantee with `ActionRead` cannot re-share.
-  Share-mutation endpoints require owner OR `ActionAdmin`.
+- **Non-transitive.** A grantee with `Action::Read` cannot re-share.
+  Share-mutation endpoints require owner OR `Action::Admin`.
 - **Typed namespace.** `user:`, `operator:`, `group:`, etc. are
   prefix-qualified; a principal ID cannot collide with a group name.
 - **Flat groups.** v1 does NOT support groups-of-groups — recursion
   risk without a concrete use case.
 - **Action-scoped.** `[read]` does NOT grant cancel / delete / reveal.
-  Rule 6b checks `containsAction(share.Actions, action)` before
+  Rule 6b checks that the share's actions contain the action before
   allowing.
 - **Legacy-sentinel still wins.** Resources with owner `legacy:` stay
   admin-only regardless of shares — legacy fail-closed runs BEFORE
   rule 6b.
-- **Admin cannot share `ActionAdmin`.** `ValidateShare` rejects any
-  share whose Actions include `ActionAdmin`. Admin is a kind-level
+- **Admin cannot share `Action::Admin`.** `validate_share` rejects any
+  share whose Actions include `Action::Admin`. Admin is a kind-level
   role, not a per-resource capability.
-- **Per-resource cap.** `MaxSharesPerResource = 32`; beyond that
+- **Per-resource cap.** `MAX_SHARES_PER_RESOURCE = 32`; beyond that
   returns 400 with a hint to use a group grantee.
 - **Name validation.** Group names `[a-zA-Z0-9._-]{1,64}` and must
   not start with `.` (defence against path-traversal key shapes).
 - **Admin-only management.** Group create/delete/member-edit require
-  `ActionAdmin`. Share-mutation requires owner-or-admin.
+  `Action::Admin`. Share-mutation requires owner-or-admin.
 
 ### Management API
 
@@ -443,8 +409,8 @@ Share mutations are idempotent:
 
 ### Principal resolution
 
-`authMiddleware` populates `Principal.Groups` at every authenticated
-request via `GroupsFor(p.ID)` — O(1) via reverse-index prefix scan.
+The auth extractors populate the principal's groups at every authenticated
+request via `groups_for` — O(1) via reverse-index prefix scan.
 Store failures log at Warn and leave `Groups` nil (inert `group:`
 shares until the store recovers). Deployments without a groups store
 skip the lookup; direct principal shares still work.

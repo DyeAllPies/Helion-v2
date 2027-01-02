@@ -56,9 +56,6 @@ the ceremony routes are not mounted, so they return `404`. Leave the
 tier `off` then: `on` refuses every request it guards, since no one
 can get a WebAuthn token.
 
-The Go build names these `HELION_WEBAUTHN_RPID`, `_DISPLAY` and
-`_ORIGINS` (comma-separated), and needs `_RPID` and `_ORIGINS` both.
-
 Verify the feature is live:
 
 ```sh
@@ -221,7 +218,7 @@ export HELION_AUTH_WEBAUTHN_REQUIRED=warn
 ```
 
 Every admin request without `auth_method: "webauthn"` emits an
-`EventWebAuthnRequired` audit entry but still succeeds. Watch
+`webauthn_required` audit entry but still succeeds. Watch
 the audit tail for a week — this surfaces every tool that
 hasn't been rotated to WebAuthn-minted tokens yet:
 
@@ -272,20 +269,19 @@ curl -fsS -X DELETE \
 ```
 
 This emits `webauthn_revoked` in the audit log. The
-credential is removed from BadgerDB (both the primary and
-`by-operator` reverse index), so subsequent `login-begin`
+credential is removed from the coordinator's store, so subsequent `login-begin`
 requests no longer include it in the allow-list.
 
 If the lost key was the operator's only registered credential,
 they cannot self-login under `on`. Another admin re-registers a
-replacement key on their behalf — registration is gated by
-`adminMiddleware`, so the recovery path is the same as initial
+replacement key on their behalf — registration is admin-only,
+so the recovery path is the same as initial
 onboarding, from a trusted operator.
 
 ## 6. Binding to mTLS (feature 33 pairing)
 
 Set `bind_to_cert_cn` on the registration request to stamp the
-credential's `BoundCertCN`. The WebAuthn-minted JWT then carries
+credential's `bound_cert_cn`. The WebAuthn-minted JWT then carries
 `required_cn: <that CN>`, so a request that presents this token
 MUST also present an mTLS cert whose CN matches. Three factors
 on three different substrates:
@@ -305,19 +301,12 @@ admin authority.
 - **Dashboard login UI is deferred** — drive ceremonies via the
   DevTools snippet above or the companion CLI. The Angular
   step-up component is a follow-up slice.
-- **Attestation MDS verification deferred** — we accept any
-  well-formed attestation. If you need to pin AAGUIDs to an
-  approved-vendor list, export the AAGUID from the
-  `GET /admin/webauthn/credentials` response and maintain an
-  allow-list at the tier-enforcement layer.
-- **User-verification (`UserVerification: required`) is not
-  enforced** — current ceremony uses `preferred`. Deployments
-  that need PIN/biometric on every touch should customise
-  webauthnlib's `SessionData.UserVerification` in
-  `internal/api/handlers_webauthn.go` (one-line change).
-- **Passkeys (cross-device FIDO2) not supported** — deliberate;
-  cloud-sync reintroduces a "compromise the cloud, compromise
-  the credential" path.
+- **No attestation verification** — registration asks for no attestation and
+  no FIDO Metadata Service lookup is made. If you need to pin AAGUIDs to an
+  approved-vendor list, you have to do that outside Helion.
+- **Synced passkeys are not rejected** — a passkey copied through cloud sync
+  can be registered, and whoever compromises that cloud account may get the
+  credential. Register hardware-bound keys where that matters.
 
 ## 8. Troubleshooting
 

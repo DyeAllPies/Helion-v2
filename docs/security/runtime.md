@@ -45,22 +45,22 @@ lowercase `ld_preload` is inert and doesn't need blocking. Admin role is
 subject to the same denylist: there's no legitimate admin workflow that
 needs these keys through the submit path.
 
-The Go runtime previously passed submit env directly to `exec.Command.Env`,
-meaning anyone with submit permission could hijack every exec on the node
-with a single `LD_PRELOAD` value. The Rust runtime's `env_clear()` dodges
-this by accident; the denylist is load-bearing on the Go path and
-defence-in-depth on both.
+The Go runtime passed submit env directly to `exec.Command.Env`, so anyone
+with submit permission could hijack every exec on the node with a single
+`LD_PRELOAD` value. The Rust runtime's `env_clear()` drops only the inherited
+environment and then sets the submitted keys, so the denylist is what blocks
+them.
 
 ### Artifact-staging guards
 
-In addition to env keys, `validateArtifactBindingsCtx` rejects two
+In addition to env keys, `validate_artifact_bindings_ctx` rejects two
 artifact-staging patterns that could weaponise subprocess loading even
 after the env denylist:
 
 - **`file://` URIs rooted at system-library or secret paths** — `/lib`,
   `/lib64`, `/usr/lib`, `/usr/lib64`, `/usr/local/lib`, `/proc`, `/sys`,
   `/dev`, `/etc`, `/boot`, `/root`, `/var/run/secrets`, `/run/secrets`,
-  `/run/credentials`. Path is `path.Clean`-normalised first so `//` tricks
+  `/run/credentials`. Path is normalised first so `//` tricks
   don't slip through.
 - **LocalPath basenames matching loader-critical shared libraries** —
   `libc.so*`, `ld-linux*`, `ld-musl*`, `libpthread.so*`, `libdl.so*`,
@@ -85,14 +85,14 @@ HELION_ENV_DENYLIST_EXCEPTIONS=role=gpu:LD_LIBRARY_PATH;pool=build:LD_LIBRARY_PA
 
 Format: `<selector_key>=<selector_value>:<env_key>[,<env_key>]*[;<next_rule>]`.
 
-A job's env var is allowed iff its `NodeSelector` contains the exact
+A job's env var is allowed iff its `node_selector` contains the exact
 `selector_key=selector_value` pair AND the env key appears in the rule's
 list. Safety properties:
 
 - **Only set via coordinator env at startup.** Nodes cannot declare their
   own exceptions — a compromised node can't unlock `LD_PRELOAD` for jobs
   it's about to run.
-- **Malformed input fails to start.** A typo yields `os.Exit(1)` at boot
+- **Malformed input fails to start.** A typo stops the coordinator at boot
   rather than silently running with the denylist disabled or half-parsed
   rules.
 - **Exception keys must themselves be on the denylist.** Adding
@@ -117,13 +117,13 @@ keep each one within the existing doctrine.
 
 | New attack surface | Control |
 |--------------------|---------|
-| Service bypasses timeout enforcement | A service job runs detached on the node until its process exits or is cancelled. The coordinator's `Cancel` RPC is the supported stop path. A compromised node cannot make a non-service job run forever because the `IsService` flag is forwarded from the coordinator-signed `Job.Service`, not from the node. |
+| Service bypasses timeout enforcement | A service job runs detached on the node until its process exits or is cancelled. The coordinator's `Cancel` RPC is the supported stop path. A compromised node cannot make a non-service job run forever because the `is_service` flag comes from the job's `service` block as the coordinator sends it, not from the node. |
 | Service exposes a TCP port on the node | The prober only hits `127.0.0.1:<port><health_path>`. The coordinator records `(node_address, port)` but does NOT act as a proxy — `GET /api/services/{id}` returns the upstream URL, authenticated clients hit it directly. Nodes behind Nginx/ingress must publish the port themselves; Helion does not punch holes in network policy. |
-| Node could forge a `service.ready` for another node's job | `grpcserver.ReportServiceEvent` compares `ServiceEvent.NodeId` against the pinned `Job.NodeID` from the dispatcher record and returns `PermissionDenied` on mismatch. Same doctrine as `ReportResult`; same `LogSecurityViolation` path. |
+| Node could forge a `service.ready` for another node's job | `report_service_event` compares the reporting node's certificate against the job's pinned `node_id` and returns `PermissionDenied` on mismatch. Same doctrine as `ReportResult`; audited the same way (a security violation, or a stale report from an earlier attempt's node). |
 
 ### Submit-time validation
 
-`validateServiceSpec` in `internal/api/handlers_jobs.go`:
+`validate_service_spec` in `crates/helion-api/src/job_handlers.rs`:
 
 - `service.port` must be in `[1024, 65535]`. Privileged ports are rejected
   because the production DaemonSet runs as non-root and would fail to bind
@@ -136,8 +136,8 @@ keep each one within the existing doctrine.
 
 ### Rate limiting
 
-The existing `POST /jobs` submit limiter covers service submission —
-services are ordinary jobs that happen to carry a `service` block.
+Job submission has no limiter of its own. The per-IP limit over all HTTP
+routes covers it, service jobs included.
 `GET /api/services/{id}` reads from an in-memory map; no additional
 limiter required, standard JWT middleware authenticates the lookup.
 
@@ -153,19 +153,18 @@ healthy service does not bloat the audit log.
 
 ### Runtime coverage
 
-Both the Go runtime (`internal/runtime/go_runtime.go`) and the Rust
-runtime (`runtime-rust/src/executor.rs`) implement `RunRequest.IsService`
-(`is_service` on the wire, `proto/runtime.proto` field 8): when set, the
-runtime skips default-timeout enforcement and the process runs until the
-coordinator's `Cancel` RPC stops it.
-`TimeoutSeconds` is ignored on both backends for service jobs. Resolved in
+The runtime (`crates/helion-runtime/src/executor.rs`) implements
+`RunRequest.is_service` (`proto/runtime.proto` field
+8): when set, the runtime skips default-timeout enforcement and the process runs
+until the coordinator's `Cancel` RPC stops it.
+`timeout_seconds` is ignored for service jobs. Resolved in
 [GitHub issue #20](https://github.com/DyeAllPies/Helion-v2/issues/20).
 
 ### GPU pinning
 
 | Threat | Mitigation |
 |---|---|
-| CPU job on a GPU-equipped node escapes per-job GPU pinning by setting its own `CUDA_VISIBLE_DEVICES` | Runtime stamps `CUDA_VISIBLE_DEVICES=""` into the subprocess env MAP (not via OS env precedence) for `req.GPUs == 0` on nodes with `allocator.Capacity() > 0`. Map-based override is unambiguous — no platform-dependent first/last-set-wins. |
+| CPU job on a GPU-equipped node escapes per-job GPU pinning by setting its own `CUDA_VISIBLE_DEVICES` | The node agent sets `CUDA_VISIBLE_DEVICES=""` in the job's env MAP (not via OS env precedence) for a job with no GPUs on a node that has some. Map-based override is unambiguous — no platform-dependent first/last-set-wins. |
 
 ## 4. Dry-run preflight (feature 24)
 
@@ -179,10 +178,10 @@ real submissions. Key security properties:
 
 - Dry-run is **not** a validation-skip probe oracle. Every validator that
   rejects a real submit also rejects the dry-run equivalent.
-- Dry-run is **not** a rate-limit bypass. The shared per-subject limiter
-  treats dry-run and real submits identically.
+- Dry-run is **not** a rate-limit bypass. The per-IP limit over all
+  HTTP routes counts dry-run and real submits alike.
 - Dry-run is **not** a duplicate-ID probe. Dry-run does not reserve IDs,
-  and dry-run does not surface `ErrAlreadyExists` — it would leak
+  and dry-run does not surface an already-exists error — it would leak
   membership without adding value.
 - An invalid `dry_run` value (`?dry_run=maybe`) returns 400; silent
   fallback to the real path would turn a typo into an unintended
@@ -200,7 +199,7 @@ Feature 18 added a lazy-loaded Angular module at `/ml/datasets`,
 |--------------------|---------|
 | New client routes | All three views are inside the existing shell, behind the same `authGuard` and JWT interceptor as every other authenticated route. The shell's auth guard rejects unauthenticated nav before any ML-API call leaves the browser. |
 | `GET /api/services` exposes node addresses | Already exposed by the per-job lookup; the list variant is the same data over the same auth middleware, just batched. Same-origin CORS via Nginx in production. |
-| Register dataset modal accepts free-form URI | Server-side validator (`registry.ValidateURI`) is the authoritative check — rejects anything outside `file://` / `s3://`. The dashboard form's hint is informational; the coordinator's 400 is what the user sees on a bad URI. |
+| Register dataset modal accepts free-form URI | Server-side validator (`validate_uri` in `helion-registry`) is the authoritative check — rejects anything outside `file://` / `s3://`. The dashboard form's hint is informational; the coordinator's 400 is what the user sees on a bad URI. |
 | Delete buttons on Datasets and Models | Confirm prompt is UX, not security. The flat "any authenticated user can delete any entry" model from feature 16 still applies (tightening to admin-only / owner-only deletion is tracked in [GitHub issue #17](https://github.com/DyeAllPies/Helion-v2/issues/17)). |
 
 The Services view polls `GET /api/services` every 5 s — the same cadence
@@ -273,8 +272,8 @@ the filesystem sandbox only. There signals and abstract unix sockets stay
 open, and a job can kill the node or the runtime. The runtime neither logs nor
 refuses for this. The tests for the two scopes check the refusal on a kernel
 with ABI 6 or later, check below it that the job runs and the signal or connect
-succeeds, and print the ABI they ran on. The refusal itself has not been run,
-because the container the tests ran in has Landlock ABI 1.
+succeeds, and print the ABI they ran on. Both tests passed on Linux 6.18 with
+Landlock ABI 7, where the refusal is checked.
 
 **Placement rules.** The identity file and the socket must not sit under
 `/tmp`, `/var/tmp`, `/dev`, `/dev/shm`, `/proc`, `/sys` or any path listed in
@@ -286,7 +285,7 @@ the sandbox does not let it read, so it loses its working directory.
 runtime make themselves non-dumpable, which blocks `environ`, `mem` and ptrace
 from a same-user process. Separately, by the kernel's Landlock documentation a
 sandboxed process cannot ptrace a process outside its own sandbox, which also
-covers the Go node and other jobs. The second layer is expected from that
+covers the node agent and other jobs. The second layer is expected from that
 documentation; it has not been run here.
 
 **Output uploads (#228).** The node, which is not sandboxed, uploads a job's
@@ -299,8 +298,7 @@ is read after the file is opened, so the hard-link refusal assumes
 The node also records the working directory's device and inode when it makes
 it, and refuses uploads if the path no longer leads to that directory, so a
 swapped parent folder is refused too. At most the size checked on the opened
-file is uploaded. These refusals and the size limit are tested on Linux. The Go node checks only
-the last part of the path, so it still follows a symlinked folder.
+file is uploaded. These refusals and the size limit are tested on Linux.
 
 **Work folder handling (#242).** On Linux the Rust node holds its work root and
 each job's working directory open, and its sweep, working-directory removal and
@@ -313,8 +311,7 @@ back. A `--stage-work-root` that is a symlink is followed when first opened, so
 a configured root inside a folder jobs can write could have been replaced by a
 job before a node restart; keep it outside those folders. The swaps, the removed
 root and parent, the refused default link and the followed configured link are
-tested on Linux. Elsewhere the node works by path, and the Go node has none of
-this.
+tested on Linux. Elsewhere the node works by path.
 
 **File-system space and extended attributes (#241).** Landlock has no right
 for `statfs`, `getxattr`, `lgetxattr`, `listxattr` or `llistxattr`, so they
@@ -339,13 +336,13 @@ also off under `HELION_RUNTIME_SECCOMP=off`.
   cancel and job end. The run still answers, about 5 s after the main process
   ends if that child holds its output open. The job's own command is a session
   leader, so a `setsid(2)` call by it fails with `EPERM`, and `setsid cmd`
-  (without `-w`) as the command forks and ends the job at once. None of this has
-  been run.
+  (without `-w`) as the command forks and ends the job at once. The executor test
+  `a_setsid_child_holds_the_run_only_for_the_grace` has passed for a run that
+  answers after the wait while such a child holds its output; the `EPERM` and
+  `setsid cmd` cases have not been run.
 - Signals and abstract unix sockets on kernels below Linux 6.12 (Landlock
   ABI 6): see above.
 - Sibling jobs' files under `/tmp`, `/var/tmp` and `/dev/shm`, which every job
   may touch.
 - `stat`: by the kernel's Landlock documentation it is not governed, so a job
   can still read the size, owner and times of a path it may not open.
-- `HELION_RUNTIME=go` (Go build only): the Go runtime runs jobs with no sandbox, so a node's
-  key there is only as safe as the jobs it runs.

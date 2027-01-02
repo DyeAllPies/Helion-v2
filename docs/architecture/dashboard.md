@@ -33,7 +33,7 @@ dashboard/
 │   │   │       ├── api.service.ts         # REST client (GET /nodes /jobs /metrics /audit)
 │   │   │       └── websocket.service.ts   # WS factory for /ws/jobs/{id}/logs and /ws/metrics
 │   │   ├── shared/
-│   │   │   └── models/          # TypeScript mirror of Go coordinator types
+│   │   │   └── models/          # TypeScript mirror of coordinator types
 │   │   ├── shell/
 │   │   │   └── shell.component  # Navigation sidebar + router outlet
 │   │   └── features/
@@ -82,8 +82,7 @@ ng test --watch=false --browsers=ChromeHeadless --code-coverage  # with coverage
 #### Coverage thresholds
 
 Coverage minimums: **85% statements · 60% branches · 85% functions · 85% lines**.
-These match the Go `internal/` threshold policy so a failing dashboard build
-surfaces the same way a failing Go build does.
+CI fails the build below any of them.
 
 Enforcement is done by `scripts/check-dashboard-coverage.sh` — it parses the
 HTML report emitted by `ng test --code-coverage`. This is necessary because
@@ -272,7 +271,7 @@ place to start a run. Four lazy-loaded tabs under one shell:
 | Route | Component | Writes | What it shows |
 |---|---|---|---|
 | `/submit` | `SubmitShellComponent` | — | Tab bar + `<router-outlet>`; redirects `/submit` → `/submit/job` |
-| `/submit/job` | `SubmitJobComponent` | `POST /jobs` | Reactive form mirroring `internal/api/handlers_jobs.go#SubmitRequest`. Fields: id, command, args, env (typed entries with a secret toggle), timeout, priority, gpus, node_selector. Client-side env-key denylist + shape validators; Validate → Preview → Submit flow |
+| `/submit/job` | `SubmitJobComponent` | `POST /jobs` | Reactive form mirroring `SubmitRequest` in `crates/helion-api/src/job_handlers.rs`. Fields: id, command, args, env (typed entries with a secret toggle), timeout, priority, gpus, node_selector. Client-side env-key denylist + shape validators; Validate → Preview → Submit flow |
 | `/submit/workflow` | `SubmitWorkflowComponent` | `POST /workflows` | Textarea editor accepting JSON bodies matching `SubmitWorkflowRequest`. Pure-function shape validator (`workflow-shape-validator.ts`) covers required fields, per-job shape, depends_on resolvability, env denylist |
 | `/submit/ml-workflow` | `SubmitMlWorkflowComponent` | `POST /workflows` | Template picker (Iris / MNIST / Custom) above the same editor. MNIST template preserves feature-21 heterogeneous scheduling (`train → runtime: rust`) + the `PATH` env the Rust runtime env_clear()s |
 | `/submit/dag-builder` | `SubmitDagBuilderComponent` | `POST /workflows` | Form-driven DAG builder: per-job rows on the left, editor on the right, live JSON preview at the bottom. depends_on is a multi-select over the other job names; removing an upstream cascades into downstream depends_on |

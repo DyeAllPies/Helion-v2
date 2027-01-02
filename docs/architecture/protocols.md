@@ -108,7 +108,7 @@ silently becomes a real submission.
 The Rust coordinator refuses, at submit, a job id, workflow id or workflow
 job name that is empty, is over 128 bytes, holds `/`, `\` or a control
 character, or is `.` or `..`; other characters are accepted, and ids
-already stored are not re-checked. The Go coordinator refuses only empty
+already stored are not re-checked. The Go coordinator refused only empty
 ones. A workflow job's id is `{workflow_id}/{name}`.
 
 | Method | Path | Auth | Description |
@@ -119,7 +119,7 @@ ones. A workflow job's id is `{workflow_id}/{name}`.
 | `GET` | `/jobs` | Bearer | List jobs (paginated, sorted newest-first, filterable by status) |
 | `GET` | `/jobs/{id}` | Bearer | Get single job |
 | `POST` | `/jobs/{id}/cancel` | Bearer | Cancel a non-terminal job, or stop a `serve_ready` node service (its status stays `serve_ready`) |
-| `GET` | `/jobs/{id}/logs` | Bearer | Retrieve stored job stdout/stderr (`?tail=N`). The Rust coordinator returns one run: `?run_id=` picks another, `runs` lists those stored. The Go coordinator returns every stored chunk. The Rust coordinator files a chunk under the run the node names (`LogChunk.run_id`), unless that run is later than the job's current one, and under the current run if none is named. Both nodes name the run; a node built before it did names none, so its late output can be filed under the newer run |
+| `GET` | `/jobs/{id}/logs` | Bearer | Retrieve stored job stdout/stderr (`?tail=N`). The Rust coordinator returns one run: `?run_id=` picks another, `runs` lists those stored. The Go coordinator returned every stored chunk. The Rust coordinator files a chunk under the run the node names (`LogChunk.run_id`), unless that run is later than the job's current one, and under the current run if none is named. Both nodes name the run; a node built before it did names none, so its late output can be filed under the newer run |
 | `POST` | `/workflows` | Bearer | Submit workflow DAG `{id, name, priority, jobs}` (`?dry_run=true`) |
 | `GET` | `/workflows` | Bearer | List workflows (paginated) |
 | `GET` | `/workflows/{id}` | Bearer | Get workflow with job statuses |
@@ -160,7 +160,7 @@ ones. A workflow job's id is `{workflow_id}/{name}`.
 | `DELETE` | `/api/datasets/{name}/{version}` | Bearer | Delete dataset metadata (bytes remain) |
 | `POST` | `/api/models` | Bearer | Register a model with lineage (`?dry_run=true`) |
 | `GET` | `/api/models` | Bearer | List models (paginated) |
-| `GET` | `/api/models/{name}/latest` | Bearer | Most-recently-registered version by `CreatedAt` |
+| `GET` | `/api/models/{name}/latest` | Bearer | Most-recently-registered version by `created_at` |
 | `GET` | `/api/models/{name}/{version}` | Bearer | Fetch single model |
 | `DELETE` | `/api/models/{name}/{version}` | Bearer | Delete model metadata |
 | `GET` | `/api/services` | Bearer | Feature 17 — list live inference-service endpoints |
@@ -188,7 +188,7 @@ no `node.*` event, so `node-reliability` gets no live node events.
 | `GET` | `/api/analytics/registry-growth` | Feature 28 — dataset + model register/delete counts by day |
 | `GET` | `/api/analytics/service-probe` | Feature 28 — service readiness transitions (ready ↔ unhealthy ↔ gone) |
 | `GET` | `/api/analytics/artifact-throughput` | Feature 28 — upload + download bytes over time |
-| `GET` | `/api/analytics/job-logs` | Feature 28 — PG-backed job log lines (not pruned by the retention cron). The Rust coordinator records the run: each row has a `run_id` string (`"0"` = not recorded), rows are ordered by run then `seq`, and one text is kept per (job, run, `seq`). The Go coordinator keeps one per (job, `seq`). Job output is admin-only; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that) |
+| `GET` | `/api/analytics/job-logs` | Feature 28 — PG-backed job log lines (not pruned by the retention cron). The Rust coordinator records the run: each row has a `run_id` string (`"0"` = not recorded), rows are ordered by run then `seq`, and one text is kept per (job, run, `seq`). The Go coordinator kept one per (job, `seq`). Job output is admin-only; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that) |
 | `GET` | `/api/analytics/ml-runs` | Feature 40 — workflow_outcomes rollup (winner/runner-up metrics) |
 
 ## 3. WebSocket
@@ -202,7 +202,7 @@ and `Referer` headers.
 
 | Path | Purpose |
 |---|---|
-| `GET /ws/jobs/{id}/logs` | Not implemented: after auth it sends an error and closes. The Rust coordinator does not look the job up, so a caller gets the same answer for an existing and a missing id, whatever token it sends; the Go one answers a missing id with `404` before auth. Read logs with `GET /jobs/{id}/logs` |
+| `GET /ws/jobs/{id}/logs` | Not implemented: after auth it sends an error and closes. The Rust coordinator does not look the job up, so a caller gets the same answer for an existing and a missing id, whatever token it sends; the Go one answered a missing id with `404` before auth. Read logs with `GET /jobs/{id}/logs` |
 | `GET /ws/metrics` | Cluster metrics snapshot every 5 s |
 | `GET /ws/events` | Event stream (client subscribes with topic patterns). Admin only: any other role gets `auth_error`, then close code 4003. `job.log` events carry job output; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that) |
 
@@ -275,7 +275,7 @@ Tier responsibilities:
 
 | Tier | Access pattern | Backing |
 |---|---|---|
-| redb | Small, frequent writes (job transitions, registry, logs, auth, audit). One database per subsystem under `HELION_DB_PATH`. Authoritative for `ResolvedOutputs`. | [persistence.md](persistence.md). |
+| redb | Small, frequent writes (job transitions, registry, logs, auth, audit). One database per subsystem under `HELION_DB_PATH`. Authoritative for `resolved_outputs`. | [persistence.md](persistence.md). |
 | Object store | Large, infrequent writes. The node stager uploads each job output on exit 0 under `jobs/<job-id>/<path>` (`s3://<bucket>/...` or `file://...`; local is the default, `HELION_ARTIFACTS_BACKEND=local`). The coordinator also writes and reads it: dataset uploads (`/api/datasets/upload-*`, multipart; with S3 a client may PUT straight to a presigned URL) and the inputs and outputs of compute-backend (Slurm) jobs. | [components.md § 5.1](components.md#51-artifact-store). |
 | PostgreSQL | Historical events and summary rows. Opt-in via `HELION_ANALYTICS_DSN`. The retention cron (`HELION_ANALYTICS_RETENTION_DAYS`, off unless set) prunes old rows, never the job log tables. | [components.md § 4](components.md#4-analytics-pipeline). |
 

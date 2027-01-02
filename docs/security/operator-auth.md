@@ -6,8 +6,8 @@
 
 Three complementary layers harden the dashboard → coordinator path beyond the
 base JWT. Stacking all three means a successful impersonation needs: a valid
-bearer JWT, the operator's cert private key, physical possession of the
-operator's hardware authenticator, AND a user-presence gesture.
+bearer JWT, the operator's cert private key, the operator's authenticator (or,
+for a synced passkey, its cloud copy), AND a user-presence gesture.
 
 ## 1. Browser mTLS (feature 27)
 
@@ -105,7 +105,7 @@ The JWT payload gains an optional `required_cn` field:
 ```
 
 - Empty / absent → unbound, legacy behaviour.
-- Non-empty → `authMiddleware` enforces that the request arrived with a
+- Non-empty → the auth extractors enforce that the request arrived with a
   verified operator client cert whose `Subject.CommonName` equals the
   claim exactly.
 
@@ -144,10 +144,9 @@ revoked or its TTL expires.
 
 - **Signature-protected binding.** The `required_cn` claim is part of the
   signed JWT payload; an attacker cannot flip it to match their own CN
-  without invalidating the signature. Guarded by
-  `TestGenerateTokenWithCN_JWTSignatureProtectsBinding`.
+  without invalidating the signature.
 - **Audit every mismatch.** Every refused request emits
-  `EventTokenCertCNMismatch` with `subject`, `required_cn`, `observed_cn`
+  `token_cert_cn_mismatch` with `subject`, `required_cn`, `observed_cn`
   (empty for cert-less), `remote`, `path`, `jti`. A spike indicates a
   leaked token being probed from unauthorised browsers.
 - **Fail-closed for cert-less.** A bound token used against an endpoint
@@ -155,7 +154,7 @@ revoked or its TTL expires.
   recorded as `""` so reviewers can distinguish "right cert, wrong CN"
   from "no cert at all".
 - **Back-compat preserved.** The legacy
-  `GenerateToken(subject, role, ttl)` still works and produces unbound
+  `generate_token(subject, role, ttl)` still works and produces unbound
   tokens. Existing callers are unchanged.
 - **Admin responsibility.** Setting `bind_to_cert_cn` is opt-in on every
   mint. An admin who forgets the flag produces an unbound token — the
@@ -201,7 +200,7 @@ GET    /admin/webauthn/credentials       — list all registered credentials
 DELETE /admin/webauthn/credentials/{id}  — revoke a credential
 ```
 
-All six are admin-only via `adminMiddleware`. Register- and login-
+All six are admin-only. Register- and login-
 ceremony routes are EXEMPT from the
 `HELION_AUTH_WEBAUTHN_REQUIRED=on` enforcement tier — otherwise a fresh
 operator could never register their first key and `login-begin` itself
@@ -213,7 +212,7 @@ would be blocked by its own requirement.
 
 - `off` (default) — admin surface accepts any valid JWT.
 - `warn` — admin requests on non-bootstrap admin endpoints emit
-  `EventWebAuthnRequired` if the token lacks `auth_method: "webauthn"`,
+  `webauthn_required` if the token lacks `auth_method: "webauthn"`,
   but are still served.
 - `on` — those requests refused 401 with audit.
 
@@ -222,11 +221,12 @@ bearer-only via the audit log, harden them one by one, then flip to `on`.
 
 ### Safety properties
 
-- **Hardware-bound signatures.** The private key never leaves the
-  authenticator. Every assertion requires a fresh user-presence signal;
+- **Hardware-bound signatures.** The private key never leaves an
+  authenticator that does not sync; a synced passkey can be copied through the
+  vendor's cloud (see the known limitations). Every assertion requires a fresh user-presence signal;
   a compromised browser cannot forge them.
 - **Replay-resistance.** Authenticators monotonically bump a signCount;
-  `UpdateSignCount` refuses any assertion whose counter doesn't strictly
+  the `webauthn-rs` check refuses any assertion whose counter doesn't strictly
   advance (spec §7.2). Authenticators that stay at 0 (passkeys, some
   platform authenticators) are accommodated via a zero-stays-zero
   exception.
@@ -264,8 +264,7 @@ export HELION_AUTH_WEBAUTHN_REQUIRED=on
 
 Without `HELION_WEBAUTHN_RP_ORIGIN` the coordinator starts but the
 webauthn routes stay unregistered. `_RP_ID` defaults to `localhost` and
-`_RP_NAME` to `Helion`. The Go build names these `HELION_WEBAUTHN_RPID`,
-`_DISPLAY` and `_ORIGINS`, and needs `_RPID` and `_ORIGINS` both.
+`_RP_NAME` to `Helion`.
 
 ### Storage
 
@@ -274,26 +273,23 @@ webauthn/credentials/<b64url_credential_id>          → JSON(CredentialRecord)
 webauthn/by-operator/<b64url_user_handle>/<b64url_credential_id>  → marker
 ```
 
-A reverse index by operator user handle makes `ListByOperator` O(k)
+A reverse index by operator user handle makes `list_by_operator` O(k)
 where k is the credential count per operator (typically 1–3). The
-on-disk `CredentialRecord` embeds the raw `webauthn.Credential` struct
-— public key, sign count, transports, attestation metadata — so future
-library upgrades can re-verify against FIDO MDS without forcing
-re-registration.
+on-disk `CredentialRecord` holds the serialized `webauthn-rs`
+`Passkey` (public key, counter, backup state) beside the store's own fields.
 
 ### Known limitations
 
-- **Passkeys / cross-device FIDO2 deferred.** Apple + Google passkey
-  sync reintroduces a "compromise the cloud, compromise the credential"
-  story. Revisit when per-tenant passkey-sync controls are deployable.
-- **Attestation MDS verification deferred.** go-webauthn supports FIDO
-  Metadata Service (trust-anchor + model lookup) via its `MDS` config;
-  integrating it is a follow-up. We accept any well-formed attestation;
-  the hardware-bound-signature property is the load-bearing control.
-- **User-verification enforcement deferred.**
-  `UserVerification: required` (PIN or biometric on the authenticator)
-  is available but not enabled by default; deferred until the
-  operator-guide walk-through is stable.
+- **Synced passkeys are not rejected.** The registration ceremony accepts a
+  synchronised (cross-device) authenticator, so a passkey copied through
+  Apple or Google sync can be registered, with the "compromise the cloud,
+  compromise the credential" risk that brings.
+- **No attestation verification.** Registration asks for no attestation
+  (`webauthn-rs` passkey ceremony) and no FIDO Metadata Service lookup is
+  made. Only an authenticator that does not sync is bound to its hardware, and
+  Helion does not check which kind it is.
+- **User verification is required.** Both ceremonies ask for
+  `UserVerification: required` (PIN or biometric on the authenticator).
 - **Dashboard login path.** Register + list + revoke ship with this
   feature; a full "step-up to WebAuthn at login" UX is a follow-up.
   Operators can drive the flow manually via `curl` today.

@@ -162,7 +162,10 @@ A process that left the group survives when there is no cgroup; the run stops
 reading its output 5 s after the main process exits, and that process then
 gets a broken pipe on its next write. Such a cut is logged, and a line starting
 `[helion:` is appended to each stream whose pipe was still open. A cancel reaches
-every live run of a job id. None of the behaviour in this paragraph has been run.
+every live run of a job id. The executor tests for timeout, cancel, a child left
+behind, a `setsid` child, the cut marker and a cancel reaching each run have
+passed. No test sends a signal to the runtime's own process group, so that case
+has not been run.
 
 The runtime keeps the first 4 MiB - 64 KiB of each of stdout and stderr. It
 reads and drops the rest, so the job does not block, and appends a line starting
@@ -291,18 +294,12 @@ isolation guarantees simply aren't there.
 
 ## 7. Integration points you need to keep in sync
 
-When changing `proto/runtime.proto` you must check **three** places:
+When changing `proto/runtime.proto` you must check **two** places:
 
 1. The proto file itself.
 2. The two Rust builds regenerate the types through their `build.rs`, but the
    users must consume any new fields: in the runtime `executor.rs` and
    `ipc.rs`; in the node `server.rs` and `runtime_client.rs`.
-3. The runtime's `ipc.rs` states that its frame format and message types must
-   match [internal/runtime/ipc.go](../../internal/runtime/ipc.go), the Go node
-   agent's side, whose source is still in the tree. That file encodes the
-   messages by hand, so a field the Go agent sends or reads also needs its
-   encoder or decoder there, with the same field number.
-
 Matching tests:
 
 - [crates/helion-runtime/src/executor.rs](../../crates/helion-runtime/src/executor.rs) —

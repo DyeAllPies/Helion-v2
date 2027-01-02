@@ -59,11 +59,12 @@ step. A volume or host folder written by an earlier Rust image belongs to
 user. The Rust runtime's job sandbox
 ([runtime.md § 6](runtime.md#6-job-filesystem-sandbox-225)) is what keeps the
 identity file and the coordinator's root token from it. With
-`HELION_RUNTIME_SANDBOX=off`, or with `HELION_RUNTIME=go` (Go build only), a job can read the
+`HELION_RUNTIME_SANDBOX=off`, a job can read the
 node's key. The tests for the sandbox's filesystem refusals have run in the
-Debian 12 container; the signal and socket refusal has not been run.
+Debian 12 container; the tests for the signal and socket refusal passed on Linux
+6.18 with Landlock ABI 7.
 
-**Go build.** It has the same gap: `internal/grpcserver/handlers.go` trusts
-`req.NodeId`, and `RequireAnyClientCert` in `internal/pqcrypto/ca.go` verifies
-no chain (#224). A Go node cannot send the join token, so a coordinator admits
-one only with `HELION_ALLOW_OPEN_REGISTRATION=1`; no compose file here sets it.
+**Go images.** The Go coordinator had the same gap: it trusted `req.NodeId` and
+verified no chain on the client certificate (#224). A Go node cannot send the
+join token, so a coordinator admits one only with
+`HELION_ALLOW_OPEN_REGISTRATION=1`; no compose file here sets it.

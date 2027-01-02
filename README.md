@@ -2,15 +2,13 @@
 
 [![CI](https://github.com/DyeAllPies/Helion-v2/actions/workflows/ci.yml/badge.svg)](https://github.com/DyeAllPies/Helion-v2/actions/workflows/ci.yml)
 
-A minimal distributed job scheduler written in Go — built as a student
+A minimal distributed job scheduler written in Rust — built as a student
 learning project for systems programming, distributed systems theory,
 container orchestration, and production security practices.
 
-**v1 → v2 → v3:** *We came. We Go'ed. We Rust'ed.* Helion is mid-rewrite
-from Go to Rust ("Rusty Helion" / v3, codename `oxidation`) — see
-[docs/architecture/rust-rewrite.md](docs/architecture/rust-rewrite.md) for
-the plan. This repo's `main` branch is still the Go v2 implementation
-until that lands.
+**v1 → v2 → v3:** *We came. We Go'ed. We Rust'ed.* The Rust rewrite is
+described, as history, in
+[docs/architecture/rust-rewrite.md](docs/architecture/rust-rewrite.md).
 
 All project documentation lives under **[`docs/`](docs/)**. Pick a lane:
 

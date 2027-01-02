@@ -216,7 +216,7 @@ surfaces on the `/events` feed and the dashboard's Pipelines view.
   `j2.depends_on: [j1]` is a scheduling race and the submit
   validator blocks it.
 - **`from:` on plain `/jobs` submits** — artifact passing only
-  works inside a workflow context where upstream `ResolvedOutputs`
+  works inside a workflow context where upstream `resolved_outputs`
   are available.
 - **`from:` + `on_failure` / `on_complete` conditions** — the
   Stager only uploads on success, so those combinations never
@@ -238,24 +238,24 @@ job A ──outputs:─► HELION_OUTPUT_X=/workdir/x.bin
                    │ on exit 0:
                    │   Stager.Finalize uploads
                    │   → s3://bucket/jobs/wf/A/x.bin
-                   │   → Job.ResolvedOutputs[X] = that URI
+                   │   → Job.resolved_outputs[X] = that URI
                    ▼
   coordinator persists the URI on Job A's record
                    │
                    ▼
 job B dispatches   │ resolver runs:
                    │   walk B.Inputs for `from:`
-                   │   look up upstream's ResolvedOutputs
+                   │   look up upstream's resolved_outputs
                    │   rewrite URI + SHA-256 onto B.Inputs[n]
                    ▼
 job B ──inputs:──► HELION_INPUT_X=/workdir/x.bin
                    (Stager downloads the URI into the workdir,
-                    verifying SHA-256 via artifacts.GetAndVerify)
+                    verifying SHA-256 via get_and_verify_to)
 ```
 
 **Security property.** The resolver reads **only** the upstream's
-persisted `ResolvedOutputs`, which the coordinator filtered through
-`attestOutputs` (scheme + prefix + suffix + declared-name checks)
+persisted `resolved_outputs`, which the coordinator filtered through
+`attest_outputs` (scheme + prefix + suffix + declared-name checks)
 when the upstream reported its terminal state. A compromised node
 cannot inject a cross-job or foreign-scheme URI into a downstream
 job's inputs because the URI it would inject never made it onto
@@ -263,10 +263,10 @@ the upstream's record in the first place.
 
 **Integrity property.** The upstream's committed SHA-256 travels
 with each resolved input. The downstream node's Stager routes
-verified downloads through `artifacts.GetAndVerify` — the bytes
-are read into a capped buffer, hashed, and only written to the
-workdir if the digest matches. Mismatches return
-`artifacts.ErrChecksumMismatch` and the stager rolls back the
+verified downloads through `get_and_verify_to`
+(`helion-artifacts`) — the bytes are hashed as they are read, under a size
+cap, and a file that does not match is not kept. Mismatches return
+`ArtifactError::ChecksumMismatch` and the stager rolls back the
 workdir, failing the downstream job. This catches leaked-S3-creds
 tamper and filesystem bit rot without depending on the store's
 TLS alone.
@@ -319,7 +319,7 @@ curl -X POST -H "Authorization: Bearer $HELION_TOKEN" \
 ### Name / version rules
 
 - **Name** — lowercase alnum + `-._`. DNS-label charset so entries
-  are shell-safe, URL-safe, and BadgerDB-key-safe without escaping.
+  are shell-safe, URL-safe, and store-key-safe without escaping.
 - **Version** — broader charset to accept `v1.0.0`, `2026-04-18`,
   `git-abc1234`, or SemVer `+build`. Length capped at 64 bytes,
   control bytes rejected.
@@ -344,7 +344,7 @@ lineage from artifact URIs is out of scope.)
 ### Reading lineage back
 
 `GET /workflows/{id}/lineage` joins the workflow spec against the
-JobStore + the model registry (via `ListBySourceJob`) and returns
+JobStore + the model registry (via `list_by_source_job`) and returns
 a DAG shape:
 
 ```json
@@ -411,8 +411,8 @@ a triage reason:
 hardware.** Every unit test exercises either the CPU-path stub
 or a simulated `nvidia-smi`; the GitHub Actions runners have no
 GPU, so no CI run has ever touched a real device.
-`scripts/test-gpu.sh` runs an ignored `real_gpu` test of
-`helion-node` for a developer with an NVIDIA GPU to sanity-check
+`scripts/test-gpu.sh` runs the ignored test
+`real_gpu_model_name_has_no_control_bytes` of `helion-node` for a developer with an NVIDIA GPU to sanity-check
 the real path. Treat the design below as
 "wired correctly" rather than "validated end-to-end."
 
@@ -426,7 +426,7 @@ the real path. Treat the design below as
     gpus: 2
 ```
 
-The scheduler filters out nodes whose `TotalGpus < gpus_requested`.
+The scheduler filters out nodes whose `total_gpus < gpus_requested`.
 On the winning node the runtime:
 
 1. Claims N whole-device indices from the per-node
@@ -440,7 +440,7 @@ CPU jobs (`gpus: 0`) on GPU-equipped nodes get
 `CUDA_VISIBLE_DEVICES=""` explicitly — without this hide, a
 malicious "CPU" job could supply its own
 `CUDA_VISIBLE_DEVICES="0,1,2,3"` and access devices pinned to a
-concurrent GPU job. CPU-only nodes (`TotalGpus=0`) leave the env
+concurrent GPU job. CPU-only nodes (`total_gpus=0`) leave the env
 var untouched for legacy CPU workloads.
 
 Request cap: `resources.gpus <= 16` (commercially-available hosts
@@ -489,7 +489,7 @@ What changes vs. a batch job:
   }
   ```
 - **Registry cleanup on terminal.** When the service job reaches
-  a terminal state, `JobCompletionCallback` removes the registry
+  a terminal state, the coordinator removes the registry
   entry so clients don't follow stale URIs.
 
 ### Out of scope
@@ -567,7 +567,7 @@ register/compare need to write registry entries.
 ### Output attestation (coordinator-side)
 
 When a node reports a job's terminal state with
-`ResolvedOutputs[]`, the coordinator's `attestOutputs` gate
+`resolved_outputs`, the coordinator's `attest_outputs` gate
 applies four checks before persisting them on the Job record:
 
 1. **Scheme allowlist** — URI must start with `s3://` or
@@ -594,7 +594,7 @@ or foreign-scheme URIs into another job's inputs.
 SHA-256 propagation is defense-in-depth on top of the hybrid PQ
 channel ([security/crypto.md § 2](../security/crypto.md#2-post-quantum-cryptography)).
 The digest travels with the URI; the downstream node's Stager
-routes verified downloads through `artifacts.GetAndVerify`. This
+routes verified downloads through `get_and_verify_to`. This
 catches three scenarios the channel crypto doesn't directly
 address: leaked store credentials (attacker swaps bytes under a
 key without changing the coordinator's committed digest), bit-rot
@@ -610,7 +610,7 @@ over the store's TLS).
 The resolver fires one event per `from:` reference that couldn't
 be resolved at dispatch. If the downstream job later succeeded
 (because its retry policy or the upstream's recovery re-populated
-`ResolvedOutputs`), the workflow can still reach `completed`
+`resolved_outputs`), the workflow can still reach `completed`
 overall. The event is diagnostic, not terminal — it tells you
 the dispatch loop saw a transient miss.
 
@@ -618,7 +618,7 @@ the dispatch loop saw a transient miss.
 
 Documented gap: the Stager doesn't currently surface the assigned
 S3 URI to the running job, so `register.py` falls back to
-`file://<local-path>`. The job's `ResolvedOutputs` (and therefore
+`file://<local-path>`. The job's `resolved_outputs` (and therefore
 the lineage endpoint) still carry the correct `s3://` URI — only
 the registry's record is `file://`. To work around, resolve the
 model URI from lineage:

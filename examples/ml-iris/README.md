@@ -29,7 +29,7 @@ them in sequence for you.
 > job is allowed as a workflow's terminal leaf: the first healthy
 > probe moves it `dispatching` → `running` → `serve_ready`, which the DAG treats the
 > same as `Completed`, so the whole `train → register → serve`
-> workflow reaches `WorkflowStatusCompleted` in one `POST /workflows`
+> workflow reaches `completed` in one `POST /workflows`
 > instead of a separate `submit.py --serve` step. To try it, add a
 > `serve` job to `workflow.yaml` with `depends_on: [register]` and a
 > `service:` block (`port`, `health_path`) — same shape as the manual
@@ -38,7 +38,8 @@ them in sequence for you.
 > after the workflow completes, and it stays listed until the service
 > ends. This repo's `scripts/run-iris-e2e.sh`
 > still exercises the two-submit path above; the single-submit shape
-> is covered by `tests/integration/workflow_service_leaf_test.go`.
+> is covered by the test `service_ready_event_completes_the_workflow` in
+> `crates/helion-api/src/coordinator_server.rs`.
 
 > **Status: acceptance-green (2026-04-18).** The
 > `docker-compose.iris.yml` + `Dockerfile.node-python` overlay runs
@@ -54,7 +55,7 @@ them in sequence for you.
 
 On your laptop:
 
-- Go toolchain and Docker Compose (to run a local Helion cluster).
+- Docker Compose (to run a local Helion cluster).
 - Python 3.11 with `pip`, so `submit.py` can parse the workflow YAML.
 - A Helion JWT bearer token (see [`docs/operators/jwt.md`](../../docs/operators/jwt.md) § Fetching a token).
 
@@ -329,15 +330,11 @@ injected instead, and a warning is logged.
    bake the CSV into the example folder — not done yet because
    the fresh-download path exercises more of Helion's plumbing
    (network-backed ingest = realistic).
-4. **Artifact URI in `register.py` falls back to `file://` on local
-   backends.** The Stager doesn't currently expose the S3 URI it
-   assigned to the running job. `register.py` handles this with a
-   `_resolve_uri` helper that preferentially reads
-   `HELION_INPUT_<NAME>_URI` (set by the Stager on S3 backends,
-   per the design in `internal/staging/`) and falls back to the
-   local path. On a local Docker-Compose cluster this produces
-   `file://` URIs, which is fine for the demo but will want a
-   revisit once S3 is the default backend.
+4. **Artifact URI in `register.py` falls back to `file://` on every
+   backend.** `register.py`'s `_resolve_uri` helper prefers
+   `HELION_INPUT_<NAME>_URI`, which the node agent
+   (`crates/helion-node/src/staging.rs`) does not set, so it registers the
+   local path. A run on the S3 backend also records `file://` URIs.
 
 These are all recoverable from a first run's error messages — none
 of them are structural. The scripts are written to fail loud with

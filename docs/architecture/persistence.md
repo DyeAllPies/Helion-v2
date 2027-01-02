@@ -168,7 +168,7 @@ feature-28 reconciler flips the natural deletion direction:
 3. The analytics sink writes the event to PG (`job_log_run_entries` for a line
    that names its run, otherwise `job_log_entries`).
 4. The reconciler asks PG whether it holds the chunk and deletes the `redb` copy
-   when it does and the entry is at least `MinAge` old.
+   when it does and the entry is at least `min_age` old.
 
 For a job that ran once, **PG is then the only durable copy** of what the
 reconciler freed. For a job that was retried or re-run:
@@ -179,7 +179,7 @@ reconciler freed. For a job that was retried or re-run:
   PG, and its own chunk stays in the cache until the TTL.
 - A chunk with no run recorded is confirmed by (job, `seq`), so a later run's
   such chunk can be lost.
-- The Go coordinator keeps one text per (job, `seq`) and does not read
+- The Go coordinator kept one text per (job, `seq`) and did not read
   `job_log_run_entries`.
 
 ### Invariants
@@ -197,9 +197,9 @@ reconciler freed. For a job that was retried or re-run:
   reconciler never deletes what PG has not confirmed, so a PG outage makes it
   delete nothing; log lines the sink dropped never reach PG and are gone when
   the 7 d TTL ends.
-- **Safety-margin MinAge (default 5 min)** keeps just-landed
+- **Safety-margin `min_age` (default 5 min)** keeps just-landed
   chunks from racing the sink's batched flush. Entries younger
-  than MinAge are skipped even when PG confirms them.
+  than `min_age` are skipped even when PG confirms them.
 - **An analytics row is not guaranteed a matching audit event.** The analytics
   sink is fed by the event bus and the audit log is written separately (job
   state transitions, for one, are not written to the `audit` file), and audit
@@ -254,8 +254,8 @@ reconciler freed. For a job that was retried or re-run:
     denial's `reason` quotes principal ids, so it is left out of
     `events.data`. `/api/analytics/ml-runs` then shows the hash as the
     owner, and `submission-history?actor=` takes the hash.
-  - The Go coordinator hashes only the actor and operator_cn columns;
-    its `events.data` and `owner_principal` keep the raw name.
+  - The Go coordinator hashed only the actor and operator_cn columns, so
+    rows it stored keep the raw name in `events.data` and `owner_principal`.
   - Rows stored before (by either, or with the mode off) stay as they
     are. No migration or backfill hashes them; only a later event that
     upserts the same row, such as a re-run workflow id, replaces it.

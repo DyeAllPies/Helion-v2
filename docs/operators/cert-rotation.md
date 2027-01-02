@@ -21,7 +21,7 @@ for the threat model + safety properties this guide backs.
   not hold the coordinator's own CA.
 - The CLI binary: `cargo build --release -p helion-cli` puts
   `helion-issue-op-cert` in `target/release/`. It needs a Rust toolchain
-  and a C compiler, not Go.
+  and a C compiler.
 
 ## 1. Mint a P12 for an operator
 
@@ -202,9 +202,7 @@ certs from the dashboard.
 - An admin JWT stored in the dashboard session (not a node/job
   token — the UI hides admin links for non-admin roles, and the
   server refuses non-admin requests at 403 regardless).
-- The coordinator must have wired feature-27 issuance
-  (`SetOperatorCA(bundle.CA)`) so `POST /admin/operator-certs`
-  exists.
+- The coordinator serves `POST /admin/operator-certs`.
 
 **Steps**
 

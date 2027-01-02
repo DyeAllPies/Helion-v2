@@ -36,7 +36,7 @@ separate submit (service job, not part of DAG):
 
 ## Prerequisites
 
-Same as iris — Go toolchain, Docker Compose, Python 3.11 with
+Same as iris — Docker Compose, Python 3.11 with
 PyYAML, a Helion bearer token. First-time fetch of MNIST from
 OpenML takes ~30 s and caches under `~/.scikit_learn_data`.
 
