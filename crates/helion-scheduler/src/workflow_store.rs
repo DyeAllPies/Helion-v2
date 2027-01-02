@@ -1179,6 +1179,50 @@ mod tests {
     }
 
     #[test]
+    fn retry_from_step_over_a_running_service_resets_no_job() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(Workflow::new(
+            "wf-svc",
+            "pipeline",
+            "owner-1",
+            50,
+            vec![
+                WorkflowJob::new("a"),
+                WorkflowJob::new("svc").depends_on(["a"]),
+                WorkflowJob::new("other"),
+            ],
+        ))
+        .unwrap();
+        wf.start("wf-svc", &jobs).unwrap();
+
+        let drive = |id: &str, last: JobStatus| {
+            for status in [JobStatus::Dispatching, JobStatus::Running, last] {
+                jobs.transition(id, status, Default::default()).unwrap();
+            }
+        };
+        drive("wf-svc/a", JobStatus::Completed);
+        drive("wf-svc/svc", JobStatus::ServeReady);
+        jobs.mark_lost("wf-svc/other", "node crashed").unwrap();
+        wf.on_job_completed("wf-svc/other", JobStatus::Lost, &jobs);
+        assert_eq!(wf.get("wf-svc").unwrap().status(), WorkflowStatus::Failed);
+
+        let err = wf.retry_from_step("wf-svc", "a", &jobs).unwrap_err();
+
+        assert!(
+            matches!(
+                &err,
+                WorkflowError::JobOperationFailed {
+                    source: crate::store::JobStoreError::ServiceRunning(_),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(jobs.get("wf-svc/a").unwrap().status(), JobStatus::Completed);
+        assert_eq!(wf.get("wf-svc").unwrap().status(), WorkflowStatus::Failed);
+    }
+
+    #[test]
     fn retry_from_step_rejects_non_failed_workflow() {
         let (_dir, wf, jobs) = open_temp();
         wf.submit(linear_workflow("wf-11")).unwrap();

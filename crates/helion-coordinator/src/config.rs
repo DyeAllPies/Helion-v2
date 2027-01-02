@@ -759,4 +759,109 @@ mod tests {
             assert!(require_rest_tls(false, tier).is_ok(), "{tier}");
         }
     }
+
+    /// Runs `Config::from_env()` with `vars` set, and removes them again. The
+    /// caller holds `lock_env()`.
+    fn config_with(vars: &[(&str, &str)]) -> anyhow::Result<Config> {
+        for (key, value) in vars {
+            std::env::set_var(key, value);
+        }
+        let result = Config::from_env();
+        for (key, _) in vars {
+            std::env::remove_var(key);
+        }
+        result
+    }
+
+    fn refusal(vars: &[(&str, &str)]) -> String {
+        match config_with(vars) {
+            Ok(_) => panic!("{vars:?} was accepted"),
+            Err(err) => format!("{err:#}"),
+        }
+    }
+
+    const DSN: (&str, &str) = ("HELION_ANALYTICS_DSN", "postgres://unused.invalid/db");
+
+    #[test]
+    fn analytics_pii_mode_and_salt_reach_the_config() {
+        let _guard = lock_env();
+        const KEY: &str = "HELION_ANALYTICS_PII_MODE";
+        let cfg = config_with(&[
+            DSN,
+            (KEY, "hash_actor"),
+            ("HELION_ANALYTICS_PII_SALT", "pepper"),
+        ])
+        .unwrap();
+        let pii = cfg.analytics.expect("analytics configured").pii;
+        assert_eq!(pii.mode, helion_analytics::PII_MODE_HASH_ACTOR);
+        assert_eq!(pii.salt, "pepper");
+
+        assert!(refusal(&[DSN, (KEY, "hash-actor")]).contains(KEY));
+    }
+
+    #[test]
+    fn analytics_retention_days_reaches_the_config() {
+        let _guard = lock_env();
+        const KEY: &str = "HELION_ANALYTICS_RETENTION_DAYS";
+        let cfg = config_with(&[DSN, (KEY, "30")]).unwrap();
+        assert_eq!(
+            cfg.analytics.expect("analytics configured").retention_days,
+            30
+        );
+
+        assert!(refusal(&[DSN, (KEY, "a month")]).contains(KEY));
+    }
+
+    #[test]
+    fn audit_ttl_takes_seconds_days_and_zero() {
+        let _guard = lock_env();
+        const KEY: &str = "HELION_AUDIT_TTL";
+        const DAY: u64 = 86_400;
+        std::env::remove_var(KEY);
+        assert_eq!(
+            config_with(&[]).unwrap().audit_ttl,
+            Some(Duration::from_secs(90 * DAY))
+        );
+        for (value, want) in [("0", None), ("5d", Some(5 * DAY)), ("300", Some(300))] {
+            assert_eq!(
+                config_with(&[(KEY, value)]).unwrap().audit_ttl,
+                want.map(Duration::from_secs),
+                "{value}"
+            );
+        }
+
+        assert!(refusal(&[(KEY, "5h")]).contains(KEY));
+    }
+
+    #[test]
+    fn env_denylist_exceptions_reach_the_config() {
+        let _guard = lock_env();
+        const KEY: &str = "HELION_ENV_DENYLIST_EXCEPTIONS";
+        let cfg = config_with(&[(KEY, "role=gpu:LD_LIBRARY_PATH")]).unwrap();
+        assert_eq!(cfg.env_denylist_exceptions.len(), 1);
+        let rule = &cfg.env_denylist_exceptions[0];
+        assert_eq!(rule.selector_key, "role");
+        assert_eq!(rule.selector_value, "gpu");
+        assert!(rule.allowed_keys.contains("LD_LIBRARY_PATH"));
+
+        assert!(refusal(&[(KEY, "LD_LIBRARY_PATH")]).contains(KEY));
+    }
+
+    #[test]
+    fn node_cert_ttl_hours_reaches_the_config() {
+        let _guard = lock_env();
+        const KEY: &str = "HELION_NODE_CERT_TTL_HOURS";
+        let cfg = config_with(&[(KEY, "48")]).unwrap();
+        assert_eq!(cfg.node_cert_ttl, Duration::from_secs(48 * 3600));
+
+        assert!(refusal(&[(KEY, "0")]).contains(KEY));
+    }
+
+    #[test]
+    fn ca_cert_ttl_days_accepts_only_the_fixed_lifetime() {
+        let _guard = lock_env();
+        const KEY: &str = "HELION_CA_CERT_TTL_DAYS";
+        assert!(config_with(&[(KEY, "730")]).is_ok());
+        assert!(refusal(&[(KEY, "731")]).contains(KEY));
+    }
 }

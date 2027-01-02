@@ -2953,6 +2953,115 @@ mod tests {
         assert!(resolved_outputs_of(&store, "j").is_empty());
     }
 
+    // ── lost backend slot ────────────────────────────────────────────
+
+    /// Submits a backend job, dispatches it and marks it `Lost`; returns
+    /// the `dispatched_at_nanos` of that attempt.
+    fn lose_backend_job(store: &JobStore, id: &str) -> Option<i64> {
+        let mut record = JobRecord::new(id);
+        record.spec = Some(crate::record::JobSpec {
+            backend: "b".to_string(),
+            ..Default::default()
+        });
+        store.submit_record(record).unwrap();
+        let job = store
+            .transition(id, JobStatus::Dispatching, TransitionOptions::default())
+            .unwrap();
+        store.mark_lost(id, "backend unreachable").unwrap();
+        job.dispatched_at_nanos
+    }
+
+    #[test]
+    fn news_of_another_attempt_does_not_release_a_lost_slot() {
+        let (_dir, store) = open_temp();
+        let dispatched_at = lose_backend_job(&store, "lost");
+        let other = dispatched_at.map(|t| t - 1);
+
+        assert!(!store.release_lost_slot("lost", other).unwrap());
+        assert_eq!(store.lost_slot_holders().len(), 1);
+        assert!(store.release_lost_slot("lost", dispatched_at).unwrap());
+        assert!(store.lost_slot_holders().is_empty());
+    }
+
+    #[test]
+    fn a_released_lost_slot_stays_released_after_a_reopen() {
+        let (dir, store) = open_temp();
+        let dispatched_at = lose_backend_job(&store, "lost");
+        assert!(store.release_lost_slot("lost", dispatched_at).unwrap());
+        drop(store);
+
+        let store = JobStore::open(dir.path().join("db")).expect("reopen");
+        store.restore().unwrap();
+        assert!(store.get("lost").unwrap().backend_slot_released);
+        assert!(store.lost_slot_holders().is_empty());
+    }
+
+    #[test]
+    fn a_rerun_clears_the_released_lost_slot() {
+        let (_dir, store) = open_temp();
+        let dispatched_at = lose_backend_job(&store, "lost");
+        assert!(store.release_lost_slot("lost", dispatched_at).unwrap());
+
+        let got = store.reset_for_rerun("lost").unwrap();
+        assert!(!got.backend_slot_released);
+    }
+
+    // ── running service ──────────────────────────────────────────────
+
+    /// Submits a job and drives it to `ServeReady` on `node-1`.
+    fn start_service(store: &JobStore, id: &str) -> JobRecord {
+        store.submit(id).unwrap();
+        store
+            .transition(
+                id,
+                JobStatus::Dispatching,
+                TransitionOptions {
+                    node_id: Some("node-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .transition(id, JobStatus::Running, TransitionOptions::default())
+            .unwrap();
+        store
+            .transition(id, JobStatus::ServeReady, TransitionOptions::default())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_service_is_marked_ended_once_and_only_by_its_own_attempt() {
+        let (_dir, store) = open_temp();
+        let at = start_service(&store, "svc").dispatched_at_nanos;
+        let listed = || {
+            store
+                .running_services()
+                .into_iter()
+                .map(|j| j.id)
+                .collect::<Vec<_>>()
+        };
+
+        let other = at.map(|t| t - 1);
+        assert!(!store.mark_service_ended("svc", "node-1", other).unwrap());
+        assert!(!store.mark_service_ended("svc", "node-2", at).unwrap());
+        assert_eq!(listed(), ["svc"]);
+
+        assert!(store.mark_service_ended("svc", "node-1", at).unwrap());
+        assert!(listed().is_empty());
+        assert!(!store.mark_service_ended("svc", "node-1", at).unwrap());
+    }
+
+    #[test]
+    fn a_running_service_is_not_reset_for_rerun() {
+        let (_dir, store) = open_temp();
+        start_service(&store, "svc");
+        let before = store.get("svc").unwrap();
+
+        let err = store.reset_for_rerun("svc").unwrap_err();
+        assert!(matches!(err, JobStoreError::ServiceRunning(_)), "{err:?}");
+        assert_eq!(store.get("svc").unwrap(), before);
+    }
+
     #[test]
     fn backend_stage_dir_is_refused_after_dispatching() {
         let (_dir, store) = open_temp();

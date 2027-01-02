@@ -240,3 +240,128 @@ pub fn validate_backend_name(name: &str) -> Result<(), String> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::JobSpec;
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    struct Idle;
+
+    impl ComputeBackend for Idle {
+        fn submit(&self, _job: &JobRecord) -> Result<String, String> {
+            Ok("handle".to_string())
+        }
+        fn poll(&self, _handle: &str) -> Result<BackendStatus, String> {
+            Ok(BackendStatus::Running)
+        }
+        fn cancel(&self, _handle: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn job(id: &str, backend: &str, status: JobStatus) -> JobRecord {
+        let mut job = JobRecord::new(id);
+        job.spec = Some(JobSpec {
+            backend: backend.to_string(),
+            ..Default::default()
+        });
+        job.set_status(status);
+        job
+    }
+
+    fn lost(id: &str, dispatched_at: Option<i64>, now: SystemTime) -> JobRecord {
+        let mut job = job(id, "b", JobStatus::Lost);
+        job.dispatched_at_nanos = dispatched_at;
+        job.finished_at_nanos = Some(system_time_to_nanos(now));
+        job
+    }
+
+    #[test]
+    fn a_cap_of_zero_is_none_and_registering_again_removes_it() {
+        let mut registry = BackendRegistry::new();
+        registry.register_with_cap("capped", Arc::new(Idle), 3);
+        registry.register_with_cap("uncapped", Arc::new(Idle), 0);
+        assert_eq!(registry.max_in_flight("capped"), Some(3));
+        assert_eq!(registry.max_in_flight("uncapped"), None);
+
+        registry.register("capped", Arc::new(Idle));
+        assert_eq!(registry.max_in_flight("capped"), None);
+        assert!(registry.contains("capped"));
+    }
+
+    #[test]
+    fn only_scheduled_dispatching_and_running_backend_jobs_are_in_flight() {
+        let jobs = [
+            job("scheduled", "b", JobStatus::Scheduled),
+            job("dispatching", "b", JobStatus::Dispatching),
+            job("running", "b", JobStatus::Running),
+            job("pending", "b", JobStatus::Pending),
+            job("on-a-node", "", JobStatus::Running),
+        ];
+        assert_eq!(
+            count_in_flight(&jobs),
+            HashMap::from([("b".to_string(), 3)])
+        );
+    }
+
+    #[test]
+    fn a_lost_job_holds_a_slot_only_if_it_was_dispatched() {
+        let now = SystemTime::now();
+        let jobs = [
+            lost("dispatched", Some(1), now),
+            lost("never-sent", None, now),
+        ];
+        assert!(holds_lost_slot(&jobs[0], now));
+        assert!(!holds_lost_slot(&jobs[1], now));
+        assert_eq!(
+            count_in_flight(&jobs),
+            HashMap::from([("b".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn a_lost_slot_is_freed_after_the_hold() {
+        let now = SystemTime::now();
+        let job = lost("old", Some(1), now);
+        assert!(holds_lost_slot(&job, now + 23 * HOUR));
+        assert!(!holds_lost_slot(&job, now + 25 * HOUR));
+    }
+
+    #[test]
+    fn pending_order_is_priority_then_bigger_request_then_age() {
+        let created = system_time_to_nanos(SystemTime::now());
+        let pending = |id: &str, priority: u32, gpus: u32, age_order: i64| {
+            let mut job = job(id, "b", JobStatus::Pending);
+            job.priority = priority;
+            job.created_at_nanos = created + age_order;
+            let spec = job.spec.as_mut().expect("spec");
+            spec.resources = Some(crate::record::ResourceRequestRecord {
+                gpus,
+                ..Default::default()
+            });
+            job
+        };
+        let mut jobs = [
+            pending("small-newer", 50, 1, 2),
+            pending("small-older", 50, 1, 1),
+            pending("big", 50, 4, 3),
+            pending("urgent", 90, 0, 4),
+        ];
+        jobs.sort_by(pending_order);
+        let order: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(order, ["urgent", "big", "small-older", "small-newer"]);
+    }
+
+    #[test]
+    fn attempt_key_is_one_per_dispatch_attempt() {
+        let mut first = job("j", "b", JobStatus::Dispatching);
+        first.dispatched_at_nanos = Some(1);
+        let mut second = first.clone();
+        assert_eq!(attempt_key(&first), attempt_key(&second));
+        second.dispatched_at_nanos = Some(2);
+        assert_ne!(attempt_key(&first), attempt_key(&second));
+    }
+}
