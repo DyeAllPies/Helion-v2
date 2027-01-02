@@ -626,4 +626,98 @@ mod tests {
             WebhookError::NotFound
         ));
     }
+
+    fn ring() -> Arc<KeyRing> {
+        let kek = [1u8; helion_secretstore::KEK_SIZE];
+        Arc::new(KeyRing::new(std::num::NonZeroU32::new(1).unwrap(), &kek).unwrap())
+    }
+
+    fn open_sealing(ring: &Arc<KeyRing>) -> (tempfile::TempDir, WebhookStore) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("webhooks");
+        let store = WebhookStore::open_with_keyring(path, Some(ring.clone())).unwrap();
+        (dir, store)
+    }
+
+    fn add(store: &WebhookStore) -> Webhook {
+        store
+            .create("https://example.com/hook", &topics(), TEST_SECRET, "a")
+            .unwrap()
+    }
+
+    fn assert_sealed(store: &WebhookStore, id: &str) {
+        let record = store.load(id).unwrap();
+        assert_eq!(record.secret, "");
+        assert!(record.sealed_secret.is_some());
+    }
+
+    #[test]
+    fn create_with_a_keyring_stores_no_plain_secret() {
+        let (_dir, store) = open_sealing(&ring());
+        let w = add(&store);
+        assert_sealed(&store, &w.id);
+        assert_eq!(store.get(&w.id).unwrap().secret, TEST_SECRET);
+    }
+
+    #[test]
+    fn open_seals_plain_records() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("webhooks");
+        let id = add(&WebhookStore::open(&path).unwrap()).id;
+
+        let store = WebhookStore::open_with_keyring(&path, Some(ring())).unwrap();
+        assert_sealed(&store, &id);
+        assert_eq!(store.get(&id).unwrap().secret, TEST_SECRET);
+    }
+
+    #[test]
+    fn open_without_a_keyring_stops_on_a_sealed_record() {
+        let (dir, store) = open_sealing(&ring());
+        let id = add(&store).id;
+        drop(store);
+
+        assert!(matches!(
+            WebhookStore::open(dir.path().join("webhooks")),
+            Err(WebhookError::SecretLocked(locked)) if locked == id
+        ));
+    }
+
+    #[test]
+    fn sealed_secret_copied_to_another_webhook_does_not_open() {
+        let (_dir, store) = open_sealing(&ring());
+        let source = add(&store);
+        let target = add(&store);
+        let mut record = store.load(&target.id).unwrap();
+        record.sealed_secret = store.load(&source.id).unwrap().sealed_secret;
+        store
+            .persistence
+            .put(&helion_persistence::webhook_key(&target.id), &record)
+            .unwrap();
+
+        assert!(matches!(
+            store.get(&target.id),
+            Err(WebhookError::Secretstore { id, .. }) if id == target.id
+        ));
+        assert_eq!(store.get(&source.id).unwrap().secret, TEST_SECRET);
+    }
+
+    #[test]
+    fn rewrap_all_moves_every_secret_off_the_old_kek() {
+        let ring = ring();
+        let (_dir, store) = open_sealing(&ring);
+        let ids = [add(&store).id, add(&store).id];
+        let old = ring.active_version();
+        let new = std::num::NonZeroU32::new(2).unwrap();
+        ring.add_kek(new, &[2u8; helion_secretstore::KEK_SIZE])
+            .unwrap();
+        ring.set_active(new).unwrap();
+
+        assert_eq!(store.rewrap_all().unwrap(), (2, 2));
+        ring.remove_kek(old).unwrap();
+        for id in &ids {
+            let env = store.load(id).unwrap().sealed_secret.unwrap();
+            assert_eq!(env.kek_version, new.get());
+            assert_eq!(store.get(id).unwrap().secret, TEST_SECRET);
+        }
+    }
 }

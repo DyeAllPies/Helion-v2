@@ -121,4 +121,32 @@ mod tests {
         assert!(parse_kek("").is_err());
         assert!(parse_kek("not-a-valid-key").is_err());
     }
+
+    #[test]
+    fn aad_binds_the_value_and_survives_a_rewrap() {
+        let ring = KeyRing::new(NonZeroU32::new(1).unwrap(), &kek(1)).unwrap();
+        let env = ring.encrypt_with_aad(b"super secret", b"record-a").unwrap();
+        assert_eq!(
+            ring.decrypt_with_aad(&env, b"record-a").unwrap(),
+            b"super secret"
+        );
+        assert!(matches!(
+            ring.decrypt_with_aad(&env, b"record-b"),
+            Err(Error::EnvelopeCorrupt)
+        ));
+
+        let v2 = NonZeroU32::new(2).unwrap();
+        ring.add_kek(v2, &kek(2)).unwrap();
+        ring.set_active(v2).unwrap();
+        let rewrapped = ring.rewrap_with_aad(&env, b"record-a").unwrap();
+        assert_eq!(rewrapped.kek_version, 2);
+        assert_eq!(
+            ring.decrypt_with_aad(&rewrapped, b"record-a").unwrap(),
+            b"super secret"
+        );
+        assert!(matches!(
+            ring.decrypt_with_aad(&rewrapped, b"record-b"),
+            Err(Error::EnvelopeCorrupt)
+        ));
+    }
 }

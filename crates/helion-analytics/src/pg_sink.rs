@@ -938,4 +938,305 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         assert_eq!(event_uuid(&id.to_string()), id);
     }
+
+    fn hashing() -> PiiConfig {
+        PiiConfig {
+            mode: PII_MODE_HASH_ACTOR.to_string(),
+            salt: "pepper".to_string(),
+        }
+    }
+
+    #[test]
+    fn stored_event_data_hashes_identity_fields_only_in_hash_mode() {
+        let pii = hashing();
+        let mut data = json!({
+            "job_id": "j1",
+            "reason": "alice may not read it",
+            "remote_ip": "10.0.0.1",
+            "nested": {"actor": "nested-name"},
+        });
+        // Spelled out here, so that a name dropped from `IDENTITY_KEYS` fails.
+        let identity_fields = [
+            "actor",
+            "owner_principal",
+            "resource_owner",
+            "operator_cn",
+            "common_name",
+            "subject",
+            "bound_to_cert_cn",
+            "required_cn",
+            "observed_cn",
+            "registered_by",
+            "revoked_by",
+        ];
+        for key in identity_fields {
+            data[key] = json!(format!("name-of-{key}"));
+        }
+
+        let stored = pii.stored_event_data("audit.authz_deny", &data);
+        let mut expected = data.clone();
+        for key in identity_fields {
+            let raw = format!("name-of-{key}");
+            let hashed = pii.hash_actor_if_enabled(&raw);
+            assert_ne!(hashed, raw);
+            expected[key] = json!(hashed);
+        }
+        expected.as_object_mut().unwrap().remove("reason");
+        assert_eq!(stored, expected);
+
+        // Only an authz denial loses its reason.
+        let other = pii.stored_event_data(topics::AUTH_FAIL, &data);
+        assert_eq!(other["reason"], data["reason"]);
+
+        assert_eq!(
+            PiiConfig::default().stored_event_data("audit.authz_deny", &data),
+            data
+        );
+    }
+
+    // The tests below need a live PostgreSQL. `HELION_TEST_PG_DSN` names a
+    // server and a role that may create and drop databases.
+
+    /// Runs `body` on a fresh, migrated database and drops it afterwards,
+    /// also when `body` panics.
+    async fn with_db<F, Fut>(body: F)
+    where
+        F: FnOnce(PgPool) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let dsn =
+            std::env::var("HELION_TEST_PG_DSN").expect("needs PostgreSQL: set HELION_TEST_PG_DSN");
+        let options: sqlx::postgres::PgConnectOptions = dsn.parse().unwrap();
+        let admin = PgPool::connect_with(options.clone()).await.unwrap();
+        let name = format!("helion_test_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let pool = PgPool::connect_with(options.database(&name)).await.unwrap();
+        crate::migrations::migrate(&pool).await.unwrap();
+
+        let outcome = tokio::spawn(body(pool.clone())).await;
+
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        if let Err(err) = outcome {
+            std::panic::resume_unwind(err.into_panic());
+        }
+    }
+
+    fn at(seconds: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_700_000_000 + seconds).unwrap()
+    }
+
+    fn event(topic: &str, seconds: i64, data: Value) -> BusEvent {
+        BusEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            topic: topic.to_string(),
+            timestamp: at(seconds),
+            data,
+        }
+    }
+
+    async fn times_revoked(pool: &PgPool, node_id: &str) -> i32 {
+        sqlx::query_scalar("SELECT times_revoked FROM node_summary WHERE node_id = $1")
+            .bind(node_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn priority_and_submitted_at(
+        pool: &PgPool,
+        job_id: &str,
+    ) -> (Option<i32>, Option<OffsetDateTime>) {
+        sqlx::query_as("SELECT priority, submitted_at FROM job_summary WHERE job_id = $1")
+            .bind(job_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set HELION_TEST_PG_DSN"]
+    async fn pg_workflow_owner_is_hashed_only_in_hash_mode() {
+        with_db(|pool| async move {
+            for (pii, workflow_id) in [(hashing(), "wf-on"), (PiiConfig::default(), "wf-off")] {
+                PgSink::new(pool.clone(), pii)
+                    .flush_batch(&[event(
+                        topics::WORKFLOW_COMPLETED,
+                        0,
+                        json!({"workflow_id": workflow_id, "owner_principal": "user:alice"}),
+                    )])
+                    .await
+                    .unwrap();
+            }
+            let owner = |workflow_id: &'static str| {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT owner_principal FROM workflow_outcomes WHERE workflow_id = $1",
+                )
+                .bind(workflow_id)
+                .fetch_one(&pool)
+            };
+            let hashed = hashing().hash_actor_if_enabled("user:alice");
+            assert_eq!(owner("wf-on").await.unwrap(), hashed);
+            assert_eq!(owner("wf-off").await.unwrap(), "user:alice");
+
+            let in_data = |workflow_id: &'static str| {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT data->>'owner_principal' FROM events WHERE workflow_id = $1",
+                )
+                .bind(workflow_id)
+                .fetch_one(&pool)
+            };
+            assert_eq!(in_data("wf-on").await.unwrap(), hashed);
+            assert_eq!(in_data("wf-off").await.unwrap(), "user:alice");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set HELION_TEST_PG_DSN"]
+    async fn pg_event_flushed_twice_is_counted_once() {
+        with_db(|pool| async move {
+            let sink = PgSink::new(pool.clone(), PiiConfig::default());
+            let batch = [event(topics::NODE_REVOKED, 0, json!({"node_id": "n1"}))];
+            sink.flush_batch(&batch).await.unwrap();
+            sink.flush_batch(&batch).await.unwrap();
+            assert_eq!(times_revoked(&pool, "n1").await, 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set HELION_TEST_PG_DSN"]
+    async fn pg_backfill_run_twice_counts_once() {
+        with_db(|pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store = helion_persistence::Store::open(dir.path().join("audit")).unwrap();
+            let logger = helion_audit::Logger::new(std::sync::Arc::new(store), None);
+            logger.log_node_revoke("admin", "n1", "retired").unwrap();
+
+            let sink = PgSink::new(pool.clone(), PiiConfig::default());
+            assert_eq!(crate::backfill(&logger, &sink).await.unwrap(), 1);
+            assert_eq!(crate::backfill(&logger, &sink).await.unwrap(), 1);
+            assert_eq!(times_revoked(&pool, "n1").await, 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set HELION_TEST_PG_DSN"]
+    async fn pg_failed_summary_step_rolls_the_event_back_for_a_retry() {
+        with_db(|pool| async move {
+            let sink = PgSink::new(pool.clone(), PiiConfig::default());
+            let batch = [event(topics::NODE_REVOKED, 0, json!({"node_id": "n1"}))];
+            let rename = |sql: &'static str| sqlx::query(sql).execute(&pool);
+
+            rename("ALTER TABLE node_summary RENAME TO node_summary_away")
+                .await
+                .unwrap();
+            sink.flush_batch(&batch).await.unwrap_err();
+            let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(events, 0);
+
+            rename("ALTER TABLE node_summary_away RENAME TO node_summary")
+                .await
+                .unwrap();
+            sink.flush_batch(&batch).await.unwrap();
+            assert_eq!(times_revoked(&pool, "n1").await, 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set HELION_TEST_PG_DSN"]
+    async fn pg_submit_with_priority_replaces_priority_and_submitted_at() {
+        with_db(|pool| async move {
+            let sink = PgSink::new(pool.clone(), PiiConfig::default());
+            for (seconds, priority) in [(0, 3), (60, 9)] {
+                sink.flush_batch(&[event(
+                    topics::JOB_SUBMITTED,
+                    seconds,
+                    json!({"job_id": "j1", "priority": priority}),
+                )])
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                priority_and_submitted_at(&pool, "j1").await,
+                (Some(9), Some(at(60)))
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set HELION_TEST_PG_DSN"]
+    async fn pg_submit_without_priority_keeps_stored_priority_and_submitted_at() {
+        with_db(|pool| async move {
+            let sink = PgSink::new(pool.clone(), PiiConfig::default());
+            for (seconds, data) in [
+                (0, json!({"job_id": "j1", "priority": 3})),
+                (60, json!({"job_id": "j1"})),
+            ] {
+                sink.flush_batch(&[event(topics::JOB_SUBMITTED, seconds, data)])
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                priority_and_submitted_at(&pool, "j1").await,
+                (Some(3), Some(at(0)))
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set HELION_TEST_PG_DSN"]
+    async fn pg_submit_without_priority_for_a_new_job_stores_null_priority() {
+        with_db(|pool| async move {
+            PgSink::new(pool.clone(), PiiConfig::default())
+                .flush_batch(&[event(topics::JOB_SUBMITTED, 0, json!({"job_id": "j1"}))])
+                .await
+                .unwrap();
+            assert_eq!(
+                priority_and_submitted_at(&pool, "j1").await,
+                (None, Some(at(0)))
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set HELION_TEST_PG_DSN"]
+    async fn pg_submit_without_priority_fills_an_empty_submitted_at() {
+        with_db(|pool| async move {
+            let sink = PgSink::new(pool.clone(), PiiConfig::default());
+            // A running transition makes the job row without a submit time.
+            for (topic, seconds, data) in [
+                (
+                    topics::JOB_TRANSITION,
+                    0,
+                    json!({"job_id": "j2", "to_status": "running"}),
+                ),
+                (topics::JOB_SUBMITTED, 60, json!({"job_id": "j2"})),
+            ] {
+                sink.flush_batch(&[event(topic, seconds, data)])
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                priority_and_submitted_at(&pool, "j2").await,
+                (None, Some(at(60)))
+            );
+        })
+        .await;
+    }
 }
