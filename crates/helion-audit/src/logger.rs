@@ -531,4 +531,45 @@ mod tests {
         logger.log_job_submit("a", "j1", "cmd").unwrap();
         assert_eq!(logger.query_events(Query::default()).unwrap().len(), 1);
     }
+
+    #[test]
+    fn every_required_event_is_written_and_read_back() {
+        let (_dir, logger) = open_temp();
+        logger.log_node_register("node-1", "10.0.0.1:9090").unwrap();
+        logger.log_node_revoke("root", "node-1", "lost").unwrap();
+        logger.log_job_submit("alice", "job-1", "true").unwrap();
+        logger
+            .log_job_state_transition("job-1", "pending", "running", None)
+            .unwrap();
+        logger.log_auth_failure("bad token", "1.2.3.4").unwrap();
+        logger.log_rate_limit_hit("node-1", 5.0).unwrap();
+        logger.log_coordinator_start("1.0.0", None).unwrap();
+        logger.log_coordinator_stop("signal", None).unwrap();
+
+        let expected = [
+            (EventType::NodeRegister, "address", "10.0.0.1:9090".into()),
+            (EventType::NodeRevoke, "reason", "lost".into()),
+            (EventType::JobSubmit, "job_id", "job-1".into()),
+            (EventType::JobStateTransition, "to_state", "running".into()),
+            (EventType::AuthFailure, "reason", "bad token".into()),
+            (EventType::RateLimitHit, "limit_rps", serde_json::json!(5.0)),
+            (EventType::CoordinatorStart, "version", "1.0.0".into()),
+            (EventType::CoordinatorStop, "reason", "signal".into()),
+        ];
+        assert_eq!(
+            logger.query_events(Query::default()).unwrap().len(),
+            expected.len()
+        );
+        for (event_type, key, value) in expected {
+            let events = logger
+                .query_events(Query {
+                    event_type: Some(event_type),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(events.len(), 1, "{event_type:?}");
+            let value: serde_json::Value = value;
+            assert_eq!(events[0].details[key], value, "{event_type:?}");
+        }
+    }
 }

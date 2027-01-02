@@ -1812,4 +1812,33 @@ mod tests {
         });
         assert_eq!(winners, 1);
     }
+
+    #[test]
+    fn concurrent_heartbeats_keep_each_nodes_running_jobs() {
+        let (_dir, reg) = open_temp();
+        let nodes = [
+            ("node-a", "10.0.0.1:9090", 2),
+            ("node-b", "10.0.0.2:9090", 7),
+        ];
+        for (id, address, _) in nodes {
+            join(&reg, id, address, &adm());
+        }
+        let start = std::sync::Barrier::new(nodes.len());
+        std::thread::scope(|s| {
+            for (id, _, running) in nodes {
+                let (reg, start) = (&reg, &start);
+                s.spawn(move || {
+                    start.wait();
+                    for _ in 0..50 {
+                        reg.handle_heartbeat(id, running, HeartbeatCapacity::default())
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        for (id, _, running) in nodes {
+            assert_eq!(reg.lookup(id).unwrap().running_jobs, running, "{id}");
+        }
+        assert_eq!(reg.healthy_nodes().len(), nodes.len());
+    }
 }

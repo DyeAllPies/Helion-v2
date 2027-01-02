@@ -2965,4 +2965,28 @@ mod tests {
         assert!(!wrote);
         assert_eq!(store.get("j").unwrap().stage_dir, None);
     }
+
+    #[test]
+    fn command_and_args_survive_a_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("db");
+        let args = vec!["-c".to_string(), "echo a b".to_string()];
+        {
+            let store = JobStore::open(&db_path).unwrap();
+            let spec = crate::record::JobSpec {
+                command: "/bin/sh".to_string(),
+                args: args.clone(),
+                ..Default::default()
+            };
+            store
+                .submit_record(JobRecord::new("job-a").with_spec(spec))
+                .unwrap();
+        }
+
+        let store = JobStore::open(&db_path).unwrap();
+        store.restore().unwrap();
+        let spec = store.get("job-a").unwrap().spec.expect("spec");
+        assert_eq!(spec.command, "/bin/sh");
+        assert_eq!(spec.args, args);
+    }
 }

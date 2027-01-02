@@ -1262,8 +1262,8 @@ mod tests {
 
         pub(super) const GRACE_LINE: &str = "[helion: stopped reading";
 
-        /// A background child and then a long wait; prints the child's pid.
-        const BACKGROUND_THEN_WAIT: &str = "sleep 30 & echo $!";
+        /// A background child; prints its pid.
+        const BACKGROUND_CHILD: &str = "sleep 30 & echo $!";
 
         fn no_cgroup() -> Executor {
             Executor::with_cgroup_root("/nonexistent/helion-no-cgroup".into())
@@ -1282,6 +1282,17 @@ mod tests {
                 working_dir: String::new(),
                 is_service: false,
             })
+        }
+
+        /// A child that leaves the process group and then prints its pid. The
+        /// script goes on only once the child has written `marker`, from
+        /// outside the group. `redirect` applies to the child.
+        fn setsid_child(marker: &Path, redirect: &str) -> String {
+            let m = marker.display();
+            format!(
+                "setsid sh -c ': > {m}; exec sleep 30' {redirect}& echo $!; \
+                 while [ ! -e {m} ]; do sleep 0.05; done"
+            )
         }
 
         /// A fresh directory for the files by which a job says it has started.
@@ -1332,10 +1343,11 @@ mod tests {
                 if state.starts_with('Z') {
                     return;
                 }
-                assert!(
-                    start.elapsed() < Duration::from_secs(2),
-                    "process {pid} is still alive: {stat}"
-                );
+                if start.elapsed() >= Duration::from_secs(2) {
+                    // A red run leaves no child behind.
+                    kill_pid(pid);
+                    panic!("process {pid} is still alive: {stat}");
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -1355,7 +1367,7 @@ mod tests {
 
         #[test]
         fn timeout_ends_a_background_child() {
-            let script = format!("{BACKGROUND_THEN_WAIT}; sleep 60");
+            let script = format!("{BACKGROUND_CHILD}; sleep 60");
             let resp = run(&no_cgroup(), "grp-timeout", 1, &script);
             assert_eq!(resp.kill_reason, "Timeout");
             assert_group_ended(&resp);
@@ -1365,10 +1377,7 @@ mod tests {
         fn cancel_ends_a_background_child() {
             let dir = marker_dir("cancel");
             let started = dir.join("started");
-            let script = format!(
-                "{BACKGROUND_THEN_WAIT}; : > {}; sleep 60",
-                started.display()
-            );
+            let script = format!("{BACKGROUND_CHILD}; : > {}; sleep 60", started.display());
             let exec = no_cgroup();
             let resp = std::thread::scope(|s| {
                 let job = s.spawn(|| run(&exec, "grp-cancel", 60, &script));
@@ -1384,7 +1393,7 @@ mod tests {
         #[test]
         fn a_child_left_after_exit_does_not_hold_the_run() {
             let start = Instant::now();
-            let resp = run(&no_cgroup(), "grp-left", 60, BACKGROUND_THEN_WAIT);
+            let resp = run(&no_cgroup(), "grp-left", 60, BACKGROUND_CHILD);
             let elapsed = start.elapsed();
             assert_eq!(resp.exit_code, 0, "error {:?}", resp.error);
             assert!(elapsed < Duration::from_secs(4), "waited {elapsed:?}");
@@ -1393,16 +1402,14 @@ mod tests {
 
         #[test]
         fn a_setsid_child_holds_the_run_only_for_the_grace() {
+            let dir = marker_dir("setsid");
+            let script = setsid_child(&dir.join("left"), "");
             let start = Instant::now();
-            let resp = run(
-                &no_cgroup(),
-                "grp-setsid",
-                60,
-                "setsid sleep 30 & echo $!; sleep 0.3",
-            );
+            let resp = run(&no_cgroup(), "grp-setsid", 60, &script);
             let elapsed = start.elapsed();
             let pid = first_pid(&resp);
             kill_pid(pid);
+            std::fs::remove_dir_all(&dir).unwrap();
             assert_eq!(resp.exit_code, 0, "error {:?}", resp.error);
             assert!(
                 elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(15),
@@ -1430,6 +1437,12 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
             assert_ne!(resp.exit_code, 0);
             assert_ne!(resp.kill_reason, "Timeout");
+            // A run that ends with no cancel leaves nothing to cancel.
+            assert_eq!(run(&exec, "grp-once", 30, "true").exit_code, 0);
+            assert!(
+                !exec.cancel("grp-once").ok,
+                "a cancel after the run ended was accepted"
+            );
         }
 
         #[test]
@@ -1489,13 +1502,11 @@ mod tests {
 
         #[test]
         fn only_the_stream_a_child_still_holds_is_marked() {
-            let resp = run(
-                &no_cgroup(),
-                "grp-held",
-                60,
-                "setsid sleep 30 2>/dev/null & echo $!; sleep 0.3",
-            );
+            let dir = marker_dir("held");
+            let script = setsid_child(&dir.join("left"), "2>/dev/null ");
+            let resp = run(&no_cgroup(), "grp-held", 60, &script);
             kill_pid(first_pid(&resp));
+            std::fs::remove_dir_all(&dir).unwrap();
             let stdout = String::from_utf8_lossy(&resp.stdout);
             assert!(stdout.contains(GRACE_LINE), "{stdout}");
             assert_eq!(String::from_utf8_lossy(&resp.stderr), "");
@@ -1976,13 +1987,15 @@ mod tests {
             let resp = run_in(&root, "leftover", some_limits(), &script);
             let elapsed = start.elapsed();
             assert_ran(&resp);
+            // First: it kills a leftover that is still alive, which a later
+            // failure would otherwise leave running.
+            super::group::assert_dead(super::group::first_pid(&resp));
+            let stdout = String::from_utf8_lossy(&resp.stdout);
+            assert!(!stdout.contains(super::group::GRACE_LINE), "{stdout}");
             assert!(
                 elapsed < Duration::from_secs(4),
                 "waited {elapsed:?} for the leftover"
             );
-            let stdout = String::from_utf8_lossy(&resp.stdout);
-            assert!(!stdout.contains(super::group::GRACE_LINE), "{stdout}");
-            super::group::assert_dead(super::group::first_pid(&resp));
             fs::remove_dir_all(&root).unwrap();
         }
 
@@ -2055,5 +2068,55 @@ mod tests {
                 assert_eq!(limits_best_effort(value), lifts, "value {value:?}");
             }
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sigsys_is_reported_as_a_seccomp_kill() {
+        use std::os::unix::process::ExitStatusExt;
+
+        // A raw wait status with no exit bits is the number of the signal.
+        let reason = |raw| {
+            seccomp_kill_reason(&std::process::Output {
+                status: std::process::ExitStatus::from_raw(raw),
+                stdout: vec![],
+                stderr: vec![],
+            })
+        };
+        assert_eq!(reason(31), "Seccomp");
+        assert_eq!(reason(9), "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn five_concurrent_jobs_each_keep_their_own_output() {
+        let exec = Executor::new();
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..5)
+                .map(|i| {
+                    let exec = &exec;
+                    s.spawn(move || {
+                        exec.run(RunRequest {
+                            job_id: format!("test-concurrent-{i}"),
+                            command: "/bin/echo".into(),
+                            args: vec![format!("output-of-{i}")],
+                            env: Default::default(),
+                            timeout_seconds: 30,
+                            limits: None,
+                            working_dir: String::new(),
+                            is_service: false,
+                        })
+                    })
+                })
+                .collect();
+            for (i, job) in jobs.into_iter().enumerate() {
+                let resp = job.join().unwrap();
+                assert_eq!(resp.exit_code, 0, "error {:?}", resp.error);
+                assert_eq!(
+                    String::from_utf8_lossy(&resp.stdout),
+                    format!("output-of-{i}\n")
+                );
+            }
+        });
     }
 }

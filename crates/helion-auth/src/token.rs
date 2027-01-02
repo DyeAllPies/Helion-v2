@@ -393,4 +393,30 @@ mod tests {
             other => panic!("expected SecretLocked, got {}", other.is_ok()),
         }
     }
+
+    #[test]
+    fn root_token_claims_are_root_admin() {
+        let (_dir, tm) = manager();
+        let tok = tm.rotate_root_token().unwrap();
+        let claims = tm.validate_token(&tok).unwrap();
+        assert_eq!(claims.sub, "root");
+        assert_eq!(claims.role, "admin");
+    }
+
+    #[test]
+    fn a_token_of_another_manager_is_refused() {
+        let (_dir, tm) = manager();
+        let (_other_dir, other) = manager();
+        let tok = other.generate_token("user", "admin", TOKEN_EXPIRY).unwrap();
+        assert!(other.validate_token(&tok).is_ok());
+        assert!(tm.validate_token(&tok).is_err());
+    }
+
+    #[test]
+    fn malformed_tokens_are_refused() {
+        let (_dir, tm) = manager();
+        for tok in ["", "header.payload", "one.two.three.four", "nodots"] {
+            assert!(tm.validate_token(tok).is_err(), "accepted {tok:?}");
+        }
+    }
 }
