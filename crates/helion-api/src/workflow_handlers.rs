@@ -2923,4 +2923,59 @@ mod tests {
             "{error}"
         );
     }
+
+    /// Submits `jobs` as workflow `wf-1` and returns the jobs of its GET.
+    async fn submitted_jobs(jobs: serde_json::Value) -> Vec<serde_json::Value> {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+        let resp = client
+            .post(format!("http://{addr}/workflows"))
+            .json(&submit_body("wf-1", jobs))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let body = get_json(&client, format!("http://{addr}/workflows/wf-1")).await;
+        body["jobs"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn three_job_chain_is_listed_pending() {
+        let jobs = submitted_jobs(serde_json::json!([
+            {"name": "a", "command": "echo"},
+            {"name": "b", "command": "echo", "depends_on": ["a"]},
+            {"name": "c", "command": "echo", "depends_on": ["b"]},
+        ]))
+        .await;
+
+        assert_eq!(jobs.len(), 3);
+        for (job, name) in jobs.iter().zip(["a", "b", "c"]) {
+            assert_eq!(job["job_id"], format!("wf-1/{name}"), "{job}");
+            assert_eq!(job["job_status"], "pending", "{job}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dependency_conditions_round_trip() {
+        let jobs = submitted_jobs(serde_json::json!([
+            {"name": "a", "command": "echo"},
+            {"name": "b", "command": "echo", "depends_on": ["a"]},
+            {"name": "c", "command": "echo", "depends_on": ["a"], "condition": "on_failure"},
+            {"name": "d", "command": "echo", "depends_on": ["a"], "condition": "on_complete"},
+        ]))
+        .await;
+
+        let conditions: Vec<&str> = jobs
+            .iter()
+            .map(|j| j["condition"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            conditions,
+            ["on_success", "on_success", "on_failure", "on_complete"]
+        );
+    }
 }

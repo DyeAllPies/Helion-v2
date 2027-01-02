@@ -209,7 +209,9 @@ struct RetryPolicyRequest {
 
 #[derive(Deserialize)]
 struct SubmitRequest {
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     command: String,
     #[serde(default)]
     args: Vec<String>,
@@ -3347,5 +3349,135 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// Posts `body` to `/jobs` as a caller with `role`, on a fresh state.
+    async fn submit_as(
+        role: &str,
+        body: serde_json::Value,
+    ) -> (
+        tempfile::TempDir,
+        Arc<JobStore>,
+        reqwest::StatusCode,
+        serde_json::Value,
+    ) {
+        let (dir, state, tokens) = open_state();
+        let jobs = Arc::clone(&state.jobs);
+        let token = tokens
+            .generate_token("alice", role, helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+        (dir, jobs, status, json)
+    }
+
+    #[tokio::test]
+    async fn submit_without_id_or_command_is_400() {
+        for (body, want) in [
+            (serde_json::json!({ "command": "echo" }), "id is required"),
+            (serde_json::json!({ "id": "job-1" }), "command is required"),
+            (serde_json::json!({}), "id is required"),
+        ] {
+            let (_dir, _jobs, status, json) = submit_as("admin", body.clone()).await;
+            assert_eq!(status, 400, "{body}: {json}");
+            assert_eq!(json["error"], want, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_keeps_the_retry_policy() {
+        let (_dir, jobs, status, json) = submit_as(
+            "admin",
+            serde_json::json!({
+                "id": "job-1", "command": "echo",
+                "retry_policy": { "max_attempts": 3 },
+            }),
+        )
+        .await;
+        assert_eq!(status, 201, "{json}");
+        let policy = jobs.get("job-1").unwrap().retry_policy.clone();
+        assert_eq!(policy.map(|p| p.max_attempts), Some(3));
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_an_unknown_backoff() {
+        let (_dir, jobs, status, json) = submit_as(
+            "admin",
+            serde_json::json!({
+                "id": "job-1", "command": "echo",
+                "retry_policy": { "max_attempts": 3, "backoff": "quadratic" },
+            }),
+        )
+        .await;
+        assert_eq!(status, 400, "{json}");
+        assert!(jobs.get("job-1").is_err());
+    }
+
+    #[tokio::test]
+    async fn get_shows_attempt_one() {
+        for body in [
+            submit_body("job-1"),
+            serde_json::json!({
+                "id": "job-1", "command": "echo",
+                "retry_policy": { "max_attempts": 3 },
+            }),
+        ] {
+            let (_dir, state, tokens) = open_state();
+            let token = tokens
+                .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+                .unwrap();
+            let addr = spawn(state).await;
+            let client = auth_client(&token);
+            let resp = client
+                .post(format!("http://{addr}/jobs"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 201);
+
+            let got = get_json(&client, format!("http://{addr}/jobs/job-1")).await;
+            assert_eq!(got["attempt"], 1, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_keeps_the_resource_request() {
+        let (_dir, jobs, status, json) = submit_as(
+            "admin",
+            serde_json::json!({
+                "id": "job-1", "command": "echo",
+                "resources": {
+                    "cpu_millicores": 500, "memory_bytes": 1048576, "slots": 2, "gpus": 1,
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, 201, "{json}");
+        let spec = jobs.get("job-1").unwrap().spec.clone().unwrap();
+        let resources = spec.resources.expect("resources stored");
+        assert_eq!(resources.cpu_millicores, 500);
+        assert_eq!(resources.memory_bytes, 1048576);
+        assert_eq!(resources.slots, 2);
+        assert_eq!(resources.gpus, 1);
+    }
+
+    #[tokio::test]
+    async fn admin_submit_keeps_priority_95() {
+        let (_dir, jobs, status, json) = submit_as(
+            "admin",
+            serde_json::json!({ "id": "job-1", "command": "echo", "priority": 95 }),
+        )
+        .await;
+        assert_eq!(status, 201, "{json}");
+        assert_eq!(jobs.get("job-1").unwrap().priority, 95);
     }
 }

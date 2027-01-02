@@ -3768,4 +3768,45 @@ mod tests {
         .await;
         opener.join().unwrap();
     }
+
+    #[tokio::test]
+    async fn a_restarted_coordinator_completes_the_in_flight_job() {
+        use crate::coordinator_server::CoordinatorServer;
+        use crate::PeerAuth;
+        use helion_proto::coordinator_service_server::CoordinatorService;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("jobs.redb");
+        {
+            let before = JobStore::open(&path).unwrap();
+            seed_in_flight(&before, JobRecord::new("j1"), "n1");
+        }
+
+        let jobs = Arc::new(JobStore::open(&path).unwrap());
+        jobs.restore().unwrap();
+        let outcome = helion_scheduler::recovery::recover_non_terminal_jobs(&jobs, "restart");
+        assert_eq!(outcome.adopted, 1);
+        let source = split_source(vec![node("n1", &[])], vec![node("n1", &[])], &["n1"]);
+        let (loop_, dispatcher) = adopting_loop(&jobs, source, Ok(()), Duration::ZERO);
+
+        loop_.adopt_in_flight();
+        wait_until("the send", || dispatcher.call_count() >= 1).await;
+
+        let mut request = tonic::Request::new(helion_proto::JobResult {
+            job_id: "j1".into(),
+            node_id: "n1".into(),
+            success: true,
+            ..Default::default()
+        });
+        request.extensions_mut().insert(PeerAuth {
+            tls: true,
+            node_cn: Some("n1".to_string()),
+        });
+        CoordinatorServer::new(jobs.clone())
+            .report_result(request)
+            .await
+            .unwrap();
+
+        assert_eq!(jobs.get("j1").unwrap().status(), JobStatus::Completed);
+    }
 }

@@ -2967,4 +2967,73 @@ mod tests {
         assert!(out.kept.is_empty());
         assert!(out.violations.is_empty());
     }
+
+    #[tokio::test]
+    async fn service_ready_event_completes_the_workflow() {
+        use helion_scheduler::workflow::{Workflow, WorkflowJob, WorkflowStatus};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_jdir, jobs) = open_store();
+        let workflows =
+            Arc::new(WorkflowStore::open(dir.path().join("wf-db")).expect("open wf store"));
+        let wf = Workflow::new("wf-1", "serve", "owner-1", 50, vec![WorkflowJob::new("a")]);
+        workflows.submit(wf).unwrap();
+        workflows.start("wf-1", &jobs).unwrap();
+        for status in [Status_::Dispatching, Status_::Running] {
+            let opts = TransitionOptions {
+                node_id: Some("node-1".to_string()),
+                ..Default::default()
+            };
+            jobs.transition("wf-1/a", status, opts).unwrap();
+        }
+        let server = CoordinatorServer::new(jobs.clone())
+            .with_workflows(workflows.clone())
+            .with_services(Arc::new(ServiceRegistry::new()));
+
+        server
+            .report_service_event(peer(
+                Request::new(ServiceEvent {
+                    job_id: "wf-1/a".into(),
+                    node_id: "node-1".into(),
+                    ready: true,
+                    ..Default::default()
+                }),
+                Some("node-1"),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            workflows.get("wf-1").unwrap().status(),
+            WorkflowStatus::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn register_refuses_a_revoked_node_and_admits_another() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_jdir, jobs) = open_store();
+        let registry = open_registry(dir.path());
+        registry.revoke_node("node-1", "test").unwrap();
+        let server = CoordinatorServer::new(jobs)
+            .with_registry(registry.clone(), 10)
+            .with_join_policy(JoinPolicy::Open);
+        let request = |node_id: &str| {
+            peer(
+                Request::new(RegisterRequest {
+                    node_id: node_id.into(),
+                    address: "10.0.0.1:9090".into(),
+                    ..Default::default()
+                }),
+                None,
+            )
+        };
+
+        let err = server.register(request("node-1")).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(registry.lookup("node-1").is_none());
+
+        server.register(request("node-2")).await.unwrap();
+        assert!(registry.lookup("node-2").is_some());
+    }
 }

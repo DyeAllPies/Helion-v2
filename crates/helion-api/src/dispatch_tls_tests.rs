@@ -179,3 +179,17 @@ async fn plaintext_address_is_refused_under_pqc_required() {
     assert!(err.contains("HELION_PQC_REQUIRED"), "{err}");
     assert_eq!(dispatched.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn dispatch_refuses_a_node_of_another_ca() {
+    let ca = new_ca();
+    let node = new_ca().issue_node_cert("node-1", &[]).unwrap();
+    // The listener still trusts the dialer's CA, so only the dialer can refuse.
+    let (addr, dispatched) = spawn_tls_node(&ca, &node).await;
+
+    let result = dispatch(dial_config(&ca, false, false), addr.to_string()).await;
+
+    let err = result.unwrap_err();
+    assert!(err.contains("TLS connect failed"), "{err}");
+    assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+}

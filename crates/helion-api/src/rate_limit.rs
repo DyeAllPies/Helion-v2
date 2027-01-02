@@ -39,7 +39,11 @@ impl RateLimiter {
     /// Creates a fresh, full bucket for a subject seen for the first time —
     /// same "first call always succeeds" behavior as `rate.NewLimiter`.
     pub fn allow(&self, subject: &str) -> bool {
-        let now = Instant::now();
+        self.allow_at(subject, Instant::now())
+    }
+
+    /// [`RateLimiter::allow`] as of `now`.
+    fn allow_at(&self, subject: &str, now: Instant) -> bool {
         let mut buckets = self.buckets.lock().unwrap();
         let bucket = buckets
             .entry(subject.to_string())
@@ -92,5 +96,28 @@ mod tests {
         assert!(!lim.allow("alice"));
         std::thread::sleep(Duration::from_millis(5));
         assert!(lim.allow("alice"));
+    }
+
+    #[test]
+    fn a_long_run_admits_burst_plus_rate() {
+        let lim = RateLimiter::new(10.0, 10.0);
+        let start = Instant::now();
+        let admitted = (0..1000u32)
+            .filter(|i| lim.allow_at("alice", start + Duration::from_millis(10) * *i))
+            .count();
+        // 10 of burst, then 10 a second over 9.99 s.
+        assert!((108..=110).contains(&admitted), "admitted {admitted}");
+    }
+
+    #[test]
+    fn concurrent_callers_share_one_bucket() {
+        let lim = RateLimiter::new(0.001, 10.0);
+        let admitted: usize = std::thread::scope(|s| {
+            let callers: Vec<_> = (0..10)
+                .map(|_| s.spawn(|| (0..10).filter(|_| lim.allow("alice")).count()))
+                .collect();
+            callers.into_iter().map(|c| c.join().unwrap()).sum()
+        });
+        assert_eq!(admitted, 10);
     }
 }
