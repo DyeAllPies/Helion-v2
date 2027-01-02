@@ -1,4 +1,4 @@
-## Helion v2 Helm chart default values
+## Helion v3 Helm chart default values
 
 # The chart holds no secret value: you create two Secrets yourself.
 auth:

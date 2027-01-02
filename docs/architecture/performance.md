@@ -2,7 +2,7 @@
 > **Scope:** cgroup + seccomp overhead measurements.
 > **Depth:** reference
 
-# Helion v2 — Performance Benchmarks
+# Helion v3 — Performance Benchmarks
 
 cgroup overhead and seccomp filtering measurements.
 

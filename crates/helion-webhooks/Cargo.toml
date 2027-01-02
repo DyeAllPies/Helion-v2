@@ -1,6 +1,6 @@
 [package]
 name = "helion-webhooks"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "Webhook registration + event-bus delivery dispatcher (issue #9, replaces internal/webhooks)"
 

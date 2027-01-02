@@ -4,7 +4,7 @@
 
 # Helion Dashboard — Angular 21
 
-The control-plane UI for the Helion v2 minimal orchestrator.
+The control-plane UI for the Helion v3 minimal orchestrator.
 
 ## Tech stack
 

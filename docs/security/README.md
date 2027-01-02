@@ -4,7 +4,7 @@
 
 # Security — threat model and index
 
-Security reference for the Helion v2 minimal orchestrator: post-quantum
+Security reference for the Helion v3 minimal orchestrator: post-quantum
 cryptography, JWT + policy authentication, rate limiting, audit logging,
 runtime hardening, and data-plane protections. Threats below are grouped by
 the subsystem that owns the mitigation; every row carries the feature number

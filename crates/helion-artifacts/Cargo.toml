@@ -1,6 +1,6 @@
 [package]
 name = "helion-artifacts"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "Artifact-byte store abstraction for the Helion ML pipeline (replaces internal/artifacts); filesystem and S3-compatible backends"
 

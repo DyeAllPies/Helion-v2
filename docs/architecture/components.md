@@ -4,7 +4,7 @@
 
 # Components
 
-Detailed internals for each component of the Helion v2 minimal orchestrator.
+Detailed internals for each component of the Helion v3 minimal orchestrator.
 The binaries are the crates [helion-coordinator](../../crates/helion-coordinator),
 [helion-node](../../crates/helion-node) and
 [helion-runtime](../../crates/helion-runtime); the libraries are under `crates/`.

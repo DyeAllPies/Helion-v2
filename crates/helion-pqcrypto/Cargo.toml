@@ -1,6 +1,6 @@
 [package]
 name = "helion-pqcrypto"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "CA / mTLS issuance, hybrid ML-KEM TLS key exchange, ML-DSA-65 co-signatures, and operator cert revocation (replaces internal/pqcrypto)"
 

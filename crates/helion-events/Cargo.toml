@@ -1,6 +1,6 @@
 [package]
 name = "helion-events"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "In-memory pub/sub event bus for real-time event distribution (replaces internal/events)"
 

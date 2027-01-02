@@ -1,6 +1,6 @@
 [package]
 name = "helion-api"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "Coordinator-side gRPC client surface and REST API surface — Phase 4 of the Rust rewrite"
 

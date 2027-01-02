@@ -1703,7 +1703,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "helion-analytics"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "helion-audit",
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "helion-api"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1778,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "helion-artifacts"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "helion-audit"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "aws-lc-rs",
  "helion-authz",
@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "helion-auth"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "helion-persistence",
  "helion-pqcrypto",
@@ -1836,14 +1836,14 @@ dependencies = [
 
 [[package]]
 name = "helion-authz"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "helion-cli"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "axum 0.8.9",
  "axum-server",
@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "helion-coordinator"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "helion-dag"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "proptest",
  "thiserror 1.0.69",
@@ -1918,7 +1918,7 @@ dependencies = [
 
 [[package]]
 name = "helion-events"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1930,7 +1930,7 @@ dependencies = [
 
 [[package]]
 name = "helion-groups"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "helion-persistence",
  "prost",
@@ -1940,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "helion-logstore"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "helion-persistence",
@@ -1954,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "helion-metrics"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "prometheus",
  "serde",
@@ -1963,7 +1963,7 @@ dependencies = [
 
 [[package]]
 name = "helion-node"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "helion-persistence"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "prost",
  "redb",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "helion-pqcrypto"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "aws-lc-rs",
  "helion-persistence",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "helion-proto"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "helion-registry"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "helion-authz",
  "helion-persistence",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "helion-runtime"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "helion-scheduler"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "helion-authz",
  "helion-dag",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "helion-secretstore"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "helion-slurm"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "helion-webauthn"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "base64 0.22.1",
  "helion-persistence",
@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "helion-webhooks"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "axum 0.8.9",
  "helion-events",

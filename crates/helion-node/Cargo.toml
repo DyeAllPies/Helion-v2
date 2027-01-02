@@ -1,6 +1,6 @@
 [package]
 name = "helion-node"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "Helion node agent — gRPC NodeService server, forwards Dispatch/Cancel to helion-runtime over UDS"
 

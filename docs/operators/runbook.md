@@ -2,7 +2,7 @@
 > **Scope:** Day-2 ops checklist — restart, rotation, revocation, troubleshooting.
 > **Depth:** runbook
 
-# Helion v2 — Security Operations Guide
+# Helion v3 — Security Operations Guide
 
 Operational checklists, environment variables, and troubleshooting for the
 security subsystem. For the threat model and architecture, see [security/](../security/).

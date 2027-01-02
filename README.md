@@ -1,4 +1,4 @@
-# Helion v2
+# Helion v3
 
 [![CI](https://github.com/DyeAllPies/Helion-v2/actions/workflows/ci.yml/badge.svg)](https://github.com/DyeAllPies/Helion-v2/actions/workflows/ci.yml)
 

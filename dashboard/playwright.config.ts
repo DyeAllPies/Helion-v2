@@ -1,6 +1,6 @@
 // playwright.config.ts
 //
-// E2E test configuration for the Helion v2 dashboard.
+// E2E test configuration for the Helion v3 dashboard.
 //
 // Prerequisites:
 //   1. Cluster running: docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d

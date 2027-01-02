@@ -1,6 +1,6 @@
 [package]
 name = "helion-webauthn"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "FIDO2 / WebAuthn credential storage and session state for admin endpoints (replaces internal/webauthn)"
 

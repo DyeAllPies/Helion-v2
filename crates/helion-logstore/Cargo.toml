@@ -1,6 +1,6 @@
 [package]
 name = "helion-logstore"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "Job log storage, PG reconciliation, secret scrubbing (replaces internal/logstore)"
 

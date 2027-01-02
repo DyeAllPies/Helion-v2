@@ -2,7 +2,7 @@
 > **Scope:** Landing page — project description, architecture diagram, quickstart, audience lanes.
 > **Depth:** reference
 
-# Helion v2
+# Helion v3
 
 [![CI](https://github.com/DyeAllPies/Helion-v2/actions/workflows/ci.yml/badge.svg)](https://github.com/DyeAllPies/Helion-v2/actions/workflows/ci.yml)
 

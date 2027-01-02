@@ -1,6 +1,6 @@
 [package]
 name = "helion-coordinator"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
 description = "Helion coordinator binary — wires persistence, scheduler, auth, gRPC/REST API, and the optional analytics pipeline into one process (replaces cmd/helion-coordinator)"
 

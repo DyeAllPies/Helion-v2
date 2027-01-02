@@ -2,7 +2,7 @@
 > **Scope:** JWT token lifecycle — issuance, usage, revocation.
 > **Depth:** reference
 
-# Helion v2 — JWT Authentication Guide
+# Helion v3 — JWT Authentication Guide
 
 Complete reference for JWT token lifecycle, issuance, usage, and revocation.
 For the broader security model, see [security/](../security/).

@@ -2,7 +2,7 @@
 > **Scope:** Writing ML workflows on Helion — training → registry → serve, built around the iris reference pipeline.
 > **Depth:** guide
 
-# Helion v2 — ML Pipelines
+# Helion v3 — ML Pipelines
 
 User-facing guide to writing ML workflows on Helion: training-to-
 serving in one workflow YAML + one registry POST + one service
