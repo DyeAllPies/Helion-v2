@@ -333,6 +333,13 @@ also off under `HELION_RUNTIME_SECCOMP=off`.
 
 **Not covered.**
 
+- Without a cgroup, a job's child that calls `setsid` or `setpgid` (as `set -m`
+  and `timeout(1)` do) leaves the job's process group and outlives timeout,
+  cancel and job end. The run still answers, about 5 s after the main process
+  ends if that child holds its output open. The job's own command is a session
+  leader, so a `setsid(2)` call by it fails with `EPERM`, and `setsid cmd`
+  (without `-w`) as the command forks and ends the job at once. None of this has
+  been run.
 - Signals and abstract unix sockets on kernels below Linux 6.12 (Landlock
   ABI 6): see above.
 - Sibling jobs' files under `/tmp`, `/var/tmp` and `/dev/shm`, which every job

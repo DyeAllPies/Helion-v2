@@ -102,8 +102,8 @@ Free-form string, one of:
 
 - `""`       — normal exit (code in `exit_code`), or a cancelled job, or a job
   ended by a signal that the values below do not cover (`exit_code` is then -1)
-- `Timeout`  — wall-clock timeout fired, child was SIGKILLed; wins over the
-  other two
+- `Timeout`  — wall-clock timeout fired, the job's process group was
+  SIGKILLed; wins over the other two
 - `OOMKilled` — cgroup memory event observed (`cgroups::was_oom_killed()`)
 - `Seccomp`  — the job's main process got SIGSYS (filter default-action); a
   child it started that is killed this way does not set it
@@ -152,6 +152,17 @@ runtime's environment, read once at startup:
 - any other value refuses like `required` and logs a warning.
 
 Both named values ignore ASCII case and surrounding whitespace.
+
+With a cgroup or without, every job starts in its own session and process
+group, with stdin `/dev/null`. Timeout and cancel SIGKILL that group. A signal
+to the runtime's own process group (Ctrl-C in a terminal) does not reach jobs:
+if it ends the runtime, they keep running, with no timeout. What the job
+leaves in the group is killed when its main process exits (service jobs too).
+A process that left the group survives when there is no cgroup; the run stops
+reading its output 5 s after the main process exits, and that process then
+gets a broken pipe on its next write. Output cut this way is logged by the
+runtime but not marked in the response. A cancel reaches every live run of a
+job id. None of the behaviour in this paragraph has been run.
 
 ### 4.2 seccomp-bpf (`seccomp_filter.rs`)
 

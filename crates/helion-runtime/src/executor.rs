@@ -6,24 +6,32 @@
 //      operator set HELION_RUNTIME_LIMITS=best-effort.
 //   2. (Linux) In pre_exec the child joins the cgroup, then installs the
 //      Landlock ruleset and the seccomp-bpf allowlist.
-//   3. Spawns the child; once it exits, kills what it left in the cgroup.
-//   4. Waits for the child; enforces a wall-clock timeout via a kill thread.
+//   3. Spawns the child as leader of its own session and process group, with
+//      stdin /dev/null; once it exits, kills what it left in the group and in
+//      the cgroup.
+//   4. Reads stdout and stderr, for a bounded time after the child has exited;
+//      enforces a wall-clock timeout via a kill thread, which SIGKILLs the
+//      process group.
 //   5. Returns a RunResponse with exit code, stdout, stderr, and kill reason.
 //
-// Executor::cancel() sends SIGKILL to a running job via a stored channel.
+// Executor::cancel() sends SIGKILL to the process group of every live run of a
+// job id, via stored channels.
 
 use crate::proto::{CancelResponse, RunRequest, RunResponse};
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// Shared job registry: job_id → cancel sender.
-type CancelMap = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
+/// Shared job registry: job_id → (run number, cancel sender) of each live run.
+type CancelMap = Arc<Mutex<HashMap<String, Vec<(u64, oneshot::Sender<()>)>>>>;
 
 pub struct Executor {
     cancels: CancelMap,
+    /// Numbers each run, to tell two runs of one job id apart.
+    next_run: AtomicU64,
     /// The cgroup v2 mount job scopes are created under.
     #[cfg(target_os = "linux")]
     cgroup_root: std::path::PathBuf,
@@ -38,6 +46,7 @@ impl Executor {
         Executor {
             limits_best_effort: limits_best_effort(limits.as_deref()),
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            next_run: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             cgroup_root: "/sys/fs/cgroup".into(),
         }
@@ -56,21 +65,33 @@ impl Executor {
     /// Execute a job synchronously (call via `tokio::task::spawn_blocking`).
     pub fn run(&self, req: RunRequest) -> RunResponse {
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let run = self.next_run.fetch_add(1, Ordering::Relaxed);
         self.cancels
             .lock()
             .unwrap()
-            .insert(req.job_id.clone(), cancel_tx);
+            .entry(req.job_id.clone())
+            .or_default()
+            .push((run, cancel_tx));
 
         let resp = self.run_inner(&req, cancel_rx);
 
-        self.cancels.lock().unwrap().remove(&req.job_id);
+        // Only this run's entry: another run of the id may still be live.
+        let mut cancels = self.cancels.lock().unwrap();
+        if let Some(runs) = cancels.get_mut(&req.job_id) {
+            runs.retain(|(n, _)| *n != run);
+            if runs.is_empty() {
+                cancels.remove(&req.job_id);
+            }
+        }
         resp
     }
 
-    /// Cancel a running job by job ID.
+    /// Cancel every live run of a job ID.
     pub fn cancel(&self, job_id: &str) -> CancelResponse {
-        if let Some(tx) = self.cancels.lock().unwrap().remove(job_id) {
-            let _ = tx.send(());
+        if let Some(runs) = self.cancels.lock().unwrap().remove(job_id) {
+            for (_, tx) in runs {
+                let _ = tx.send(());
+            }
             CancelResponse {
                 ok: true,
                 error: String::new(),
@@ -262,7 +283,7 @@ impl Executor {
         // The ruleset fd is only needed until the child has been forked.
         #[cfg(target_os = "linux")]
         drop(sandbox_ruleset);
-        let child = match spawned {
+        let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
                 return RunResponse {
@@ -276,25 +297,36 @@ impl Executor {
 
         let pid = child.id();
 
-        // ── Linux: end leftover processes ─────────────────────────────────────
-        // A descendant that outlives the job holds stdout/stderr open, which
-        // would block the wait below, so it is killed as soon as the job's main
-        // process exits.
+        let group = JobGroup::new(pid);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel::<()>();
+
+        // ── end leftover processes ────────────────────────────────────────────
+        // A descendant that outlives the job may hold stdout/stderr open, so
+        // what is left in the group and the cgroup is killed as soon as the
+        // job's main process exits.
         #[cfg(target_os = "linux")]
-        let watcher = cgroup.as_ref().filter(|_| in_cgroup).map(|cg| {
-            let dir = cg.path().to_path_buf();
-            std::thread::spawn(move || {
-                wait_for_exit(pid);
-                crate::cgroups::kill_all(&dir);
-            })
+        let scope = cgroup
+            .as_ref()
+            .filter(|_| in_cgroup)
+            .map(|cg| cg.path().to_path_buf());
+        let watched = group.clone();
+        let watcher = std::thread::spawn(move || {
+            let ours = wait_unreaped(pid);
+            watched.close(ours);
+            #[cfg(target_os = "linux")]
+            if let Some(dir) = &scope {
+                crate::cgroups::kill_all(dir);
+            }
+            let _ = done_tx.send(());
+            let _ = exit_tx.send(());
         });
 
         // ── timeout thread ────────────────────────────────────────────────────
         // Races against process completion via a channel. Service jobs pass
         // timeout_secs = None, so this thread blocks until done_tx fires
         // (i.e. the process exits or is cancelled) and never kills on a clock.
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-
+        let timed_group = group.clone();
         let killer = std::thread::spawn(move || -> bool {
             let recv = match timeout_secs {
                 Some(secs) => done_rx.recv_timeout(Duration::from_secs(secs)),
@@ -304,37 +336,42 @@ impl Executor {
             };
             match recv {
                 Ok(_) => false, // process finished normally
-                Err(_) => {
-                    // Timed out — kill the child.
-                    kill_pid(pid);
-                    true // timed out
-                }
+                // Timed out, unless the main process has already exited.
+                Err(_) => timed_group.kill(),
             }
         });
 
         // ── cancel thread: forward cancel signal to SIGKILL ───────────────────
-        let pid_for_cancel = pid;
+        let cancelled_group = group.clone();
         std::thread::spawn(move || {
             if cancel_rx.blocking_recv().is_ok() {
-                kill_pid(pid_for_cancel);
+                cancelled_group.kill();
             }
         });
 
         // ── wait for child output ─────────────────────────────────────────────
-        let waited = child.wait_with_output();
-        if waited.is_ok() {
-            let _ = done_tx.send(()); // signal killer that process exited
+        let collected = collect_output(
+            &req.job_id,
+            child.stdout.take(),
+            child.stderr.take(),
+            &exit_rx,
+        );
+        if collected.is_err() {
+            group.kill();
         }
-        // Before the cgroup is dropped. After a failed wait the job may still
-        // be running, so the timeout stays armed until the watcher returns.
-        #[cfg(target_os = "linux")]
-        if let Some(w) = watcher {
-            let _ = w.join();
-        }
-        let output = match waited {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = done_tx.send(());
+        // The order matters: the child is reaped only after the watcher has
+        // closed the group, so no signal can reach a reused pid. The join also
+        // comes before the cgroup is dropped.
+        let _ = watcher.join();
+        let status = child.wait();
+        let timed_out = killer.join().unwrap_or(false);
+        let output = match (status, collected) {
+            (Ok(status), Ok((stdout, stderr))) => std::process::Output {
+                status,
+                stdout,
+                stderr,
+            },
+            (Err(e), _) | (_, Err(e)) => {
                 return RunResponse {
                     job_id: req.job_id.clone(),
                     exit_code: -1,
@@ -343,7 +380,6 @@ impl Executor {
                 };
             }
         };
-        let timed_out = killer.join().unwrap_or(false);
 
         // ── determine kill reason (before cgroup is dropped) ─────────────────
         let exit_code = output.status.code().unwrap_or(-1);
@@ -505,16 +541,84 @@ fn build_command(req: &RunRequest) -> std::process::Command {
     if !req.working_dir.is_empty() {
         cmd.current_dir(&req.working_dir);
     }
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    // A session, and so a process group, of the job's own (pgid = pid): timeout
+    // and cancel signal the whole group, and the job has no controlling
+    // terminal. Registered first, so it runs before any other child-side setup.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: runs after fork in the child; setsid is one
+        // async-signal-safe syscall.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     cmd
 }
 
+/// SIGKILL the process group led by `pid`, and `pid` itself.
+fn kill_group(pid: u32) {
+    // SAFETY: plain syscalls with integer arguments.
+    unsafe {
+        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+/// A job's process group, and the only way any thread signals the job.
+///
+/// Invariant: no signal is sent after the main process is reaped, so a reused
+/// pid or group id is never signalled. While the leader is unreaped (running or
+/// zombie) the kernel keeps its number. `close` is therefore called before the
+/// main process is reaped.
+#[derive(Clone)]
+struct JobGroup {
+    pid: u32,
+    /// False once the group may no longer be signalled.
+    open: Arc<Mutex<bool>>,
+}
+
+impl JobGroup {
+    fn new(pid: u32) -> Self {
+        JobGroup {
+            pid,
+            open: Arc::new(Mutex::new(true)),
+        }
+    }
+
+    /// SIGKILL the group if it is still open; returns whether it was.
+    fn kill(&self) -> bool {
+        // Held across the signal, so `close` cannot return in between.
+        let open = self.open.lock().unwrap();
+        if *open {
+            kill_group(self.pid);
+        }
+        *open
+    }
+
+    /// End all signalling, after one last kill of the group if `sweep`.
+    fn close(&self, sweep: bool) {
+        let mut open = self.open.lock().unwrap();
+        if *open && sweep {
+            kill_group(self.pid);
+        }
+        *open = false;
+    }
+}
+
 /// Block until the child `pid` has exited, without reaping it: the zombie is
-/// left for `wait_with_output`. Any error but EINTR (ECHILD when it was
-/// reaped already) also returns.
-#[cfg(target_os = "linux")]
-fn wait_for_exit(pid: u32) {
+/// left for `Child::wait`. Returns false on any error but EINTR (ECHILD when it
+/// was reaped already): the pid is then no longer ours.
+#[cfg(unix)]
+fn wait_unreaped(pid: u32) -> bool {
     loop {
         // SAFETY: siginfo_t is plain data, and `info` outlives the call.
         let r = unsafe {
@@ -526,10 +630,82 @@ fn wait_for_exit(pid: u32) {
                 libc::WEXITED | libc::WNOWAIT,
             )
         };
-        if r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return;
+        if r == 0 {
+            return true;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return false;
         }
     }
+}
+
+/// How long a run still reads output once the job's main process has exited
+/// and its group was killed. Only a process that left the group can still
+/// hold a pipe by then.
+const OUTPUT_GRACE: Duration = Duration::from_secs(5);
+
+/// Read stdout and stderr to their end. Once `exited` fires, reading stops
+/// after `OUTPUT_GRACE` with what has arrived by then.
+#[cfg(unix)]
+fn collect_output(
+    job_id: &str,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+    exited: &std::sync::mpsc::Receiver<()>,
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    let mut pipes: [Option<std::fs::File>; 2] = [
+        stdout.map(|p| OwnedFd::from(p).into()),
+        stderr.map(|p| OwnedFd::from(p).into()),
+    ];
+    let mut out = [Vec::new(), Vec::new()];
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut deadline: Option<std::time::Instant> = None;
+    while pipes.iter().any(Option::is_some) {
+        if deadline.is_none() && exited.try_recv().is_ok() {
+            deadline = Some(std::time::Instant::now() + OUTPUT_GRACE);
+        }
+        // Checked on every turn, so a writer that never stops cannot pass it.
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            tracing::warn!(
+                "job {job_id} output cut: a pipe was still open {OUTPUT_GRACE:?} after the job's main process exited"
+            );
+            break;
+        }
+        // poll(2) ignores a negative fd.
+        let mut fds = [0, 1].map(|i| libc::pollfd {
+            fd: pipes[i].as_ref().map_or(-1, |f| f.as_raw_fd()),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: fds is a live array of the length passed.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, 50) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        for (i, fd) in fds.iter().enumerate() {
+            if fd.revents == 0 {
+                continue;
+            }
+            let Some(pipe) = pipes[i].as_mut() else {
+                continue;
+            };
+            // One read after a ready poll does not block.
+            match pipe.read(&mut chunk) {
+                Ok(0) => pipes[i] = None,
+                Ok(n) => out[i].extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let [stdout, stderr] = out;
+    Ok((stdout, stderr))
 }
 
 /// Peak memory and CPU time of one job, as read from its cgroup. A field is
@@ -577,16 +753,6 @@ fn seccomp_program(
         Ok(p) => Ok(Some(p)),
         Err(e) => Err(e.to_string()),
     }
-}
-
-/// Send SIGKILL to `pid` (Unix) or silently skip (non-Unix).
-fn kill_pid(pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 /// Returns "Seccomp" if the process was killed by SIGSYS (seccomp default
