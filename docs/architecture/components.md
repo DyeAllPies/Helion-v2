@@ -235,8 +235,14 @@ each in its own transaction. Rollback support via `.down.sql` files.
 
 Reads the audit store under `<db path>/audit` (redb), normalises audit event types
 to bus topic names (e.g. `job_state_transition` → `job.transition`), and inserts
-into PostgreSQL via the same flush path. Raw events are not duplicated on a re-run,
-but the `node_summary` revocation count is incremented again.
+into PostgreSQL via the same flush path. A flush updates the summary tables only
+for the events its insert added to `events`, so a second backfill run counts no
+event again while `events` still holds it, and rebuilds no summary for an event
+`events` already holds. Where retention is on (`HELION_ANALYTICS_RETENTION_DAYS`),
+an event pruned from `events` is added and counted again by a later run
+(`job_summary` and `node_summary` are not pruned). Audit records carry other ids
+than the live sink's events, so a job submission the live sink already stored gets
+a second row in `events`. None of this has been run against PostgreSQL.
 
 Exposed as a one-shot subcommand of the coordinator binary
 ([maintenance.rs](../../crates/helion-coordinator/src/maintenance.rs)):

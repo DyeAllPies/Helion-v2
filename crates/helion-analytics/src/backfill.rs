@@ -3,8 +3,9 @@
 //! database via the same [`crate::sink::SinkDb`] flush path the live
 //! sink uses. Replaces `internal/analytics/backfill.go`.
 //!
-//! Idempotent: `flush_batch`'s `ON CONFLICT DO NOTHING`/upsert SQL
-//! means re-running a backfill is safe.
+//! Re-runs: [`crate::pg_sink::PgSink`] updates summaries only for events
+//! its insert added, so a re-run counts no event again while `events`
+//! still holds it; one that retention pruned is added and counted again.
 //!
 //! Structural difference from Go: the Go version re-parses raw
 //! BadgerDB bytes into a hand-rolled `auditEvent` struct because the
@@ -93,9 +94,8 @@ fn audit_to_bus_event(ae: &helion_audit::Event) -> BusEvent {
 pub async fn backfill(logger: &AuditLogger, db: &impl SinkDb) -> Result<usize, BackfillError> {
     tracing::info!("analytics backfill: scanning audit trail");
 
-    // `Query::default()` returns every event, newest first; the sink's
-    // upserts are idempotent and order-independent (they resolve by
-    // primary key or ON CONFLICT), so replay order doesn't matter here.
+    // `Query::default()` returns every event, newest first. The flush skips
+    // one that `events` already holds.
     let events = logger.query_events(Query::default())?;
 
     tracing::info!(

@@ -9,6 +9,8 @@
 //! surface (dashboard queries and the retention cron depend on the
 //! existing column semantics), not a place for "cleaner" defaults.
 
+use std::collections::HashSet;
+
 use helion_events::{topics, Event as BusEvent};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
@@ -113,10 +115,19 @@ impl SinkDb for PgSink {
         if batch.is_empty() {
             return Ok(());
         }
+        // Taken once: `event_uuid` is random for an unparseable id.
+        let ids: Vec<uuid::Uuid> = batch.iter().map(|e| event_uuid(&e.id)).collect();
         let mut tx = self.pool.begin().await?;
-        insert_events(&mut tx, &self.pii, batch).await?;
-        for evt in batch {
-            self.upsert_summary(&mut tx, evt).await?;
+        let mut added = insert_events(&mut tx, &self.pii, batch, &ids).await?;
+        for (evt, id) in batch.iter().zip(&ids) {
+            // Counters add and `auth_events` appends on every call, so only a
+            // newly inserted event gets a summary step. The insert and the
+            // summaries share one transaction: an id already in `events` has
+            // had its step, and a summary error rolls the insert back too.
+            // `remove` gives an id that is twice in one batch a single step.
+            if added.remove(id) {
+                self.upsert_summary(&mut tx, evt).await?;
+            }
         }
         tx.commit().await
     }
@@ -159,17 +170,20 @@ fn log_run_id(data: &Value) -> i64 {
 }
 
 /// Batch-inserts rows into the `events` table via a single multi-row
-/// `INSERT ... ON CONFLICT (id) DO NOTHING`.
+/// `INSERT ... ON CONFLICT (id) DO NOTHING RETURNING id`, with `ids[i]` as
+/// the id of `batch[i]`. Returns the ids of the rows it added, so that the
+/// caller can leave the summaries of already stored events alone.
 async fn insert_events(
     tx: &mut Transaction<'_, Postgres>,
     pii: &PiiConfig,
     batch: &[BusEvent],
-) -> Result<(), sqlx::Error> {
+    ids: &[uuid::Uuid],
+) -> Result<HashSet<uuid::Uuid>, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(
         "INSERT INTO events (id, event_type, timestamp, data, job_id, node_id, workflow_id) ",
     );
-    qb.push_values(batch, |mut b, evt| {
-        b.push_bind(event_uuid(&evt.id))
+    qb.push_values(batch.iter().zip(ids), |mut b, (evt, id)| {
+        b.push_bind(*id)
             .push_bind(evt.topic.clone())
             .push_bind(evt.timestamp)
             .push_bind(pii.stored_event_data(&evt.topic, &evt.data))
@@ -177,9 +191,12 @@ async fn insert_events(
             .push_bind(extract_str(&evt.data, "node_id"))
             .push_bind(extract_str(&evt.data, "workflow_id"));
     });
-    qb.push(" ON CONFLICT (id) DO NOTHING");
-    qb.build().execute(&mut **tx).await?;
-    Ok(())
+    qb.push(" ON CONFLICT (id) DO NOTHING RETURNING id");
+    let added = qb
+        .build_query_scalar::<uuid::Uuid>()
+        .fetch_all(&mut **tx)
+        .await?;
+    Ok(added.into_iter().collect())
 }
 
 impl PgSink {
