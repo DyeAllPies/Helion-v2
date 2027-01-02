@@ -63,8 +63,10 @@ just before the final status. A backend job becomes `running` when a poll says s
 So a node service job's ready report is refused and the job does not reach
 `serve_ready` (#304), and its `on_success` dependants are not released.
 Cancelling a `dispatching` job, which includes a node job that is executing, marks
-it `lost` (`cancel_job` in `store.rs`). A job over its time limit is reported as
-`failed` with error `Timeout`; no Rust path sets the `timeout` status itself.
+it `lost` (`cancel_job` in `store.rs`), and the coordinator then sends the node's
+`Cancel` ([node_cancel.rs](../../crates/helion-api/src/node_cancel.rs)). A job over
+its time limit is reported as `failed` with error `Timeout`; no Rust path sets the
+`timeout` status itself.
 
 A transition is persisted before the change is kept, then audited (best effort; a
 failed audit write is logged).
@@ -139,7 +141,11 @@ execution.
 - **Workflow completion.** When all jobs are terminal, the workflow is `failed` if
   any is failed, timeout, lost or skipped, and `completed` otherwise.
 - **Cancellation.** `DELETE /workflows/{id}` marks all non-terminal jobs `lost` and
-  the workflow `cancelled`.
+  the workflow `cancelled`. Each job on a node, ready services included, is sent
+  `Cancel`. An unreachable node does not fail the request: the answer carries
+  `node_cancel_error` (`node_cancel_errors` for a workflow), the attempt is audited
+  as `job_node_cancel`, and it is retried for about a minute, in memory only. After
+  that, or after a coordinator restart, the process may still run.
 
 File layout (`crates/helion-scheduler/src` unless a path is given):
 ```

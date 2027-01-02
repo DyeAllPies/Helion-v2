@@ -110,7 +110,7 @@ ones. A workflow job's id is `{workflow_id}/{name}`.
 | `POST` | `/jobs` | Bearer | Submit job `{id, command, args, env, timeout_seconds, limits, priority, resources, retry_policy}` (`?dry_run=true`) |
 | `GET` | `/jobs` | Bearer | List jobs (paginated, sorted newest-first, filterable by status) |
 | `GET` | `/jobs/{id}` | Bearer | Get single job |
-| `POST` | `/jobs/{id}/cancel` | Bearer | Cancel a non-terminal job |
+| `POST` | `/jobs/{id}/cancel` | Bearer | Cancel a non-terminal job, or stop a `serve_ready` node service (its status stays `serve_ready`) |
 | `GET` | `/jobs/{id}/logs` | Bearer | Retrieve stored job stdout/stderr (`?tail=N`). The Rust coordinator returns one run: `?run_id=` picks another, `runs` lists those stored. The Go coordinator returns every stored chunk. The Rust coordinator files a chunk under the run the node names (`LogChunk.run_id`), unless that run is later than the job's current one, and under the current run if none is named. Both nodes name the run; a node built before it did names none, so its late output can be filed under the newer run |
 | `POST` | `/workflows` | Bearer | Submit workflow DAG `{id, name, priority, jobs}` (`?dry_run=true`) |
 | `GET` | `/workflows` | Bearer | List workflows (paginated) |

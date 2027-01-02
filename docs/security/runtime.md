@@ -117,7 +117,7 @@ keep each one within the existing doctrine.
 
 | New attack surface | Control |
 |--------------------|---------|
-| Service bypasses timeout enforcement | A service job runs only for the lifetime of its Dispatch RPC. The coordinator's `Cancel` RPC is the supported stop path. A compromised node cannot make a non-service job run forever because the `IsService` flag is forwarded from the coordinator-signed `Job.Service`, not from the node. |
+| Service bypasses timeout enforcement | A service job runs detached on the node until its process exits or is cancelled. The coordinator's `Cancel` RPC is the supported stop path. A compromised node cannot make a non-service job run forever because the `IsService` flag is forwarded from the coordinator-signed `Job.Service`, not from the node. |
 | Service exposes a TCP port on the node | The prober only hits `127.0.0.1:<port><health_path>`. The coordinator records `(node_address, port)` but does NOT act as a proxy — `GET /api/services/{id}` returns the upstream URL, authenticated clients hit it directly. Nodes behind Nginx/ingress must publish the port themselves; Helion does not punch holes in network policy. |
 | Node could forge a `service.ready` for another node's job | `grpcserver.ReportServiceEvent` compares `ServiceEvent.NodeId` against the pinned `Job.NodeID` from the dispatcher record and returns `PermissionDenied` on mismatch. Same doctrine as `ReportResult`; same `LogSecurityViolation` path. |
 
@@ -157,7 +157,7 @@ Both the Go runtime (`internal/runtime/go_runtime.go`) and the Rust
 runtime (`runtime-rust/src/executor.rs`) implement `RunRequest.IsService`
 (`is_service` on the wire, `proto/runtime.proto` field 8): when set, the
 runtime skips default-timeout enforcement and the process runs until the
-node's probe loop or the coordinator's `Cancel` RPC stops it.
+coordinator's `Cancel` RPC stops it.
 `TimeoutSeconds` is ignored on both backends for service jobs. Resolved in
 [GitHub issue #20](https://github.com/DyeAllPies/Helion-v2/issues/20).
 

@@ -470,8 +470,8 @@ A service job is a normal job with a `service:` block:
 What changes vs. a batch job:
 
 - **No timeout enforcement.** The runtime skips the configured
-  timeout; the subprocess runs until `Cancel` (or process self-
-  exit).
+  timeout; the subprocess runs until it exits or a cancel of the job
+  or its workflow reaches the node.
 - **Readiness prober.** After `health_initial_ms`, the node polls
   `http://127.0.0.1:<port><health_path>` every 5 s. State flips
   (unknown → ready, ready ↔ unhealthy) emit edge-triggered

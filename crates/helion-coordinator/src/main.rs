@@ -103,9 +103,10 @@ use helion_api::{
     AdminApiState, AnalyticsApiState, ArtifactApiState, ArtifactBackend, ClusterApiState,
     CoordinatorServer, DispatchLoop, EnrolledClusters, FederationClusterStore,
     FederationEnrollmentApiState, GroupsApiState, GrpcNodeDispatcher, JobApiState, LogApiState,
-    NodeDialConfig, OperatorCertApiState, RateLimiter, RegistryApiState, RevocationApiState,
-    SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState, SharesApiState,
-    WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState, GLOBAL_BURST, GLOBAL_RATE,
+    NodeCanceller, NodeDialConfig, OperatorCertApiState, RateLimiter, RegistryApiState,
+    RevocationApiState, SecretPolicyApiState, SecretStoreAdminApiState, ServiceApiState,
+    SharesApiState, WebAuthnApiState, WebhooksApiState, WorkflowApiState, WsApiState, GLOBAL_BURST,
+    GLOBAL_RATE,
 };
 use helion_audit::Logger as AuditLogger;
 use helion_auth::{Bundle, TokenManager};
@@ -763,6 +764,11 @@ async fn main() -> Result<()> {
         tracing::info!(backend = %name, "slurm compute backend registered");
     }
     let backend_registry = Arc::new(backends);
+    // #307 — shared by both cancel routes. It dials as dispatch does.
+    let node_canceller = Arc::new(
+        NodeCanceller::new(jobs.clone(), registry.clone(), node_dial.clone())
+            .with_audit(audit.clone()),
+    );
     let job_state = JobApiState {
         jobs: jobs.clone(),
         auth: auth_state.clone(),
@@ -774,6 +780,7 @@ async fn main() -> Result<()> {
         events: Some(Arc::new(event_bus.clone())),
         event_counters: Some(event_counters.clone()),
         backends: backend_registry.clone(),
+        nodes: Some(node_canceller.clone()),
     };
     let workflow_state = WorkflowApiState {
         models: Some(registry_store.clone()),
@@ -786,6 +793,7 @@ async fn main() -> Result<()> {
         events: Some(Arc::new(event_bus.clone())),
         event_counters: Some(event_counters.clone()),
         backends: backend_registry.clone(),
+        nodes: Some(node_canceller.clone()),
     };
     let service_state = ServiceApiState {
         services: Some(services.clone()),

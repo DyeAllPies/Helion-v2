@@ -116,5 +116,8 @@ If the limits are too restrictive, adjust via the job submission request fields.
   output the earlier run sends afterwards is stored with the new run.
 - Go node agent with the Rust coordinator: staging for a service job runs under
   the dispatch call, so a broken call stops it; staging for a batch job has no
-  time limit; a cancel reaches neither. With the Go coordinator the call's
-  deadline bounds staging.
+  time limit; a cancel does not stop staging on a Go node. On the default
+  `HELION_RUNTIME=go` the node accepts that cancel and ignores it, so the job
+  runs on after staging. With `HELION_RUNTIME=rust` the coordinator repeats it
+  for about a minute, so only a job that stages longer runs on. With the Go
+  coordinator the call's deadline bounds staging.

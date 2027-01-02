@@ -55,6 +55,7 @@ use helion_authz::{Action, Principal, Resource};
 use helion_dag::DependencyCondition;
 use helion_registry::{Model, RegistryStore};
 use helion_scheduler::record::{JobSpec, ServiceSpecRecord};
+use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::JobStore;
 use helion_scheduler::workflow::{Workflow, WorkflowError, WorkflowJob};
 use helion_scheduler::workflow_lineage::{
@@ -113,6 +114,8 @@ pub struct WorkflowApiState {
     /// Model registry joined into lineage; `None` serves lineage without
     /// `models_produced`.
     pub models: Option<Arc<RegistryStore>>,
+    /// Same as `JobApiState::nodes` (#307).
+    pub nodes: Option<Arc<crate::NodeCanceller>>,
 }
 
 impl FromRef<WorkflowApiState> for AuthState {
@@ -1245,6 +1248,21 @@ async fn cancel_workflow(
         })
         .collect();
 
+    // Jobs a node may be running (#307). Non-terminal rather than dispatched,
+    // so a job that turns dispatching between this read and the cancel is
+    // covered; `ServeReady` because a ready service is still running.
+    let node_job_ids: Vec<String> = wf
+        .jobs
+        .iter()
+        .filter_map(|j| j.job_id.clone())
+        .filter(|job_id| {
+            state.jobs.get(job_id).is_ok_and(|r| {
+                (!r.status().is_terminal() || r.status() == JobStatus::ServeReady)
+                    && r.spec.as_ref().is_none_or(|s| s.backend.is_empty())
+            })
+        })
+        .collect();
+
     match state.workflows.cancel(&id, &state.jobs) {
         Ok(()) => {
             let mut backend_errors: Vec<String> = Vec::new();
@@ -1274,6 +1292,29 @@ async fn cancel_workflow(
             });
             if !backend_errors.is_empty() {
                 body["backend_cancel_errors"] = serde_json::json!(backend_errors);
+            }
+            if let Some(nodes) = &state.nodes {
+                let records: Vec<_> = node_job_ids
+                    .iter()
+                    .filter_map(|job_id| state.jobs.get(job_id).ok())
+                    .collect();
+                // All at once, so several unreachable nodes cost one timeout.
+                let sends = records.into_iter().map(|rec| {
+                    let nodes = Arc::clone(nodes);
+                    async move {
+                        let job_id = rec.id.clone();
+                        let error = nodes.cancel(rec, "workflow cancelled".into()).await;
+                        error.map(|e| format!("{job_id}: {e}"))
+                    }
+                });
+                let node_errors: Vec<String> = futures_util::future::join_all(sends)
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if !node_errors.is_empty() {
+                    body["node_cancel_errors"] = serde_json::json!(node_errors);
+                }
             }
             Json(body).into_response()
         }
@@ -1356,6 +1397,7 @@ mod tests {
             models: Some(Arc::new(
                 RegistryStore::open(dir.path().join("registry")).unwrap(),
             )),
+            nodes: None,
         };
         (dir, state, tokens)
     }

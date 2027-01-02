@@ -39,7 +39,7 @@
 // and GPU lease under a live job and report nothing.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use helion_proto::coordinator_service_client::CoordinatorServiceClient;
@@ -65,6 +65,9 @@ const LOG_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 #[cfg(test)]
 const LOG_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How often a cancelled run is told to stop again until it ends.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
 #[derive(Clone)]
 pub struct Server {
     runtime: RuntimeClient,
@@ -79,9 +82,9 @@ pub struct Server {
     running_ids: RunningIds,
 }
 
-/// Per job id: the `run_id` of the run that holds it (0 = not given), and
-/// whether a duplicate Dispatch was accepted for it.
-type RunningIds = Arc<Mutex<HashMap<String, (i64, bool)>>>;
+/// Per job id: the `run_id` of the run that holds it (0 = not given), whether
+/// a duplicate Dispatch was accepted for it, and whether it was cancelled.
+type RunningIds = Arc<Mutex<HashMap<String, (i64, bool, Arc<AtomicBool>)>>>;
 
 /// What `Server::claim` found for a job id.
 enum Claim {
@@ -98,6 +101,8 @@ struct RunningId {
     ids: RunningIds,
     /// `None` once `release` has given the claim up.
     id: Option<String>,
+    /// Set by a Cancel for this job while the claim is held.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl RunningId {
@@ -107,7 +112,7 @@ impl RunningId {
             return false;
         };
         let removed = self.ids.lock().unwrap().remove(&id);
-        matches!(removed, Some((_, true)))
+        matches!(removed, Some((_, true, _)))
     }
 }
 
@@ -146,23 +151,25 @@ impl Server {
     /// report its failure.
     ///
     /// `OtherRun` is refused: the job was run again while an earlier run is
-    /// still going here (a cancel does not reach the node), and accepting it
-    /// would record the old run's result for the new one.
+    /// still going here, and accepting it would record the old run's result
+    /// for the new one.
     fn claim(&self, job_id: &str, run_id: i64) -> Claim {
+        let cancelled = Arc::new(AtomicBool::new(false));
         {
             let mut ids = self.running_ids.lock().unwrap();
-            if let Some((held, duplicate_accepted)) = ids.get_mut(job_id) {
+            if let Some((held, duplicate_accepted, _)) = ids.get_mut(job_id) {
                 if *held != 0 && run_id != 0 && *held != run_id {
                     return Claim::OtherRun;
                 }
                 *duplicate_accepted = true;
                 return Claim::Duplicate;
             }
-            ids.insert(job_id.to_string(), (run_id, false));
+            ids.insert(job_id.to_string(), (run_id, false, cancelled.clone()));
         }
         Claim::New(RunningId {
             ids: self.running_ids.clone(),
             id: Some(job_id.to_string()),
+            cancelled,
         })
     }
 
@@ -426,6 +433,40 @@ async fn report_failure_with(
     }
 }
 
+/// Runs `req` on the runtime unless it is cancelled first. A Cancel can land
+/// while inputs are still staging, or before the runtime has registered the
+/// run, and then finds nothing to stop; so the flag is checked before the
+/// call, and the runtime is told again on every `CANCEL_POLL` until the run
+/// ends.
+async fn run_cancellable(
+    runtime: &RuntimeClient,
+    req: RunRequest,
+    cancelled: &AtomicBool,
+) -> anyhow::Result<RunResponse> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok(RunResponse {
+            job_id: req.job_id,
+            exit_code: -1,
+            error: "cancelled before start".to_string(),
+            ..Default::default()
+        });
+    }
+    let job_id = req.job_id.clone();
+    let run = runtime.run(req);
+    tokio::pin!(run);
+    let mut poll = tokio::time::interval(CANCEL_POLL);
+    loop {
+        tokio::select! {
+            result = &mut run => return result,
+            _ = poll.tick() => {
+                if cancelled.load(Ordering::SeqCst) {
+                    let _ = runtime.cancel(&job_id).await;
+                }
+            }
+        }
+    }
+}
+
 /// The service-job background runner spawned by `run_job` when a
 /// request carries a `ServiceSpec`. Mirrors `server.go`'s
 /// `runAndReportService`: runtime.run -> stager.finalize -> report,
@@ -448,7 +489,7 @@ async fn run_and_report_service(
     claim: RunningId,
     done: tokio::sync::oneshot::Sender<()>,
 ) {
-    let result = runtime.run(run_req).await;
+    let result = run_cancellable(&runtime, run_req, &claim.cancelled).await;
     running_jobs.fetch_sub(1, Ordering::SeqCst);
     let _ = done.send(());
 
@@ -658,7 +699,7 @@ impl Server {
             };
         }
 
-        let result = self.runtime.run(run_req).await;
+        let result = run_cancellable(&self.runtime, run_req, &claim.cancelled).await;
         self.running_jobs.fetch_sub(1, Ordering::SeqCst);
 
         // Finalize runs either way so the working directory is cleaned up;
@@ -772,8 +813,18 @@ impl NodeService for Server {
 
     async fn cancel(&self, request: Request<PbCancelRequest>) -> Result<Response<Ack>, Status> {
         let req = request.into_inner();
+        // Flag a held job first: the runtime may not have it yet.
+        let held = match self.running_ids.lock().unwrap().get(&req.job_id) {
+            Some((_, _, cancelled)) => {
+                cancelled.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        };
         match self.runtime.cancel(&req.job_id).await {
             Ok(resp) if resp.ok => Ok(Response::new(Ack { ok: true })),
+            // The flag stops the run.
+            _ if held => Ok(Response::new(Ack { ok: true })),
             Ok(resp) => Err(Status::failed_precondition(resp.error)),
             Err(e) => Err(Status::internal(format!("runtime cancel failed: {e:#}"))),
         }

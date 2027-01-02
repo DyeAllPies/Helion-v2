@@ -119,6 +119,9 @@ pub struct JobApiState {
     /// Configured compute backends (#61); empty means every `backend` name
     /// on a submit is rejected.
     pub backends: Arc<helion_scheduler::backend::BackendRegistry>,
+    /// Sends a cancelled job's node the `Cancel` RPC (#307). `None` for
+    /// callers with no nodes.
+    pub nodes: Option<Arc<crate::NodeCanceller>>,
 }
 
 impl FromRef<JobApiState> for AuthState {
@@ -1802,6 +1805,22 @@ async fn cancel_job(
         return resp;
     }
 
+    // A ready node service is terminal in the store, so `cancel_job` would
+    // answer 409 while its process runs on. Its status stays `serve_ready`.
+    if job.status() == JobStatus::ServeReady && crate::NodeCanceller::holds(&job) {
+        if let Some(nodes) = &state.nodes {
+            let mut body = serde_json::json!({
+                "id": id,
+                "status": "serve_ready",
+                "message": "stop requested from the node",
+            });
+            if let Some(e) = nodes.clone().cancel(job, "cancelled via API".into()).await {
+                body["node_cancel_error"] = e.into();
+            }
+            return Json(body).into_response();
+        }
+    }
+
     match state.jobs.cancel_job(&id, "cancelled via API") {
         Ok(rec) => {
             let mut body = serde_json::json!({
@@ -1818,6 +1837,16 @@ async fn cancel_job(
                 {
                     tracing::error!(job_id = %id, handle = %rec.backend_handle, %e, "backend cancel failed; the run may still be live");
                     body["backend_cancel_error"] = serde_json::Value::String(e);
+                }
+            }
+            // Likewise for a node: its failure is reported, not fatal.
+            if let Some(nodes) = &state.nodes {
+                if let Some(e) = nodes
+                    .clone()
+                    .cancel(rec.clone(), "cancelled via API".into())
+                    .await
+                {
+                    body["node_cancel_error"] = e.into();
                 }
             }
             Json(body).into_response()
@@ -2013,6 +2042,7 @@ mod tests {
             events: None,
             event_counters: None,
             backends: Arc::new(Default::default()),
+            nodes: None,
         };
         (dir, state, tokens)
     }

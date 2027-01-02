@@ -26,6 +26,7 @@ pub enum EventType {
     StaleNodeReport,
     JobDryRun,
     JobPriorityEdit,
+    JobNodeCancel,
     WorkflowSubmit,
     WorkflowDryRun,
     #[serde(rename = "dataset.registered")]
@@ -118,6 +119,7 @@ impl EventType {
             Self::StaleNodeReport => "stale_node_report",
             Self::JobDryRun => "job_dry_run",
             Self::JobPriorityEdit => "job_priority_edit",
+            Self::JobNodeCancel => "job_node_cancel",
             Self::WorkflowSubmit => "workflow_submit",
             Self::WorkflowDryRun => "workflow_dry_run",
             Self::DatasetRegister => "dataset.registered",

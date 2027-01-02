@@ -25,6 +25,7 @@ log. Design invariant: never updated, never deleted in normal operation.
 | `rate_limit_hit` | Per-node rate limit exceeded |
 | `security_violation` | Seccomp or OOMKilled reported by node |
 | `stale_node_report` | A result, log chunk or service event refused from a node that an earlier attempt of the job was placed on; the job has since left it; a result or log chunk that arrives while the job is on no node is refused but not recorded |
+| `job_node_cancel` | The coordinator told a node to cancel a job; `outcome` is `sent`, `not_running`, `failed` or `gave_up` |
 | `coordinator_start` / `coordinator_stop` | Process lifecycle |
 | `analytics.query` | Authenticated call to `/api/analytics/*`; details carry `endpoint`, `from`, `to`, `actor` |
 | `env_denylist_reject` / `env_denylist_override` | See [runtime.md § Env denylist](runtime.md#2-dangerous-env-denylist-feature-25) |
