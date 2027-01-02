@@ -460,6 +460,10 @@ fn workflow_error_response(err: WorkflowError) -> axum::response::Response {
             tracing::error!(error = %err, "workflow start failed");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "workflow start failed")
         }
+        WorkflowError::JobOperationFailed {
+            source: helion_scheduler::store::JobStoreError::ServiceRunning(_),
+            ..
+        } => error_response(StatusCode::CONFLICT, err.to_string()),
         WorkflowError::JobOperationFailed { .. } => {
             tracing::error!(error = %err, "workflow job operation failed");
             error_response(

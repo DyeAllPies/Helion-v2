@@ -121,3 +121,23 @@ If the limits are too restrictive, adjust via the job submission request fields.
   runs on after staging. With `HELION_RUNTIME=rust` the coordinator repeats it
   for about a minute, so only a job that stages longer runs on. With the Go
   coordinator the call's deadline bounds staging.
+
+## Running services
+
+A service job whose first ready report arrived reads `serve_ready` and keeps
+running. None of this has been run.
+
+- `serve_ready` is final. A later exit or failure leaves the status; exit code, usage
+  and outputs are not recorded, there is no retry, and dependants are not revisited.
+  Seccomp and OOMKilled are still audited.
+- A `serve_ready` service is no longer watched or sent again: a coordinator or node
+  restart does not start it again, and an unreachable node does not make it `lost`.
+- A node that only stops heartbeating keeps its services listed. A node agent that
+  restarts, or a result report lost while the coordinator was down, leaves the service
+  counted and listed: cancel the job (a second time if the first stopped a process the
+  restarted agent no longer tracked).
+- A Go node never confirms that it does not run the job: it answers OK on its default
+  runtime and `NotFound` on `rust`, also when it cannot reach that runtime. A cancel
+  therefore cannot clear such a service there; revoking the node does.
+- A workflow retry that would reset a running service is refused (409) until the
+  service is cancelled and has ended.

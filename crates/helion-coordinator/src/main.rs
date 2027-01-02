@@ -1183,7 +1183,8 @@ async fn main() -> Result<()> {
         .with_workflows(workflows.clone())
         .with_backends(backend_registry.clone())
         .with_artifact_store(stage_store.clone())
-        .with_event_bus(event_bus.clone()),
+        .with_event_bus(event_bus.clone())
+        .with_services(services.clone()),
     );
     tracing::info!("dispatch loop initialized");
 

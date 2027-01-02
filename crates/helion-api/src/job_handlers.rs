@@ -1452,6 +1452,7 @@ fn job_store_error_response(err: JobStoreError) -> axum::response::Response {
             error_response(StatusCode::CONFLICT, "id is already used by a workflow")
         }
         JobStoreError::AlreadyTerminal(..) => error_response(StatusCode::CONFLICT, err.to_string()),
+        JobStoreError::ServiceRunning(_) => error_response(StatusCode::CONFLICT, err.to_string()),
         JobStoreError::NotMutable => error_response(StatusCode::CONFLICT, err.to_string()),
         JobStoreError::InvalidTransition { .. } => {
             tracing::error!(error = %err, "unexpected job transition error");

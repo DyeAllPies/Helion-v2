@@ -635,9 +635,10 @@ curl -sf -H "Authorization: Bearer $TOKEN" \
 
 Probe hasn't fired a `ready` event yet. Check:
 
-- `GET /jobs/{id}` — is the job `running`? Services stay in
-  `dispatching` until first ready, then remain there until Cancel
-  (no separate running-service status on the job record).
+- `GET /jobs/{id}` reads `dispatching` until the first ready report
+  and `serve_ready` after it. The endpoint is removed when the
+  service ends, and is not listed again after a coordinator restart
+  until readiness flips.
 - `GET /events` — look for `service.ready` for your job_id. If
   you see `service.unhealthy` the app is up but the health path
   is 4xx/5xx.

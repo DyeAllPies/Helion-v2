@@ -34,8 +34,11 @@ const RETRY_DELAYS: [Duration; 6] = [
 /// What one `Cancel` attempt came to.
 enum Attempt {
     Stopped,
-    /// The node's runtime has no such job, or not yet.
-    NotRunning,
+    /// The node's runtime has no such job, or not yet. `confirmed` when the
+    /// answer shows that the node was asked and does not run it.
+    NotRunning {
+        confirmed: bool,
+    },
     Failed(String),
 }
 
@@ -64,13 +67,12 @@ impl NodeCanceller {
     }
 
     /// Whether a node may still be running a process for `job` that should be
-    /// stopped. `ServeReady` counts: it is terminal in the store while the
-    /// service keeps running. Backend jobs are cancelled on their backend.
+    /// stopped. A running service counts: `serve_ready` is terminal in the
+    /// store while the service keeps running. Backend jobs are cancelled on
+    /// their backend.
     pub(crate) fn holds(job: &JobRecord) -> bool {
-        matches!(
-            job.status(),
-            JobStatus::Cancelled | JobStatus::Lost | JobStatus::ServeReady
-        ) && job.spec.as_ref().is_none_or(|s| s.backend.is_empty())
+        (matches!(job.status(), JobStatus::Cancelled | JobStatus::Lost) || job.service_running())
+            && job.spec.as_ref().is_none_or(|s| s.backend.is_empty())
             && job.node_id.is_some()
             && job.dispatched_at_nanos.is_some()
     }
@@ -97,9 +99,10 @@ impl NodeCanceller {
                     self.record(&job_id, &node_id, "sent", None);
                     (true, None)
                 }
-                Attempt::NotRunning => {
+                Attempt::NotRunning { confirmed } => {
                     self.record(&job_id, &node_id, "not_running", None);
-                    (false, None)
+                    let ended = confirmed && self.service_ended(&job_id, &node_id, dispatched_at);
+                    (ended, None)
                 }
                 Attempt::Failed(e) => {
                     self.record(&job_id, &node_id, "failed", Some(&e));
@@ -145,7 +148,9 @@ impl NodeCanceller {
                         tonic::Code::FailedPrecondition | tonic::Code::NotFound
                     ) =>
                 {
-                    Attempt::NotRunning
+                    Attempt::NotRunning {
+                        confirmed: status.code() == tonic::Code::FailedPrecondition,
+                    }
                 }
                 Err(status) => {
                     Attempt::Failed(format!("node {node_id}: cancel RPC failed: {status}"))
@@ -169,7 +174,7 @@ impl NodeCanceller {
         dispatched_at: Option<i64>,
         reason: String,
     ) {
-        let mut last = Attempt::NotRunning;
+        let mut last = Attempt::NotRunning { confirmed: false };
         for delay in RETRY_DELAYS {
             tokio::time::sleep(delay).await;
             let Ok(job) = self.jobs.get(&job_id) else {
@@ -186,6 +191,12 @@ impl NodeCanceller {
                     self.record(&job_id, &node_id, "sent", None);
                     return;
                 }
+                Attempt::NotRunning { confirmed: true }
+                    if self.service_ended(&job_id, &node_id, dispatched_at) =>
+                {
+                    self.record(&job_id, &node_id, "not_running", None);
+                    return;
+                }
                 other => last = other,
             }
         }
@@ -200,6 +211,17 @@ impl NodeCanceller {
                 "node never had the job to cancel"
             ),
         }
+    }
+
+    /// Marks a running service ended once its node has said it does not run
+    /// it. `false` for any other job, and when the mark could not be stored.
+    fn service_ended(&self, job_id: &str, node_id: &str, dispatched_at: Option<i64>) -> bool {
+        self.jobs
+            .mark_service_ended(job_id, node_id, dispatched_at)
+            .unwrap_or_else(|e| {
+                tracing::warn!(job_id, node_id, error = %e, "marking the service ended failed");
+                false
+            })
     }
 
     fn record(&self, job_id: &str, node_id: &str, outcome: &str, error: Option<&str>) {

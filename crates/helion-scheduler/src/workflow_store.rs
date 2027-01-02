@@ -483,6 +483,17 @@ impl WorkflowStore {
                 .collect::<Vec<_>>()
         };
 
+        // Checked for every job before any is reset, so nothing is half reset.
+        for job_id in &job_ids {
+            if jobs.get(job_id).is_ok_and(|j| j.service_running()) {
+                return Err(WorkflowError::JobOperationFailed {
+                    workflow: workflow_id.to_string(),
+                    job: job_id.clone(),
+                    source: crate::store::JobStoreError::ServiceRunning(job_id.clone()),
+                });
+            }
+        }
+
         for job_id in &job_ids {
             jobs.reset_for_rerun(job_id)
                 .map_err(|source| WorkflowError::JobOperationFailed {

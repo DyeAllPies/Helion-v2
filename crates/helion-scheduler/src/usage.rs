@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use crate::node_record::NodeRecord;
 use crate::record::JobRecord;
 
-/// Resources currently claimed on a node by jobs dispatched there but not
-/// yet terminal. Mirrors Go's `NodeUsage`.
+/// Resources currently claimed on a node by non-terminal jobs dispatched
+/// there and running services. Mirrors Go's `NodeUsage`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NodeUsage {
     pub cpu_millicores: u32,
@@ -45,11 +45,12 @@ pub fn apply_usage(
         .collect()
 }
 
-/// Aggregates per-node resource claims from non-terminal jobs, keyed by
-/// `node_id`. Jobs with no `node_id` (not yet dispatched) are skipped —
-/// they haven't claimed capacity on any node yet. Intended to be called
-/// once per dispatch tick and fed into [`crate::scheduler::Scheduler::set_node_usage`],
-/// rather than recomputed per pick. Mirrors `ComputeNodeUsage`.
+/// Aggregates per-node resource claims from non-terminal jobs and running
+/// services, keyed by `node_id`. Jobs with no `node_id` (not yet dispatched)
+/// are skipped — they haven't claimed capacity on any node yet. Intended to be
+/// called once per dispatch tick and fed into
+/// [`crate::scheduler::Scheduler::set_node_usage`], rather than recomputed per
+/// pick. Mirrors `ComputeNodeUsage`.
 pub fn compute_node_usage(jobs: &[JobRecord]) -> HashMap<String, NodeUsage> {
     let mut usage: HashMap<String, NodeUsage> = HashMap::with_capacity(jobs.len());
     for job in jobs {

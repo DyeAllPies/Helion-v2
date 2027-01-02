@@ -78,6 +78,9 @@ pub enum JobStoreError {
     #[error("job: id is used by a workflow: {0}")]
     IdUsedByWorkflow(String),
 
+    #[error("job: {0} is a running service; cancel it first")]
+    ServiceRunning(String),
+
     #[error("job: invalid state transition: {from:?} -> {to:?} not permitted")]
     InvalidTransition { from: JobStatus, to: JobStatus },
 
@@ -623,6 +626,50 @@ impl JobStore {
         Ok((snapshot, true))
     }
 
+    /// Records that a `serve_ready` service has ended, leaving its status and
+    /// `finished_at_nanos` alone. `Ok(false)` without a write unless the job is
+    /// still a running service of `node_id` with `dispatched_at_nanos` equal to
+    /// `dispatched_at`. The check and the write share one hold of the write
+    /// lock.
+    pub fn mark_service_ended(
+        &self,
+        id: &str,
+        node_id: &str,
+        dispatched_at: Option<i64>,
+    ) -> Result<bool> {
+        let mut jobs = self.jobs.write().expect("jobs lock poisoned");
+        let job = jobs
+            .get_mut(id)
+            .ok_or_else(|| JobStoreError::NotFound(id.to_string()))?;
+
+        if !job.service_running()
+            || job.node_id.as_deref() != Some(node_id)
+            || job.dispatched_at_nanos != dispatched_at
+        {
+            return Ok(false);
+        }
+
+        job.service_ended_at_nanos = Some(now_nanos());
+        let key = helion_persistence::job_key(id);
+        if let Err(err) = self.persist_job(&key, job) {
+            job.service_ended_at_nanos = None;
+            return Err(err);
+        }
+        drop(jobs);
+
+        self.append_audit("job.service_ended", id, &format!("node={node_id}"));
+        Ok(true)
+    }
+
+    /// Every `serve_ready` service not yet taken to have ended.
+    pub fn running_services(&self) -> Vec<JobRecord> {
+        let jobs = self.jobs.read().expect("jobs lock poisoned");
+        jobs.values()
+            .filter(|job| job.service_running())
+            .cloned()
+            .collect()
+    }
+
     /// Mirrors `ResetForRerun`: forcibly moves a terminal job back to
     /// `Pending`, bypassing `RetryPolicy` — an operator-requested re-run,
     /// not the automatic retry path. Attempt resets to 0.
@@ -639,10 +686,14 @@ impl JobStore {
                 to: JobStatus::Pending,
             });
         }
+        if job.service_running() {
+            return Err(JobStoreError::ServiceRunning(id.to_string()));
+        }
 
         let backup = job.clone();
         job.set_status(JobStatus::Pending);
         job.attempt = 0;
+        job.service_ended_at_nanos = None;
         job.unpin();
         job.backend_handle.clear();
         job.backend_finished = false;
@@ -715,6 +766,7 @@ impl JobStore {
         let delay = retry::next_retry_delay(policy.as_ref(), failed_attempt, jitter_fraction);
 
         job.set_status(JobStatus::Pending);
+        job.service_ended_at_nanos = None;
         job.unpin();
         job.backend_handle.clear();
         job.backend_finished = false;

@@ -58,10 +58,11 @@ dispatching → failed  (the node refused, or the call never left)
 any non-terminal → lost
 ```
 
-A job on a node stays `dispatching` until its result is reported; `running` is set
-just before the final status. A backend job becomes `running` when a poll says so.
-So a node service job's ready report is refused and the job does not reach
-`serve_ready` (#304), and its `on_success` dependants are not released.
+A batch job on a node stays `dispatching` until its result is reported; `running` is
+set just before the final status. A backend job becomes `running` when a poll says so.
+A node service job's first ready report moves it through `running` to `serve_ready`,
+which the workflow counts as success (a service step is a leaf: submit refuses a step
+that depends on one), so its workflow can complete.
 Cancelling a `dispatching` job, which includes a node job that is executing, marks
 it `lost` (`cancel_job` in `store.rs`), and the coordinator then sends the node's
 `Cancel` ([node_cancel.rs](../../crates/helion-api/src/node_cancel.rs)). A job over
@@ -134,7 +135,7 @@ execution.
 - **Job materialisation.** `WorkflowStore::start` creates a job for each workflow
   step (id `{workflow_id}/{job_name}`).
 - **Dependency gating.** Three conditions control eligibility: `on_success`
-  (default; would also accept `serve_ready`, see above), `on_failure` (failed or timeout) and
+  (default; accepts `serve_ready`), `on_failure` (failed or timeout) and
   `on_complete`.
 - **Cascading failure.** `on_success` descendants of a failed, timed-out or lost
   job are marked `skipped`.
@@ -472,11 +473,12 @@ run and the probe are detached tasks. After an optional initial delay, the probe
 sends `GET http://127.0.0.1:<port><health_path>` (2 s timeout) every 5 s. A 2xx is
 ready. It reports only on a change, and stops when the job's process exits.
 
-On a `ready` report, `report_service_event` (in `coordinator_server.rs`) tries to
-move the job to `serve_ready`, which `on_success` would accept. The move is allowed
-only from `running`, and a node job is still `dispatching` then, so it is refused:
-a node service job does not reach `serve_ready` (#304) and its `on_success`
-dependants are not released.
+On the first `ready` report, `report_service_event` (in `coordinator_server.rs`) moves
+a node service job to `serve_ready`; a refused move is logged. That status is final
+while the process runs on, so the scheduler counts its CPU, memory and GPUs until it
+takes the service to have ended: the node's result, a node answer to a cancel that it
+does not run the job, or the node forgotten or revoked. Limits are in the
+[runbook](../operators/runbook.md#running-services).
 
 **Coordinator-side registry.** An in-memory map, upserted on each report, backing
 two endpoints:
@@ -484,8 +486,9 @@ two endpoints:
 - `GET /api/services`: list all tracked services.
 - `GET /api/services/{job_id}`: one service's upstream URL.
 
-Nothing in the coordinator deletes an entry, so a finished service stays listed
-until a restart. The map is not persisted, and the node reports only changes, so
+An entry is removed when the node reports the service's result, or within one dispatch
+tick of the job being cancelled or lost, or its node forgotten or revoked; a late event
+does not list it again. The map is not persisted, and the node reports only changes, so
 after a coordinator restart a steady service is not listed again until its
 readiness flips.
 

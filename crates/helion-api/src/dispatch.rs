@@ -50,6 +50,7 @@ use helion_scheduler::backend::{BackendRegistry, BackendStatus, ComputeBackend};
 use helion_scheduler::node_record::NodeRecord;
 use helion_scheduler::recovery::{DispatchError, NodeDispatcher};
 use helion_scheduler::scheduler::{Scheduler, SchedulerError};
+use helion_scheduler::service_registry::ServiceRegistry;
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::{JobStore, TransitionOptions};
 use helion_scheduler::usage::compute_node_usage;
@@ -94,6 +95,9 @@ pub struct DispatchLoop {
     resend_delay: Duration,
     /// How long such a node must stay unreachable before the job is `Lost`.
     resend_give_up_after: Duration,
+    /// Endpoints of service jobs; `None` until
+    /// [`DispatchLoop::with_services`].
+    services: Option<Arc<ServiceRegistry>>,
 }
 
 /// Every this many poll ticks the stage directories are swept.
@@ -253,7 +257,15 @@ impl DispatchLoop {
             upload_errors: Arc::new(std::sync::Mutex::new(HashMap::new())),
             resend_delay: RESEND_DELAY,
             resend_give_up_after: POLL_ERROR_GIVE_UP_AFTER,
+            services: None,
         }
+    }
+
+    /// Attaches the service registry, so each pass removes the endpoints of
+    /// services that have ended.
+    pub fn with_services(mut self, services: Arc<ServiceRegistry>) -> Self {
+        self.services = Some(services);
+        self
     }
 
     /// Sets how often a watched job is checked, and sent again if its node's
@@ -998,12 +1010,50 @@ impl DispatchLoop {
         }
     }
 
+    /// Takes a running service whose node cannot return (forgotten or
+    /// revoked) to have ended, as its batch jobs are given up, though it may
+    /// still run there. Then removes the endpoints of jobs that have ended or
+    /// are no longer on the endpoint's node.
+    fn settle_services(&self) {
+        for job in self.jobs.running_services() {
+            let Some(node_id) = job.node_id.as_deref() else {
+                continue;
+            };
+            if self.scheduler.node_may_return(node_id) {
+                continue;
+            }
+            if let Err(err) =
+                self.jobs
+                    .mark_service_ended(&job.id, node_id, job.dispatched_at_nanos)
+            {
+                tracing::warn!(job_id = %job.id, node_id, %err, "dispatch: marking the service ended failed");
+            }
+        }
+
+        let Some(services) = &self.services else {
+            return;
+        };
+        for ep in services.snapshot() {
+            let gone = self.jobs.get(&ep.job_id).is_ok_and(|job| {
+                job.process_ended() || job.node_id.as_deref() != Some(ep.node_id.as_str())
+            });
+            if gone {
+                services.delete(&ep.job_id);
+            }
+        }
+    }
+
     /// One dispatch pass. Mirrors `dispatchPending` (minus the artifact
     /// resolution and event-publishing steps — see module doc comment).
     async fn dispatch_pending(&self) {
+        self.settle_services();
         let non_terminal = self.jobs.non_terminal();
+        // Running services are read after the snapshot above: a job becoming
+        // one in between is counted twice for one pass, never zero times.
+        let mut holding = non_terminal.clone();
+        holding.extend(self.jobs.running_services());
         self.scheduler
-            .set_node_usage(compute_node_usage(&non_terminal));
+            .set_node_usage(compute_node_usage(&holding));
         let mut in_flight = helion_scheduler::backend::count_in_flight(&non_terminal);
         // Lost jobs that still hold a slot, read after the snapshot above: a
         // job going Lost in between is counted twice for one pass, never zero

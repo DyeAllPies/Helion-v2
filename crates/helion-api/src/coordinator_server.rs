@@ -762,10 +762,36 @@ impl CoordinatorService for CoordinatorServer {
             }),
         };
 
+        // Audit security violations (Seccomp, OOMKilled) reported by the node.
+        // A job already finished writes none; a running service is not
+        // finished.
+        if !job.status().is_terminal() || job.service_running() {
+            if let Some(audit) = &self.audit {
+                if matches!(result.error.as_str(), "Seccomp" | "OOMKilled") {
+                    if let Err(err) =
+                        audit.log_security_violation(&cn, &result.job_id, &result.error)
+                    {
+                        tracing::warn!(error = %err, "audit security violation failed");
+                    }
+                }
+            }
+        }
+
         if job.status() == JobStatus::Dispatching {
-            self.jobs
+            // A ready report may have moved the job to `serve_ready`, or only
+            // as far as `running`, since `job` was read.
+            match self
+                .jobs
                 .transition(&result.job_id, JobStatus::Running, opts.clone())
-                .map_err(store_err_to_status)?;
+            {
+                Ok(_)
+                | Err(JobStoreError::AlreadyTerminal(_, JobStatus::ServeReady))
+                | Err(JobStoreError::InvalidTransition {
+                    from: JobStatus::Running,
+                    ..
+                }) => {}
+                Err(err) => return Err(store_err_to_status(err)),
+            }
         }
 
         // Store the outputs the node reports (untrusted) before the job
@@ -830,17 +856,35 @@ impl CoordinatorService for CoordinatorServer {
             JobStatus::Failed
         };
 
-        self.jobs
-            .transition(&result.job_id, target, opts)
-            .map_err(store_err_to_status)?;
-
-        // Audit security violations (Seccomp, OOMKilled) reported by the node.
-        if let Some(audit) = &self.audit {
-            if matches!(result.error.as_str(), "Seccomp" | "OOMKilled") {
-                if let Err(err) = audit.log_security_violation(&cn, &result.job_id, &result.error) {
-                    tracing::warn!(error = %err, "audit security violation failed");
+        match self.jobs.transition(&result.job_id, target, opts) {
+            Ok(_) => {
+                if let Some(services) = &self.services {
+                    services.delete(&result.job_id);
                 }
             }
+            // The end of a ready service: its status is final, so there is no
+            // retry, workflow notice or output.
+            Err(JobStoreError::AlreadyTerminal(_, JobStatus::ServeReady)) => {
+                if self
+                    .jobs
+                    .mark_service_ended(&result.job_id, &cn, job.dispatched_at_nanos)
+                    .map_err(store_err_to_status)?
+                {
+                    if let Some(services) = &self.services {
+                        services.delete(&result.job_id);
+                    }
+                    tracing::warn!(
+                        job_id = %result.job_id,
+                        node_id = %cn,
+                        success = result.success,
+                        exit_code = result.exit_code,
+                        error = %result.error,
+                        "a serve_ready service ended; the job keeps serve_ready"
+                    );
+                }
+                return Ok(Response::new(Ack { ok: true }));
+            }
+            Err(err) => return Err(store_err_to_status(err)),
         }
 
         // Give the job a chance to go back to Pending before this result
@@ -1027,6 +1071,8 @@ impl CoordinatorService for CoordinatorServer {
         // Also captures the job's owner_principal (feature 36) so the
         // service-registry record inherits it.
         let mut owner_principal = String::new();
+        let mut ended = false;
+        let mut waiting_service = false;
         if let Ok(job) = self.jobs.get(&evt.job_id) {
             // A `None` pin is a mismatch too (fail closed), and is audited, so
             // a late event after a retry is recorded as stale.
@@ -1043,45 +1089,72 @@ impl CoordinatorService for CoordinatorServer {
                 )));
             }
             owner_principal = job.owner_principal.clone();
+            ended = job.process_ended();
+            waiting_service = job.status() == JobStatus::Dispatching
+                && job.spec.as_ref().is_some_and(|s| s.service.is_some());
         }
 
-        services.upsert(ServiceEndpoint {
-            job_id: evt.job_id.clone(),
-            node_id: evt.node_id.clone(),
-            address: evt.node_address.clone(),
-            port: evt.port,
-            health_path: evt.health_path.clone(),
-            ready: evt.ready,
-            updated_at: evt
-                .occurred_at
-                .as_ref()
-                .map(|ts| {
-                    std::time::UNIX_EPOCH
-                        + std::time::Duration::new(ts.seconds.max(0) as u64, ts.nanos.max(0) as u32)
-                })
-                .unwrap_or_else(std::time::SystemTime::now),
-            owner_principal,
-        });
+        // A late event must not list an ended service again.
+        if ended {
+            services.delete(&evt.job_id);
+        } else {
+            services.upsert(ServiceEndpoint {
+                job_id: evt.job_id.clone(),
+                node_id: evt.node_id.clone(),
+                address: evt.node_address.clone(),
+                port: evt.port,
+                health_path: evt.health_path.clone(),
+                ready: evt.ready,
+                updated_at: evt
+                    .occurred_at
+                    .as_ref()
+                    .map(|ts| {
+                        std::time::UNIX_EPOCH
+                            + std::time::Duration::new(
+                                ts.seconds.max(0) as u64,
+                                ts.nanos.max(0) as u32,
+                            )
+                    })
+                    .unwrap_or_else(std::time::SystemTime::now),
+                owner_principal,
+            });
+            // A result can land between the first read and the upsert.
+            if self.jobs.get(&evt.job_id).is_ok_and(|j| j.process_ended()) {
+                services.delete(&evt.job_id);
+            }
+        }
 
-        // The first healthy probe moves the job out of Running so a
-        // workflow containing this service can reach completion. Already-
-        // ServeReady (terminal) or not-yet-Running jobs simply reject the
-        // transition, which is expected and not logged as an error.
-        if evt.ready
-            && self
+        // The first healthy probe moves the job to `serve_ready` so a workflow
+        // containing this service can reach completion. A node job is still
+        // dispatching at its first ready report, so it passes through running.
+        if evt.ready {
+            let opts = TransitionOptions {
+                node_id: (!evt.node_id.is_empty()).then(|| evt.node_id.clone()),
+                ..Default::default()
+            };
+            if waiting_service {
+                // A refusal shows in the move below.
+                let _ = self
+                    .jobs
+                    .transition(&evt.job_id, JobStatus::Running, opts.clone());
+            }
+            match self
                 .jobs
-                .transition(
-                    &evt.job_id,
-                    JobStatus::ServeReady,
-                    TransitionOptions {
-                        node_id: (!evt.node_id.is_empty()).then(|| evt.node_id.clone()),
-                        ..Default::default()
-                    },
-                )
-                .is_ok()
-        {
-            if let Some(workflows) = &self.workflows {
-                workflows.on_job_completed(&evt.job_id, JobStatus::ServeReady, &self.jobs);
+                .transition(&evt.job_id, JobStatus::ServeReady, opts)
+            {
+                Ok(_) => {
+                    if let Some(workflows) = &self.workflows {
+                        workflows.on_job_completed(&evt.job_id, JobStatus::ServeReady, &self.jobs);
+                    }
+                }
+                // A repeated report.
+                Err(JobStoreError::AlreadyTerminal(_, JobStatus::ServeReady)) => {}
+                Err(err) => tracing::warn!(
+                    job_id = %evt.job_id,
+                    node_id = %evt.node_id,
+                    %err,
+                    "ready report: the job was not moved to serve_ready"
+                ),
             }
         }
 

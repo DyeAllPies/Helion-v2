@@ -460,6 +460,11 @@ pub struct JobRecord {
     /// back to Pending. Older records decode false.
     #[prost(bool, tag = "24")]
     pub backend_slot_released: bool,
+    /// When the coordinator took a `serve_ready` service to have ended;
+    /// `None` while it may still run. Older records decode `None`, so they
+    /// count as running.
+    #[prost(int64, optional, tag = "25")]
+    pub service_ended_at_nanos: Option<i64>,
 }
 
 impl JobRecord {
@@ -502,7 +507,18 @@ impl JobRecord {
             retry_after_nanos: None,
             past_nodes: Vec::new(),
             backend_slot_released: false,
+            service_ended_at_nanos: None,
         }
+    }
+
+    /// Whether the job is a `serve_ready` service not yet taken to have ended.
+    pub fn service_running(&self) -> bool {
+        self.status() == JobStatus::ServeReady && self.service_ended_at_nanos.is_none()
+    }
+
+    /// Whether the job is terminal and no process of it is still counted on.
+    pub fn process_ended(&self) -> bool {
+        self.status().is_terminal() && !self.service_running()
     }
 
     /// Attaches a [`JobSpec`], builder-style — mirrors the other
