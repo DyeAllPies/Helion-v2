@@ -54,6 +54,7 @@ failed | timeout → retrying (transient) → pending
 pending | scheduled | running → cancelled
 pending → skipped  (DAG: upstream did not succeed)
 pending → failed   (never reached a node, e.g. an unresolved input)
+dispatching → failed  (the node refused, or the call never left)
 any non-terminal → lost
 ```
 
@@ -273,7 +274,7 @@ Default range: last 7 days.
 ### Security controls
 
 Each query handler except `federation-clusters` applies the rate limit, then the
-admin gate (admin routes), then range parsing, then audit.
+admin gate (admin routes), then range parsing (time-range routes), then audit.
 
 | Control | Details |
 |---|---|
@@ -391,11 +392,11 @@ Inputs and outputs are size-capped.
 
 **Finalize:**
 
-- Outputs are uploaded whenever the runtime ran the job without a runtime error,
-  whatever its exit code or kill reason. The coordinator records outputs only from
-  a successful report (exit 0, no kill reason). A declared output that is missing
-  fails the report with the staging error.
-- Upload is skipped when the runtime call fails or its reply carries a runtime error.
+- Outputs are uploaded only when the run succeeded: no runtime error, exit code 0
+  and no kill reason. Any other job that ran uploads nothing and is reported with
+  its own exit code and kill reason.
+- A declared output that is missing or cannot be uploaded after a successful run
+  fails the job, reported with exit code -1 and the staging error.
 - Symlinked, hard-linked or non-regular outputs are refused.
 - The workdir is removed unless `--keep-workdir`; a sweep removes stale ones.
 
