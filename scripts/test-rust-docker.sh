@@ -12,8 +12,8 @@
 # Mirrors CI's test-rust job (.github/workflows/ci.yml): install protoc,
 # cargo build --workspace, cargo clippy --workspace --all-targets -D warnings, cargo test.
 #
-# This is a last-local-check tool, same tier as `make test-race` and
-# `make test-e2e` — run it once before pushing a finished Rust-rewrite
+# This is a last-local-check tool, same tier as `make test-e2e`
+# — run it once before pushing a finished Rust-rewrite
 # phase/crate (or any meaningful crates/ change), not per-iteration on
 # every small edit. For routine iteration, review the diff by hand and let
 # CI's Linux runner be the verification.

@@ -151,7 +151,7 @@ for i in $(seq 1 60); do
   sleep 3
 done
 
-# Both coordinators answer {..., "data": [...]}; an empty Go result is
+# The coordinator answers {..., "data": [...]}; the `or []` also accepts
 # `"data": null`. A request or parse failure stops the script.
 RESOLVE_FAILED=$(api_curl -sf -H "Authorization: Bearer $TOKEN" \
   "$API_URL/api/analytics/events?type=ml.resolve_failed&limit=500" \

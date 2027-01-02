@@ -15,8 +15,6 @@
 #
 # Thresholds are kept in sync with:
 #   - karma.conf.js `coverageReporter.check.global`
-#   - The Go CI internal/ coverage threshold (85%)
-#   in .github/workflows/ci.yml
 #
 # Usage:
 #   ./scripts/check-dashboard-coverage.sh

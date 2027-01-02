@@ -10,126 +10,6 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  # The Go job stays while the Go source is in the tree. No shipped image builds
-  # it; removing the source (and this job) is #122.
-  # ── Go: build, lint, test, coverage ──────────────────────────────────────────
-  build:
-    name: Go — build, lint, test
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.26"
-          cache: true
-
-      - name: Verify proto stubs compile
-        run: go build ./proto/...
-
-      - name: go vet
-        run: go vet ./...
-
-      - name: Install golangci-lint
-        run: go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
-
-      - name: golangci-lint
-        run: $(go env GOPATH)/bin/golangci-lint run --timeout=5m
-
-      - name: go test (all packages)
-        # ./... expands to every package in the module including
-        # internal/..., cmd/..., tests/integration, tests/integration/security,
-        # and tests/bench. The bench package has zero TestXxx funcs (only
-        # BenchmarkXxx funcs), so it compiles here but is executed by the
-        # dedicated benchmark step below.
-        run: go test -race -count=1 ./...
-
-      - name: go test (benchmarks — smoke run, 1 iteration)
-        # tests/bench holds Go-vs-Rust runtime benchmarks. `go test ./...`
-        # above never invokes them because they are Benchmark*, not Test*.
-        # Running with -bench=. -benchtime=1x guarantees every benchmark
-        # compiles and executes at least once per CI run so regressions
-        # surface immediately rather than on the next manual run.
-        run: go test -run=^$ -bench=. -benchtime=1x ./tests/bench/...
-
-      # ── Coverage ────────────────────────────────────────────────────────────
-      # Coverage is measured in two tiers with independent thresholds:
-      #
-      #   internal/   ≥ 90 %  — library code, fully unit-testable
-      #   cmd/        ≥ 25 %  — binary entry points dominated by I/O side
-      #                         effects (net.Listen, signal.Notify, os.Exit)
-      #                         that aren't worth mocking. Testable helpers
-      #                         (config parsing, URL building, CLI flows)
-      #                         are covered; the blob of main() is not.
-      #
-      # Integration tests under tests/integration/ exercise the full boot
-      # path end-to-end, so the low cmd/ number does not reflect untested
-      # code — only unreachable-from-unit-tests code.
-
-      - name: go test with coverage (internal/ — 90% threshold)
-        run: |
-          go test -race -count=1 \
-            -coverprofile=coverage-internal.out -covermode=atomic \
-            ./internal/...
-
-      - name: Internal coverage threshold (≥ 85 %)
-        run: |
-          pct=$(go tool cover -func=coverage-internal.out \
-                | awk '/^total:/ { gsub(/%/,"",$3); print $3 }')
-          echo "internal/ coverage: ${pct}%"
-          awk -v p="$pct" 'BEGIN {
-            if (p+0 < 85) {
-              print "FAIL: internal/ coverage " p "% is below 85% threshold"
-              exit 1
-            }
-            print "PASS: internal/ coverage " p "%"
-          }'
-
-      - name: go test with coverage (cmd/ — 25% threshold)
-        run: |
-          go test -race -count=1 \
-            -coverprofile=coverage-cmd.out -covermode=atomic \
-            ./cmd/...
-
-      # cmd/ packages are binary entry points: most of `main()` is I/O
-      # glue that's exercised by the integration and E2E suites rather
-      # than unit tests. The 25% floor covers the helper functions that
-      # ARE unit-testable (envOr, parseNodePins, parseBackfillFlags,
-      # isBackfillSubcommand, helion-issue-op-cert run(), …). If this
-      # fails, add a test for the new helper you introduced — don't
-      # just lower the threshold.
-      - name: Cmd coverage threshold (≥ 25 %)
-        run: |
-          pct=$(go tool cover -func=coverage-cmd.out \
-                | awk '/^total:/ { gsub(/%/,"",$3); print $3 }')
-          echo "cmd/ coverage: ${pct}%"
-          awk -v p="$pct" 'BEGIN {
-            if (p+0 < 25) {
-              print "FAIL: cmd/ coverage " p "% is below 25% threshold"
-              exit 1
-            }
-            print "PASS: cmd/ coverage " p "%"
-          }'
-
-      - name: Generate HTML coverage reports
-        run: |
-          go tool cover -html=coverage-internal.out -o coverage-internal.html
-          go tool cover -html=coverage-cmd.out      -o coverage-cmd.html
-
-      - name: Upload Go coverage reports
-        uses: actions/upload-artifact@v4
-        with:
-          name: go-coverage
-          path: |
-            coverage-internal.out
-            coverage-internal.html
-            coverage-cmd.out
-            coverage-cmd.html
-          retention-days: 14
-
   # ── Rust: clippy + tests ──────────────────────────────────────────────────────
   test-rust:
     name: Rust — build, clippy, test, coverage
@@ -178,8 +58,8 @@ jobs:
       # llvm-cov runs no doctests, so they have a step of their own.
       #
       # Excluded from the denominator:
-      #   main.rs    — binary entry point (signal/exec wiring, same rationale
-      #                as Go cmd/ tier; not unit-testable in isolation)
+      #   main.rs    — binary entry point (signal/exec wiring, not
+      #                unit-testable in isolation)
       #   proto.rs   — generated protobuf stubs
       #   cgroups.rs — root-only Linux cgroup syscalls; cannot run in CI
       #                without privileged containers
@@ -288,7 +168,7 @@ jobs:
   e2e-images:
     name: E2E — build images
     runs-on: ubuntu-latest
-    # No dependencies — runs in parallel with build, test-rust, test-dashboard
+    # No dependencies — runs in parallel with test-rust, test-dashboard
 
     steps:
       - name: Checkout
@@ -341,9 +221,9 @@ jobs:
     name: E2E — Playwright non-ML full suite
     runs-on: ubuntu-latest
     # Tier 2 branch B: runs in parallel with the iris → mnist
-    # sequence in branch A. Needs the full tier 1 (build, tests,
+    # sequence in branch A. Needs the full tier 1 (tests,
     # images) since the non-ML cluster rides the pre-built tarballs.
-    needs: [build, test-dashboard, test-rust, e2e-images]
+    needs: [test-dashboard, test-rust, e2e-images]
 
     # Both profiles are needed:
     #   - analytics: gates analytics-db (PostgreSQL) that the coordinator
@@ -538,7 +418,7 @@ jobs:
     # Tier 2 branch A, step 1: iris is the fast minimal-ML gate.
     # Needs tier-1 suites; e2e-mnist below chains onto this job so
     # a red iris shortcuts the longer MNIST run.
-    needs: [build, test-dashboard, test-rust, e2e-images]
+    needs: [test-dashboard, test-rust, e2e-images]
     env:
       COMPOSE_PROFILES: analytics,ml
 
@@ -739,7 +619,7 @@ jobs:
         run: |
           docker compose -f docker-compose.yml -f docker-compose.e2e.yml -f docker-compose.iris.yml down -v || true
 
-  # ── Snyk: dependency and container vulnerability scan ────────────────────────
+  # ── Snyk: container vulnerability scan ───────────────────────────────────────
   snyk:
     name: Snyk — dependency & container scan
     runs-on: ubuntu-latest
@@ -751,24 +631,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.26"
-          cache: true
-
       - name: Set up Snyk
         uses: snyk/actions/setup@master
-
-      - name: Snyk test — Go dependencies
-        run: snyk test --severity-threshold=high
-        env:
-          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
-
-      - name: Snyk monitor — track in Snyk UI
-        run: snyk monitor
-        env:
-          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

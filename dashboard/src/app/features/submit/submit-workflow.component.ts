@@ -52,7 +52,7 @@ import { validateWorkflowShape } from './workflow-shape-validator';
   <div class="row">
     <div class="label-row">
       <span class="label">WORKFLOW (JSON)</span>
-      <span class="hint">Body cap 1 MiB · up to 100 jobs · matches the shape at <code>internal/api/handlers_workflows.go#SubmitWorkflowRequest</code>.</span>
+      <span class="hint">Body cap 1 MiB · up to 100 jobs · matches the request body of <code>POST /workflows</code>.</span>
     </div>
     <textarea class="input mono editor" rows="18"
               formControlName="text" spellcheck="false"

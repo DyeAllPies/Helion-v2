@@ -37,7 +37,7 @@ services:
       - HELION_DB_PATH=/app/state/db
       # HELION_EXTRA_SANS removed — the Rust coordinator now rejects it at
       # startup (see #157/config.rs): its TLS identity is pinned to a fixed
-      # CN, so this Go-era var has nothing to reconcile and setting it is a
+      # CN, so this older var has nothing to reconcile and setting it is a
       # startup-fatal no-op rather than the silent one it used to be.
       - HELION_CA_FILE=/app/state/ca.pem
       # #218: a new node is admitted by this token, set on the coordinator and

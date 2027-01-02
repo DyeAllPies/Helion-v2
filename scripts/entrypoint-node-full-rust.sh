@@ -2,14 +2,14 @@
 # entrypoint-node-full-rust.sh
 #
 # Starts the Rust runtime in the background, waits for the socket, then
-# execs the Rust helion-node agent (no Go process anywhere in this image).
+# execs the Rust helion-node agent.
 # Node flags are built from env vars since helion-node takes CLI args, not
 # env vars (a few flags, such as --ca-cert, have a clap `env` fallback).
 #
-# Env read here (the Go node image's names are kept):
+# Env read here:
 #   HELION_COORDINATOR       default coordinator:9090
 #   HELION_NODE_ID           default node-<hostname>-<PORT>, made a valid id
-#                            (the Go default host:port is refused for its ':')
+#                            (host:port is refused for its ':')
 #   HELION_ADVERTISE_ADDRESS else HELION_NODE_ADDR, else <hostname>:<PORT>
 #   HELION_WORK_ROOT         per-job working directory root
 #   HELION_KEEP_WORKDIR=1    keep per-job working directories

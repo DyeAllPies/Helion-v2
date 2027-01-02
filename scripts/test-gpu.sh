@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/test-gpu.sh
 #
-# Run the tests that need a real GPU. Separate from `make test` /
+# Run the tests that need a real GPU. Separate from `make test-rust` /
 # `make check-full` because GitHub Actions runners don't have GPUs;
 # a developer runs this locally after the normal e2e suite passes.
 #
@@ -22,12 +22,12 @@ set -euo pipefail
 
 if ! command -v nvidia-smi >/dev/null 2>&1; then
   echo "nvidia-smi not found on PATH — this harness only makes sense on a GPU host." >&2
-  echo "Use the regular test suite (make test) for CPU-only work." >&2
+  echo "Use the regular test suite (make test-rust) for CPU-only work." >&2
   exit 1
 fi
 
 echo "== nvidia-smi inventory =="
-gpus="$(nvidia-smi --list-gpus)"
+gpus="$(nvidia-smi --list-gpus)" || { echo "$gpus" >&2; exit 1; }
 if [ -z "$gpus" ]; then
   echo "nvidia-smi --list-gpus listed no GPU." >&2
   exit 1

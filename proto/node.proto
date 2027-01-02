@@ -2,8 +2,6 @@ syntax = "proto3";
 
 package helion;
 
-option go_package = "github.com/DyeAllPies/Helion-v2/proto";
-
 import "coordinator.proto";
 
 // ResourceLimits constrains a job's CPU and memory usage via cgroup v2 (Rust runtime).
@@ -16,7 +14,7 @@ message ResourceLimits {
 
 // ArtifactBinding is an artifact-store object attached to a job, either as
 // an input (downloaded before the command runs) or as an output (uploaded
-// after the command exits 0). See internal/artifacts for URI semantics.
+// after the command exits 0). See the helion-artifacts crate for URI semantics.
 message ArtifactBinding {
   // Logical name, surfaced to the job as HELION_INPUT_<NAME> or
   // HELION_OUTPUT_<NAME>. Must be a valid shell identifier ([A-Z_][A-Z0-9_]*).

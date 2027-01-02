@@ -1,7 +1,6 @@
 # dashboard/Makefile
 #
-# Mirrors the project-level Makefile conventions so `make lint`, `make test`,
-# `make build` etc. work the same way as the Go side.
+# Targets for the dashboard alone: `make lint`, `make test`, `make build` etc.
 #
 # Prerequisites: Node 20+, Angular CLI 18 (installed via npm ci)
 #
@@ -42,13 +41,12 @@ install:
 	npm ci
 
 # ── Lint ──────────────────────────────────────────────────────────────────────
-# Matches `make lint` on the Go side (go vet ./...).
 # Runs ESLint via the Angular CLI lint builder (respects .eslintrc.json).
 lint: node_modules
 	$(NG) lint
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
-# `make test` — full run with coverage, mirrors `go test ./internal/...`
+# `make test` — full run with coverage
 test: node_modules
 	$(NG) test \
 		--watch=false \
@@ -59,7 +57,7 @@ test: node_modules
 test-watch: node_modules
 	$(NG) test --browsers=Chrome
 
-# `make test-short` — fast, no coverage, mirrors `go test -short`
+# `make test-short` — fast, no coverage
 test-short: node_modules
 	$(NG) test \
 		--watch=false \

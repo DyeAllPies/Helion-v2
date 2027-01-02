@@ -1,7 +1,7 @@
 # docker-compose.rust-e2e.yml
 #
 # Standalone (not an overlay) full-Rust cluster: Rust coordinator +
-# two Rust nodes, no Go process anywhere. This is a scoped smoke-test
+# two Rust nodes. This is a scoped smoke-test
 # harness for #121, not a drop-in replacement for docker-compose.e2e.yml's
 # Playwright suite — it has no TLS-REST wiring, no dashboard, and doesn't
 # start MinIO/Postgres, so the existing dashboard E2E specs can't run

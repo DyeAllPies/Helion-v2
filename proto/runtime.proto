@@ -1,6 +1,6 @@
 // proto/runtime.proto
 //
-// IPC protocol between the Go node agent and the Rust runtime process.
+// IPC protocol between the node agent and the Rust runtime process.
 // Transport: Unix domain socket.
 // Framing:   [4-byte big-endian msg_type][4-byte big-endian payload_length][payload]
 // Payload:   proto3 wire-encoded message matching the type indicated by msg_type.
@@ -11,17 +11,11 @@
 //   3 = CancelRequest
 //   4 = CancelResponse
 //
-// Regenerate Go stubs:
-//   protoc --go_out=proto --go_opt=paths=source_relative \
-//          --proto_path=proto runtime.proto
-//
-// Regenerate Rust stubs (handled automatically by crates/helion-runtime/build.rs).
+// Rust stubs are regenerated automatically by crates/helion-runtime/build.rs.
 
 syntax = "proto3";
 
 package helion;
-
-option go_package = "github.com/DyeAllPies/Helion-v2/proto";
 
 // ResourceLimits constrains a job's CPU and memory usage on Linux via cgroup v2.
 // Zero values mean "no limit".
@@ -42,7 +36,7 @@ message RunRequest {
 
   // Working directory the runtime chdir's into before exec.
   // Empty means "inherit the node agent's cwd" (legacy pre-staging behaviour).
-  // Populated by the Go-side staging layer (internal/staging) with a per-job
+  // Populated by the node's staging layer with a per-job
   // directory so the job cannot observe another job's files.
   string              working_dir     = 7;
 
