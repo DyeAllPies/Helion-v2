@@ -197,12 +197,12 @@ CI is the first reading.
 All Makefile targets are Linux-first:
 
 ```bash
-make build-rust   # cargo build --release -p helion-runtime
-make test-rust    # cargo test  -p helion-runtime
-make lint-rust    # cargo clippy -p helion-runtime -- -D warnings
+make build-rust   # cargo build --release --workspace
+make test-rust    # cargo test --workspace
+make lint-rust    # cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The release binary lives at `runtime-rust/target/release/helion-runtime`.
+The release binary lives at `target/release/helion-runtime`.
 `Dockerfile.node-full-rust` and `Dockerfile.node-python` build it into the same
 image as the Rust node agent.
 

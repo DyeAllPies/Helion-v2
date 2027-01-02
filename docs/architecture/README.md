@@ -12,9 +12,9 @@ audits, feature specs) see [`../DOCS-WORKFLOW.md`](../DOCS-WORKFLOW.md).
 
 | File | Contents |
 |---|---|
-| [components.md](components.md) | Coordinator, node agent, and runtime interface internals. |
+| [components.md](components.md) | Coordinator, node agent, runtime, analytics and ML subsystem internals. |
 | [protocols.md](protocols.md) | gRPC + REST + WebSocket + event-bus contracts. |
-| [persistence.md](persistence.md) | `internal/persistence` rules, key schema, TTL conventions. |
+| [persistence.md](persistence.md) | `helion-persistence` rules, key schema, TTLs, and the analytics and log stores. |
 | [runtime-rust.md](runtime-rust.md) | Rust runtime: cgroup v2, seccomp, IPC protocol. |
 | [dashboard.md](dashboard.md) | Angular 21 dashboard — stack, testing, local dev. |
 | [performance.md](performance.md) | Go vs Rust runtime benchmarks; cgroup + seccomp overhead measurements. |

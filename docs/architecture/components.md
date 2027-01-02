@@ -1,10 +1,13 @@
 > **Audience:** engineers
-> **Scope:** Coordinator, node agent, runtime interface, analytics pipeline, and ML subsystem internals.
+> **Scope:** Coordinator, node agent, runtime, analytics pipeline, and ML subsystem internals.
 > **Depth:** reference
 
 # Components
 
 Detailed internals for each component of the Helion v2 minimal orchestrator.
+The binaries are the crates [helion-coordinator](../../crates/helion-coordinator),
+[helion-node](../../crates/helion-node) and
+[helion-runtime](../../crates/helion-runtime); the libraries are under `crates/`.
 For the high-level architecture summary see
 [architecture/README.md](README.md); for protocol contracts see
 [protocols.md](protocols.md).
@@ -13,196 +16,241 @@ For the high-level architecture summary see
 
 ## 1. Coordinator
 
-The coordinator is the single control-plane process.
+The coordinator is the single control-plane process
+([helion-coordinator](../../crates/helion-coordinator), with
+[helion-api](../../crates/helion-api) and
+[helion-scheduler](../../crates/helion-scheduler)).
 
-**Node registry.** Maintains the authoritative list of known nodes, their certificates,
-health status, and current load. Persisted in BadgerDB; each heartbeat updates a TTL-keyed
-record under `nodes/`.
+**Node registry.** The authoritative list of nodes with their health, running jobs,
+capacity and labels ([registry.rs](../../crates/helion-scheduler/src/registry.rs)).
+Persisted in redb (an embedded key-value store,
+[helion-persistence](../../crates/helion-persistence)) under `nodes/{address}`; each
+heartbeat rewrites the record with a TTL of 24 h (twice the heartbeat interval if
+longer). A node is stale after twice the heartbeat interval. Enrolled and revoked
+ids are stored without a TTL.
 
-**Scheduler.** Selects a target node for each incoming job. Policies are pluggable behind
-an interface:
-- `roundrobin` — cycles through healthy nodes using `atomic.Int64`
-- `least` — picks the node with the fewest running jobs
+**Enrolment.** A new node id needs `HELION_NODE_JOIN_TOKEN` (or the development
+setting `HELION_ALLOW_OPEN_REGISTRATION`). A known id must register over a client
+certificate whose CN is that id
+([join_policy.rs](../../crates/helion-scheduler/src/join_policy.rs), `register` in
+`registry.rs`).
 
-**Job lifecycle.** Tracks every job through a strict state machine:
+**Scheduler.** Filters nodes by `node_selector` and GPU count, then picks with
+`round-robin` (default) or `least` (fewest running jobs,
+`HELION_SCHEDULER=least`). `resource-aware` is refused at startup
+([scheduler.rs](../../crates/helion-scheduler/src/scheduler.rs)).
+A job with a `backend` goes to a compute backend instead of a node.
+[helion-slurm](../../crates/helion-slurm) is the Slurm one; its module doc says it
+has not been run against a real slurmrestd.
+
+**Job lifecycle.** Every job moves through a strict state machine:
 
 ```
 pending → scheduled → dispatching → running → completed
-                                            → failed → retrying → pending (with backoff)
-                                            → timeout → retrying → pending (with backoff)
-                                            → cancelled
-pending → cancelled
-pending → skipped (DAG: upstream failed)
-any non-terminal → lost (crash recovery)
+                                            → failed
+                                            → timeout
+                                            → serve_ready  (service ready; terminal; see below)
+failed | timeout → retrying (transient) → pending
+pending | scheduled | running → cancelled
+pending → skipped  (DAG: upstream did not succeed)
+pending → failed   (never reached a node, e.g. an unresolved input)
+any non-terminal → lost
 ```
 
-All transitions are persisted atomically and written to the audit log.
+A job on a node stays `dispatching` until its result is reported; `running` is set
+just before the final status. A backend job becomes `running` when a poll says so.
+So a node service job's ready report is refused and the job does not reach
+`serve_ready` (#304), and its `on_success` dependants are not released.
+Cancelling a `dispatching` job, which includes a node job that is executing, marks
+it `lost` (`cancel_job` in `store.rs`). A job over its time limit is reported as
+`failed` with error `Timeout`; no Rust path sets the `timeout` status itself.
+
+A transition is persisted before the change is kept, then audited (best effort; a
+failed audit write is logged).
 
 **Retry policies.** Jobs can declare a per-job `RetryPolicy` with:
-- `max_attempts` — total attempts (1 = no retry, default)
-- `backoff` — `none` (fixed), `linear`, or `exponential` (default)
-- `initial_delay_ms` / `max_delay_ms` — delay bounds
-- `jitter` — 0-25% random noise to prevent thundering herd
+- `max_attempts`: total attempts (1 = no retry, default)
+- `backoff`: `none` (fixed), `linear`, or `exponential` (default)
+- `initial_delay_ms` / `max_delay_ms`: delay bounds (defaults 1000 / 60000)
+- `jitter`: a boolean flag that adds 0-25% random noise against thundering herds
 
-When a job fails or times out, `RetryIfEligible` checks the policy. If attempts
-remain, the job transitions `failed → retrying → pending` with a `RetryAfter`
-timestamp. The dispatch loop skips jobs in backoff window (`now < RetryAfter`).
+When a job fails or times out, `JobStore::retry_if_eligible` checks the policy. If
+attempts remain, the job goes through `retrying` to `pending` with
+`retry_after_nanos` set, and dispatch skips it until it is due. Exit codes 126 and
+127 are never retried, and neither is a failed dispatch (below). The pure policy is
+[retry.rs](../../crates/helion-scheduler/src/retry.rs); the state transitions are in
+[store.rs](../../crates/helion-scheduler/src/store.rs).
 
-File layout:
+**Dispatch loop.** Ticks every 2 s and on events
+([dispatch.rs](../../crates/helion-api/src/dispatch.rs)). It schedules a node, moves
+the job to `dispatching` and sends it over gRPC with mTLS. If the node refuses or
+the call never left, the job is `failed`. If the call breaks with no answer, it is
+sent again to the same node (which ignores a duplicate of a running run); if that
+node stays unreachable for 10 min the job is `lost`.
+
+**Certificate Authority.** An ECDSA P-256 root issues node certificates, which
+carry an ML-DSA-65 co-signature (`HELION_PQC_DSA=87` selects ML-DSA-87). The
+coordinator issues both the certificate and its private key and returns them in
+`RegisterResponse` ([ca.rs](../../crates/helion-pqcrypto/src/ca.rs)).
+
+**REST/WebSocket API.** Serves the Angular dashboard and the `helion-run` CLI. These
+routes take no JWT header: `/healthz`, `/readyz`, `/metrics/prometheus` (optionally
+guarded by `HELION_PROMETHEUS_SCRAPE_TOKEN`) and the upload-token routes
+`/api/datasets/upload-proxy`, `multipart-part`, `multipart-complete` and
+`multipart-abort`. `/metrics` (JSON) does need a JWT. WebSockets authenticate with
+a first message rather than a header. `/admin/...` needs the admin role (and the
+WebAuthn tier where configured).
+
+**Certificate pinning.** The coordinator pins the SHA-256 of a certificate sent in
+the Register request; pins can be preset with `HELION_NODE_PINS` and are held in
+memory ([certpin.rs](../../crates/helion-scheduler/src/certpin.rs),
+`enforce_cert_pin`). The Rust node agent sends that field empty, so for it the
+protection is the client-certificate rule under Enrolment.
+
+**Stream revocation.** Revocation is not immediate on the heartbeat stream.
+Revoking removes the node and flags its stream; the stream is ended when its next
+heartbeat message arrives, and every later call is refused
+([coordinator_server.rs](../../crates/helion-api/src/coordinator_server.rs)).
+
+**Crash recovery.** There is no grace period on restart
+([recovery.rs](../../crates/helion-scheduler/src/recovery.rs), `adopt_in_flight`):
+- `scheduled` and `retrying` jobs go back to `pending`.
+- `dispatching` and `running` jobs stay on their node, and the dispatch loop sends
+  each to that same node again once it can.
+- A forgotten or revoked node's job goes back to `pending`, as does an adopted job
+  whose node stays unreachable for 10 min.
+- An in-flight job with no node recorded (or a backend job with no stored handle)
+  is `lost`.
+
+**Workflow / DAG engine.** Supports multi-job workflows with dependency-driven
+execution.
+
+- **DAG validation.** On submission, validates the job graph using Kahn's algorithm
+  for cycle detection. Rejects duplicate names, unknown references, and
+  self-dependencies.
+- **Job materialisation.** `WorkflowStore::start` creates a job for each workflow
+  step (id `{workflow_id}/{job_name}`).
+- **Dependency gating.** Three conditions control eligibility: `on_success`
+  (default; would also accept `serve_ready`, see above), `on_failure` (failed or timeout) and
+  `on_complete`.
+- **Cascading failure.** `on_success` descendants of a failed, timed-out or lost
+  job are marked `skipped`.
+- **Workflow completion.** When all jobs are terminal, the workflow is `failed` if
+  any is failed, timeout, lost or skipped, and `completed` otherwise.
+- **Cancellation.** `DELETE /workflows/{id}` marks all non-terminal jobs `lost` and
+  the workflow `cancelled`.
+
+File layout (`crates/helion-scheduler/src` unless a path is given):
 ```
-retry.go      — ShouldRetry, NextRetryDelay, DefaultRetryPolicy (pure functions)
-job_retry.go  — JobStore.RetryIfEligible (state transitions)
-```
-
-**Dispatch loop.** Periodically polls the job store for pending jobs and dispatches them
-to healthy nodes. Uses the scheduler to pick a target node, transitions the job to
-`dispatching`, then sends it via gRPC to the node agent. On dispatch failure the job is
-marked `failed`; on success the node takes ownership and reports back via `ReportResult`.
-Jobs in backoff window (retry delay not yet expired) are skipped until eligible.
-
-**Certificate Authority.** Issues per-node X.509 certificates on first registration using
-ML-DSA (Dilithium-3) in hybrid mode with ECDSA. Acts as the cluster's internal CA. The
-signed certificate is returned in the `RegisterResponse` so the node can present it on
-its own gRPC server — this allows the coordinator to verify node certs during dispatch.
-
-**REST/WebSocket API.** Serves the Angular dashboard and `helion-run` CLI. All endpoints
-except `/healthz`, `/readyz`, and `/metrics` require a valid JWT. Admin-only endpoints
-(`/admin/...`) additionally require `role: admin` in the token claims.
-
-**Certificate pinning.** On first registration the coordinator records the SHA-256
-fingerprint of the node's DER certificate. Subsequent registrations with a different
-certificate are rejected unless the node goes through a full revoke → re-register cycle.
-
-**Stream revocation.** When a node is revoked, its active heartbeat gRPC stream is
-closed immediately via a done channel, eliminating the window between revocation and
-the next heartbeat timeout.
-
-**Crash recovery.** On startup, reads BadgerDB, identifies non-terminal jobs, waits 15 s
-(configurable grace period) for nodes to re-register, then dispatches recovered jobs.
-
-**Workflow / DAG engine.** Supports multi-job workflows with dependency-driven execution.
-
-- **DAG validation.** On submission, validates the job graph using Kahn's algorithm for
-  cycle detection. Rejects duplicate names, unknown references, and self-dependencies.
-- **Job materialisation.** `WorkflowStore.Start()` creates a real `Job` in the `JobStore`
-  for each workflow step (ID = `{workflow_id}/{job_name}`). Root jobs (no `depends_on`)
-  enter the pending queue immediately.
-- **Dependency gating.** The dispatch loop builds an eligible set each tick by checking
-  whether all upstream dependencies have reached a satisfying terminal state. Three
-  conditions control eligibility: `on_success` (default), `on_failure`, `on_complete`.
-- **Cascading failure.** When a job fails and downstream dependents require `on_success`,
-  they are automatically marked `lost` with a descriptive reason.
-- **Workflow completion.** When all jobs in a workflow reach a terminal state, the workflow
-  is marked `completed` (all succeeded) or `failed` (any failed/timed out/lost).
-- **Cancellation.** `DELETE /workflows/{id}` marks all non-terminal jobs as `lost` and
-  transitions the workflow to `cancelled`.
-
-File layout:
-```
-workflow.go           — errors, interfaces, WorkflowStore type
-workflow_submit.go    — Submit, Start
-workflow_lifecycle.go — EligibleJobs, OnJobCompleted, Cancel
-workflow_read.go      — Get, List, RunningWorkflowIDs, Restore
-dag.go                — ValidateDAG, TopologicalSort, Descendants, RootJobs
+workflow.rs                 : types, errors
+workflow_store.rs           : submit, start, eligible_jobs, on_job_completed,
+                              cancel, retry_from_step, get, list, restore
+workflow_params.rs
+workflow_resolve.rs
+workflow_lineage.rs
+crates/helion-dag/src/lib.rs
 ```
 
 ---
 
 ## 2. Node agent
 
-Each node agent is a long-lived process on a worker host.
+Each node agent ([helion-node](../../crates/helion-node)) is a long-lived process on
+a worker host.
 
-- **Self-registration.** Contacts the coordinator via gRPC on startup, presents its
-  certificate, and registers. If no certificate exists, initiates the issuance flow.
-- **Heartbeat.** Maintains a bidi-streaming gRPC call to the coordinator at a configurable
-  interval (default 10 s). The coordinator does not poll — it passively monitors the stream.
-- **Job execution.** Receives dispatch RPCs, hands off to the runtime layer, streams log
-  chunks back to the coordinator in real time.
-- **Local metrics.** Exposes a `/metrics` endpoint in Prometheus text format.
+- **Registration.** Dials the coordinator. With a saved identity
+  (`HELION_NODE_IDENTITY_FILE`) it presents that certificate; otherwise it registers
+  with the join token and receives one. Without an identity file the key stays in
+  memory, and a restarted node needs its id forgotten by an operator
+  (`POST /admin/nodes/{id}/forget`). The certificate is renewed while running.
+- **Heartbeat.** Maintains a bidi-streaming gRPC call at the interval the
+  coordinator returns (`HELION_HEARTBEAT_SEC`, default 10 s) and reconnects on
+  error. The coordinator does not poll; it passively monitors the stream.
+- **Job execution.** Receives dispatch RPCs, stages artifacts and calls the runtime.
+  Stdout and stderr are sent after the run ends, not in real time.
+- **Metrics.** There is no `/metrics` HTTP endpoint. A gRPC `GetMetrics` returns
+  running and total job counts.
 
 ---
 
-## 3. Runtime interface
+## 3. Runtime
 
-The runtime is isolated from the agent behind a Go interface:
+The node agent is a client
+([runtime_client.rs](../../crates/helion-node/src/runtime_client.rs)) of the separate
+[helion-runtime](../../crates/helion-runtime) process over a Unix socket
+(`--runtime-socket`). In the node image the
+[entrypoint](../../scripts/entrypoint-node-full-rust.sh) reads
+`HELION_RUNTIME_SOCKET` and starts the runtime, then the agent, in one container.
+Each connection carries one request and one response: a 4-byte type, a 4-byte
+length, then protobuf ([runtime.proto](../../proto/runtime.proto)). If the socket
+is unreachable, the dispatch fails.
 
-```go
-type Runtime interface {
-    Run(ctx context.Context, job Job, logWriter io.Writer) error
-    Kill(jobID string) error
-    Status(jobID string) (JobStatus, error)
-}
-```
+Per job on Linux the runtime applies:
 
-**GoRuntime** (current default) — uses Linux namespaces (UTS, PID, MNT) gated behind a
-privilege check. Falls back to a plain subprocess when `HELION_ALLOW_ISOLATION=false`.
+- a cgroup v2 scope (memory and CPU limits, usage figures)
+- a Landlock ruleset and a seccomp-bpf allowlist, with no Linux namespaces
+- a wall-clock timeout, 1800 s when the job sets none (service jobs have none)
 
-**RustRuntime** — communicates with the `helion-runtime` Rust binary over a Unix
-domain socket using protobuf-framed messages. Adds cgroup v2 resource limits and
-seccomp-bpf syscall filtering. Enabled by setting `HELION_RUNTIME_SOCKET`.
-
-The selector logic:
-
-```
-HELION_RUNTIME_SOCKET set + socket reachable  → RustRuntime
-otherwise                                      → GoRuntime
-```
+A job that asks for limits the runtime cannot apply is not started unless
+`HELION_RUNTIME_LIMITS=best-effort`. A kernel without Landlock refuses the job
+unless the sandbox is opted out. The opt-outs are `HELION_RUNTIME_SECCOMP=off` and
+`HELION_RUNTIME_SANDBOX=off` ([executor.rs](../../crates/helion-runtime/src/executor.rs),
+[sandbox.rs](../../crates/helion-runtime/src/sandbox.rs)).
+`HELION_ALLOWED_COMMANDS` was a Go-runtime feature, and the node image refuses to
+start with it set. See [runtime-rust.md](runtime-rust.md).
 
 ---
 
 ## 4. Analytics pipeline
 
-Package: `internal/analytics/`
+Crate: [helion-analytics](../../crates/helion-analytics)
 
-The analytics pipeline is an opt-in subsystem that exports event data from the
-coordinator into PostgreSQL for historical analysis.
+The analytics pipeline is an opt-in subsystem (`HELION_ANALYTICS_DSN`) that exports
+event data from the coordinator into PostgreSQL for historical analysis.
 
-### Sink (`sink.go`)
+### Sink (`sink.rs`, `pg_sink.rs`)
 
 Subscribes to `"*"` on the event bus and batches events in memory. Flushes to
 PostgreSQL every `HELION_ANALYTICS_FLUSH_MS` (default 500) or `HELION_ANALYTICS_BATCH`
-(default 100) events, whichever comes first. Each flush:
+(default 100) events, whichever comes first. Each flush, in one transaction:
 
 1. Batch-INSERTs into the `events` fact table (`ON CONFLICT DO NOTHING`).
 2. Upserts `job_summary` (one row per job: status, timing, retry count).
 3. Upserts `node_summary` (one row per node: registration history, job tallies).
 
 Buffer grows up to `HELION_ANALYTICS_BUFFER` (default 10,000), then drops oldest.
-Never blocks the coordinator's hot path. On shutdown, drains remaining events with
-a 5-second timeout.
+Never blocks the coordinator's hot path. A failed flush is put back in the buffer.
+The final flush on shutdown has no timeout.
 
-### Migrations (`migrations.go`)
+`HELION_ANALYTICS_RETENTION_DAYS` runs a retention task.
 
-SQL migrations are `go:embed`-ded at compile time. The runner creates a
+### Migrations (`migrations.rs`)
+
+SQL migrations are compiled in with `include_str!`. The runner creates a
 `schema_migrations` tracking table and applies numbered migrations in order,
 each in its own transaction. Rollback support via `.down.sql` files.
 
-### Backfill (`backfill.go`)
+### Backfill (`backfill.rs`)
 
-Reads all `audit:` entries from BadgerDB, normalises audit event types to bus
-topic names (e.g. `job_state_transition` → `job.transition`), and inserts into
-PostgreSQL via the same flush path. Idempotent.
+Reads the audit store under `<db path>/audit` (redb), normalises audit event types
+to bus topic names (e.g. `job_state_transition` → `job.transition`), and inserts
+into PostgreSQL via the same flush path. Raw events are not duplicated on a re-run,
+but the `node_summary` revocation count is incremented again.
 
-Exposed as a one-shot subcommand of the coordinator binary:
+Exposed as a one-shot subcommand of the coordinator binary
+([maintenance.rs](../../crates/helion-coordinator/src/maintenance.rs)):
 
 ```
 helion-coordinator analytics backfill [--pg-dsn=...] [--db-path=...]
 ```
 
 Flags fall back to `HELION_ANALYTICS_DSN` / `HELION_DB_PATH` env vars. Runs
-migrations before inserting so the target database may be empty.
+migrations before inserting so the target database may be empty. redb holds a file
+lock, so the command fails fast while the coordinator is running.
 
-**Read-only BadgerDB access.** Opens via
-`cluster.NewBadgerJSONPersisterReadOnly` (`WithReadOnly(true).WithBypassLockGuard(true)`).
-Any accidental write fails at the BadgerDB layer. Note that BadgerDB's
-read-only mode fails to open if the WAL is dirty — i.e. another writer is
-currently holding the DB open with pending writes. In practice, run
-backfills during maintenance windows or shortly after a clean coordinator
-restart.
+### REST API ([analytics_handlers.rs](../../crates/helion-api/src/analytics_handlers.rs))
 
-### REST API (`internal/api/handlers_analytics.go`)
-
-Six read-only endpoints, all authenticated, querying PostgreSQL:
+Read-only endpoints querying PostgreSQL, including:
 
 | Endpoint | Description |
 |---|---|
@@ -213,277 +261,218 @@ Six read-only endpoints, all authenticated, querying PostgreSQL:
 | `GET /api/analytics/workflow-outcomes` | Workflow success/failure by day |
 | `GET /api/analytics/events` | Paginated raw event query with type filter. Admin only |
 
-`GET /api/analytics/submission-history` and `GET /api/analytics/auth-events`
-are admin only too.
+There are more: `submission-history`, `auth-events`, `unschedulable`,
+`registry-growth`, `service-probe`, `artifact-throughput`, `job-logs`, `ml-runs`
+and `federation-*`. `events`, `submission-history`, `auth-events`, `job-logs` and
+every federation route are admin only (role plus WebAuthn tier); the others need
+only a valid token.
 
 Time-range endpoints accept `from` and `to` query parameters (RFC 3339).
 Default range: last 7 days.
 
 ### Security controls
 
-Every analytics endpoint runs through a shared pre-flight (see
-`handlers_analytics.go:analyticsPreflight`) that applies the same protections
-as the rest of the authenticated API surface:
+Each query handler except `federation-clusters` applies the rate limit, then the
+admin gate (admin routes), then range parsing, then audit.
 
 | Control | Details |
 |---|---|
-| JWT auth | `authMiddleware` — 401 if missing/invalid Bearer token. `events`, `submission-history` and `auth-events` also take `adminMiddleware` (403 `admin_required`) |
-| Per-subject rate limit | Token bucket: `analyticsQueryRate=5 rps`, `analyticsQueryBurst=60`. Sized to cover the dashboard's 7 parallel panels polling every 2 s (dev) / 5 s (prod) with headroom for rapid navigation. Returns **429 Too Many Requests** when exceeded. Bucket keyed on JWT subject. |
-| Time-range bounds | `analyticsMaxRange = 365 * 24h`. Rejects inverted, malformed, or oversized ranges with **400 Bad Request**. |
-| Pagination bounds | `analyticsMaxLimit = 1000`. `limit` query param is clamped; negative values fall back to default 100. |
-| Audit logging | Every successful query is recorded as `analytics.query` in the audit log with `actor`, `endpoint`, `from`, `to`. Rate-limited requests are rejected **before** audit so they are not recorded as successful reads. |
-| Error masking | All DB errors return generic `"internal error"`; raw pgx errors logged server-side only. |
-
-The rate-limit and audit behaviour mirrors the existing `tokenIssueAllow`
-and `LogJobSubmit` patterns so operators see one consistent surface.
+| JWT auth | 401 without a valid token. Admin routes answer 403 `admin_required`. |
+| Rate limit | Token bucket per principal, 5 rps, burst 60, **429 Too Many Requests**. Applies to every query route except `federation-clusters`. A dashboard reload is 7 parallel calls for an admin and 5 for anyone else, polling every 2 s (dev) / 5 s (prod); an admin with enrolled federation clusters makes six more calls per tick. |
+| Time-range bounds | 365 days maximum. Inverted, malformed or oversized ranges get **400 Bad Request**. |
+| Pagination bounds | `/events` `limit`: default 100, maximum 1000. Non-numeric, zero or negative values fall back to the default. |
+| Audit logging | The single-cluster query routes write `analytics.query` with actor and endpoint only (not `from`/`to`), written for each accepted request before the database query runs, so not only for successful ones. The federation data routes write `analytics.federation_export` (cursor, limit or cluster count) instead, and `federation-clusters` writes none. Rate-limited requests are not audited. |
+| Error masking | DB errors return a generic `"internal error"`; the cause is logged server-side. |
 
 ### Connection pooling
 
-The coordinator connects via `*pgxpool.Pool`, **not** `*pgx.Conn`. The pool
-is required because the sink writes (in a transaction) and the API handlers
-read concurrently — a single pgx connection is not safe for concurrent use
-and produced `"conn busy"` errors before the switch.
+The sink and the handlers share an `sqlx` `PgPool`.
 
 ### Workflow event emission
 
-Feature 09 depends on `workflow.completed` / `workflow.failed` events. These
-are published by `WorkflowStore.OnJobCompleted` once all jobs in a workflow
-reach terminal state (see [workflow_lifecycle.go](../../internal/cluster/workflow_lifecycle.go)).
-Wiring happens at coordinator startup via `workflows.SetEventBus(eventBus)`.
-Without this wiring the analytics sink would never persist workflow rows to
-the `events` table.
+The `workflow.completed` / `workflow.failed` events are published by
+`WorkflowStore::on_job_completed`
+([workflow_store.rs](../../crates/helion-scheduler/src/workflow_store.rs)). The bus
+is attached at startup with `with_event_bus`
+([main.rs](../../crates/helion-coordinator/src/main.rs)). Without it the analytics
+sink gets no workflow rows.
 
 ---
 
 ## 5. ML subsystems
 
-Features 11–19 added five components on top of the base
-orchestrator. Each has a focused responsibility and is wired
-into the cluster at coordinator startup by opt-in env vars —
-nothing is required for non-ML deployments. See
+Features 11–19 added five components on top of the base orchestrator, each with a
+focused responsibility. The artifact store and the registry are always wired (a
+local store by default); analytics is opt-in. See
 [ml-pipelines.md](../guides/ml-pipelines.md) for the user-facing guide.
 
-### 5.1 Artifact store — `internal/artifacts/`
+<a id="51-artifact-store---internalartifacts"></a>
+### 5.1 Artifact store
 
-Object-storage abstraction for ML job bytes. Interface:
-
-```go
-type Store interface {
-    Put(ctx context.Context, uri string, r io.Reader) error
-    Get(ctx context.Context, uri string) (io.ReadCloser, error)
-    Stat(ctx context.Context, uri string) (Info, error)
-    // GetAndVerify reads into a capped buffer, hashes, returns
-    // ErrChecksumMismatch if the digest doesn't match.
-    GetAndVerify(ctx context.Context, uri, sha256 string) ([]byte, error)
-    GetAndVerifyTo(ctx context.Context, uri, sha256, dst string) error
-}
-```
+Object-storage abstraction for ML job bytes
+([helion-artifacts](../../crates/helion-artifacts)). The `Store` trait has `put`
+(returns the URI), `get`, `stat` and `delete`; the verified reads are the functions
+`get_and_verify` and `get_and_verify_to`.
 
 Two implementations:
 
-- **`LocalStore`** — filesystem-backed, `file://` URIs. Used for
-  local development and tests.
-- **`S3Store`** — `minio-go` client against any S3-compatible
-  endpoint (AWS, MinIO, Ceph). Enabled via
-  `HELION_ARTIFACTS_BACKEND=s3` + `HELION_ARTIFACTS_S3_*` env.
+- **`LocalStore`**: filesystem-backed, `file://` URIs. The default, rooted at
+  `HELION_ARTIFACTS_PATH` (default `./artifacts`).
+- **`S3Store`**: `aws-sdk-s3` client. Enabled via `HELION_ARTIFACTS_BACKEND=s3` +
+  `HELION_ARTIFACTS_S3_*` env.
 
-URI shape for node-generated artifacts:
-`s3://<bucket>/jobs/<job-id>/<output-local-path>`. The
-`jobs/<job-id>/` prefix is load-bearing for feature-13's
-cross-job integrity attestation — `attestOutputs` rejects any
-URI that doesn't match the reporting job's ID.
+An unknown backend name fails startup.
+
+Node outputs go under key `jobs/<job-id>/<local-path>` (so
+`s3://<bucket>/jobs/...` with S3). Attestation (`attest_outputs` in
+[coordinator_server.rs](../../crates/helion-api/src/coordinator_server.rs)) keeps
+only an output the job declared whose URI ends with
+`/jobs/<job-id>/<declared local_path>`. Others are dropped while the report itself
+is accepted; an undeclared name or a wrong key is also recorded as a security
+violation.
 
 A workflow id and a standalone job id are one namespace (a workflow
 job's id is `<workflow id>/<name>`), so `POST /jobs` and
 `POST /workflows` answer 409 for an id the other kind already uses.
 A pair already stored under one id is left as it is.
 
-#### 5.1.1 Coordinator-side wiring (opt-in, separate from the node agent)
+#### 5.1.1 Wiring
 
-The node agent and the coordinator each decide independently whether to
-open an `artifacts.Store`, both gated on the same
-`HELION_ARTIFACTS_BACKEND` env var being set, but neither implies the
-other:
+The node agent and the coordinator read the same `HELION_ARTIFACTS_*` variables,
+but each opens its own store. An unset backend means `local`, not "no store".
 
-- **Node agent** (`cmd/helion-node/main.go`) opens a store to stage job
-  inputs/outputs (§5.2). Unset → `stager == nil`, and `Dispatch` rejects
-  any job declaring Inputs/Outputs/WorkingDir outright (§5.2's "blind
-  run" guard).
-- **Coordinator** (`cmd/helion-coordinator/main.go`) opens a store only
-  to back the dataset upload endpoints
-  (`POST /api/datasets/upload-url`, `/upload-proxy`, and the
-  `/multipart-*` family — issues #44/#45). Unset →
-  `Server.artifactStore == nil`, and those endpoints 404 with
-  `"artifact store is not configured on this coordinator"`
-  (`internal/api/handlers_dataset_upload.go`'s `artifactStoreConfigured`)
-  rather than failing further in. `/upload-url` and `/multipart-init`
-  require `write` on a dataset the caller would own, so job and node
-  tokens get no upload link.
+- **Node agent.** Has no stager only with `--no-staging` (`HELION_NO_STAGING` in the
+  node image). It then rejects any job with inputs, outputs or `working_dir`.
+- **Coordinator.** Always opens the store, which backs the dataset upload endpoints
+  (`/api/datasets/upload-url`, `/upload-proxy` and the `/multipart-*` family,
+  issues #44/#45;
+  [artifact_handlers.rs](../../crates/helion-api/src/artifact_handlers.rs)).
+  `upload-proxy` exists for the local backend only (404 on S3); with S3,
+  `upload-url` returns a presigned URL. `/upload-url` and `/multipart-init` require
+  `write` on a dataset the caller would own, so job and node tokens get no upload
+  link.
 
-`POST /api/datasets` / `POST /api/models` (the registry's
-metadata-only registration calls) do **not** depend on either store
-being wired. `registry.ValidateURI` only checks the URI is
-syntactically `file://` or `s3://`-prefixed, length-bounded, and free of
-control bytes — it does not resolve the URI against a configured
-`artifacts.Store`, even when one exists. This is deliberate, not an
-oversight: the registry is metadata-only by design and accepts pointers
-to bytes that may live in a bucket or filesystem the coordinator was
-never configured to reach (a different cluster's store, a bucket this
-coordinator has no credentials for, data placed by an external `aws s3
-cp`). Adding an existence check would turn every registration into a
-network call with its own failure mode, and would only be meaningful
-for the subset of deployments that happen to have a store configured
-matching the registered URI's backend. Operators who need upload→bytes
-to coordinator-store→register to be atomic should use the upload
-endpoints above, which write through a store the coordinator knows
-about; the URI-only registration path remains the lower-level "I've
-already put the bytes somewhere" primitive.
+`POST /api/datasets` / `POST /api/models` (the registry's metadata-only
+registration calls) do **not** check the store. `helion_registry`'s `validate_uri`
+checks only the scheme, the length and control bytes; it does not check that the
+bytes exist. This is deliberate: the registry is metadata-only by design and
+accepts pointers to bytes that may live in a bucket or filesystem the coordinator
+was never configured to reach (a different cluster's store, a bucket this
+coordinator has no credentials for, data placed by an external `aws s3 cp`).
+Adding an existence check would turn every registration into a network call with
+its own failure mode, and would only be meaningful when the configured store
+matches the registered URI's backend. Operators who want upload and registration to
+go through a store the coordinator knows about should use the upload endpoints
+above; the URI-only path remains the lower-level "I've already put the bytes
+somewhere" primitive.
 
 (Audited under issue #50; revisit if a future requirement needs the
 registry to assert provenance — e.g. rejecting datasets that point
 outside an allow-listed bucket — at which point this should become an
 explicit, documented validation step rather than implicit trust.)
 
-### 5.2 Staging — `internal/staging/`
+### 5.2 Staging
 
-Node-side orchestration of per-job working directories.
+Node-side orchestration of per-job working directories
+([staging.rs](../../crates/helion-node/src/staging.rs)):
+`Stager::prepare(job_id, working_dir, inputs, outputs)` before the run and
+`Stager::finalize(prepared, run_succeeded)` after it.
 
-```go
-func (s *Stager) Prepare(ctx context.Context, job *cpb.Job) (*Prepared, error)
-func (s *Stager) Finalize(ctx context.Context, p *Prepared, success bool) ([]ResolvedOutput, error)
-```
+**Prepare:**
 
-**Prepare** (before `Runtime.Run`):
+1. Create a workdir under `--stage-work-root` (`HELION_WORK_ROOT` in the node image), else
+   `<temp dir>/helion-jobs/`. The directory name is the sanitised job id (plus the
+   requested `working_dir` name if one was given).
+2. Download each declared input to its `local_path`, verifying its digest. An input
+   with no SHA-256 is fetched with a plain get.
+3. Export `HELION_INPUT_<NAME>` and `HELION_OUTPUT_<NAME>` with absolute paths.
 
-1. Create a workdir under `$HELION_WORK_ROOT/<job-id>/` (falls
-   back to `$TMPDIR/helion-jobs/` when unset) with mode `0o700`.
-2. For each declared input, `GetAndVerify` the URI into the
-   workdir at the declared `local_path`. Missing SHA-256 falls
-   back to a plain `Get` (plain-URI inputs with no committed
-   digest — e.g. `/jobs`-submit direct URIs).
-3. Export one `HELION_INPUT_<NAME>` env var per input with the
-   absolute workdir path.
-4. Export one `HELION_OUTPUT_<NAME>` env var per declared output
-   with the expected absolute path.
+Inputs and outputs are size-capped.
 
-**Finalize** (after `Runtime.Run`):
+**Finalize:**
 
-- On `success=true` (exit 0 + no `KillReason`), for each
-  declared output: stat the file at the expected path, compute
-  SHA-256, `Put` to
-  `s3://<bucket>/jobs/<job-id>/<local-path>`. Returns a
-  `ResolvedOutput` slice the node agent copies into the
-  `ReportResult` RPC.
-- On `success=false` (failure, timeout, crash), skip uploads.
-- Always clean the workdir subtree (including any
-  `.helion-stage-*.tmp` files from mid-flight downloads).
+- Outputs are uploaded whenever the runtime ran the job without a runtime error,
+  whatever its exit code or kill reason. The coordinator records outputs only from
+  a successful report (exit 0, no kill reason). A declared output that is missing
+  fails the report with the staging error.
+- Upload is skipped when the runtime call fails or its reply carries a runtime error.
+- Symlinked, hard-linked or non-regular outputs are refused.
+- The workdir is removed unless `--keep-workdir`; a sweep removes stale ones.
 
-Security posture: node agents started without
-`HELION_ARTIFACTS_BACKEND` have `stager == nil`; their Dispatch
-handler rejects any job declaring Inputs/Outputs/WorkingDir with
-a descriptive error rather than running the command silently
-without bindings. This blocks "unconfigured node accepts blind
-run" as a failure mode.
+Security posture: a node agent started with `--no-staging` rejects any job declaring
+inputs, outputs or `working_dir` with a descriptive error rather than running the
+command silently without bindings.
 
-### 5.3 Workflow artifact resolver — `internal/cluster/workflow_resolve.go`
+### 5.3 Workflow artifact resolver
 
-Pure function called by the dispatch loop just before sending a
-job to its assigned node:
+`resolve_job_inputs`
+([workflow_resolve.rs](../../crates/helion-scheduler/src/workflow_resolve.rs)) is
+called by the dispatch loop before the split between nodes and backends. For each
+input with a `from` (`<upstream>.<OUTPUT>`, split at the last dot so dotted job
+names work), the upstream must be `completed`; its output's URI and SHA-256 are
+filled in. The resolved inputs are persisted on the job record
+(`update_resolved_inputs` in `store.rs`), with `from` kept on each entry so lineage
+stays auditable.
 
-```go
-func ResolveJobInputs(job *cpb.Job, jobs JobLookup) (*cpb.Job, error)
-```
+The errors are the `ResolveError` variants `NotWorkflow`, `MalformedFrom`,
+`UpstreamMissing`, `UpstreamNotCompleted` and `OutputMissing`. The job is failed
+(not retried) and `ml.resolve_failed` is published.
 
-Walks `job.Inputs`; for each input with a non-empty `From`
-(`"<upstream_name>.<OUTPUT_NAME>"`, last-dot split so dotted job
-names still work), looks up the upstream's `ResolvedOutputs`,
-and rewrites the input's URI + SHA-256. Returns a defensive
-copy — the persisted Job record retains the original `From`
-field so lineage stays auditable across retries.
+<a id="54-registry--internalregistry"></a>
+### 5.4 Registry
 
-Errors are deliberate: `ErrResolveUpstreamMissing`,
-`ErrResolveUpstreamNotCompleted`, `ErrResolveOutputMissing` —
-each a specific transition reason the dispatch loop translates
-into a `Failed` state with a descriptive message. Emits
-`ml.resolve_failed` events to the bus (feature 18 Pipelines
-view surfaces these).
+Dataset and model metadata store ([helion-registry](../../crates/helion-registry)),
+in its own redb database at `<db path>/registry`, with keys
+`datasets/<name>/<version>` and `models/<name>/<version>`.
 
-### 5.4 Registry — `internal/registry/`
+`RegistryStore` registers, gets, lists and deletes datasets and models, and offers
+`latest_model` (by creation time) and `list_by_source_job`.
 
-BadgerDB-backed dataset + model metadata store. Shares the
-coordinator's DB under `datasets/<name>/<version>` and
-`models/<name>/<version>` key prefixes (no separate DB file —
-metadata is small and low-traffic compared to jobs).
-
-```go
-type Store interface {
-    RegisterDataset(ctx, *Dataset) error
-    GetDataset(name, version string) (*Dataset, error)
-    ListDatasets(ctx, page, size int) ([]*Dataset, int, error)
-    DeleteDataset(ctx, name, version string) error
-    // ... parallel set for models ...
-    LatestModel(name string) (*Model, error)
-    ListBySourceJob(ctx, sourceJobID string) ([]*Model, error)
-}
-```
-
-`Model.SourceJobID` + `Model.SourceDataset` are the lineage
+`Model.source_job_id` and `Model.source_dataset` are the lineage
 pointers; the registrar is trusted to stamp them correctly
 (matching the broader trust model where node-reported outputs
-are gated by `attestOutputs` but user-supplied metadata at the
+are gated by `attest_outputs` but user-supplied metadata at the
 REST boundary rides on the JWT subject).
 
-Validation lives in `registry/validate.go`: k8s-DNS-label
-charset for names, broader charset for versions, k8s-label-
-shaped bounds on tags (≤32 entries, 63-byte keys, 253-byte
-values), `math.IsInf` / `math.IsNaN` rejection on metric floats,
-partial lineage pointer rejection.
+Validation lives in [validate.rs](../../crates/helion-registry/src/validate.rs):
+k8s-DNS-label charset for names, broader charset for versions, k8s-label-shaped
+bounds on tags (≤32 entries, 63-byte keys, 253-byte values), infinite and NaN
+rejection on metric floats, partial lineage pointer rejection.
 
-REST surface in `internal/api/handlers_registry.go`: every
-endpoint rides the shared `authMiddleware` + per-subject
-`registryQueryAllow` (2 rps burst 30); success emits an audit
-event + bus event. Routes register only when
-`SetRegistryStore` is called at coordinator startup, so a
-non-ML deployment returns 404 from the mux.
+REST surface in
+[registry_handlers.rs](../../crates/helion-api/src/registry_handlers.rs): a
+per-principal rate limit (2 rps, burst 30); success emits an audit event and a bus
+event.
 
-### 5.5 Service mode — `internal/nodeserver/service_prober.go` + `internal/cluster/service_registry.go`
+<a id="55-service-mode---internalnodeserverservice_proberg--internalclusterservice_registryg"></a>
+### 5.5 Service mode
 
-Long-running inference jobs with readiness probing.
+Long-running inference jobs with readiness probing
+([service_probe.rs](../../crates/helion-node/src/service_probe.rs),
+[service_registry.rs](../../crates/helion-scheduler/src/service_registry.rs),
+[service_handlers.rs](../../crates/helion-api/src/service_handlers.rs)).
 
-**Node-side prober.** Launched by `nodeserver.Dispatch` when
-`DispatchRequest.service != nil`. Forks the runtime into a
-detached goroutine (so the Dispatch RPC can ACK immediately —
-the subprocess never returns on its own) and runs
-`probeService` alongside it:
+**Node-side probe.** A Dispatch with a `service` spec is acknowledged at once; the
+run and the probe are detached tasks. After an optional initial delay, the probe
+sends `GET http://127.0.0.1:<port><health_path>` (2 s timeout) every 5 s. A 2xx is
+ready. It reports only on a change, and stops when the job's process exits.
 
-```
-loop:
-  ready = GET http://127.0.0.1:<port><health_path>  (2s timeout)
-  if ready != last: ReportServiceEvent(...)
-  sleep 5s
-  on ctx.Done(): exit (ReportServiceEvent only records live
-                       state — "gone" is inferred from the job
-                       reaching a terminal state)
-```
+On a `ready` report, `report_service_event` (in `coordinator_server.rs`) tries to
+move the job to `serve_ready`, which `on_success` would accept. The move is allowed
+only from `running`, and a node job is still `dispatching` then, so it is refused:
+a node service job does not reach `serve_ready` (#304) and its `on_success`
+dependants are not released.
 
-Edge-triggered: a happy service emits exactly one
-`service.ready` across its entire lifetime. The 4 KiB
-body-drain cap on the probe response bounds goroutine cost
-against a misbehaving `/healthz`.
+**Coordinator-side registry.** An in-memory map, upserted on each report, backing
+two endpoints:
 
-**Coordinator-side registry.** In-memory
-`map[job_id]ServiceEndpoint`; `Upsert` on every
-`ReportServiceEvent`, `Delete` on the JobCompletionCallback
-that fires when the service job reaches a terminal state.
-Backs two endpoints:
+- `GET /api/services`: list all tracked services.
+- `GET /api/services/{job_id}`: one service's upstream URL.
 
-- `GET /api/services` — list all currently-tracked services.
-- `GET /api/services/{job_id}` — one service's upstream URL.
-
-Not persisted: a coordinator restart starts with an empty map,
-and the next node-side probe tick re-populates within ~5 s.
-Persisting would risk surfacing stale entries pointing at gone
-nodes — worse than a brief empty state.
+Nothing in the coordinator deletes an entry, so a finished service stays listed
+until a restart. The map is not persisted, and the node reports only changes, so
+after a coordinator restart a steady service is not listed again until its
+readiness flips.
 
 **Workflow-scoped tokens.** The iris `submit.py` mints an
 `admin`-role JWT (subject `workflow:<id>`, TTL 1 h) via
