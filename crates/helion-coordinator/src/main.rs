@@ -330,7 +330,7 @@ async fn main() -> Result<()> {
             "secretstore keyring configured"
         ),
         None => tracing::warn!(
-            "HELION_SECRETSTORE_KEK not set — secret env values, the JWT signing secret, and the root token will be persisted in plaintext; set the env var to enable envelope encryption at rest"
+            "HELION_SECRETSTORE_KEK not set — secret env values, the JWT signing secret, the root token, and webhook signing secrets will be persisted in plaintext; set the env var to enable envelope encryption at rest"
         ),
     }
 
@@ -518,8 +518,11 @@ async fn main() -> Result<()> {
 
     // ── Webhook store (issue #9 registration/delivery, #129) ────────────
     let webhook_store = Arc::new(
-        helion_webhooks::WebhookStore::open(db_root.join("webhooks"))
-            .context("open webhook store")?,
+        helion_webhooks::WebhookStore::open_with_keyring(
+            db_root.join("webhooks"),
+            secret_ring.clone(),
+        )
+        .context("open webhook store")?,
     );
 
     // ── Federation cluster enrollment (#196) ────────────────────────────
@@ -987,6 +990,7 @@ async fn main() -> Result<()> {
             jobs: jobs.clone(),
             workflows: workflows.clone(),
             federation: federation_store.clone(),
+            webhooks: webhook_store.clone(),
             keyring,
             auth_store: auth_store_for_admin,
             audit: Some(audit.clone()),

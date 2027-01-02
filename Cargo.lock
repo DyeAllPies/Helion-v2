@@ -2111,6 +2111,7 @@ dependencies = [
  "helion-events",
  "helion-persistence",
  "helion-pqcrypto",
+ "helion-secretstore",
  "hex",
  "hmac 0.12.1",
  "prost",

@@ -5,8 +5,10 @@
 //! index isn't worth replicating at this cardinality).
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use helion_persistence::Store as PersistenceStore;
+use helion_secretstore::KeyRing;
 
 use crate::record::{now_nanos, WebhookRecord};
 use crate::validate::{
@@ -29,6 +31,18 @@ pub enum WebhookError {
     Validation(#[from] ValidationError),
     #[error("persistence error: {0}")]
     Persistence(#[from] helion_persistence::Error),
+    #[error("webhooks: webhook {0} has a sealed secret; set HELION_SECRETSTORE_KEK")]
+    SecretLocked(String),
+    #[error("webhooks: webhook {id}: {source}")]
+    Secretstore {
+        id: String,
+        #[source]
+        source: helion_secretstore::Error,
+    },
+    #[error("webhooks: webhook {0}: unsealed secret is not UTF-8")]
+    SecretNotUtf8(String),
+    #[error("webhooks: webhook {0} has both a plain and a sealed secret")]
+    BothSecretForms(String),
 }
 
 pub type Result<T> = std::result::Result<T, WebhookError>;
@@ -90,21 +104,142 @@ fn record_to_webhook(r: WebhookRecord) -> Webhook {
 
 pub struct WebhookStore {
     persistence: PersistenceStore,
+    /// `None` keeps secrets as registered, in plain text.
+    keyring: Option<Arc<KeyRing>>,
+    /// Held by every write that starts from a stored record, so a delivery
+    /// writing back a stale copy cannot undo a rewrap, and the sweep cannot
+    /// bring back a deleted webhook.
+    write_lock: Mutex<()>,
 }
 
 impl WebhookStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_keyring(path, None)
+    }
+
+    /// Opens the store, sealing any plain secret when `keyring` is set. A
+    /// sealed record that cannot be opened is an error here, so the start
+    /// stops instead of deliveries failing later.
+    pub fn open_with_keyring(
+        path: impl AsRef<Path>,
+        keyring: Option<Arc<KeyRing>>,
+    ) -> Result<Self> {
         let store = Self {
             persistence: PersistenceStore::open(path)?,
+            keyring,
+            write_lock: Mutex::new(()),
         };
+        for mut record in store.records()? {
+            if store.seal(&mut record)? {
+                store
+                    .persistence
+                    .put(&helion_persistence::webhook_key(&record.id), &record)?;
+            }
+            store.to_webhook(record)?;
+        }
         store.warn_weak_secrets();
         Ok(store)
     }
 
     pub fn with_persistence(persistence: PersistenceStore) -> Self {
-        let store = Self { persistence };
+        let store = Self {
+            persistence,
+            keyring: None,
+            write_lock: Mutex::new(()),
+        };
         store.warn_weak_secrets();
         store
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every record as stored, secrets still sealed.
+    fn records(&self) -> Result<Vec<WebhookRecord>> {
+        Ok(self
+            .persistence
+            .list::<WebhookRecord>(helion_persistence::PREFIX_WEBHOOKS.as_bytes())?)
+    }
+
+    /// Moves a plain secret into `sealed_secret` when a keyring is set, and
+    /// returns whether `record` changed. The AAD is the record's key, so a
+    /// sealed value copied from another webhook or store does not open.
+    fn seal(&self, record: &mut WebhookRecord) -> Result<bool> {
+        let Some(ring) = &self.keyring else {
+            return Ok(false);
+        };
+        if record.sealed_secret.is_some() || record.secret.is_empty() {
+            return Ok(false);
+        }
+        let env = ring
+            .encrypt_with_aad(
+                record.secret.as_bytes(),
+                &helion_persistence::webhook_key(&record.id),
+            )
+            .map_err(|source| WebhookError::Secretstore {
+                id: record.id.clone(),
+                source,
+            })?;
+        record.sealed_secret = Some(env);
+        record.secret.clear();
+        Ok(true)
+    }
+
+    /// The caller-facing form of a stored record, with its secret unsealed.
+    /// The result must never be written back.
+    fn to_webhook(&self, mut record: WebhookRecord) -> Result<Webhook> {
+        let Some(env) = record.sealed_secret.take() else {
+            return Ok(record_to_webhook(record));
+        };
+        if !record.secret.is_empty() {
+            return Err(WebhookError::BothSecretForms(record.id));
+        }
+        let Some(ring) = &self.keyring else {
+            return Err(WebhookError::SecretLocked(record.id));
+        };
+        let plain = ring
+            .decrypt_with_aad(&env, &helion_persistence::webhook_key(&record.id))
+            .map_err(|source| WebhookError::Secretstore {
+                id: record.id.clone(),
+                source,
+            })?;
+        record.secret = String::from_utf8(plain)
+            .map_err(|_| WebhookError::SecretNotUtf8(record.id.clone()))?;
+        Ok(record_to_webhook(record))
+    }
+
+    /// Rewraps every webhook secret not already under the keyring's active
+    /// KEK version, for the `POST /admin/secretstore/rotate` sweep. Returns
+    /// `(rewrapped_envelopes, scanned_records)`, which count the same
+    /// records. The first failure stops the sweep, so it never reports
+    /// success while a secret is still pinned to an older KEK.
+    pub fn rewrap_all(&self) -> Result<(usize, usize)> {
+        let Some(ring) = &self.keyring else {
+            return Ok((0, 0));
+        };
+        let _guard = self.lock();
+        let active = ring.active_version().get();
+        let mut rewrapped = 0usize;
+        for mut record in self.records()? {
+            let Some(env) = record.sealed_secret.as_ref() else {
+                continue;
+            };
+            if env.kek_version == active {
+                continue;
+            }
+            let new_env = ring
+                .rewrap_with_aad(env, &helion_persistence::webhook_key(&record.id))
+                .map_err(|source| WebhookError::Secretstore {
+                    id: record.id.clone(),
+                    source,
+                })?;
+            record.sealed_secret = Some(new_env);
+            self.persistence
+                .put(&helion_persistence::webhook_key(&record.id), &record)?;
+            rewrapped += 1;
+        }
+        Ok((rewrapped, rewrapped))
     }
 
     /// Ids of stored webhooks whose secret is shorter than
@@ -154,7 +289,7 @@ impl WebhookStore {
         validate_topics(topics)?;
         validate_secret(secret)?;
         let now = now_nanos();
-        let record = WebhookRecord {
+        let mut record = WebhookRecord {
             id: uuid::Uuid::new_v4().to_string(),
             url: url.to_string(),
             topics: topics.to_vec(),
@@ -166,28 +301,29 @@ impl WebhookStore {
             created_at_nanos: now,
             created_by: created_by.to_string(),
             updated_at_nanos: now,
+            sealed_secret: None,
         };
+        self.seal(&mut record)?;
         self.persistence
             .put(&helion_persistence::webhook_key(&record.id), &record)?;
-        Ok(record_to_webhook(record))
+        self.to_webhook(record)
     }
 
     /// Mirrors `Get`.
     pub fn get(&self, id: &str) -> Result<Webhook> {
-        Ok(record_to_webhook(self.load(id)?))
+        self.to_webhook(self.load(id)?)
     }
 
     /// Mirrors `List`: every webhook, newest first.
     pub fn list(&self) -> Result<Vec<Webhook>> {
-        let mut records = self
-            .persistence
-            .list::<WebhookRecord>(helion_persistence::PREFIX_WEBHOOKS.as_bytes())?;
+        let mut records = self.records()?;
         records.sort_by_key(|r| std::cmp::Reverse(r.created_at_nanos));
-        Ok(records.into_iter().map(record_to_webhook).collect())
+        records.into_iter().map(|r| self.to_webhook(r)).collect()
     }
 
     /// Mirrors `Delete`.
     pub fn delete(&self, id: &str) -> Result<()> {
+        let _guard = self.lock();
         self.load(id)?; // NotFound on a missing webhook, matching the Go original.
         self.persistence
             .delete(&helion_persistence::webhook_key(id))?;
@@ -199,6 +335,7 @@ impl WebhookStore {
     /// reached. Returns `NotFound` if the webhook was deleted mid-flight —
     /// the dispatcher should just drop the event in that case.
     pub fn record_delivery(&self, id: &str, outcome: DeliveryOutcome) -> Result<()> {
+        let _guard = self.lock();
         let mut record = self.load(id)?;
         record.last_delivery_at_nanos = time_to_nanos(outcome.at);
         if outcome.success {
@@ -214,6 +351,7 @@ impl WebhookStore {
             }
         }
         record.updated_at_nanos = time_to_nanos(outcome.at);
+        self.seal(&mut record)?;
         self.persistence
             .put(&helion_persistence::webhook_key(id), &record)?;
         Ok(())
@@ -316,6 +454,7 @@ mod tests {
             created_at_nanos: 1,
             created_by: "legacy".to_string(),
             updated_at_nanos: 1,
+            sealed_secret: None,
         };
         store
             .persistence

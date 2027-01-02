@@ -87,6 +87,13 @@ fn webhook_error_response(err: WebhookError) -> axum::response::Response {
             tracing::error!(error = %e, "webhook persistence error");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
+        e @ (WebhookError::SecretLocked(_)
+        | WebhookError::Secretstore { .. }
+        | WebhookError::SecretNotUtf8(_)
+        | WebhookError::BothSecretForms(_)) => {
+            tracing::error!(error = %e, "webhook secret error");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
     }
 }
 

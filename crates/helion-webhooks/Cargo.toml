@@ -8,6 +8,7 @@ description = "Webhook registration + event-bus delivery dispatcher (issue #9, r
 helion-persistence = { path = "../helion-persistence" }
 helion-events = { path = "../helion-events" }
 helion-pqcrypto = { path = "../helion-pqcrypto" }
+helion-secretstore = { path = "../helion-secretstore" }
 prost = "0.13"
 thiserror = "1"
 url = "2"

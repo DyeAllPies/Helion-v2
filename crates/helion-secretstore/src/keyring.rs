@@ -150,6 +150,13 @@ impl KeyRing {
 
     /// Wraps `plaintext` in an envelope under the active KEK.
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<EncryptedEnvValue> {
+        self.encrypt_with_aad(plaintext, &[])
+    }
+
+    /// [`KeyRing::encrypt`] with the value bound to `aad`, so an envelope
+    /// copied to another record does not open there. Only the value layer
+    /// carries it; the DEK wrap keeps empty AAD.
+    pub fn encrypt_with_aad(&self, plaintext: &[u8], aad: &[u8]) -> Result<EncryptedEnvValue> {
         let (kek, version) = {
             let inner = self.inner.read().expect("keyring lock poisoned");
             let active = inner.active;
@@ -164,8 +171,8 @@ impl KeyRing {
         let mut dek = [0u8; DEK_SIZE];
         getrandom(&mut dek)?;
 
-        let (value_nonce, ciphertext) = gcm_seal(&dek, plaintext)?;
-        let (dek_nonce, wrapped_dek) = match gcm_seal(&kek, &dek) {
+        let (value_nonce, ciphertext) = gcm_seal(&dek, plaintext, aad)?;
+        let (dek_nonce, wrapped_dek) = match gcm_seal(&kek, &dek, &[]) {
             Ok(v) => v,
             Err(e) => {
                 dek.fill(0);
@@ -186,6 +193,12 @@ impl KeyRing {
     /// Unwraps an envelope and returns the plaintext. No plaintext bytes are
     /// returned when this errors.
     pub fn decrypt(&self, env: &EncryptedEnvValue) -> Result<Vec<u8>> {
+        self.decrypt_with_aad(env, &[])
+    }
+
+    /// [`KeyRing::decrypt`] for an envelope sealed with
+    /// [`KeyRing::encrypt_with_aad`]; any other `aad` fails authentication.
+    pub fn decrypt_with_aad(&self, env: &EncryptedEnvValue, aad: &[u8]) -> Result<Vec<u8>> {
         let version =
             NonZeroU32::new(env.kek_version).ok_or(Error::KekVersionUnknown(env.kek_version))?;
         let kek = {
@@ -196,10 +209,10 @@ impl KeyRing {
                 .cloned()
                 .ok_or(Error::KekVersionUnknown(env.kek_version))?
         };
-        let mut dek = gcm_open(&kek, &env.wrapped_dek_nonce, &env.wrapped_dek)
+        let mut dek = gcm_open(&kek, &env.wrapped_dek_nonce, &env.wrapped_dek, &[])
             .map_err(|_| Error::EnvelopeCorrupt)?;
-        let plaintext =
-            gcm_open(&dek, &env.nonce, &env.ciphertext).map_err(|_| Error::EnvelopeCorrupt);
+        let plaintext = gcm_open(&dek, &env.nonce, &env.ciphertext, aad)
+            .map_err(|_| Error::EnvelopeCorrupt);
         dek.fill(0);
         plaintext
     }
@@ -208,17 +221,27 @@ impl KeyRing {
     /// active KEK. Returns `env` unchanged when it already matches the
     /// active version (used by a rotation sweep).
     pub fn rewrap(&self, env: &EncryptedEnvValue) -> Result<EncryptedEnvValue> {
+        self.rewrap_with_aad(env, &[])
+    }
+
+    /// [`KeyRing::rewrap`] for an envelope bound to `aad`; the result stays
+    /// bound to it.
+    pub fn rewrap_with_aad(
+        &self,
+        env: &EncryptedEnvValue,
+        aad: &[u8],
+    ) -> Result<EncryptedEnvValue> {
         if NonZeroU32::new(env.kek_version) == Some(self.active_version()) {
             return Ok(env.clone());
         }
-        let mut plaintext = self.decrypt(env)?;
-        let out = self.encrypt(&plaintext);
+        let mut plaintext = self.decrypt_with_aad(env, aad)?;
+        let out = self.encrypt_with_aad(&plaintext, aad);
         plaintext.fill(0);
         out
     }
 }
 
-fn gcm_seal(key: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+fn gcm_seal(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     let mut nonce_bytes = [0u8; NONCE_SIZE];
     getrandom(&mut nonce_bytes)?;
@@ -228,14 +251,14 @@ fn gcm_seal(key: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
             nonce,
             Payload {
                 msg: plaintext,
-                aad: &[],
+                aad,
             },
         )
         .map_err(|_| Error::EnvelopeCorrupt)?;
     Ok((nonce_bytes.to_vec(), ciphertext))
 }
 
-fn gcm_open(key: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
+fn gcm_open(key: &[u8], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
     if nonce.len() != NONCE_SIZE {
         return Err(Error::EnvelopeCorrupt);
     }
@@ -246,7 +269,7 @@ fn gcm_open(key: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
             nonce,
             Payload {
                 msg: ciphertext,
-                aad: &[],
+                aad,
             },
         )
         .map_err(|_| Error::EnvelopeCorrupt)

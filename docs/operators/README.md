@@ -101,7 +101,7 @@ To make a node enrol again, use `POST /admin/nodes/{id}/forget`; for the order i
 
 | Variable | Component | Default | Description |
 |---|---|---|---|
-| `HELION_SECRETSTORE_KEK` | Coordinator | _(unset)_ | 32-byte KEK for envelope encryption of secret env at rest. Hex (64 chars) or base64. See [security/crypto.md § 5](../security/crypto.md#5-encrypted-env-storage-feature-30). |
+| `HELION_SECRETSTORE_KEK` | Coordinator | _(unset)_ | 32-byte KEK for envelope encryption of secret env and webhook signing secrets at rest. Hex (64 chars) or base64. See [security/crypto.md § 5](../security/crypto.md#5-encrypted-env-storage-feature-30). |
 | `HELION_SECRETSTORE_KEK_VERSION` | Coordinator | `1` | Active KEK version (1–16). |
 | `HELION_SECRETSTORE_KEK_V<N>` | Coordinator | _(unset)_ | Older KEK versions during rotation. |
 

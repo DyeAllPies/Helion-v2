@@ -64,10 +64,20 @@ changes, actor `coordinator`, no TTL) into their own files; `GET /audit` reads
 only the `audit` file.
 
 Secrets at rest: with `HELION_SECRETSTORE_KEK`, job and workflow secret env
-values and the JWT secret, root token and CA key are sealed. Without it, secret
-env values, the JWT secret and the root token are plaintext, the CA is not
-persisted and audit roots are unsigned. Webhook signing secrets are stored
-unsealed either way.
+values, webhook signing secrets, and the JWT secret, root token and CA key are
+sealed. Without it, secret env values, webhook signing secrets, the JWT secret
+and the root token are plaintext, the CA is not persisted and audit roots are
+unsigned. A webhook envelope is bound to `webhooks/{id}` as AES-GCM additional
+data; the other sealed values carry none. The webhook record's URL and topics
+are not authenticated. A plain webhook secret is sealed at the next start with
+the KEK, and a sealed record that cannot be opened stops the start. So does a
+webhook record that cannot be decoded, with or without the KEK. The rotate
+sweep rewraps webhook secrets. Sealing does not scrub the file, so freed pages
+and earlier backups may still hold the plain secret; re-register the webhook
+with a new secret where that matters. An older build does not know the sealed
+field: it signs every delivery of such a webhook with an empty key, and drops
+the sealed secret for good when it records one. The webhook sealing has not
+been run.
 
 Notes on the ML additions (features 11–19):
 

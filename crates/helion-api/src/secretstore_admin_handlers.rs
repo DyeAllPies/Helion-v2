@@ -4,15 +4,16 @@
 //! `helion_scheduler::workflow_store::WorkflowStore::rewrap_all`, ported
 //! from `internal/cluster/persistence_rotate.go` in the same issue, plus
 //! `crate::federation_enrollment::FederationClusterStore::rewrap_all` for
-//! enrolled federation cluster tokens).
+//! enrolled federation cluster tokens and
+//! `helion_webhooks::WebhookStore::rewrap_all` for webhook signing secrets).
 //!
 //! ## Route map
 //!
 //!   POST /admin/secretstore/rotate  -> runs a rewrap sweep over every
 //!                                      persisted job + workflow, every
-//!                                      enrolled federation cluster token
-//!                                      and the coordinator's sealed auth
-//!                                      records,
+//!                                      enrolled federation cluster token,
+//!                                      every webhook signing secret and the
+//!                                      coordinator's sealed auth records,
 //!                                      blocking until it completes.
 //!   GET  /admin/secretstore/status  -> read-only keyring diagnostics.
 //!
@@ -51,6 +52,8 @@ pub struct SecretStoreAdminApiState {
     /// Enrolled federation clusters, rewrapped by the sweep too. `None`
     /// when the store is not opened.
     pub federation: Option<Arc<crate::federation_enrollment::FederationClusterStore>>,
+    /// Registered webhooks, whose sealed signing secrets the sweep rewraps.
+    pub webhooks: Arc<helion_webhooks::WebhookStore>,
     pub keyring: Arc<KeyRing>,
     /// The auth store: the coordinator's own sealed records (CA key, CA
     /// ML-DSA seed, JWT secret, root token, audit signing key) are rewrapped
@@ -99,11 +102,12 @@ struct StatusResponse {
     loaded_versions: Vec<u32>,
 }
 
-/// Runs a rewrap sweep across jobs, workflows, federation cluster tokens
-/// and the coordinator's own sealed auth records (CA key, CA ML-DSA seed,
-/// JWT secret, root token, audit signing key), then audits the outcome. Any
-/// failure returns 500, so a 200 means no record is left under an older KEK
-/// and that KEK may be dropped. Mirrors `handleSecretStoreRotate` auditing *before* returning so a
+/// Runs a rewrap sweep across jobs, workflows, federation cluster tokens,
+/// webhook signing secrets and the coordinator's own sealed auth records (CA
+/// key, CA ML-DSA seed, JWT secret, root token, audit signing key), then
+/// audits the outcome. Any failure returns 500, so a 200 means no record is
+/// left under an older KEK and that KEK may be dropped. Mirrors
+/// `handleSecretStoreRotate` auditing *before* returning so a
 /// mid-sweep coordinator restart still leaves evidence rotation was
 /// triggered.
 async fn rotate(
@@ -135,12 +139,14 @@ async fn rotate(
             Some(store) => store.rewrap_all().map_err(|e| e.to_string())?,
             None => (0, 0),
         };
+        let (hook_rewrapped, hook_scanned) =
+            state.webhooks.rewrap_all().map_err(|e| e.to_string())?;
         let (auth_rewrapped, auth_scanned) =
             helion_auth::rewrap_auth_secrets(&state.auth_store, &state.keyring)
                 .map_err(|e| e.to_string())?;
         Ok((
-            jobs_rewrapped + wf_rewrapped + fed_rewrapped + auth_rewrapped,
-            jobs_scanned + wf_scanned + fed_scanned + auth_scanned,
+            jobs_rewrapped + wf_rewrapped + fed_rewrapped + hook_rewrapped + auth_rewrapped,
+            jobs_scanned + wf_scanned + fed_scanned + hook_scanned + auth_scanned,
         ))
     })();
 
@@ -255,6 +261,9 @@ mod tests {
             jobs,
             workflows,
             federation: None,
+            webhooks: Arc::new(
+                helion_webhooks::WebhookStore::open(dir.path().join("webhooks")).unwrap(),
+            ),
             keyring,
             auth_store,
             audit: None,

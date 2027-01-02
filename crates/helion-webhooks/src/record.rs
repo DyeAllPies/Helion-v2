@@ -28,6 +28,10 @@ pub struct WebhookRecord {
     pub created_by: String,
     #[prost(int64, tag = "11")]
     pub updated_at_nanos: i64,
+    /// The signing secret sealed under the secretstore keyring. When set,
+    /// `secret` is empty.
+    #[prost(message, optional, tag = "12")]
+    pub sealed_secret: Option<helion_secretstore::EncryptedEnvValue>,
 }
 
 pub(crate) fn now_nanos() -> i64 {
