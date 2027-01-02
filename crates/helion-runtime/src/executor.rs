@@ -1251,6 +1251,257 @@ mod tests {
         assert_ne!(resp.exit_code, 0, "cancelled job should have non-zero exit");
     }
 
+    /// The process group, cancel of several runs, and the output cap. No run
+    /// here has a cgroup: a real job scope would also kill what leaves the
+    /// group, and hide whether the group kill did its part.
+    #[cfg(target_os = "linux")]
+    pub(super) mod group {
+        use super::*;
+        use std::path::{Path, PathBuf};
+        use std::time::Instant;
+
+        pub(super) const GRACE_LINE: &str = "[helion: stopped reading";
+
+        /// A background child and then a long wait; prints the child's pid.
+        const BACKGROUND_THEN_WAIT: &str = "sleep 30 & echo $!";
+
+        fn no_cgroup() -> Executor {
+            Executor::with_cgroup_root("/nonexistent/helion-no-cgroup".into())
+        }
+
+        fn run(exec: &Executor, job_id: &str, timeout: i64, script: &str) -> RunResponse {
+            exec.run(RunRequest {
+                job_id: job_id.into(),
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                env: [("PATH".to_string(), "/usr/bin:/bin".to_string())]
+                    .into_iter()
+                    .collect(),
+                timeout_seconds: timeout as _,
+                limits: None,
+                working_dir: String::new(),
+                is_service: false,
+            })
+        }
+
+        /// A fresh directory for the files by which a job says it has started.
+        fn marker_dir(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("helion-grp-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir tmp");
+            dir
+        }
+
+        fn wait_for(marker: &Path) {
+            let start = Instant::now();
+            while !marker.exists() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "the job did not start"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// The pid a job printed as its first line.
+        pub(super) fn first_pid(resp: &RunResponse) -> u32 {
+            let stdout = String::from_utf8_lossy(&resp.stdout);
+            stdout
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse().ok())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no pid; exit {}, error {:?}, stdout {stdout:?}, stderr {:?}",
+                        resp.exit_code,
+                        resp.error,
+                        String::from_utf8_lossy(&resp.stderr)
+                    )
+                })
+        }
+
+        /// Gone, or a zombie, within 2 s.
+        pub(super) fn assert_dead(pid: u32) {
+            let start = Instant::now();
+            loop {
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    return;
+                };
+                // The state follows the parenthesised name.
+                let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+                if state.starts_with('Z') {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "process {pid} is still alive: {stat}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn kill_pid(pid: u32) {
+            // SAFETY: plain syscall with integer arguments.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+
+        fn assert_group_ended(resp: &RunResponse) {
+            assert_dead(first_pid(resp));
+            let stdout = String::from_utf8_lossy(&resp.stdout);
+            assert!(!stdout.contains(GRACE_LINE), "{stdout}");
+        }
+
+        #[test]
+        fn timeout_ends_a_background_child() {
+            let script = format!("{BACKGROUND_THEN_WAIT}; sleep 60");
+            let resp = run(&no_cgroup(), "grp-timeout", 1, &script);
+            assert_eq!(resp.kill_reason, "Timeout");
+            assert_group_ended(&resp);
+        }
+
+        #[test]
+        fn cancel_ends_a_background_child() {
+            let dir = marker_dir("cancel");
+            let started = dir.join("started");
+            let script = format!(
+                "{BACKGROUND_THEN_WAIT}; : > {}; sleep 60",
+                started.display()
+            );
+            let exec = no_cgroup();
+            let resp = std::thread::scope(|s| {
+                let job = s.spawn(|| run(&exec, "grp-cancel", 60, &script));
+                wait_for(&started);
+                assert!(exec.cancel("grp-cancel").ok);
+                job.join().unwrap()
+            });
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_ne!(resp.kill_reason, "Timeout");
+            assert_group_ended(&resp);
+        }
+
+        #[test]
+        fn a_child_left_after_exit_does_not_hold_the_run() {
+            let start = Instant::now();
+            let resp = run(&no_cgroup(), "grp-left", 60, BACKGROUND_THEN_WAIT);
+            let elapsed = start.elapsed();
+            assert_eq!(resp.exit_code, 0, "error {:?}", resp.error);
+            assert!(elapsed < Duration::from_secs(4), "waited {elapsed:?}");
+            assert_dead(first_pid(&resp));
+        }
+
+        #[test]
+        fn a_setsid_child_holds_the_run_only_for_the_grace() {
+            let start = Instant::now();
+            let resp = run(
+                &no_cgroup(),
+                "grp-setsid",
+                60,
+                "setsid sleep 30 & echo $!; sleep 0.3",
+            );
+            let elapsed = start.elapsed();
+            let pid = first_pid(&resp);
+            kill_pid(pid);
+            assert_eq!(resp.exit_code, 0, "error {:?}", resp.error);
+            assert!(
+                elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(15),
+                "waited {elapsed:?}"
+            );
+            let stdout = String::from_utf8_lossy(&resp.stdout);
+            assert!(stdout.contains(GRACE_LINE), "{stdout}");
+        }
+
+        #[test]
+        fn cancel_reaches_a_run_after_another_of_its_id_ended() {
+            let dir = marker_dir("outlive");
+            let started = dir.join("started");
+            let long = format!(": > {}; sleep 60", started.display());
+            let exec = no_cgroup();
+            let resp = std::thread::scope(|s| {
+                let job = s.spawn(|| run(&exec, "grp-twice", 30, &long));
+                wait_for(&started);
+                let short = s.spawn(|| run(&exec, "grp-twice", 30, "sleep 1"));
+                assert_eq!(short.join().unwrap().exit_code, 0);
+                let cancel = exec.cancel("grp-twice");
+                assert!(cancel.ok, "{}", cancel.error);
+                job.join().unwrap()
+            });
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_ne!(resp.exit_code, 0);
+            assert_ne!(resp.kill_reason, "Timeout");
+        }
+
+        #[test]
+        fn one_cancel_ends_every_live_run_of_an_id() {
+            let dir = marker_dir("both");
+            let started = [dir.join("first"), dir.join("second")];
+            let scripts = started
+                .each_ref()
+                .map(|m| format!(": > {}; sleep 60", m.display()));
+            let exec = no_cgroup();
+            let responses = std::thread::scope(|s| {
+                let jobs = scripts
+                    .each_ref()
+                    .map(|script| s.spawn(|| run(&exec, "grp-both", 20, script)));
+                started.iter().for_each(|m| wait_for(m));
+                assert!(exec.cancel("grp-both").ok);
+                jobs.map(|job| job.join().unwrap())
+            });
+            std::fs::remove_dir_all(&dir).unwrap();
+            for resp in responses {
+                assert_ne!(resp.exit_code, 0);
+                assert_ne!(resp.kill_reason, "Timeout");
+            }
+        }
+
+        fn cap_marker(dropped: usize) -> String {
+            format!(
+                "\n[helion: output cut at {OUTPUT_CAP} bytes; {dropped} more bytes were dropped]\n"
+            )
+        }
+
+        #[test]
+        fn over_the_cap_keeps_the_exit_code_and_marks_the_count() {
+            let script = format!(
+                "head -c {} /dev/zero; head -c {} /dev/zero >&2; exit 3",
+                OUTPUT_CAP + 1000,
+                OUTPUT_CAP + 7
+            );
+            let resp = run(&no_cgroup(), "grp-over", 60, &script);
+            assert_eq!(resp.exit_code, 3, "error {:?}", resp.error);
+            for (stream, dropped) in [(&resp.stdout, 1000), (&resp.stderr, 7)] {
+                let marker = cap_marker(dropped);
+                assert_eq!(stream.len(), OUTPUT_CAP + marker.len());
+                let (kept, tail) = stream.split_at(OUTPUT_CAP);
+                assert!(kept.iter().all(|&b| b == 0), "the kept bytes differ");
+                assert_eq!(String::from_utf8_lossy(tail), marker);
+            }
+        }
+
+        #[test]
+        fn output_exactly_at_the_cap_is_unmarked() {
+            let script = format!("head -c {OUTPUT_CAP} /dev/zero");
+            let resp = run(&no_cgroup(), "grp-at", 60, &script);
+            assert_eq!(resp.exit_code, 0, "error {:?}", resp.error);
+            assert_eq!(resp.stdout.len(), OUTPUT_CAP);
+        }
+
+        #[test]
+        fn only_the_stream_a_child_still_holds_is_marked() {
+            let resp = run(
+                &no_cgroup(),
+                "grp-held",
+                60,
+                "setsid sleep 30 2>/dev/null & echo $!; sleep 0.3",
+            );
+            kill_pid(first_pid(&resp));
+            let stdout = String::from_utf8_lossy(&resp.stdout);
+            assert!(stdout.contains(GRACE_LINE), "{stdout}");
+            assert_eq!(String::from_utf8_lossy(&resp.stderr), "");
+        }
+    }
+
     /// Fresh directories that no sandbox rule covers, for the caller to
     /// remove. The first is beside the test binary, under the cargo target
     /// directory. The second is under `/run`, where the runtime socket and the
@@ -1715,18 +1966,23 @@ mod tests {
             let root = fake_root("left", true);
             // No cgroup.kill: the runtime signals the listed pids itself.
             let dir = fake_scope(&root, "leftover", &["cgroup.procs", "memory.swap.max"]);
+            // `setsid` takes the leftover out of the job's process group, so
+            // only the cgroup kill can reach it.
             let script = format!(
-                "sleep 30 & echo $! > {}",
+                "setsid sleep 30 & echo $!; echo $! > {}; sleep 0.3",
                 dir.join("cgroup.procs").display()
             );
             let start = std::time::Instant::now();
             let resp = run_in(&root, "leftover", some_limits(), &script);
+            let elapsed = start.elapsed();
             assert_ran(&resp);
             assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "waited {:?} for the leftover",
-                start.elapsed()
+                elapsed < Duration::from_secs(4),
+                "waited {elapsed:?} for the leftover"
             );
+            let stdout = String::from_utf8_lossy(&resp.stdout);
+            assert!(!stdout.contains(super::group::GRACE_LINE), "{stdout}");
+            super::group::assert_dead(super::group::first_pid(&resp));
             fs::remove_dir_all(&root).unwrap();
         }
 
