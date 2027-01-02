@@ -84,7 +84,9 @@ namespace when they are absent, and never rewrites either.
   old one sealed.
 - The workflow stops when `helion-ca` exists without `helion-secrets`.
 - If the state volume is deleted, delete `helion-ca` too, or the nodes
-  trust the old CA.
+  trust the old CA. Once the next deploy has created the new `helion-ca`,
+  run `kubectl rollout restart ds/helion-node -n helion`: redeploying the
+  same tag does not restart the node pods.
 
 ### A test job
 

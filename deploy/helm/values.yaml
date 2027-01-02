@@ -82,10 +82,12 @@ coordinator:
     name: ""
     annotations: {}
 
-  # NetworkPolicy restricting ingress to the coordinator.
-  # When enabled, only pods in the listed namespace (by label selector)
-  # can reach /metrics, and only matching pods can reach the HTTP/gRPC
-  # API. Disabled by default — trust the CNI or add your own policy.
+  # NetworkPolicy restricting ingress to the coordinator. When enabled, the
+  # chart's node pods reach the gRPC port with no further setting,
+  # metricsFrom sources reach the HTTP port (which serves /metrics and the
+  # API alike) and apiFrom sources reach both ports. The policy admits nothing
+  # else; a pod's own node is always let in.
+  # Disabled by default: trust the CNI or add your own policy.
   # See AUDIT 2026-04-11-01/L1.
   networkPolicy:
     enabled: false
@@ -94,8 +96,11 @@ coordinator:
       - namespaceSelector:
           matchLabels:
             kubernetes.io/metadata.name: monitoring
-    # Namespace selector for API clients. Empty list = no API ingress
-    # from the cluster (external ingress still works via Ingress object).
+    # Other API clients. An Ingress object opens nothing here: list the
+    # ingress controller (by namespaceSelector, or by ipBlock if it uses the
+    # host network) or the load balancer's address ranges (ipBlock), or its
+    # traffic is dropped. A job on a node pod that calls the REST API needs an
+    # entry too. Kubelet probes need none: a pod's own node is always let in.
     apiFrom: []
 
 serviceMonitor:

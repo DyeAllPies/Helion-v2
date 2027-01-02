@@ -1,7 +1,8 @@
 {{- if .Values.coordinator.networkPolicy.enabled }}
 # NetworkPolicy restricting ingress to the coordinator.
-# /metrics on the HTTP port is open only to the metrics scrape sources;
-# the API ports are open only to configured client sources.
+# The chart's node pods reach the gRPC port. metricsFrom sources reach the
+# HTTP port (which serves /metrics and the API alike, since the policy cannot
+# tell paths apart); apiFrom sources reach both ports.
 # See AUDIT 2026-04-11-01/L1.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -18,6 +19,14 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    # The chart's own node pods: gRPC only, the one port the node agent uses.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "helion.node.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.coordinator.service.grpcPort }}
     # Metrics scrape ingress.
     {{- with .Values.coordinator.networkPolicy.metricsFrom }}
     - from:
