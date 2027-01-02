@@ -1842,6 +1842,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "helion-cli"
+version = "0.1.0"
+dependencies = [
+ "axum 0.8.9",
+ "axum-server",
+ "base64 0.22.1",
+ "helion-api",
+ "helion-auth",
+ "helion-persistence",
+ "helion-pqcrypto",
+ "helion-webauthn",
+ "idna",
+ "pem 3.0.6",
+ "rand 0.8.8",
+ "reqwest",
+ "rustls 0.23.45",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "helion-coordinator"
 version = "0.1.0"
 dependencies = [

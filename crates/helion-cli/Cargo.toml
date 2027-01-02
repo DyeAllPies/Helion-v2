@@ -1,0 +1,37 @@
+[package]
+name = "helion-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Command-line clients of the coordinator: helion-run and helion-issue-op-cert (replaces cmd/helion-run and cmd/helion-issue-op-cert)"
+
+[[bin]]
+name = "helion-run"
+path = "src/bin/helion-run.rs"
+
+[[bin]]
+name = "helion-issue-op-cert"
+path = "src/bin/helion-issue-op-cert.rs"
+
+[dependencies]
+helion-pqcrypto = { path = "../helion-pqcrypto" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+pem = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+url = "2"
+idna = "1"
+rand = "0.8"
+tokio = { version = "1", features = ["rt", "net", "time"] }
+
+[dev-dependencies]
+helion-api = { path = "../helion-api" }
+helion-auth = { path = "../helion-auth" }
+helion-persistence = { path = "../helion-persistence" }
+helion-webauthn = { path = "../helion-webauthn" }
+axum = "0.8"
+axum-server = { version = "0.8", features = ["tls-rustls"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

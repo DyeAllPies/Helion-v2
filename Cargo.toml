@@ -23,6 +23,7 @@ members = [
     "crates/helion-webhooks",
     "crates/helion-slurm",
     "crates/helion-coordinator",
+    "crates/helion-cli",
 ]
 resolver = "2"
 

@@ -47,8 +47,8 @@ silently weaken security below the default.
   writes `operator_cert_issued` with CN + serial + fingerprint. The Rust
   coordinator mounts the route only when `HELION_REST_CLIENT_CERT_REQUIRED`
   is `warn` or `on` (its REST listener is TLS only then).
-- **The CLI `helion-issue-op-cert`** wraps that HTTP path for operator
-  convenience.
+- **The CLI `helion-issue-op-cert`** (Rust, `crates/helion-cli`) wraps that
+  HTTP path for operator convenience.
 - **`operator_cn` stamped on audit events.** When a verified client cert
   is present, every subsequent audit event (job submits, reveal-secret,
   cert issuance itself) carries `operator_cn` alongside the JWT subject.
@@ -365,9 +365,8 @@ A shorter lifetime stays available per cert (the `ttl` argument of
 `issue_operator_cert`; `ttl_days` on the issuance request in the Go-era text
 above) for operators who want it for classical hygiene. This decision needs
 no code change. If the owner later wants a shorter default for classical
-reasons, that is a one-constant change in
-`crates/helion-pqcrypto/src/ca.rs` plus its tests, tracked as a separate
-issue.
+reasons, `HELION_OPERATOR_CERT_TTL_DAYS` on the coordinator sets it (1 to
+3650, default 90) for requests with no `ttl_days`.
 
 ### Accepted risk
 

@@ -1018,6 +1018,7 @@ async fn main() -> Result<()> {
             webauthn_tier: cfg.webauthn_tier,
             // Go's issueOpCertRate/issueOpCertBurst: 1 per 10 s, burst 3.
             limiter: Arc::new(RateLimiter::new(0.1, 3.0)),
+            default_ttl_days: cfg.operator_cert_ttl_days,
         }));
     }
 

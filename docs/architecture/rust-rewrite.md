@@ -109,12 +109,12 @@ helion/                          # workspace root (Cargo.toml [workspace])
 │   ├── helion-metrics/          # replaces internal/metrics
 │   ├── helion-proto/            # tonic-generated gRPC stubs (replaces proto/*.go)
 │   ├── helion-api/              # REST + WebSocket handlers (replaces internal/api)
+│   ├── helion-cli/              # CLI programs helion-run and helion-issue-op-cert (ports of their cmd/ programs)
 │   ├── helion-runtime/          # the existing runtime-rust/, absorbed as a workspace member
 │   └── helion-runtime-iface/    # runtime selection trait (replaces internal/runtime)
 ├── bin/
 │   ├── helion-coordinator/      # thin binary: wires crates together
-│   ├── helion-node/             # thin binary
-│   └── helion-run/              # CLI client
+│   └── helion-node/             # thin binary
 └── dashboard/                   # unchanged Angular app (see "Dashboard" below)
 ```
 

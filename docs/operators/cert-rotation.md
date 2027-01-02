@@ -15,11 +15,13 @@ for the threat model + safety properties this guide backs.
 ## Prerequisites
 
 - An admin JWT for the coordinator (`HELION_TOKEN`).
-- The coordinator's CA certificate PEM (`HELION_CA_FILE`) — needed
-  so the CLI can verify the coordinator's server cert. Export from
+- The coordinator's CA certificate PEM (`HELION_CA_FILE`). Export from
   a known-good client, or copy from the coordinator's state volume.
-- The CLI binary: `go build ./cmd/helion-issue-op-cert/` produces
-  `helion-issue-op-cert`.
+  Optional: without it the CLI uses the system trust store, which does
+  not hold the coordinator's own CA.
+- The CLI binary: `cargo build --release -p helion-cli` puts
+  `helion-issue-op-cert` in `target/release/`. It needs a Rust toolchain
+  and a C compiler, not Go.
 
 ## 1. Mint a P12 for an operator
 
@@ -41,11 +43,22 @@ Notes:
   shared-host environments. The flag appears in `ps aux` and shell
   history; a file read once is invisible to both.
 - `--ttl-days` is capped server-side at the CA's remaining life.
-  The default (90) is a sane quarterly rotation; feel free to set
-  lower for high-privilege operators.
+  Without it the coordinator uses `HELION_OPERATOR_CERT_TTL_DAYS`
+  (default 90, a sane quarterly rotation); feel free to set it lower
+  for high-privilege operators.
+- A `HELION_CA_FILE` bundle is trusted whole, and only it. Put the
+  coordinator's current CA first: only the first certificate's ML-DSA
+  key judges co-signatures, so when it has one, a co-signed server
+  certificate from another CA in the file is refused.
+- An empty `HELION_CA_FILE` is refused. One PEM block that does not
+  decode (bad base64, or BEGIN and END labels that differ) refuses the
+  whole file, where the Go program skipped it.
+- Redirects are not followed: point `HELION_COORDINATOR` at the
+  coordinator itself.
+- `--out` is left with mode 0600, an existing file included.
 - Each issuance mints a fresh serial; there is no "re-issue" path.
-  Lost P12? Mint a new one — the old serial stays valid until
-  expiry or (future) revocation lands as feature 31.
+  Lost P12? Mint a new one, and revoke the old serial: it stays
+  valid until it expires or is revoked.
 
 Sample output:
 
@@ -58,10 +71,10 @@ issued operator cert:
   not_after        2026-07-18T18:42:01.1234Z
   p12              alice.p12 (2310 bytes)
 
-This issuance was recorded in the audit log (event type:
-operator_cert_issued). Serial 180e0f20ac7b6... is revocable via a
-future CRL/OCSP endpoint (feature 31).
+This issuance was recorded in the audit log (event type: operator_cert_issued). Serial 180e0f20ac7b6... can be revoked with POST /admin/operator-certs/180e0f20ac7b6.../revoke.
 ```
+
+The times are RFC 3339 and the serial is lowercase hex.
 
 ## 2. Import the P12 into the operator's browser
 
@@ -148,11 +161,36 @@ subject.
 
 Operator certs default to a 90-day TTL. There's no auto-rotation
 today — mint a new P12 ahead of expiry and have the operator
-import it. The old cert keeps working until it expires.
+import it. The old cert keeps working until it expires, unless it
+is revoked.
 
 Full revocation (before expiry) shipped in [feature 31](https://github.com/users/DyeAllPies/projects/4 "Helion project board").
-Use `POST /admin/operator-certs/{serial}/revoke` via the CLI or
-the dashboard (feature 32).
+Use `POST /admin/operator-certs/{serial}/revoke` with curl or the
+dashboard (feature 32); neither CLI program revokes. The body is
+`{"reason": "...", "common_name": "..."}`, and `reason` is required:
+
+```sh
+curl --cacert "$HELION_CA_FILE" \
+     -H "Authorization: Bearer $HELION_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"reason": "laptop lost", "common_name": "alice@ops"}' \
+     "$HELION_COORDINATOR/admin/operator-certs/<serial>/revoke"
+```
+
+With `HELION_REST_CLIENT_CERT_REQUIRED=on`, curl also needs an
+operator certificate. curl does not prompt for a P12 password (seen
+with 8.5.0), so hand it over on stdin, not the command line: pipe this
+into the same command with `-K - --cert-type P12` added.
+
+```sh
+printf 'cert = "admin.p12:%s"\n' "$(cat admin.p12.pass)"
+```
+
+A backslash or double quote in the password must be escaped there with a
+backslash (`\\`, `\"`).
+
+A revoked cert is refused with 401 when the tier is `on`, and treated
+as no cert at all in `warn`.
 
 ## 5a. Dashboard issuance flow (feature 32)
 
@@ -237,12 +275,11 @@ From the same **Operator Certs** page:
 
 ## 6. Known limitations
 
-- **CA is regenerated on coordinator restart.** This is a
-  pre-feature-27 limitation. Until the CA is persisted (related
-  to [feature 30](https://github.com/users/DyeAllPies/projects/4 "Helion project board")),
-  every coordinator restart invalidates all issued operator AND
-  node certs. In a production multi-operator deployment this is
-  disruptive; for single-operator demos it's a non-issue.
+- **Without `HELION_SECRETSTORE_KEK` the CA is regenerated on
+  coordinator restart**, which invalidates all issued operator AND
+  node certs (see [upgrade-rust-images.md](upgrade-rust-images.md)).
+  In a production multi-operator deployment this is disruptive; set
+  the KEK there.
 - **Compromised browser process.** A malicious extension or code
   running inside the operator's browser can use the imported cert
   directly. Hardware-bound keys (WebAuthn / YubiKey) mitigate this;

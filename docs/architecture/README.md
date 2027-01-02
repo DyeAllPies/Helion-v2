@@ -29,6 +29,7 @@ helion-v2/
 │   ├── helion-node/            # Node agent binary
 │   ├── helion-run/             # CLI client (submits jobs)
 │   └── helion-issue-op-cert/   # Operator-cert issuance CLI
+├── crates/helion-cli/          # Rust helion-run and helion-issue-op-cert
 ├── internal/
 │   ├── analytics/              # PostgreSQL sink + /api/analytics/* handlers
 │   ├── api/                    # REST + WebSocket handlers

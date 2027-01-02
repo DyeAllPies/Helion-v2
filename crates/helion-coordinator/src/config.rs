@@ -17,6 +17,9 @@ const DEFAULT_AUDIT_TTL: Duration = Duration::from_secs(90 * 86_400);
 const MAX_RETENTION_DAYS: u64 = 36_500;
 /// Upper bound for `HELION_NODE_CERT_TTL_HOURS` (ten years).
 const MAX_NODE_CERT_TTL_HOURS: u64 = 87_600;
+/// Upper bound for `HELION_OPERATOR_CERT_TTL_DAYS`, the most a request may ask
+/// for too.
+const MAX_OPERATOR_CERT_TTL_DAYS: i64 = 3650;
 
 /// Coordinator startup configuration, read once from the process
 /// environment. Fields not yet wired by this binary (groups, secret
@@ -99,6 +102,9 @@ pub struct Config {
     /// `HELION_NODE_CERT_TTL_HOURS`: lifetime of the certificates the CA
     /// issues after startup.
     pub node_cert_ttl: Duration,
+    /// `HELION_OPERATOR_CERT_TTL_DAYS`: lifetime of an operator certificate
+    /// whose request names none.
+    pub operator_cert_ttl_days: i64,
 }
 
 pub struct WebauthnConfig {
@@ -242,6 +248,21 @@ fn node_cert_ttl_from_env() -> anyhow::Result<Duration> {
         },
     };
     Ok(Duration::from_secs(hours * 3600))
+}
+
+/// Parses `HELION_OPERATOR_CERT_TTL_DAYS`. A bad value stops startup: falling
+/// back to the default could issue longer-lived certificates than asked for.
+fn parse_operator_cert_ttl_days(raw: Option<String>) -> anyhow::Result<i64> {
+    const KEY: &str = "HELION_OPERATOR_CERT_TTL_DAYS";
+    let Some(raw) = raw.filter(|v| !v.is_empty()) else {
+        return Ok(helion_pqcrypto::ca::DEFAULT_OPERATOR_TTL_DAYS);
+    };
+    match raw.parse::<i64>() {
+        Ok(n) if (1..=MAX_OPERATOR_CERT_TTL_DAYS).contains(&n) => Ok(n),
+        _ => anyhow::bail!(
+            "invalid value for {KEY}: {raw:?} (an integer of days from 1 to {MAX_OPERATOR_CERT_TTL_DAYS})"
+        ),
+    }
 }
 
 /// Parses `HELION_NODE_PINS`: `nodeID1:sha256hex,nodeID2:sha256hex,...`.
@@ -392,6 +413,8 @@ impl Config {
 
         let audit_ttl = audit_ttl_from_env()?;
         let node_cert_ttl = node_cert_ttl_from_env()?;
+        let operator_cert_ttl_days =
+            parse_operator_cert_ttl_days(env_value("HELION_OPERATOR_CERT_TTL_DAYS")?)?;
         let env_denylist_exceptions = match env_value("HELION_ENV_DENYLIST_EXCEPTIONS")? {
             Some(raw) => helion_api::parse_env_denylist_exceptions(&raw)
                 .map_err(|err| anyhow::anyhow!("HELION_ENV_DENYLIST_EXCEPTIONS: {err}"))?,
@@ -426,6 +449,7 @@ impl Config {
             audit_ttl,
             env_denylist_exceptions,
             node_cert_ttl,
+            operator_cert_ttl_days,
         })
     }
 }
@@ -514,6 +538,23 @@ mod tests {
         CONFIG_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn operator_cert_ttl_days_parses_and_refuses() {
+        let parse = |v: Option<&str>| parse_operator_cert_ttl_days(v.map(str::to_string));
+        for (raw, want) in [
+            (None, 90),
+            (Some(""), 90),
+            (Some("1"), 1),
+            (Some("3650"), 3650),
+        ] {
+            assert_eq!(parse(raw).unwrap(), want, "{raw:?}");
+        }
+        for raw in ["0", "3651", "x", "-1"] {
+            let err = parse(Some(raw)).unwrap_err().to_string();
+            assert!(err.contains("HELION_OPERATOR_CERT_TTL_DAYS"), "{err}");
+        }
     }
 
     #[test]

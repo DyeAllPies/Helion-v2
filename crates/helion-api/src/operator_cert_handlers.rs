@@ -34,7 +34,6 @@ use crate::rate_limit::RateLimiter;
 const MAX_BODY_BYTES: usize = 4 * 1024;
 const MAX_COMMON_NAME_BYTES: usize = 256;
 const MIN_P12_PASSWORD_BYTES: usize = 8;
-const DEFAULT_TTL_DAYS: i64 = 90;
 const MAX_TTL_DAYS: i64 = 3650;
 
 #[derive(Clone)]
@@ -46,6 +45,9 @@ pub struct OperatorCertApiState {
     pub webauthn_tier: helion_webauthn::Tier,
     /// Keyed on the token's subject.
     pub limiter: Arc<RateLimiter>,
+    /// Lifetime in days of a certificate whose request names none
+    /// (`HELION_OPERATOR_CERT_TTL_DAYS`).
+    pub default_ttl_days: i64,
 }
 
 impl FromRef<OperatorCertApiState> for AuthState {
@@ -215,7 +217,7 @@ async fn issue_operator_cert(
     let ttl_days = if req.ttl_days > 0 {
         req.ttl_days
     } else {
-        DEFAULT_TTL_DAYS
+        state.default_ttl_days
     };
     let built = state
         .ca
@@ -313,6 +315,10 @@ mod tests {
 
     impl Harness {
         async fn new(limiter: RateLimiter) -> Self {
+            Self::with_default_ttl(limiter, 90).await
+        }
+
+        async fn with_default_ttl(limiter: RateLimiter, default_ttl_days: i64) -> Self {
             let dir = tempdir().unwrap();
             let auth_store =
                 Arc::new(helion_persistence::Store::open(dir.path().join("auth")).unwrap());
@@ -329,6 +335,7 @@ mod tests {
                 audit: Some(Arc::clone(&audit)),
                 webauthn_tier: helion_webauthn::Tier::Off,
                 limiter: Arc::new(limiter),
+                default_ttl_days,
             };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -484,6 +491,25 @@ mod tests {
         let lifetime = time("not_after") - time("not_before");
         assert!(lifetime <= TimeDuration::days(730), "{lifetime:?}");
         assert!(lifetime > TimeDuration::days(729), "{lifetime:?}");
+    }
+
+    #[tokio::test]
+    async fn default_ttl_days_applies_when_ttl_is_absent() {
+        let h = Harness::with_default_ttl(RateLimiter::new(1000.0, 1000.0), 7).await;
+        let absent = serde_json::json!({ "common_name": "ops", "p12_password": PASSWORD });
+        for (body, days) in [(absent.to_string(), 7), (request("ops", 30, PASSWORD), 30)] {
+            let (status, reply) = h.post("admin", body).await;
+            assert_eq!(status, 200);
+            let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            let time = |field: &str| {
+                OffsetDateTime::parse(reply[field].as_str().unwrap(), &Rfc3339).unwrap()
+            };
+            let lifetime = time("not_after") - time("not_before");
+            assert!(
+                (lifetime - TimeDuration::days(days)).abs() < TimeDuration::minutes(5),
+                "want {days} days, got {lifetime:?}"
+            );
+        }
     }
 
     #[tokio::test]

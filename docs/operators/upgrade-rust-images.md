@@ -89,6 +89,35 @@
 - `HELION_ENV_DENYLIST_EXCEPTIONS` is honoured; a malformed rule stops startup.
 - `HELION_CA_CERT_TTL_DAYS` set to a non-empty value other than `730` stops
   startup; the CA lasts 730 days.
+- `HELION_OPERATOR_CERT_TTL_DAYS` is read (1 to 3650, default 90; else startup
+  stops) and applies to a request with no `ttl_days`. The Go REST route did not
+  read it (90 days fixed).
+
+## CLI programs
+
+`helion-run` and `helion-issue-op-cert` are also built from `crates/helion-cli`
+(`cargo build --release -p helion-cli`). What differs from the Go programs:
+
+- `helion-run` reads `HELION_CA_FILE` for an `https` URL.
+- A `HELION_CA_FILE` with no usable certificate, an empty one included, is
+  refused. In a bundle, the ML-DSA key of the first certificate judges
+  co-signatures.
+- One PEM block in `HELION_CA_FILE` that does not decode (bad base64, or BEGIN
+  and END labels that differ) refuses the whole file; the Go program skipped
+  it.
+- `helion-run` takes its proxy from `HTTP_PROXY` or `HTTPS_PROXY`, by the URL's
+  scheme, and from `NO_PROXY`, never from `ALL_PROXY`. Unlike the Go program,
+  a SOCKS proxy or a value that is not an `http` or `https` URL is an error.
+  `NO_PROXY` is matched as the Go program matches it, except that the
+  coordinator's host is tried both as written and in its normal form: with
+  `http://127.1`, which counts as the local host, no proxy is used. With
+  `HELION_CA_FILE` set, an `https` proxy's own certificate is checked against
+  that file too, so the connection is refused unless the file holds its CA.
+- Redirects are not followed.
+- A P12 written over a wider-mode file is tightened to 0600.
+- With `HELION_PQC_REQUIRED=1`, the URL must be `https`, `HELION_CA_FILE` must
+  be set and name a CA with an ML-DSA key, and `--insecure-skip-verify` is
+  refused.
 
 ## Kubernetes
 
