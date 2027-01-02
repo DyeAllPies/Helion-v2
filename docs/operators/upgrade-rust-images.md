@@ -113,6 +113,8 @@
   `http://127.1`, which counts as the local host, no proxy is used. With
   `HELION_CA_FILE` set, an `https` proxy's own certificate is checked against
   that file too, so the connection is refused unless the file holds its CA.
+- `helion-run` offers TLS 1.3 only, to the coordinator and to an `https` proxy.
+  One that speaks only TLS 1.2 is refused.
 - Redirects are not followed.
 - A P12 written over a wider-mode file is tightened to 0600.
 - With `HELION_PQC_REQUIRED=1`, the URL must be `https`, `HELION_CA_FILE` must
