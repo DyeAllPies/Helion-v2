@@ -110,6 +110,13 @@ impl EventBus {
         }
     }
 
+    /// Number of subscriptions ever made on this bus, ended ones included.
+    /// Unlike [`EventBus::subscriber_count`] it never goes down, so it also
+    /// shows a subscription that was dropped at once.
+    pub fn subscriptions_made(&self) -> u64 {
+        self.0.next_id.load(Ordering::Relaxed)
+    }
+
     /// Number of active subscribers.
     pub fn subscriber_count(&self) -> usize {
         self.0
@@ -168,6 +175,17 @@ mod tests {
 
         let event = sub.recv().await.expect("expected an event");
         assert_eq!(event.topic, "job.completed");
+    }
+
+    #[test]
+    fn subscriptions_made_survives_a_drop() {
+        let bus = EventBus::new(0);
+        assert_eq!(bus.subscriptions_made(), 0);
+
+        drop(bus.subscribe(["job.*"]));
+
+        assert_eq!(bus.subscriber_count(), 0);
+        assert_eq!(bus.subscriptions_made(), 1);
     }
 
     #[tokio::test]

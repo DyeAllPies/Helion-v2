@@ -886,6 +886,21 @@ mod tests {
         next_frame(ws).await.into_text().unwrap()
     }
 
+    async fn send_subscribe(ws: &mut Client) {
+        ws.send(TMessage::Text(json!({"subscribe": ["*"]}).to_string()))
+            .await
+            .unwrap();
+    }
+
+    /// Fails as soon as anything has subscribed to `bus`, watching for about
+    /// 200 ms. A subscription dropped at once still counts.
+    async fn assert_stays_unsubscribed(bus: &EventBus, context: &str) {
+        for _ in 0..20 {
+            assert_eq!(bus.subscriptions_made(), 0, "{context}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn event_stream_refuses_non_admin_roles() {
         let dir = tempfile::tempdir().unwrap();
@@ -899,6 +914,8 @@ mod tests {
                 .generate_token("caller", role, Duration::from_secs(60))
                 .unwrap();
             let mut ws = dial_events(addr, &token).await;
+            // Sent before any read, so it is waiting if the handler goes on.
+            send_subscribe(&mut ws).await;
 
             let body: serde_json::Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
             assert_eq!(body["type"], "auth_error", "{role}");
@@ -909,9 +926,7 @@ mod tests {
             };
             assert_eq!(u16::from(frame.code), 4003, "{role}");
 
-            let _ = ws
-                .send(TMessage::Text(json!({"subscribe": ["*"]}).to_string()))
-                .await;
+            assert_stays_unsubscribed(&bus, role).await;
             bus.publish(helion_events::Event::new(
                 "job.completed",
                 json!({"job_id": "1"}),
@@ -971,11 +986,14 @@ mod tests {
         let token = tokens
             .generate_token("root", "admin", Duration::from_secs(60))
             .unwrap();
-        let mut state = events_state(jobs, tokens, EventBus::new(0));
+        let bus = EventBus::new(0);
+        let mut state = events_state(jobs, tokens, bus.clone());
         state.webauthn_tier = helion_webauthn::Tier::On;
         let addr = spawn(state).await;
 
         let mut ws = dial_events(addr, &token).await;
+        // Sent before any read, so it is waiting if the handler goes on.
+        send_subscribe(&mut ws).await;
         let body: serde_json::Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
         assert_eq!(body["type"], "auth_error");
         assert_eq!(body["message"], "WebAuthn-backed JWT required");
@@ -983,6 +1001,18 @@ mod tests {
             panic!("expected a close frame with a code");
         };
         assert_eq!(u16::from(frame.code), 4001);
+
+        assert_stays_unsubscribed(&bus, "webauthn").await;
+        bus.publish(helion_events::Event::new(
+            "job.completed",
+            json!({"job_id": "1"}),
+        ));
+        let after = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+        assert!(
+            !matches!(after, Ok(Some(Ok(TMessage::Text(_))))),
+            "{after:?}"
+        );
+        assert_eq!(bus.subscriber_count(), 0);
     }
 
     #[tokio::test]
