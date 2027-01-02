@@ -204,7 +204,7 @@ and `Referer` headers.
 
 | Path | Purpose |
 |---|---|
-| `GET /ws/jobs/{id}/logs` | Not implemented: after auth it sends an error and closes. Read logs with `GET /jobs/{id}/logs` |
+| `GET /ws/jobs/{id}/logs` | Not implemented: after auth it sends an error and closes. The Rust coordinator does not look the job up, so a caller gets the same answer for an existing and a missing id, whatever token it sends; the Go one answers a missing id with `404` before auth. Read logs with `GET /jobs/{id}/logs` |
 | `GET /ws/metrics` | Cluster metrics snapshot every 5 s |
 | `GET /ws/events` | Event stream (client subscribes with topic patterns). Admin only: any other role gets `auth_error`, then close code 4003. `job.log` events carry job output; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that) |
 

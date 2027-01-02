@@ -37,7 +37,7 @@
 //! `wsAuthenticateConn` never reads `RequiredCN`, so this is stricter than Go.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRef, Path, State};
+use axum::extract::{FromRef, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -251,16 +251,15 @@ fn text_json(value: serde_json::Value) -> Message {
     Message::Text(value.to_string().into())
 }
 
+/// Does not look the job up, so it tells no caller which job ids exist. An
+/// implementation that streams output must authenticate first, then answer a
+/// missing job and one the caller may not read ([`Action::Read`] on the job
+/// resource) identically.
 async fn handle_job_log_stream(
     State(state): State<WsApiState>,
-    Path(job_id): Path<String>,
     MaybeVerifiedPeerCert(peer_cert): MaybeVerifiedPeerCert,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
-    if state.jobs.get(&job_id).is_err() {
-        return (StatusCode::NOT_FOUND, "job not found").into_response();
-    }
-
     ws.on_upgrade(move |mut socket| async move {
         if authenticate(&mut socket, &state.auth, peer_cert.as_ref())
             .await
@@ -597,33 +596,6 @@ mod tests {
             .into_text()
             .unwrap()
             .contains("auth_ok"));
-    }
-
-    #[tokio::test]
-    async fn job_log_stream_404_for_missing_job() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_jdir, jobs) = open_store();
-        let tokens = token_manager(dir.path());
-        let state = WsApiState {
-            jobs,
-            auth: AuthState {
-                tokens,
-                groups: None,
-            },
-            event_bus: None,
-            registry: None,
-            audit: None,
-            webauthn_tier: helion_webauthn::Tier::Off,
-        };
-        let addr = spawn(state).await;
-
-        let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/jobs/missing/logs"))
-            .await
-            .unwrap_err();
-        let tokio_tungstenite::tungstenite::Error::Http(resp) = err else {
-            panic!("expected an HTTP handshake rejection, got {err:?}");
-        };
-        assert_eq!(resp.status(), 404);
     }
 
     #[tokio::test]
