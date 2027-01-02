@@ -2089,6 +2089,25 @@ mod tests {
         serde_json::json!({ "id": id, "command": "echo" })
     }
 
+    #[test]
+    fn parse_dry_run_reads_each_spelling() {
+        let parse = |v: Option<&str>| {
+            parse_dry_run(&SubmitQuery {
+                dry_run: v.map(String::from),
+            })
+        };
+        for v in ["1", "true", "yes", "TRUE", "Yes"] {
+            assert_eq!(parse(Some(v)), Ok(true), "{v:?}");
+        }
+        for v in ["0", "false", "no", "No", ""] {
+            assert_eq!(parse(Some(v)), Ok(false), "{v:?}");
+        }
+        assert_eq!(parse(None), Ok(false), "absent");
+        for v in ["maybe", "2"] {
+            assert!(parse(Some(v)).is_err(), "{v:?}");
+        }
+    }
+
     #[tokio::test]
     async fn submit_and_get_round_trips() {
         let (_dir, state, tokens) = open_state();

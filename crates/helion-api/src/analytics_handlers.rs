@@ -2667,6 +2667,31 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn job_log_and_federation_routes_require_webauthn_when_tier_is_on() {
+        const PATHS: [&str; 9] = [
+            "/api/analytics/job-logs",
+            "/api/analytics/federation-export",
+            "/api/analytics/federation-aggregate",
+            "/api/analytics/federation-clusters",
+            "/api/analytics/federation/throughput",
+            "/api/analytics/federation/queue-wait",
+            "/api/analytics/federation/node-reliability",
+            "/api/analytics/federation/retry-effectiveness",
+            "/api/analytics/federation/workflow-outcomes",
+        ];
+        assert_eq!(PATHS.len(), 9);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, tokens, _audit) = gate_state(dir.path());
+        let app = router(state.with_webauthn_tier(helion_webauthn::Tier::On));
+
+        for path in PATHS {
+            let response = get_as(app.clone(), &tokens, "admin", path).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+
     #[test]
     fn bucket_from_query_falls_back_to_default_on_unknown() {
         assert!(matches!(

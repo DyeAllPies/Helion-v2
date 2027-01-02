@@ -670,6 +670,65 @@ mod tests {
         assert!(matches!(close, TMessage::Close(_)));
     }
 
+    /// What a caller of the job-log route sees for `id`: the upgrade status,
+    /// then every frame up to and including the close frame.
+    async fn job_log_transcript(addr: std::net::SocketAddr, id: &str, token: &str) -> Vec<String> {
+        let url = format!("ws://{addr}/ws/jobs/{id}/logs");
+        let (mut ws, response) = match tokio_tungstenite::connect_async(url).await {
+            Ok(connected) => connected,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                return vec![format!("status {}", response.status())];
+            }
+            Err(err) => panic!("{id}: {err:?}"),
+        };
+        let mut seen = vec![format!("status {}", response.status())];
+        ws.send(TMessage::Text(
+            json!({"type": "auth", "token": token}).to_string(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            let frame = next_frame(&mut ws).await;
+            seen.push(format!("{frame:?}"));
+            if frame.is_close() {
+                return seen;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn job_log_stream_answers_existing_and_missing_jobs_alike() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_jdir, jobs) = open_store();
+        jobs.submit("job-1").unwrap();
+        assert!(jobs.get("no-such-job").is_err());
+        let tokens = token_manager(dir.path());
+        let valid = tokens
+            .generate_token("user-1", "user", Duration::from_secs(60))
+            .unwrap();
+        let addr = spawn(WsApiState {
+            jobs,
+            auth: AuthState {
+                tokens,
+                groups: None,
+            },
+            event_bus: None,
+            registry: None,
+            audit: None,
+            webauthn_tier: helion_webauthn::Tier::Off,
+        })
+        .await;
+
+        for (token, frames) in [(valid.as_str(), 3), ("garbage", 2)] {
+            let existing = job_log_transcript(addr, "job-1", token).await;
+            let missing = job_log_transcript(addr, "no-such-job", token).await;
+            // The upgrade status plus the frames, so the two cannot match by
+            // both being refused before the handshake.
+            assert_eq!(existing.len(), 1 + frames, "{existing:?}");
+            assert_eq!(existing, missing);
+        }
+    }
+
     #[tokio::test]
     async fn event_stream_501_without_bus() {
         let dir = tempfile::tempdir().unwrap();
