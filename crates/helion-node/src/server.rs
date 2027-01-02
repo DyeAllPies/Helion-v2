@@ -1391,19 +1391,45 @@ mod tests {
             .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
     }
 
-    /// A fake runtime that holds its one run until told how to end it:
-    /// `true` answers with success and some stdout, `false` hangs up.
+    /// A fake runtime that holds its one run until told how to end it.
     #[cfg(unix)]
-    struct HoldingRuntime {
+    struct HoldingRuntime<T = bool> {
         path: std::path::PathBuf,
         started: tokio::sync::oneshot::Receiver<RunRequest>,
-        release: tokio::sync::oneshot::Sender<bool>,
+        release: tokio::sync::oneshot::Sender<T>,
     }
 
-    /// The listener is gone once `started` resolves, so any later run on
-    /// this socket fails to connect.
+    /// `true` answers with success and some stdout, `false` hangs up.
     #[cfg(unix)]
     fn holding_runtime() -> HoldingRuntime {
+        let HoldingRuntime {
+            path,
+            started,
+            release: answer,
+        } = answering_runtime();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            if release_rx.await.unwrap_or(false) {
+                let _ = answer.send(RunResponse {
+                    stdout: b"done".to_vec(),
+                    ..Default::default()
+                });
+            }
+        });
+
+        HoldingRuntime {
+            path,
+            started,
+            release,
+        }
+    }
+
+    /// Answers with the released response, under the request's job id; a
+    /// dropped `release` hangs up. The listener is gone once `started`
+    /// resolves, so any later run on this socket fails to connect.
+    #[cfg(unix)]
+    fn answering_runtime() -> HoldingRuntime<RunResponse> {
         use prost::Message;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
@@ -1412,7 +1438,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let (started_tx, started) = tokio::sync::oneshot::channel();
-        let (release, release_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel::<RunResponse>();
 
         tokio::spawn(async move {
             let (mut stream, _) = within("a runtime connection", listener.accept())
@@ -1432,15 +1458,10 @@ mod tests {
             let job_id = req.job_id.clone();
             let _ = started_tx.send(req);
 
-            if !within("the release", release_rx).await.unwrap_or(false) {
+            let Ok(response) = within("the release", release_rx).await else {
                 return;
-            }
-            let body = RunResponse {
-                job_id,
-                stdout: b"done".to_vec(),
-                ..Default::default()
-            }
-            .encode_to_vec();
+            };
+            let body = RunResponse { job_id, ..response }.encode_to_vec();
             let mut out_hdr = [0u8; 8];
             out_hdr[0..4].copy_from_slice(&2u32.to_be_bytes()); // MSG_RUN_RESPONSE
             out_hdr[4..8].copy_from_slice(&(body.len() as u32).to_be_bytes());
@@ -1965,5 +1986,216 @@ mod tests {
             health_initial_ms: 60_000,
         }))
         .await;
+    }
+
+    /// Runs a job that declares one output and ends as `response` says, the
+    /// output written first if `write_output`. Returns the one report and the
+    /// artifact store's directory.
+    #[cfg(unix)]
+    async fn report_of_a_run(
+        service: Option<ServiceSpec>,
+        response: RunResponse,
+        write_output: bool,
+    ) -> (JobResult, tempfile::TempDir) {
+        use crate::staging::Stager;
+        use helion_artifacts::LocalStore;
+
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(artifacts_dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let stager = Stager::new(Arc::new(store), work_dir.path().to_path_buf(), false);
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let runtime = answering_runtime();
+        let server = Server::new(runtime.path.to_string_lossy().into_owned(), "node-1")
+            .with_stager(stager)
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            outputs: vec![helion_proto::ArtifactBinding {
+                name: "MODEL".into(),
+                uri: String::new(),
+                local_path: "out.txt".into(),
+                sha256: String::new(),
+            }],
+            service,
+            ..Default::default()
+        };
+
+        let first = tokio::spawn({
+            let server = server.clone();
+            async move { server.dispatch(Request::new(req)).await }
+        });
+        let run = within("the run to start", runtime.started).await.unwrap();
+        if write_output {
+            let workdir = std::path::Path::new(&run.working_dir);
+            std::fs::write(workdir.join("out.txt"), b"weights").unwrap();
+        }
+        runtime.release.send(response).unwrap();
+        within("the first ack", first).await.unwrap().unwrap();
+        within("the result", async {
+            while coordinator.results.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let _ = std::fs::remove_file(&runtime.path);
+
+        let results = coordinator.results.lock().unwrap();
+        assert_eq!(results.len(), 1);
+        (results[0].clone(), artifacts_dir)
+    }
+
+    /// A run that exits non-zero keeps its exit code in the report, and its
+    /// unwritten output is not looked for.
+    #[cfg(unix)]
+    async fn failed_run_keeps_its_exit_code(service: Option<ServiceSpec>) {
+        let response = RunResponse {
+            exit_code: 3,
+            ..Default::default()
+        };
+        let (report, _artifacts_dir) = report_of_a_run(service, response, false).await;
+
+        assert_eq!(report.error, "");
+        assert_eq!(report.exit_code, 3);
+        assert!(!report.success);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_batch_run_keeps_its_exit_code() {
+        failed_run_keeps_its_exit_code(None).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_service_run_keeps_its_exit_code() {
+        failed_run_keeps_its_exit_code(Some(ServiceSpec {
+            port: 8080,
+            health_path: "/healthz".into(),
+            health_initial_ms: 60_000,
+        }))
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn killed_run_that_exits_zero_uploads_nothing() {
+        let response = RunResponse {
+            exit_code: 0,
+            kill_reason: "OOMKilled".into(),
+            ..Default::default()
+        };
+        let (report, artifacts_dir) = report_of_a_run(None, response, true).await;
+
+        assert!(std::fs::read_dir(artifacts_dir.path())
+            .unwrap()
+            .next()
+            .is_none());
+        assert!(report.outputs.is_empty());
+        assert!(!report.success);
+        assert_eq!(report.error, "OOMKilled");
+    }
+
+    /// A store whose `get` signals `entered`, then waits for `release`.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct HeldStore {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl helion_artifacts::Store for HeldStore {
+        async fn put(
+            &self,
+            _key: &str,
+            _reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            _size: Option<u64>,
+        ) -> helion_artifacts::store::Result<helion_artifacts::Uri> {
+            unimplemented!()
+        }
+
+        async fn get(
+            &self,
+            _uri: &helion_artifacts::Uri,
+        ) -> helion_artifacts::store::Result<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>>
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Box::pin(std::io::Cursor::new(b"data".to_vec())))
+        }
+
+        async fn stat(
+            &self,
+            _uri: &helion_artifacts::Uri,
+        ) -> helion_artifacts::store::Result<helion_artifacts::store::Metadata> {
+            unimplemented!()
+        }
+
+        async fn delete(
+            &self,
+            _uri: &helion_artifacts::Uri,
+        ) -> helion_artifacts::store::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn job_cancelled_while_staging_never_reaches_the_runtime() {
+        use crate::staging::Stager;
+
+        let work_dir = tempfile::tempdir().unwrap();
+        let store = HeldStore::default();
+        let (entered, release) = (store.entered.clone(), store.release.clone());
+        let stager = Stager::new(Arc::new(store), work_dir.path().to_path_buf(), false);
+        let (addr, coordinator) = spawn_recording_coordinator().await;
+        let server = Server::new("/nonexistent.sock", "node-1")
+            .with_stager(stager)
+            .with_coordinator(&addr.to_string())
+            .unwrap();
+        let req = DispatchRequest {
+            job_id: "j1".into(),
+            command: "/bin/echo".into(),
+            inputs: vec![helion_proto::ArtifactBinding {
+                name: "DATA".into(),
+                uri: "file:///held".into(),
+                local_path: "in/data".into(),
+                sha256: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let first = tokio::spawn({
+            let server = server.clone();
+            async move { server.dispatch(Request::new(req)).await }
+        });
+        within("the input download", entered.notified()).await;
+        let cancel = PbCancelRequest {
+            job_id: "j1".into(),
+            ..Default::default()
+        };
+        let cancelled = within("the cancel ack", server.cancel(Request::new(cancel)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(cancelled.ok);
+
+        release.notify_one();
+        let ack = within("the first ack", first)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(ack.error, "cancelled before start");
+        let results = coordinator.results.lock().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].error, "cancelled before start");
     }
 }

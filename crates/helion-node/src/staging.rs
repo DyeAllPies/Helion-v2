@@ -1729,4 +1729,23 @@ mod tests {
         assert!(!follows_default);
         assert!(given.follow_link);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn work_root_and_job_folder_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_artifacts_dir, _work_dir, fixture_stager) = fixture().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let root = parent.join("root");
+        let stager = Stager::new(fixture_stager.store.clone(), root.clone(), false);
+
+        let prepared = stager.prepare("job-mode", "", &[], &[]).await.unwrap();
+
+        for dir in [&parent, &root, &prepared.working_dir] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
+    }
 }
