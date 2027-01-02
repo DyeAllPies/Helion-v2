@@ -3809,4 +3809,405 @@ mod tests {
 
         assert_eq!(jobs.get("j1").unwrap().status(), JobStatus::Completed);
     }
+
+    // ── in-flight cap and Lost slots (#60) ──────────────────────────
+
+    type SubmitHook = Box<dyn Fn(&JobRecord) + Send + Sync>;
+
+    /// Records every submit and cancel, and answers every poll with `answer`.
+    struct SlotBackend {
+        submitted: Mutex<Vec<JobRecord>>,
+        cancelled: Mutex<Vec<String>>,
+        answer: Mutex<Result<BackendStatus, String>>,
+        /// Runs inside `submit`, before it returns the handle.
+        on_submit: Option<SubmitHook>,
+    }
+
+    impl SlotBackend {
+        fn new(on_submit: Option<SubmitHook>) -> Arc<Self> {
+            Arc::new(Self {
+                submitted: Mutex::new(Vec::new()),
+                cancelled: Mutex::new(Vec::new()),
+                answer: Mutex::new(Ok(BackendStatus::Running)),
+                on_submit,
+            })
+        }
+
+        fn submits(&self) -> usize {
+            self.submitted.lock().unwrap().len()
+        }
+    }
+
+    impl helion_scheduler::backend::ComputeBackend for SlotBackend {
+        fn submit(&self, job: &JobRecord) -> Result<String, String> {
+            self.submitted.lock().unwrap().push(job.clone());
+            if let Some(hook) = &self.on_submit {
+                hook(job);
+            }
+            Ok("h1".to_string())
+        }
+        fn poll(&self, _handle: &str) -> Result<BackendStatus, String> {
+            self.answer.lock().unwrap().clone()
+        }
+        fn cancel(&self, handle: &str) -> Result<(), String> {
+            self.cancelled.lock().unwrap().push(handle.to_string());
+            Ok(())
+        }
+    }
+
+    /// A loop over backend `fake`, which takes at most `cap` jobs at once.
+    fn capped_loop(jobs: &Arc<JobStore>, backend: &Arc<SlotBackend>, cap: usize) -> DispatchLoop {
+        let mut backends = BackendRegistry::new();
+        backends.register_with_cap("fake", backend.clone(), cap);
+        let source = Arc::new(FakeSource { nodes: vec![] });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        DispatchLoop::new(
+            Arc::clone(jobs),
+            scheduler,
+            Arc::new(RecordingDispatcher::default()) as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        )
+        .with_backends(Arc::new(backends))
+    }
+
+    /// The ids of `ids` that are still `Pending`.
+    fn still_pending<'a>(jobs: &JobStore, ids: &[&'a str]) -> Vec<&'a str> {
+        ids.iter()
+            .copied()
+            .filter(|id| status_of(jobs, id) == JobStatus::Pending)
+            .collect()
+    }
+
+    fn slot_released(jobs: &JobStore, id: &str) -> bool {
+        jobs.get(id).unwrap().backend_slot_released
+    }
+
+    #[tokio::test]
+    async fn capped_backend_takes_the_next_job_only_after_one_ends() {
+        let jobs = new_store();
+        let ids = ["a", "b", "c"];
+        for id in ids {
+            submit_backend_job(&jobs, id, vec![], vec![]);
+        }
+        let backend = SlotBackend::new(None);
+        let loop_ = capped_loop(&jobs, &backend, 2);
+
+        loop_.dispatch_pending().await;
+        let waiting = still_pending(&jobs, &ids);
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        wait_until("two handles", || {
+            ids.iter()
+                .filter(|id| !jobs.get(id).unwrap().backend_handle.is_empty())
+                .count()
+                == 2
+        })
+        .await;
+        loop_.dispatch_pending().await;
+        assert_eq!(still_pending(&jobs, &ids), waiting);
+
+        let ended = ids.into_iter().find(|id| !waiting.contains(id)).unwrap();
+        loop_.apply_backend_status(ended, "h1", BackendStatus::Succeeded);
+        assert_eq!(status_of(&jobs, ended), JobStatus::Completed);
+        loop_.dispatch_pending().await;
+        assert!(still_pending(&jobs, &ids).is_empty());
+        wait_until("the third submit", || backend.submits() == 3).await;
+    }
+
+    #[tokio::test]
+    async fn full_backend_holds_back_no_other_job() {
+        let jobs = new_store();
+        let submit = |id: &str, backend: &str, priority: u32| {
+            let mut record = JobRecord::new(id);
+            record.priority = priority;
+            record.spec = Some(helion_scheduler::record::JobSpec {
+                backend: backend.to_string(),
+                ..Default::default()
+            });
+            jobs.submit_record(record).unwrap();
+        };
+        let full = SlotBackend::new(None);
+        let other = SlotBackend::new(None);
+        let mut backends = BackendRegistry::new();
+        backends.register_with_cap("full", full.clone(), 1);
+        backends.register_with_cap("other", other.clone(), 1);
+        let source = Arc::new(FakeSource {
+            nodes: vec![node("n1", &[])],
+        });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let loop_ = DispatchLoop::new(
+            Arc::clone(&jobs),
+            scheduler,
+            Arc::new(RecordingDispatcher::default()) as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        )
+        .with_backends(Arc::new(backends));
+        submit("holder", "full", 50);
+        loop_.dispatch_pending().await;
+
+        submit("waits", "full", 90);
+        submit("elsewhere", "other", 10);
+        submit("on-node", "", 10);
+        loop_.dispatch_pending().await;
+
+        assert_eq!(status_of(&jobs, "waits"), JobStatus::Pending);
+        assert_ne!(status_of(&jobs, "elsewhere"), JobStatus::Pending);
+        assert_ne!(status_of(&jobs, "on-node"), JobStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn pending_job_holding_a_handle_is_not_submitted() {
+        let jobs = new_store();
+        submit_backend_job(&jobs, "j1", vec![], vec![]);
+        let backend = SlotBackend::new(None);
+        let loop_ = capped_loop(&jobs, &backend, 1);
+        let mut record = jobs.get("j1").unwrap();
+        record.backend_handle = "h0".to_string();
+
+        assert!(!loop_.route_to_backend(&record, "fake"));
+
+        assert_eq!(status_of(&jobs, "j1"), JobStatus::Pending);
+        assert_eq!(backend.submits(), 0);
+    }
+
+    #[tokio::test]
+    async fn submit_gets_the_record_of_this_dispatch_attempt() {
+        let jobs = new_store();
+        submit_backend_job(&jobs, "j1", vec![], vec![]);
+        let backend = SlotBackend::new(None);
+        let loop_ = capped_loop(&jobs, &backend, 1);
+
+        submit_and_wait(&loop_, "j1").await;
+
+        let sent = backend.submitted.lock().unwrap()[0].clone();
+        assert!(sent.dispatched_at_nanos.is_some());
+        assert_eq!(
+            sent.dispatched_at_nanos,
+            jobs.get("j1").unwrap().dispatched_at_nanos
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_job_keeps_its_slot_from_the_next_job() {
+        let jobs = new_store();
+        submit_backend_job(&jobs, "a", vec![], vec![]);
+        let backend = SlotBackend::new(None);
+        let loop_ = capped_loop(&jobs, &backend, 1);
+        submit_and_wait(&loop_, "a").await;
+        jobs.mark_lost("a", "gone").unwrap();
+        assert_eq!(jobs.lost_slot_holders().len(), 1);
+
+        submit_backend_job(&jobs, "b", vec![], vec![]);
+        loop_.dispatch_pending().await;
+
+        assert_eq!(status_of(&jobs, "b"), JobStatus::Pending);
+        assert_eq!(backend.submits(), 1);
+    }
+
+    #[tokio::test]
+    async fn poll_frees_a_lost_slot_only_once_the_run_has_ended() {
+        let cases = [
+            (Ok(BackendStatus::Succeeded), true),
+            (Ok(BackendStatus::Failed("boom".to_string())), true),
+            (Ok(BackendStatus::Cancelled), true),
+            (Ok(BackendStatus::Running), false),
+            (Err("unreachable".to_string()), false),
+        ];
+        for (answer, freed) in cases {
+            let jobs = new_store();
+            submit_backend_job(&jobs, "j1", vec![], vec![]);
+            let backend = SlotBackend::new(None);
+            let loop_ = capped_loop(&jobs, &backend, 1);
+            submit_and_wait(&loop_, "j1").await;
+            jobs.mark_lost("j1", "gone").unwrap();
+            *backend.answer.lock().unwrap() = answer.clone();
+
+            loop_.poll_backends(&mut HashMap::new()).await;
+
+            assert_eq!(slot_released(&jobs, "j1"), freed, "{answer:?}");
+            assert_eq!(status_of(&jobs, "j1"), JobStatus::Lost, "{answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn orphan_run_of_a_lost_job_is_cancelled_and_frees_the_slot() {
+        let jobs = new_store();
+        submit_backend_job(&jobs, "j1", vec![], vec![]);
+        let store = Arc::clone(&jobs);
+        let backend = SlotBackend::new(Some(Box::new(move |job: &JobRecord| {
+            store.mark_lost(&job.id, "gone").unwrap();
+        })));
+        let loop_ = capped_loop(&jobs, &backend, 1);
+
+        loop_.dispatch_pending().await;
+        wait_until("the slot to be freed", || slot_released(&jobs, "j1")).await;
+
+        assert_eq!(*backend.cancelled.lock().unwrap(), vec!["h1"]);
+    }
+
+    /// A store whose `get`, which stage-in reads inputs through, first marks
+    /// job `j1` lost.
+    struct LosingStore {
+        inner: LocalStore,
+        jobs: Arc<JobStore>,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for LosingStore {
+        async fn put(
+            &self,
+            key: &str,
+            reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            size: Option<u64>,
+        ) -> helion_artifacts::Result<Uri> {
+            self.inner.put(key, reader, size).await
+        }
+        async fn get(
+            &self,
+            uri: &Uri,
+        ) -> helion_artifacts::Result<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>> {
+            self.jobs.mark_lost("j1", "gone").unwrap();
+            self.inner.get(uri).await
+        }
+        async fn stat(&self, uri: &Uri) -> helion_artifacts::Result<helion_artifacts::Metadata> {
+            self.inner.stat(uri).await
+        }
+        async fn delete(&self, uri: &Uri) -> helion_artifacts::Result<()> {
+            self.inner.delete(uri).await
+        }
+    }
+
+    #[tokio::test]
+    async fn job_lost_during_stage_in_frees_its_slot_without_a_submit() {
+        let jobs = new_store();
+        let root = tempdir().unwrap();
+        let artifacts = tempdir().unwrap();
+        let inner = local_store(artifacts.path()).await;
+        let uri = inner
+            .put("jobs/up/x", &mut &b"data"[..], Some(4))
+            .await
+            .unwrap();
+        let input = ArtifactBindingRecord {
+            name: "IN".to_string(),
+            uri: Some(uri.0),
+            local_path: Some("in/x".to_string()),
+            ..Default::default()
+        };
+        submit_backend_job(&jobs, "j1", vec![input], vec![]);
+        let backend = Arc::new(CountingBackend::new(root.path()));
+        let store = LosingStore {
+            inner,
+            jobs: Arc::clone(&jobs),
+        };
+        let loop_ = backend_loop(&jobs, backend.clone(), Arc::new(store));
+
+        loop_.dispatch_pending().await;
+        wait_until("the slot to be freed", || slot_released(&jobs, "j1")).await;
+
+        assert_eq!(status_of(&jobs, "j1"), JobStatus::Lost);
+        assert_eq!(backend.submits.load(Ordering::SeqCst), 0);
+    }
+
+    // ── services (#304) ──────────────────────────────────────────────
+
+    fn one_gpu_job(id: &str) -> JobRecord {
+        let mut record = JobRecord::new(id);
+        record.spec = Some(helion_scheduler::record::JobSpec {
+            resources: Some(helion_scheduler::record::ResourceRequestRecord {
+                gpus: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        record
+    }
+
+    /// Takes a pending record to `Running` on `n1`, then through `then`.
+    fn run_on_n1(jobs: &JobStore, record: JobRecord, then: &[JobStatus]) {
+        let id = record.id.clone();
+        seed_in_flight(jobs, record, "n1");
+        for status in [JobStatus::Running].iter().chain(then) {
+            jobs.transition(&id, *status, TransitionOptions::default())
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn running_gpu_service_keeps_its_gpu_from_the_next_job() {
+        let jobs = new_store();
+        run_on_n1(&jobs, one_gpu_job("svc"), &[JobStatus::ServeReady]);
+        assert!(jobs.get("svc").unwrap().service_running());
+        jobs.submit_record(one_gpu_job("j1")).unwrap();
+        let mut n1 = node("n1", &[]);
+        n1.total_gpus = 1;
+        let source = Arc::new(FakeSource { nodes: vec![n1] });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let loop_ = DispatchLoop::new(
+            jobs.clone(),
+            scheduler,
+            Arc::new(RecordingDispatcher::default()) as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        );
+
+        loop_.dispatch_pending().await;
+
+        assert_eq!(status_of(&jobs, "j1"), JobStatus::Pending);
+    }
+
+    /// A loop whose node `n1` may return while `source` says so, with an
+    /// endpoint registered for job `svc` on it.
+    fn service_loop(
+        jobs: &Arc<JobStore>,
+        source: Arc<SplitSource>,
+    ) -> (DispatchLoop, Arc<ServiceRegistry>) {
+        let services = Arc::new(ServiceRegistry::new());
+        services.upsert(helion_scheduler::service_registry::ServiceEndpoint {
+            job_id: "svc".to_string(),
+            node_id: "n1".to_string(),
+            address: "n1".to_string(),
+            port: 8080,
+            health_path: "/healthz".to_string(),
+            ready: true,
+            updated_at: std::time::SystemTime::now(),
+            owner_principal: String::new(),
+        });
+        let scheduler = Arc::new(Scheduler::new(source, Box::new(RoundRobinPolicy::new())));
+        let loop_ = DispatchLoop::new(
+            Arc::clone(jobs),
+            scheduler,
+            Arc::new(RecordingDispatcher::default()) as Arc<dyn NodeDispatcher + Send + Sync>,
+            Duration::from_secs(60),
+        )
+        .with_services(Arc::clone(&services));
+        (loop_, services)
+    }
+
+    #[tokio::test]
+    async fn cancelled_service_job_loses_its_endpoint() {
+        let jobs = new_store();
+        run_on_n1(&jobs, JobRecord::new("svc"), &[]);
+        let (loop_, services) = service_loop(&jobs, one_healthy_node());
+        loop_.dispatch_pending().await;
+        assert_eq!(services.snapshot().len(), 1);
+
+        jobs.cancel_job("svc", "stop").unwrap();
+        loop_.dispatch_pending().await;
+
+        assert!(services.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn service_on_a_revoked_node_is_marked_ended_and_loses_its_endpoint() {
+        let jobs = new_store();
+        run_on_n1(&jobs, JobRecord::new("svc"), &[JobStatus::ServeReady]);
+        let source = one_healthy_node();
+        let (loop_, services) = service_loop(&jobs, source.clone());
+        loop_.dispatch_pending().await;
+        assert_eq!(services.snapshot().len(), 1);
+
+        source.may_return.lock().unwrap().clear();
+        loop_.dispatch_pending().await;
+
+        assert!(services.snapshot().is_empty());
+        assert!(jobs.get("svc").unwrap().service_ended_at_nanos.is_some());
+    }
 }

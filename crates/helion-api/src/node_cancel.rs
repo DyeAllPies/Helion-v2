@@ -250,3 +250,97 @@ impl NodeCanceller {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helion_proto::node_service_server::{NodeService, NodeServiceServer};
+    use helion_proto::{Ack, CancelRequest, DispatchAck, DispatchRequest, Empty, NodeMetrics};
+    use helion_scheduler::registry::RegisterAuth;
+    use helion_scheduler::store::TransitionOptions;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tonic::{Request, Response, Status};
+
+    /// Answers every `cancel` with `Unavailable` and counts it.
+    struct UnavailableNode {
+        cancels: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl NodeService for UnavailableNode {
+        async fn dispatch(
+            &self,
+            _request: Request<DispatchRequest>,
+        ) -> Result<Response<DispatchAck>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn cancel(&self, _request: Request<CancelRequest>) -> Result<Response<Ack>, Status> {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            Err(Status::unavailable("scripted"))
+        }
+
+        async fn get_metrics(
+            &self,
+            _request: Request<Empty>,
+        ) -> Result<Response<NodeMetrics>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_stop_once_the_job_is_run_again() {
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let node = NodeServiceServer::new(UnavailableNode {
+            cancels: Arc::clone(&cancels),
+        });
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(node)
+                .serve_with_incoming(incoming),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(
+            NodeRegistry::open(dir.path().join("nodes"), Duration::from_secs(60)).unwrap(),
+        );
+        registry
+            .register(
+                "n1",
+                &format!("http://{addr}"),
+                Default::default(),
+                None,
+                &RegisterAuth::admitted(),
+            )
+            .unwrap();
+        let jobs = Arc::new(JobStore::open(dir.path().join("jobs.redb")).unwrap());
+        jobs.submit_record(JobRecord::new("j1")).unwrap();
+        let opts = TransitionOptions {
+            node_id: Some("n1".to_string()),
+            ..Default::default()
+        };
+        jobs.transition("j1", JobStatus::Dispatching, opts).unwrap();
+        jobs.transition("j1", JobStatus::Running, TransitionOptions::default())
+            .unwrap();
+        let job = jobs.cancel_job("j1", "stop").unwrap();
+        assert_eq!(job.status(), JobStatus::Cancelled);
+
+        let canceller = Arc::new(NodeCanceller::new(
+            Arc::clone(&jobs),
+            registry,
+            NodeDialConfig::plaintext_dev(),
+        ));
+        let error = canceller.cancel(job, "stop".to_string()).await;
+        assert!(error.is_some());
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+
+        jobs.reset_for_rerun("j1").unwrap();
+        // Past the first retry delay of one second.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    }
+}
