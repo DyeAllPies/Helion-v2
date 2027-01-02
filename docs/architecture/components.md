@@ -126,8 +126,7 @@ heartbeat message arrives, and every later call is refused
 - An in-flight job with no node recorded (or a backend job with no stored handle)
   is `lost`.
 
-**Workflow / DAG engine.** Supports multi-job workflows with dependency-driven
-execution.
+**Workflow / DAG engine.** Supports multi-job workflows with dependency-driven execution.
 
 - **DAG validation.** On submission, validates the job graph using Kahn's algorithm
   for cycle detection. Rejects duplicate names, unknown references, and
@@ -139,6 +138,7 @@ execution.
   `on_complete`.
 - **Cascading failure.** `on_success` descendants of a failed, timed-out, lost or cancelled job,
   and any step with a dependency that ended so its condition cannot hold, are `skipped`.
+  A retry refuses a step its dependencies rule out and skips such steps behind it.
 - **Workflow completion.** When all jobs are terminal, the workflow is `failed` if
   any is failed, timeout, lost or cancelled, and `completed` otherwise (a skip alone is fine).
 - **Cancellation.** `DELETE /workflows/{id}` marks all non-terminal jobs `lost` and

@@ -66,6 +66,16 @@ pub enum WorkflowError {
     #[error("workflow: step not found: {0:?}")]
     StepNotFound(String),
 
+    #[error(
+        "workflow: step {step:?} cannot run: its dependency {dependency:?} is {status:?}, \
+         which does not meet the step's condition; retry from an earlier step"
+    )]
+    StepCannotRun {
+        step: String,
+        dependency: String,
+        status: crate::status::JobStatus,
+    },
+
     #[error("persistence error: {0}")]
     Persistence(#[from] helion_persistence::Error),
 

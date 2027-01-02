@@ -323,7 +323,7 @@ impl WorkflowStore {
                 }
             }
         }
-        skip_unreachable(w, &descendants, jobs);
+        skip_unreachable(w, &descendants, true, jobs);
 
         let mut all_terminal = true;
         let mut any_failed = false;
@@ -456,13 +456,17 @@ impl WorkflowStore {
     /// Mirrors `RetryFromStep`: resets the named step and everything
     /// transitively downstream of it to `Pending`, leaving every other job
     /// at its prior terminal state.
+    ///
+    /// No job outside that set is reported again, so a named step whose own
+    /// dependencies rule it out is refused with nothing changed, and a step
+    /// behind it that can no longer run is `Skipped`.
     pub fn retry_from_step(
         &self,
         workflow_id: &str,
         from_step: &str,
         jobs: &JobStore,
     ) -> Result<()> {
-        let job_ids = {
+        let (job_ids, rerun) = {
             let workflows = self.workflows.read().expect("workflows lock poisoned");
             let w = workflows
                 .get(workflow_id)
@@ -473,22 +477,38 @@ impl WorkflowStore {
                     w.status(),
                 ));
             }
-            if !w.jobs.iter().any(|wj| wj.name == from_step) {
+            let Some(step) = w.jobs.iter().find(|wj| wj.name == from_step) else {
                 return Err(WorkflowError::StepNotFound(from_step.to_string()));
+            };
+            // The graph has no cycles, so no dependency of this step is reset,
+            // and in a failed workflow each one has ended for good.
+            for dependency in &step.depends_on {
+                let dep = w.jobs.iter().find(|wj| &wj.name == dependency);
+                let status = dep
+                    .and_then(|wj| jobs.get(wj.job_id.as_deref()?).ok())
+                    .map(|j| j.status());
+                if let Some(status) = status {
+                    if !is_dependency_satisfied(status, step.condition_value()) {
+                        return Err(WorkflowError::StepCannotRun {
+                            step: from_step.to_string(),
+                            dependency: dependency.clone(),
+                            status,
+                        });
+                    }
+                }
             }
 
             let dag_jobs = w.dag_jobs();
-            let mut rerun: std::collections::HashSet<String> =
-                helion_dag::descendants(&dag_jobs, from_step)
-                    .into_iter()
-                    .collect();
-            rerun.insert(from_step.to_string());
+            let mut rerun = helion_dag::descendants(&dag_jobs, from_step);
+            rerun.push(from_step.to_string());
 
-            w.jobs
+            let job_ids = w
+                .jobs
                 .iter()
                 .filter(|wj| rerun.contains(&wj.name))
                 .filter_map(|wj| wj.job_id.clone())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (job_ids, rerun)
         };
 
         // Checked for every job before any is reset, so nothing is half reset.
@@ -513,6 +533,13 @@ impl WorkflowStore {
 
         let mut workflows = self.workflows.write().expect("workflows lock poisoned");
         let w = workflows.get_mut(workflow_id).expect("checked above");
+        // Before `Running`, so that none of these is dispatched first.
+        skip_unreachable(w, &rerun, false, jobs);
+        let skipped = job_ids
+            .iter()
+            .filter(|id| jobs.get(id).is_ok_and(|j| j.status() == JobStatus::Skipped))
+            .count();
+        let reset = job_ids.len() - skipped;
         w.set_status(WorkflowStatus::Running);
         w.finished_at_nanos = None;
         w.error = None;
@@ -522,12 +549,13 @@ impl WorkflowStore {
         self.append_audit(
             "workflow.retried",
             workflow_id,
-            &format!("from_step={from_step} reset_jobs={}", job_ids.len()),
+            &format!("from_step={from_step} reset_jobs={reset} skipped_jobs={skipped}"),
         );
         tracing::info!(
             workflow_id,
             from_step,
-            reset_jobs = job_ids.len(),
+            reset_jobs = reset,
+            skipped_jobs = skipped,
             "workflow retried from step"
         );
         Ok(())
@@ -697,10 +725,12 @@ fn find_failed_job_name(
 /// Skips each pending job among `descendants` that has a dependency which ended
 /// in a way that can never satisfy its condition: it would stay `Pending`, and
 /// its workflow `Running`, for good. Repeats until nothing changes, as one skip
-/// can strand another job. A `Failed` or `Timeout` dependency is passed over: it
-/// may yet be retried, and [`WorkflowStore::on_job_completed`] cascades a final one
-/// when it is reported. `retry_from_step` reports nothing again (#325).
-fn skip_unreachable(w: &Workflow, descendants: &[String], jobs: &JobStore) {
+/// can strand another job. With `failed_may_retry`, a `Failed` or `Timeout`
+/// dependency is passed over: it may yet be retried, and
+/// [`WorkflowStore::on_job_completed`] cascades a final one when it is reported.
+/// [`WorkflowStore::retry_from_step`] passes `false`: a job it does not reset
+/// has ended for good.
+fn skip_unreachable(w: &Workflow, descendants: &[String], failed_may_retry: bool, jobs: &JobStore) {
     let status_of = |name: &String| {
         let wj = w.jobs.iter().find(|wj| &wj.name == name)?;
         jobs.get(wj.job_id.as_deref()?).ok().map(|j| j.status())
@@ -719,7 +749,9 @@ fn skip_unreachable(w: &Workflow, descendants: &[String], jobs: &JobStore) {
                 .depends_on
                 .iter()
                 .filter_map(status_of)
-                .filter(|s| !matches!(s, JobStatus::Failed | JobStatus::Timeout))
+                .filter(|s| {
+                    !(failed_may_retry && matches!(s, JobStatus::Failed | JobStatus::Timeout))
+                })
                 .any(|s| s.is_terminal() && !is_dependency_satisfied(s, wj.condition_value()));
             if unreachable
                 && status_of(&wj.name) == Some(JobStatus::Pending)
@@ -1586,6 +1618,89 @@ mod tests {
             .retry_from_step("wf-12", "nonexistent", &jobs)
             .unwrap_err();
         assert!(matches!(err, WorkflowError::StepNotFound(_)));
+    }
+
+    #[test]
+    fn retry_of_a_step_its_dependency_rules_out_is_refused_and_changes_nothing() {
+        use DependencyCondition::{OnFailure, OnSuccess};
+        for (condition, end, after) in [
+            (OnSuccess, JobStatus::Failed, JobStatus::Skipped),
+            (OnFailure, JobStatus::Completed, JobStatus::Skipped),
+        ] {
+            let (_dir, wf, jobs, _sub) = start_watched(vec![
+                WorkflowJob::new("a"),
+                step("b", &["a"], condition),
+                WorkflowJob::new("other"),
+            ]);
+            finish(&wf, &jobs, "wf-u/a", end);
+            finish(&wf, &jobs, "wf-u/other", JobStatus::Failed);
+            let before = wf.get("wf-u").unwrap();
+            assert_eq!(before.status(), WorkflowStatus::Failed);
+
+            let err = wf.retry_from_step("wf-u", "b", &jobs).unwrap_err();
+
+            assert!(
+                matches!(
+                    &err,
+                    WorkflowError::StepCannotRun { step, dependency, status }
+                        if step == "b" && dependency == "a" && *status == end
+                ),
+                "{err:?}"
+            );
+            assert_eq!(wf.get("wf-u").unwrap(), before);
+            for (id, status) in [("a", end), ("b", after), ("other", JobStatus::Failed)] {
+                let got = jobs.get(&format!("wf-u/{id}")).unwrap().status();
+                assert_eq!(got, status, "{condition:?}: {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn retry_skips_the_steps_a_failed_dependency_outside_it_rules_out() {
+        for end in [JobStatus::Failed, JobStatus::Timeout] {
+            let (_dir, wf, jobs, _sub) = start_watched(vec![
+                WorkflowJob::new("a"),
+                WorkflowJob::new("b"),
+                // Listed before "c", which it is stranded by.
+                step("e", &["d"], DependencyCondition::OnSuccess),
+                step("c", &["a", "b"], DependencyCondition::OnSuccess),
+                step("d", &["c"], DependencyCondition::OnSuccess),
+            ]);
+            finish(&wf, &jobs, "wf-u/a", end);
+            finish(&wf, &jobs, "wf-u/b", JobStatus::Failed);
+            assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Failed);
+
+            wf.retry_from_step("wf-u", "b", &jobs).unwrap();
+
+            for id in ["wf-u/c", "wf-u/d", "wf-u/e"] {
+                let got = jobs.get(id).unwrap().status();
+                assert_eq!(got, JobStatus::Skipped, "{end:?}: {id}");
+            }
+            assert_eq!(jobs.get("wf-u/b").unwrap().status(), JobStatus::Pending);
+            assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Running);
+
+            finish(&wf, &jobs, "wf-u/b", JobStatus::Completed);
+            assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Failed);
+        }
+    }
+
+    #[test]
+    fn retry_with_both_dependencies_satisfied_runs_to_completed() {
+        let (_dir, wf, jobs, _sub) = start_watched(vec![
+            WorkflowJob::new("a"),
+            WorkflowJob::new("b"),
+            step("c", &["a", "b"], DependencyCondition::OnSuccess),
+        ]);
+        finish(&wf, &jobs, "wf-u/a", JobStatus::Completed);
+        finish(&wf, &jobs, "wf-u/b", JobStatus::Completed);
+        finish(&wf, &jobs, "wf-u/c", JobStatus::Failed);
+        assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Failed);
+
+        wf.retry_from_step("wf-u", "c", &jobs).unwrap();
+
+        assert_eq!(wf.eligible_jobs("wf-u", &jobs), vec!["wf-u/c"]);
+        finish(&wf, &jobs, "wf-u/c", JobStatus::Completed);
+        assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Completed);
     }
 
     // ── reads ────────────────────────────────────────────────────────

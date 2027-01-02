@@ -471,7 +471,9 @@ fn workflow_error_response(err: WorkflowError) -> axum::response::Response {
                 "workflow submission failed",
             )
         }
-        WorkflowError::NotFailed(..) => error_response(StatusCode::CONFLICT, err.to_string()),
+        WorkflowError::NotFailed(..) | WorkflowError::StepCannotRun { .. } => {
+            error_response(StatusCode::CONFLICT, err.to_string())
+        }
         WorkflowError::StepNotFound(_) => error_response(StatusCode::BAD_REQUEST, err.to_string()),
         WorkflowError::Persistence(_) => {
             tracing::error!(error = %err, "workflow persistence error");
@@ -2471,6 +2473,47 @@ mod tests {
             .unwrap();
         // wf-1 is Running, not Failed, after submit+start.
         assert_eq!(resp.status(), 409);
+    }
+
+    #[tokio::test]
+    async fn retry_of_a_step_that_cannot_run_is_409_with_the_reason() {
+        let (_dir, state, tokens) = open_state();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let workflows = Arc::clone(&state.workflows);
+        let jobs = Arc::clone(&state.jobs);
+        let addr = spawn(state).await;
+        let client = auth_client(&token);
+
+        let body = submit_body(
+            "wf-1",
+            serde_json::json!([
+                {"name": "a", "command": "echo"},
+                {"name": "b", "command": "echo", "depends_on": ["a"]},
+            ]),
+        );
+        client
+            .post(format!("http://{addr}/workflows"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        jobs.mark_lost("wf-1/a", "node crashed").unwrap();
+        workflows.on_job_completed("wf-1/a", helion_scheduler::status::JobStatus::Lost, &jobs);
+
+        let resp = client
+            .post(format!("http://{addr}/workflows/wf-1/retry?from=b"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["error"],
+            "workflow: step \"b\" cannot run: its dependency \"a\" is Lost, which does not \
+             meet the step's condition; retry from an earlier step"
+        );
     }
 
     // ── #167: per-child job-spec fields ─────────────────────────────────
