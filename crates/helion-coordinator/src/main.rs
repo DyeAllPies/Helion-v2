@@ -780,6 +780,7 @@ async fn main() -> Result<()> {
         event_counters: Some(event_counters.clone()),
         backends: backend_registry.clone(),
         nodes: Some(node_canceller.clone()),
+        workflows: Some(workflows.clone()),
     };
     let workflow_state = WorkflowApiState {
         models: Some(registry_store.clone()),

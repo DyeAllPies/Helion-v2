@@ -178,7 +178,9 @@ impl WorkflowStore {
             w.jobs[i].job_id = Some(job_id.clone());
             let priority = w.jobs[i].priority.unwrap_or(default_priority);
 
-            let mut record = crate::record::JobRecord::new(job_id);
+            // Without an owner the access check refuses everyone but an admin.
+            let mut record =
+                crate::record::JobRecord::new(job_id).with_owner(w.owner_principal.clone());
             record.priority = priority;
             // Materializes the `WorkflowJob` template's `JobSpec`
             // (`command`/`args`/`env`/...) into the real job, applying
@@ -276,9 +278,9 @@ impl WorkflowStore {
         eligible
     }
 
-    /// Mirrors `OnJobCompleted`: cascading-skips downstream jobs on
-    /// failure, and marks the workflow `Completed`/`Failed` once every job
-    /// reaches a terminal state.
+    /// Mirrors `OnJobCompleted`: skips the downstream jobs that a failure
+    /// cascades to or that can no longer run, and marks the workflow
+    /// `Completed`/`Failed` once every job reaches a terminal state.
     pub fn on_job_completed(&self, job_id: &str, job_status: JobStatus, jobs: &JobStore) {
         let mut workflows = self.workflows.write().expect("workflows lock poisoned");
 
@@ -296,12 +298,12 @@ impl WorkflowStore {
 
         let w = workflows.get_mut(&workflow_id).expect("just located by id");
 
+        let dag_jobs = w.dag_jobs();
+        let descendants = helion_dag::descendants(&dag_jobs, &job_name);
         if matches!(
             job_status,
-            JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost
+            JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost | JobStatus::Cancelled
         ) {
-            let dag_jobs = w.dag_jobs();
-            let descendants = helion_dag::descendants(&dag_jobs, &job_name);
             for desc_name in &descendants {
                 if let Some(wj) = w.jobs.iter().find(|wj| &wj.name == desc_name) {
                     if wj.condition_value() == DependencyCondition::OnSuccess {
@@ -321,6 +323,7 @@ impl WorkflowStore {
                 }
             }
         }
+        skip_unreachable(w, &descendants, jobs);
 
         let mut all_terminal = true;
         let mut any_failed = false;
@@ -340,15 +343,20 @@ impl WorkflowStore {
             }
             match j.status() {
                 JobStatus::Completed | JobStatus::ServeReady => success_count += 1,
-                JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost | JobStatus::Skipped => {
+                JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost | JobStatus::Cancelled => {
                     any_failed = true;
                     failed_count += 1;
                 }
+                // Not a failure by itself: a cascade skip has a failed job above it.
+                JobStatus::Skipped => failed_count += 1,
                 _ => {}
             }
         }
 
         if all_terminal {
+            if !any_failed {
+                failed_count = 0;
+            }
             if any_failed {
                 w.set_status(WorkflowStatus::Failed);
             } else {
@@ -671,7 +679,7 @@ fn find_failed_job_name(
 ) -> Option<String> {
     if matches!(
         triggering_status,
-        JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost
+        JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost | JobStatus::Cancelled
     ) {
         return Some(triggering_job_name.to_string());
     }
@@ -680,10 +688,58 @@ fn find_failed_job_name(
         let j = jobs.get(job_id).ok()?;
         matches!(
             j.status(),
-            JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost
+            JobStatus::Failed | JobStatus::Timeout | JobStatus::Lost | JobStatus::Cancelled
         )
         .then(|| wj.name.clone())
     })
+}
+
+/// Skips each pending job among `descendants` that has a dependency which ended
+/// in a way that can never satisfy its condition: it would stay `Pending`, and
+/// its workflow `Running`, for good. Repeats until nothing changes, as one skip
+/// can strand another job. A `Failed` or `Timeout` dependency is passed over: it
+/// may yet be retried, and [`WorkflowStore::on_job_completed`] cascades a final one
+/// when it is reported. `retry_from_step` reports nothing again (#325).
+fn skip_unreachable(w: &Workflow, descendants: &[String], jobs: &JobStore) {
+    let status_of = |name: &String| {
+        let wj = w.jobs.iter().find(|wj| &wj.name == name)?;
+        jobs.get(wj.job_id.as_deref()?).ok().map(|j| j.status())
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for wj in &w.jobs {
+            if !descendants.contains(&wj.name) {
+                continue;
+            }
+            let Some(job_id) = wj.job_id.as_deref() else {
+                continue;
+            };
+            let unreachable = wj
+                .depends_on
+                .iter()
+                .filter_map(status_of)
+                .filter(|s| !matches!(s, JobStatus::Failed | JobStatus::Timeout))
+                .any(|s| s.is_terminal() && !is_dependency_satisfied(s, wj.condition_value()));
+            if unreachable
+                && status_of(&wj.name) == Some(JobStatus::Pending)
+                && jobs
+                    .transition(
+                        job_id,
+                        JobStatus::Skipped,
+                        crate::store::TransitionOptions {
+                            err_msg: Some(
+                                "its dependency condition can no longer hold".to_string(),
+                            ),
+                            ..Default::default()
+                        },
+                    )
+                    .is_ok()
+            {
+                changed = true;
+            }
+        }
+    }
 }
 
 /// Mirrors `isDependencySatisfied`.
@@ -875,6 +931,20 @@ mod tests {
 
         let job = jobs.get("wf-unknown/a").unwrap();
         assert_eq!(job.spec.as_ref().unwrap().command, "{{missing}}");
+    }
+
+    #[test]
+    fn start_gives_each_job_the_workflow_owner() {
+        let (_dir, wf, jobs) = open_temp();
+        wf.submit(linear_workflow("wf-own")).unwrap();
+        let owner = wf.get("wf-own").unwrap().owner_principal;
+        assert!(!owner.is_empty());
+
+        wf.start("wf-own", &jobs).unwrap();
+
+        for id in ["wf-own/a", "wf-own/b"] {
+            assert_eq!(jobs.get(id).unwrap().owner_principal, owner, "{id}");
+        }
     }
 
     #[test]
@@ -1113,6 +1183,275 @@ mod tests {
         jobs.submit("standalone").unwrap();
         // Should not panic, and there's nothing to update.
         wf.on_job_completed("standalone", JobStatus::Completed, &jobs);
+    }
+
+    #[tokio::test]
+    async fn on_job_completed_counts_a_cancelled_job_as_failed() {
+        let (_dir, wf, jobs) = open_temp();
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe(["workflow.*"]);
+        let wf = wf.with_event_bus(bus);
+        wf.submit(Workflow::new(
+            "wf-c",
+            "x",
+            "owner",
+            50,
+            vec![WorkflowJob::new("a"), WorkflowJob::new("b")],
+        ))
+        .unwrap();
+        wf.start("wf-c", &jobs).unwrap();
+
+        jobs.cancel_job("wf-c/a", "test").unwrap();
+        wf.on_job_completed("wf-c/a", JobStatus::Cancelled, &jobs);
+        for status in [
+            JobStatus::Dispatching,
+            JobStatus::Running,
+            JobStatus::Completed,
+        ] {
+            jobs.transition("wf-c/b", status, Default::default())
+                .unwrap();
+        }
+        wf.on_job_completed("wf-c/b", JobStatus::Completed, &jobs);
+
+        assert_eq!(wf.get("wf-c").unwrap().status(), WorkflowStatus::Failed);
+        // "b" triggered the end, so the name comes from the scan of all jobs.
+        let evt = next_event(&mut sub).await;
+        assert_eq!(evt.topic, "workflow.failed");
+        assert_eq!(evt.data["failed_job"], "a");
+    }
+
+    #[tokio::test]
+    async fn workflow_failed_event_names_the_cancelled_job() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = helion_events::EventBus::new(0);
+        let mut sub = bus.subscribe(["workflow.*"]);
+        let wf = WorkflowStore::open(dir.path().join("wf-db"))
+            .unwrap()
+            .with_event_bus(bus);
+        let jobs = JobStore::open(dir.path().join("job-db")).unwrap();
+        wf.submit(linear_workflow("wf-evt-c")).unwrap();
+        wf.start("wf-evt-c", &jobs).unwrap();
+
+        jobs.cancel_job("wf-evt-c/a", "test").unwrap();
+        wf.on_job_completed("wf-evt-c/a", JobStatus::Cancelled, &jobs);
+
+        let evt = next_event(&mut sub).await;
+        assert_eq!(evt.topic, "workflow.failed");
+        assert_eq!(evt.data["failed_job"], "a");
+    }
+
+    #[test]
+    fn cancelled_or_lost_job_leaves_no_dependant_pending_for_good() {
+        for status in [JobStatus::Cancelled, JobStatus::Lost] {
+            let (_dir, wf, jobs) = open_temp();
+            let on_failure = |name: &str, dep: &str| {
+                WorkflowJob::new(name)
+                    .depends_on([dep])
+                    .condition(DependencyCondition::OnFailure)
+            };
+            wf.submit(Workflow::new(
+                "wf-d",
+                "x",
+                "owner",
+                50,
+                vec![
+                    WorkflowJob::new("a"),
+                    // Listed before "cleanup", which it is stranded by.
+                    on_failure("second", "cleanup"),
+                    on_failure("cleanup", "a"),
+                    WorkflowJob::new("b").depends_on(["a"]),
+                    on_failure("after-b", "b"),
+                    WorkflowJob::new("audit")
+                        .depends_on(["a"])
+                        .condition(DependencyCondition::OnComplete),
+                    // Only the cascade reaches this one: "audit" will run.
+                    WorkflowJob::new("after-audit").depends_on(["audit"]),
+                ],
+            ))
+            .unwrap();
+            wf.start("wf-d", &jobs).unwrap();
+
+            if status == JobStatus::Lost {
+                jobs.mark_lost("wf-d/a", "test").unwrap();
+            } else {
+                jobs.cancel_job("wf-d/a", "test").unwrap();
+            }
+            wf.on_job_completed("wf-d/a", status, &jobs);
+
+            for name in ["cleanup", "second", "b", "after-b", "after-audit"] {
+                let got = jobs.get(&format!("wf-d/{name}")).unwrap().status();
+                assert_eq!(got, JobStatus::Skipped, "{status:?}: {name}");
+            }
+            assert_eq!(
+                wf.eligible_jobs("wf-d", &jobs),
+                vec!["wf-d/audit".to_string()],
+                "{status:?}"
+            );
+        }
+    }
+
+    /// The next event, failing the test rather than waiting for good.
+    async fn next_event(sub: &mut helion_events::Subscription) -> Event {
+        tokio::time::timeout(std::time::Duration::from_secs(5), sub.recv())
+            .await
+            .expect("no event in 5 s")
+            .expect("bus closed")
+    }
+
+    fn step(name: &str, deps: &[&str], condition: DependencyCondition) -> WorkflowJob {
+        WorkflowJob::new(name)
+            .depends_on(deps.iter().copied())
+            .condition(condition)
+    }
+
+    /// Runs a pending job to `end` and reports it.
+    fn finish(wf: &WorkflowStore, jobs: &JobStore, id: &str, end: JobStatus) {
+        for status in [JobStatus::Dispatching, JobStatus::Running, end] {
+            jobs.transition(id, status, Default::default()).unwrap();
+        }
+        wf.on_job_completed(id, end, jobs);
+    }
+
+    /// Starts workflow "wf-u" with `steps` on a fresh store with an event bus.
+    fn start_watched(
+        steps: Vec<WorkflowJob>,
+    ) -> (
+        tempfile::TempDir,
+        WorkflowStore,
+        JobStore,
+        helion_events::Subscription,
+    ) {
+        let (dir, wf, jobs) = open_temp();
+        let bus = helion_events::EventBus::new(0);
+        let sub = bus.subscribe(["workflow.*"]);
+        let wf = wf.with_event_bus(bus);
+        wf.submit(Workflow::new("wf-u", "x", "owner", 50, steps))
+            .unwrap();
+        wf.start("wf-u", &jobs).unwrap();
+        (dir, wf, jobs, sub)
+    }
+
+    #[tokio::test]
+    async fn unused_on_failure_step_is_skipped_and_the_workflow_completes() {
+        let (_dir, wf, jobs, mut sub) = start_watched(vec![
+            WorkflowJob::new("a"),
+            step("cleanup", &["a"], DependencyCondition::OnFailure),
+        ]);
+
+        finish(&wf, &jobs, "wf-u/a", JobStatus::Completed);
+
+        let cleanup = jobs.get("wf-u/cleanup").unwrap();
+        assert_eq!(cleanup.status(), JobStatus::Skipped);
+        assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Completed);
+        let evt = next_event(&mut sub).await;
+        assert_eq!(evt.topic, "workflow.completed");
+        assert_eq!(evt.data["failed_count"], 0);
+    }
+
+    #[test]
+    fn step_behind_an_unused_on_failure_step_is_skipped_too() {
+        let (_dir, wf, jobs, _sub) = start_watched(vec![
+            WorkflowJob::new("a"),
+            step("cleanup", &["a"], DependencyCondition::OnFailure),
+            step("notify", &["cleanup"], DependencyCondition::OnSuccess),
+        ]);
+
+        finish(&wf, &jobs, "wf-u/a", JobStatus::Completed);
+
+        for id in ["wf-u/cleanup", "wf-u/notify"] {
+            assert_eq!(jobs.get(id).unwrap().status(), JobStatus::Skipped, "{id}");
+        }
+        assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn on_failure_step_behind_a_skipped_step_is_skipped_after_a_failure() {
+        let (_dir, wf, jobs, mut sub) = start_watched(vec![
+            WorkflowJob::new("a"),
+            step("b", &["a"], DependencyCondition::OnSuccess),
+            step("c", &["b"], DependencyCondition::OnFailure),
+        ]);
+
+        finish(&wf, &jobs, "wf-u/a", JobStatus::Failed);
+
+        for id in ["wf-u/b", "wf-u/c"] {
+            assert_eq!(jobs.get(id).unwrap().status(), JobStatus::Skipped, "{id}");
+        }
+        assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Failed);
+        let evt = next_event(&mut sub).await;
+        assert_eq!(evt.data["failed_count"], 3);
+    }
+
+    #[test]
+    fn on_failure_step_is_skipped_when_one_of_its_dependencies_completes() {
+        let (_dir, wf, jobs, _sub) = start_watched(vec![
+            WorkflowJob::new("a"),
+            WorkflowJob::new("b"),
+            step("cleanup", &["a", "b"], DependencyCondition::OnFailure),
+        ]);
+
+        finish(&wf, &jobs, "wf-u/a", JobStatus::Failed);
+        finish(&wf, &jobs, "wf-u/b", JobStatus::Completed);
+
+        let cleanup = jobs.get("wf-u/cleanup").unwrap();
+        assert_eq!(cleanup.status(), JobStatus::Skipped);
+        assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Failed);
+    }
+
+    /// Existing behaviour: a cleanup that runs does not undo the failure.
+    #[test]
+    fn on_failure_step_that_runs_leaves_the_workflow_failed() {
+        let (_dir, wf, jobs, _sub) = start_watched(vec![
+            WorkflowJob::new("a"),
+            step("cleanup", &["a"], DependencyCondition::OnFailure),
+        ]);
+
+        finish(&wf, &jobs, "wf-u/a", JobStatus::Failed);
+        assert_eq!(wf.eligible_jobs("wf-u", &jobs), vec!["wf-u/cleanup"]);
+        finish(&wf, &jobs, "wf-u/cleanup", JobStatus::Completed);
+
+        assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Failed);
+    }
+
+    #[test]
+    fn step_waits_while_a_failed_dependency_may_be_retried() {
+        for end in [JobStatus::Failed, JobStatus::Timeout] {
+            let (dir, wf, started, _sub) = start_watched(vec![
+                WorkflowJob::new("a"),
+                WorkflowJob::new("b"),
+                step("c", &["a", "b"], DependencyCondition::OnSuccess),
+            ]);
+            // `start` sets no retry policy and the store edits none, so the
+            // started records move to a second store, "a" with one added.
+            let jobs = JobStore::open(dir.path().join("retry-db")).unwrap();
+            for id in ["wf-u/a", "wf-u/b", "wf-u/c"] {
+                let mut record = started.get(id).unwrap();
+                if id == "wf-u/a" {
+                    let policy = crate::retry::RetryPolicy {
+                        max_attempts: 2,
+                        ..Default::default()
+                    };
+                    record.retry_policy = Some(policy.into());
+                }
+                jobs.submit_record(record).unwrap();
+            }
+
+            // "a" has ended but is not reported yet when "b" is.
+            for status in [JobStatus::Dispatching, JobStatus::Running, end] {
+                jobs.transition("wf-u/a", status, Default::default())
+                    .unwrap();
+            }
+            finish(&wf, &jobs, "wf-u/b", JobStatus::Completed);
+
+            let c = jobs.get("wf-u/c").unwrap();
+            assert_eq!(c.status(), JobStatus::Pending, "{end:?}");
+            assert_eq!(wf.get("wf-u").unwrap().status(), WorkflowStatus::Running);
+
+            assert!(jobs.retry_if_eligible("wf-u/a", 0.0), "{end:?}");
+            finish(&wf, &jobs, "wf-u/a", JobStatus::Completed);
+
+            assert_eq!(wf.eligible_jobs("wf-u", &jobs), vec!["wf-u/c"], "{end:?}");
+        }
     }
 
     // ── cancel ───────────────────────────────────────────────────────

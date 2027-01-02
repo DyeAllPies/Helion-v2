@@ -44,6 +44,7 @@ use helion_scheduler::record::{
 use helion_scheduler::retry::{Backoff, RetryPolicy};
 use helion_scheduler::status::JobStatus;
 use helion_scheduler::store::{JobStore, JobStoreError};
+use helion_scheduler::workflow_store::WorkflowStore;
 use helion_secretstore::{check_policy, PolicyAction, PolicyStore};
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +123,9 @@ pub struct JobApiState {
     /// Sends a cancelled job's node the `Cancel` RPC (#307). `None` for
     /// callers with no nodes.
     pub nodes: Option<Arc<crate::NodeCanceller>>,
+    /// Told when a job is cancelled, so its workflow can end. `None` for
+    /// callers with no workflows.
+    pub workflows: Option<Arc<WorkflowStore>>,
 }
 
 impl FromRef<JobApiState> for AuthState {
@@ -1838,6 +1842,14 @@ async fn cancel_job(
 
     match state.jobs.cancel_job(&id, "cancelled via API") {
         Ok(rec) => {
+            // Before the backend and node calls, which can be slow. A result that
+            // landed first leaves another status: its reporter tells the workflow,
+            // after deciding on a retry.
+            if matches!(rec.status(), JobStatus::Lost | JobStatus::Cancelled) {
+                if let Some(workflows) = &state.workflows {
+                    workflows.on_job_completed(&id, rec.status(), &state.jobs);
+                }
+            }
             let mut body = serde_json::json!({
                 "id": id,
                 "status": "cancelled",
@@ -2058,6 +2070,7 @@ mod tests {
             event_counters: None,
             backends: Arc::new(Default::default()),
             nodes: None,
+            workflows: None,
         };
         (dir, state, tokens)
     }
@@ -2368,6 +2381,87 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(body["status"], "cancelled");
+    }
+
+    /// Gives `state` a workflow store holding a running workflow "wf" with
+    /// steps "a" -> "b".
+    fn add_workflow(dir: &tempfile::TempDir, state: &mut JobApiState) -> Arc<WorkflowStore> {
+        use helion_scheduler::workflow::{Workflow, WorkflowJob};
+        let workflows = Arc::new(WorkflowStore::open(dir.path().join("wf")).unwrap());
+        let steps = vec![
+            WorkflowJob::new("a"),
+            WorkflowJob::new("b").depends_on(["a"]),
+        ];
+        workflows
+            .submit(Workflow::new("wf", "x", "alice", 50, steps))
+            .unwrap();
+        workflows.start("wf", &state.jobs).unwrap();
+        state.workflows = Some(Arc::clone(&workflows));
+        workflows
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_workflow_step_ends_the_workflow() {
+        use helion_scheduler::workflow::WorkflowStatus;
+        for dispatching in [false, true] {
+            let (dir, mut state, tokens) = open_state();
+            let workflows = add_workflow(&dir, &mut state);
+            let jobs = Arc::clone(&state.jobs);
+            if dispatching {
+                jobs.transition("wf/a", JobStatus::Dispatching, Default::default())
+                    .unwrap();
+            }
+            let token = tokens
+                .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+                .unwrap();
+            let addr = spawn(state).await;
+
+            // The job id holds a slash, so it is percent-encoded in the path.
+            let resp = auth_client(&token)
+                .post(format!("http://{addr}/jobs/wf%2Fa/cancel"))
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(resp.status(), 200, "dispatching={dispatching}");
+            assert_eq!(
+                jobs.get("wf/b").unwrap().status(),
+                JobStatus::Skipped,
+                "dispatching={dispatching}"
+            );
+            assert_eq!(
+                workflows.get("wf").unwrap().status(),
+                WorkflowStatus::Failed,
+                "dispatching={dispatching}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_job_outside_a_workflow_leaves_workflows_alone() {
+        use helion_scheduler::workflow::WorkflowStatus;
+        let (dir, mut state, tokens) = open_state();
+        let workflows = add_workflow(&dir, &mut state);
+        let jobs = Arc::clone(&state.jobs);
+        jobs.submit("solo").unwrap();
+        let token = tokens
+            .generate_token("alice", "admin", helion_auth::TOKEN_EXPIRY)
+            .unwrap();
+        let addr = spawn(state).await;
+
+        let resp = auth_client(&token)
+            .post(format!("http://{addr}/jobs/solo/cancel"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        assert_eq!(jobs.get("solo").unwrap().status(), JobStatus::Cancelled);
+        assert_eq!(jobs.get("wf/b").unwrap().status(), JobStatus::Pending);
+        assert_eq!(
+            workflows.get("wf").unwrap().status(),
+            WorkflowStatus::Running
+        );
     }
 
     #[tokio::test]

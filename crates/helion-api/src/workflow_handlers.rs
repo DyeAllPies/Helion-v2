@@ -1415,6 +1415,57 @@ mod tests {
         addr
     }
 
+    #[tokio::test]
+    async fn submitter_can_read_and_cancel_its_workflow_jobs_and_others_cannot() {
+        let (_dir, state, tokens) = open_state();
+        let job_state = crate::job_handlers::JobApiState {
+            jobs: Arc::clone(&state.jobs),
+            auth: state.auth.clone(),
+            audit: None,
+            env_denylist_exceptions: Vec::new(),
+            secret_policy: None,
+            reveal_secret_limiter: Arc::new(crate::RateLimiter::new(1.0, 3.0)),
+            events: None,
+            event_counters: None,
+            backends: Arc::clone(&state.backends),
+            nodes: None,
+            workflows: Some(Arc::clone(&state.workflows)),
+        };
+        let app = router(state).merge(crate::job_handlers::router(job_state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = |name: &str| {
+            let token = tokens
+                .generate_token(name, "user", helion_auth::TOKEN_EXPIRY)
+                .unwrap();
+            auth_client(&token)
+        };
+        let (alice, bob) = (client("alice"), client("bob"));
+        let resp = alice
+            .post(format!("http://{addr}/workflows"))
+            .json(&serde_json::json!({
+                "id": "wf-own",
+                "name": "x",
+                "jobs": [{"name": "a", "command": "echo"}],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+
+        // The job id holds a slash, so it is percent-encoded in the path.
+        let job = format!("http://{addr}/jobs/wf-own%2Fa");
+        for (who, client, want) in [("bob", &bob, 403), ("alice", &alice, 200)] {
+            let got = client.get(&job).send().await.unwrap();
+            assert_eq!(got.status(), want, "{who} get");
+            let cancelled = client.post(format!("{job}/cancel")).send().await.unwrap();
+            assert_eq!(cancelled.status(), want, "{who} cancel");
+        }
+    }
+
     /// A `reqwest::Client` that sends `token` as a bearer credential on
     /// every request — every route requires one since #92.
     fn auth_client(token: &str) -> reqwest::Client {

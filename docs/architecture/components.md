@@ -137,10 +137,10 @@ execution.
 - **Dependency gating.** Three conditions control eligibility: `on_success`
   (default; accepts `serve_ready`), `on_failure` (failed or timeout) and
   `on_complete`.
-- **Cascading failure.** `on_success` descendants of a failed, timed-out or lost
-  job are marked `skipped`.
+- **Cascading failure.** `on_success` descendants of a failed, timed-out, lost or cancelled job,
+  and any step with a dependency that ended so its condition cannot hold, are `skipped`.
 - **Workflow completion.** When all jobs are terminal, the workflow is `failed` if
-  any is failed, timeout, lost or skipped, and `completed` otherwise.
+  any is failed, timeout, lost or cancelled, and `completed` otherwise (a skip alone is fine).
 - **Cancellation.** `DELETE /workflows/{id}` marks all non-terminal jobs `lost` and
   the workflow `cancelled`. Each job on a node, ready services included, is sent
   `Cancel`. An unreachable node does not fail the request: the answer carries
