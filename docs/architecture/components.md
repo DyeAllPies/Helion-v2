@@ -383,7 +383,9 @@ Node-side orchestration of per-job working directories
 
 1. Create a workdir under `--stage-work-root` (`HELION_WORK_ROOT` in the node image), else
    `<temp dir>/helion-jobs/`. The directory name is the sanitised job id (plus the
-   requested `working_dir` name if one was given).
+   requested `working_dir` name if one was given). On Unix the node creates this
+   directory with mode 0700, and the work root and any missing parent of it with the
+   same mode when it has to make them; a work root that already exists keeps its mode.
 2. Download each declared input to its `local_path`, verifying its digest. An input
    with no SHA-256 is fetched with a plain get.
 3. Export `HELION_INPUT_<NAME>` and `HELION_OUTPUT_<NAME>` with absolute paths.

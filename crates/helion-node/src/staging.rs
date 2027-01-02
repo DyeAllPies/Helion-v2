@@ -76,6 +76,16 @@ fn other(msg: impl Into<String>) -> StagingError {
     StagingError::Other(msg.into())
 }
 
+/// `create_dir_all`, with mode 0700 on Unix for every directory it makes: a job's
+/// files are not for other local users. A directory that exists keeps its mode.
+fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 /// A directory the node holds open. [`HeldDir::path`] leads to that very
 /// directory whatever its own path has become, and only while this value
 /// lives, so keep it alive across every use of the path.
@@ -106,7 +116,7 @@ impl HeldDir {
             let name = CString::new(part.as_bytes())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             // SAFETY: `dir` is a live descriptor, `name` a valid C string.
-            if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } < 0 {
+            if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::AlreadyExists {
                     return Err(e);
@@ -138,7 +148,7 @@ impl HeldDir {
     fn below(&self, parts: &[&OsStr]) -> io::Result<HeldDir> {
         let mut dir = self.0.clone();
         dir.extend(parts);
-        std::fs::create_dir_all(&dir)?;
+        create_private_dir_all(&dir)?;
         Ok(HeldDir(dir))
     }
 }
@@ -284,7 +294,7 @@ impl Stager {
                 path.display()
             ))
         };
-        let dir = std::fs::create_dir_all(path)
+        let dir = create_private_dir_all(path)
             .map_err(|e| io::Error::new(e.kind(), format!("create work root: {e}")))
             .and_then(|()| open_dir(path, self.follow_link))
             .map_err(|e| if refused_link() { link_error() } else { e })?;
@@ -331,7 +341,7 @@ impl Stager {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            std::fs::create_dir_all(&root.resolved)?;
+            create_private_dir_all(&root.resolved)?;
             Ok(root)
         }
     }
@@ -690,9 +700,9 @@ impl Drop for Prepared {
     }
 }
 
-/// Creates `<root>/<name>`, and returns it held open with its identity. Both
-/// steps go through one handle on `root`, so swapping the work root between
-/// them does not change which directory is identified.
+/// Creates `<root>/<name>` with mode 0700, and returns it held open with its
+/// identity. Both steps go through one handle on `root`, so swapping the work
+/// root between them does not change which directory is identified.
 #[cfg(unix)]
 fn create_workdir(root: &HeldDir, name: &str) -> io::Result<(HeldDir, DirId)> {
     use std::ffi::CString;
@@ -703,7 +713,7 @@ fn create_workdir(root: &HeldDir, name: &str) -> io::Result<(HeldDir, DirId)> {
     let root_file = std::fs::File::open(root.path())?;
     let c_name = CString::new(name).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
     // SAFETY: `root_file` is a live descriptor, `c_name` a valid C string.
-    if unsafe { libc::mkdirat(root_file.as_raw_fd(), c_name.as_ptr(), 0o777) } < 0 {
+    if unsafe { libc::mkdirat(root_file.as_raw_fd(), c_name.as_ptr(), 0o700) } < 0 {
         return Err(Error::last_os_error());
     }
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
