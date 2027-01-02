@@ -1,120 +1,125 @@
 > **Audience:** engineers
-> **Scope:** `internal/persistence` rules, BadgerDB key schema, and TTL conventions.
+> **Scope:** `helion-persistence` rules, the coordinator's `redb` files and key schema, TTLs, and the analytics and log stores.
 > **Depth:** reference
 
-# internal/persistence
+# helion-persistence
 
-BadgerDB wrapper for the Helion coordinator.
+`crates/helion-persistence` wraps `redb`, an embedded key-value store (it
+replaced the Go `internal/persistence` over BadgerDB). The coordinator opens one
+`redb` file per subsystem under `HELION_DB_PATH` (default
+`/var/lib/helion/db`), not one database split by prefix (see
+`crates/helion-coordinator/src/main.rs`).
 
 ## Rules
 
-**No package outside `persistence/` imports BadgerDB.**
-All storage access goes through `Store`. This is the boundary that makes the §3.3
-swap path to etcd possible without touching business logic.
+**No crate other than `helion-persistence` uses `redb` directly.**
+Storage goes through `Store`.
 
-**All keys are built through the typed constructors in `keys.go`.**
-Never write `[]byte("nodes/" + addr)` in a business-logic file.
-Use `persistence.NodeKey(addr)` instead. A rename is then a one-file change.
+**The shared key constructors are in `src/keys.rs`.**
+A few subsystems define their own prefix beside their code (revocation,
+federation, upload tokens, WebAuthn, audit daily roots).
 
-**Proto types are the wire format.**
-`Put[T]` and `Get[T]` only accept `proto.Message` values.
-The sole exception is `PutRaw`/`GetRaw`, reserved for X.509 DER bytes under `certs/`.
+**Values are `prost` messages or bytes.**
+`put`/`get`/`list` take `prost` messages. `put_raw`/`get_raw`/`scan_raw` take
+bytes (audit events and log chunks as JSON, PEM and keys in `auth/`).
 
 **TTL is explicit.**
-`Put` never sets a TTL. If a value must expire (nodes/, tokens/), use `PutWithTTL`.
-This makes expiry intent visible at the call site.
+`put`/`put_raw` never expire; `put_with_ttl`/`put_raw_with_ttl` do. `redb` has no
+TTL of its own, so each value carries its expiry: an expired entry is hidden on
+read, and an hourly sweep (also run at start) removes it from the `auth`,
+`audit`, `upload-tokens`, `logs` and `nodes` files.
+
+**Each `put`/`delete` is its own transaction.**
+`Store` offers no multi-key transaction.
 
 **Audit entries are append-only.**
-Use `AppendAudit`. Never `Put` to a key under `audit/` — the key schema would
-allow it, but the audit log must be immutable.
+A key holds the time and the event id, and no code updates or deletes an event;
+expiry (below) is the only removal. `Store::append_audit` writes under `audit/`
+too.
 
-## Key schema (§4.5)
+## Key schema
 
-| Prefix         | Value type         | TTL               |
-|----------------|--------------------|-------------------|
-| `nodes/{addr}` | Node (proto)       | 2× heartbeat interval |
-| `jobs/{id}`    | Job (proto)        | none (permanent)  |
-| `workflows/{id}` | Workflow (JSON)  | none (permanent)  |
-| `certs/{id}`   | X.509 DER (raw)    | none (permanent)  |
-| `audit/{ts}-{id}` | AuditEvent (proto) | none (append-only) |
-| `tokens/{jti}` | JWT metadata (proto) | token expiry    |
-| `log:{job_id}:{seq}` | LogEntry (JSON) | 7 days (configurable) |
-| `datasets/{name}/{version}` | Dataset (JSON) | none (permanent, feature 16) |
-| `models/{name}/{version}` | Model (JSON) | none (permanent, feature 16) |
+| File | Key | Value | TTL |
+|---|---|---|---|
+| `jobs` | `jobs/{id}` | job record (proto) | none |
+| `workflows` | `workflows/{id}` | workflow record (proto) | none |
+| `nodes` | `nodes/{addr}` | node record (proto), rewritten on each heartbeat | 24 h, or 2x the heartbeat interval if longer |
+| `nodes` | `enrolled/{nodeID}` | enrolled/revoked marker | none |
+| `auth` | `auth/jwt_secret[:enc]`, `auth/root_token[:enc]`, `auth/ca_cert`, `auth/ca_key[:enc]`, `auth/ca_mldsa_seed:enc`, `auth/audit_sign_key:enc`, `auth/audit_sign_pub` | secrets and keys | none |
+| `auth` | `tokens/{jti}` | token subject (bytes) | token lifetime |
+| `audit` | `audit/{unix-nanos}-{eventID}` | audit event (JSON) | `HELION_AUDIT_TTL`, default 90 days |
+| `audit` | `audit_root:{YYYY-MM-DD}` | daily Merkle root | none |
+| `registry` | `datasets/{name}/{version}`, `models/{name}/{version}` | proto | none |
+| `groups` | `groups/{name}` | proto | none |
+| `secret-policy` | `secretpolicy/rules/{id}` | proto | none |
+| `webhooks` | `webhooks/{id}` | proto | none |
+| `federation` | `federation/clusters/{name}` | cluster record; the file is opened only with `HELION_SECRETSTORE_KEK` | none |
+| `revocation` | `crypto/revoked/{serial}` | revoked operator certificate | none |
+| `upload-tokens` | `upload:dataset:{token}`, `upload:multipart:{token}` | JSON | 15 min / 24 h |
+| `webauthn` | `webauthn/credentials/{id}`, `webauthn/by-operator/{handle}/{id}` | credential; only with `HELION_WEBAUTHN_RP_ORIGIN` | none |
+| `logs` | `logs/{jobID}/{seq}` (no run recorded), `logs/{jobID}/{runID}.{seq}` | log chunk (JSON) | 7 days, fixed |
+
+The job, workflow and node stores also write their own `audit/` entries (state
+changes, actor `coordinator`, no TTL) into their own files; `GET /audit` reads
+only the `audit` file.
+
+Secrets at rest: with `HELION_SECRETSTORE_KEK`, job and workflow secret env
+values and the JWT secret, root token and CA key are sealed. Without it, secret
+env values, the JWT secret and the root token are plaintext, the CA is not
+persisted and audit roots are unsigned. Webhook signing secrets are stored
+unsealed either way.
 
 Notes on the ML additions (features 11–19):
 
-- `datasets/` and `models/` share the coordinator's BadgerDB.
-  The registry metadata is small and low-traffic compared to
-  jobs; a separate DB file would be operational overhead for no
-  isolation benefit. See
-  [components.md § 5.4](components.md#54-registry--internalregistry).
-- The `jobs/{id}` Job record gains a
-  `ResolvedOutputs []ArtifactOutput` field when a job completes
-  with declared outputs. This field is the authoritative record
-  of `(name, uri, sha256, size)` tuples that downstream workflow
-  jobs' `from:` references read from — attested via scheme +
-  `jobs/<job-id>/` prefix + `local_path` suffix + declared-name
-  checks before persistence.
-- `cluster.ServiceRegistry` (feature 17 live inference
-  endpoints) is **in-memory only** and deliberately not
-  persisted. A coordinator restart starts with an empty map; the
-  next node-side probe tick re-populates within ~5 s. Persisting
-  would risk surfacing stale entries pointing at gone
-  `node:port` addresses — worse than a brief empty state.
+- `datasets/` and `models/` live in the registry's own `registry` file. See
+  [components.md § 5](components.md#5-ml-subsystems).
+- The job record's `resolved_outputs` field is set from the node's result report
+  after attestation (declared name, first of duplicates, `file://` or `s3://`
+  URI whose key is `jobs/<job-id>/<local_path>`). For a compute-backend (Slurm)
+  job the coordinator records it from its own uploads instead. Downstream
+  `from:` references read it.
+- Live inference service endpoints are held by `ServiceRegistry`
+  (`helion-scheduler`) in memory only. The Rust node probes a service every 5 s
+  but reports only when readiness changes
+  (`crates/helion-node/src/service_probe.rs`), so after a coordinator restart a
+  service whose health does not change is not listed again.
 
 ## Running tests
 
 ```
-go test ./internal/persistence/... -v
-```
-
-Skip the TTL test (which sleeps 2 s) with `-short`:
-
-```
-go test ./internal/persistence/... -short
-```
-
-Run with the race detector (required in CI):
-
-```
-go test -race ./internal/persistence/...
+cargo test -p helion-persistence
 ```
 
 ## Three-tier storage (analytics + ML artifacts)
 
-The base deployment is BadgerDB-only. Two optional tiers layer
-on top when the corresponding features are enabled; each has a
-distinct access pattern that would be a poor fit for BadgerDB:
+The base deployment is `redb` only. Artifact storage and analytics each have a
+distinct access pattern that would be a poor fit for `redb`:
 
 | Tier | Engine | Purpose | Opt-in | Consistency |
 |---|---|---|---|---|
-| Operational | BadgerDB (embedded) | Dispatch, heartbeats, state transitions, registry metadata, `ResolvedOutputs` | always on | Strong (synchronous) |
-| ML artifacts | S3-compatible (MinIO/AWS), `file://` fallback | Training/model bytes addressed by `s3://<bucket>/jobs/<job-id>/<path>` | `HELION_ARTIFACTS_BACKEND=s3` | Strong per-object (Put-then-Get); integrity via SHA-256 |
-| Analytical | PostgreSQL (external) | Historical event facts, dashboard analytics | `HELION_ANALYTICS_DSN` | Eventually consistent (≤ flush interval, default 500 ms) |
+| Operational | `redb` (embedded) | Dispatch, heartbeats, state transitions, registry metadata, `resolved_outputs` | always on | Strong (synchronous) |
+| ML artifacts | S3-compatible, else local files (`HELION_ARTIFACTS_PATH`, default `./artifacts`) | Training/model bytes | `HELION_ARTIFACTS_BACKEND=s3` for S3 | Integrity via SHA-256 |
+| Analytical | PostgreSQL (external) | Historical event facts, dashboard analytics | `HELION_ANALYTICS_DSN` | Eventually consistent (flush interval `HELION_ANALYTICS_FLUSH_MS`, default 500 ms) |
 
 Each tier's unavailability degrades a different capability:
 
 | Tier down | Effect |
 |---|---|
-| BadgerDB | Coordinator unusable — scheduling + registry + auth all blocked |
-| Object store | New ML jobs fail at Stager.Finalize (upload) or dispatch (verified download); operational control plane unaffected |
-| PostgreSQL | Analytics dashboard loses historical data; operational state intact |
+| `redb` | A file that cannot be opened stops the coordinator from starting |
+| Object store | Jobs with artifacts fail at the node's (for a compute-backend job, the coordinator's) upload or verified download; control plane unaffected |
+| PostgreSQL | With the DSN set and PostgreSQL unreachable at startup, the coordinator does not start. While running, the sink keeps events in memory up to `HELION_ANALYTICS_BUFFER` (default 10000), then drops the oldest; dashboards lose history, operational state stays intact |
 
 Key boundaries:
 
-- **BadgerDB is never written by hot paths that move artifact
-  bytes.** The Stager owns uploads; the coordinator only
-  persists the `(name, uri, sha256, size)` tuple on the Job
-  record after attesting it.
-- **The object store is never read by the dashboard.** Dashboard
-  reads lineage via `GET /workflows/{id}/lineage` which joins
-  the Job record's `ResolvedOutputs` against the model registry
-  — no direct S3 access from the browser.
+- **Artifact bytes are never written into `redb`.** The node's staging moves
+  them (for a compute-backend (Slurm) job, the coordinator stages them itself);
+  the job record holds only `(name, uri, sha256, size)`.
+- **Dashboard lineage reads no artifact bytes.**
+  `GET /workflows/{id}/lineage` joins the job records with the model registry.
+  Dataset uploads on the `s3` backend go straight to S3 by presigned URL.
 - **PostgreSQL is never written by the operational hot path.**
-  The analytics sink subscribes to the in-memory event bus and
-  batches writes out-of-band; the coordinator's dispatch loop
-  never blocks on PG.
+  The analytics sink subscribes to the in-memory event bus and batches writes
+  out-of-band; dispatch never blocks on PG.
 
 See [guides/ml-pipelines.md](../guides/ml-pipelines.md) for the ML-side
 implications and [protocols.md § Three-tier storage](protocols.md#5-three-tier-storage-ml-pipeline)
@@ -128,107 +133,101 @@ difference between a clean forensic trail and a support escalation.
 
 | Store           | Backing | Retention | Purpose | Query shape |
 |---|---|---|---|---|
-| **Audit log**   | BadgerDB (`audit/` prefix) | **forever** (append-only) | Accountability. Compliance. Security incident response. | Per-key lookup; `Scan(prefix)` range walk. |
+| **Audit log**   | `redb` `audit` file | `HELION_AUDIT_TTL`, default **90 days**; `0` = never expires. Values are `<n>` seconds or `<n>d`; a change applies to events written from then on | Accountability. Compliance. Security incident response. | `GET /audit` (admin), paged. |
 | **Analytics (non-log)** | PostgreSQL (feature 09 + 28) | **indefinite by default**; opt-in retention via `HELION_ANALYTICS_RETENTION_DAYS` | Dashboards. Capacity planning. Trend graphs. | `GROUP BY date_trunc` aggregation + percentiles. |
-| **Log store**   | PostgreSQL (`job_log_entries`; the Rust coordinator puts lines that name their run in `job_log_run_entries`) — **authoritative long-term home**; BadgerDB (`log:` prefix) — **short-term cache** | PG: indefinite (NEVER pruned by the retention cron); Badger: default 7 d TTL, or freed sooner by the reconciler when PG confirms (Rust coordinator: a chunk that names its run only when PG holds a row for that run written since the chunk) | Per-job stdout/stderr. | `GET /jobs/{id}/logs` (Badger, fast live-tail); `GET /api/analytics/job-logs?job_id=…` (PG, long-term; of a job run more than once, the first text per `seq` in the Go coordinator, per run and `seq` in the Rust one). |
+| **Log store**   | PostgreSQL (`job_log_entries`, `job_log_run_entries`) — **long-term home**; `redb` `logs` file — **short-term cache** | PG: indefinite (never pruned by the retention cron); `redb`: 7 d TTL, or freed sooner by the reconciler | Per-job stdout/stderr. | `GET /jobs/{id}/logs` (`redb`, one run; `?run_id=`, `?tail=`); `GET /api/analytics/job-logs?job_id=…` (PG, admin-only, limit 500 by default and 5000 at most, per run and `seq`). |
 
-### Why PG is the log long-term store, not Badger
+### Why PG is the log long-term store, not redb
 
-Badger's value on the log path is fast live-tail — the existing
-`/jobs/{id}/logs` endpoint scans a key prefix and streams. That
-works great for the first few minutes of a job's life. It stops
+`redb`'s value on the log path is fast live-tail: the `/jobs/{id}/logs`
+endpoint reads a key prefix. That works well early in a job's life. It stops
 being a good answer at month-old-archive timescales:
 
-- Badger is a key-value engine; log search / filtering across jobs
+- `redb` is a key-value engine; log search / filtering across jobs
   requires reading every key.
-- The Badger TTL (default 7 d) silently drops old chunks; there's
-  no "rotate to S3" escape hatch.
+- The cache TTL (7 d) drops old chunks; there's no "rotate to S3" escape hatch.
 - Operators who want SQL-shaped queries against log bytes
-  (`WHERE data ILIKE '%traceback%'`) can't get there from Badger.
+  (`WHERE data ILIKE '%traceback%'`) can't get there from `redb`.
 
 PostgreSQL's log tables solve all three. The
 feature-28 reconciler flips the natural deletion direction:
 
 1. Node streams a chunk → gRPC `StreamLogs` handler.
-2. Handler writes to Badger (primary read path today) AND
-   publishes `job.log` to the event bus.
-3. Analytics sink batches the event into `job_log_entries` (the Rust
-   coordinator: into `job_log_run_entries` for a line that names its run).
-4. Reconciler periodically asks PG "do you have (job_id, seq)?" (the Rust
-   coordinator: also by run, for a line that names it) and deletes the Badger copy when the answer is yes AND the
-   entry is at least `MinAge` old.
+2. The coordinator scrubs the job's declared secret values, writes the chunk to
+   `redb`, and publishes `job.log` to the event bus only if the write succeeded.
+3. The analytics sink writes the event to PG (`job_log_run_entries` for a line
+   that names its run, otherwise `job_log_entries`).
+4. The reconciler asks PG whether it holds the chunk and deletes the `redb` copy
+   when it does and the entry is at least `MinAge` old.
 
 For a job that ran once, **PG is then the only durable copy** of what the
-reconciler freed. A job that was retried or re-run depends on the coordinator.
+reconciler freed. For a job that was retried or re-run:
 
-- The Go coordinator keeps one text per (job, `seq`), the first it receives,
-  and does not record the run, so a later run's output may exist only in the
-  cache. Its reconciler, when on, asks by (job, `seq`) alone. It can free a
-  later run's chunk that PG does not hold, and that output is lost.
-- The Rust coordinator keeps one text per (job, run, `seq`). Its reconciler
-  frees a chunk that names its run only when PG holds a row for that run
-  written since the chunk. A second execution under the same run id keeps the
-  first text in PG, and its own chunk stays in the cache until the TTL.
-- A chunk with no run recorded is confirmed by (job, `seq`) in both, where a
-  later run's chunk can be lost as above.
-- The Go coordinator does not read `job_log_run_entries`. A chunk whose line
-  is only in `job_log_entries` although the chunk names a run (stored before
-  that table existed) is not freed by the Rust reconciler.
+- The coordinator keeps one text per (job, run, `seq`). Its reconciler frees a
+  chunk that names its run only when PG holds a row for that run written since
+  the chunk. A second execution under the same run id keeps the first text in
+  PG, and its own chunk stays in the cache until the TTL.
+- A chunk with no run recorded is confirmed by (job, `seq`), so a later run's
+  such chunk can be lost.
+- The Go coordinator keeps one text per (job, `seq`) and does not read
+  `job_log_run_entries`.
 
 ### Invariants
 
-- **PG `job_log_entries` is NEVER pruned by the retention cron**, and
-  neither is the Rust coordinator's `job_log_run_entries`.
-  `retainedTables` in `internal/analytics/retention.go` deliberately
-  excludes it; a test (`TestRetentionCron_NeverPrunesJobLogs`)
-  guards against regressions. If an operator enables retention via
-  `HELION_ANALYTICS_RETENTION_DAYS=30`, every other feature-28
-  table ages out but logs stay.
-- **Badger log entries are deleted only when PG confirms them.**
-  The Go reconciler runs a `SELECT 1 FROM job_log_entries WHERE
-  job_id = $1 AND seq = $2` for each candidate; such a hit does not name
-  the run. The Rust one asks that only for a chunk with no run recorded; for
-  a chunk that names its run it asks `job_log_run_entries` for a row of that
-  run written since the chunk. In both a miss means "don't delete". A PG
-  outage never causes data loss — the next tick retries.
+- **Retention never prunes `job_log_entries` or `job_log_run_entries`.** It
+  prunes only `artifact_transfers`, `auth_events`, `registry_mutations`,
+  `service_probe_events`, `submission_history`, `unschedulable_events` and
+  `events` (`RETAINED_TABLES` in `crates/helion-analytics/src/retention.rs`,
+  test `never_prunes_job_logs`); the summary tables are not pruned. It runs at
+  start, then daily.
+- **Cached log chunks are deleted by the reconciler only when PG confirms
+  them.** For a chunk with no run recorded it asks `job_log_entries` for
+  (job, `seq`); for a chunk that names its run it asks `job_log_run_entries` for
+  a row of that run written since the chunk. A miss means "don't delete". The
+  reconciler never deletes what PG has not confirmed, so a PG outage makes it
+  delete nothing; log lines the sink dropped never reach PG and are gone when
+  the 7 d TTL ends.
 - **Safety-margin MinAge (default 5 min)** keeps just-landed
   chunks from racing the sink's batched flush. Entries younger
   than MinAge are skipped even when PG confirms them.
-- **Every event in the `events` / feature-28 tables has a
-  complementary entry in the audit log.** Losing an analytics row
-  (retention, corruption, restore from backup) never compromises
-  accountability — the audit log in BadgerDB is authoritative.
-  The one exception: **logs are not in the audit log**; they live
-  only in PG (long-term) + Badger (short-term cache), which is
-  why PG logs are never pruned.
+- **An analytics row is not guaranteed a matching audit event.** The analytics
+  sink is fed by the event bus and the audit log is written separately (job
+  state transitions, for one, are not written to the `audit` file), and audit
+  events expire by the TTL above. Logs are not in the audit log.
 
 ### Which store to hit
 
-- "Who submitted this job?" → **audit log**. Canonical per-event
-  record, never rotated.
+- "Who submitted this job?" → **audit log**, while the event is unexpired; the
+  job record also holds `owner_principal`.
 - "How many jobs per hour did we run last week?" → **analytics**.
   Time-series-shaped, fast range aggregation.
-- "Show me the stdout of job X from 30 minutes ago." → **Badger
+- "Show me the stdout of job X from 30 minutes ago." → **`redb`
   log cache** via `/jobs/{id}/logs`. Fast live-tail.
 - "Show me the stdout of job X from 2 months ago." → **PG
   log tables** via `/api/analytics/job-logs?job_id=X`, by an admin
   (job output is admin-only there; owners read their own through `GET /jobs/{id}/logs` while the log cache still holds it (its TTL; `HELION_LOGSTORE_RECONCILE` shortens that)). The
   cached copy is long gone, but PG has the job's output (of a job run more
-  than once, the first text per `seq` in the Go coordinator, per run and `seq`
-  in the Rust one).
-- "Who logged in during the breach window?" → **audit log** for
-  accountability AND **analytics** `auth_events` for the
-  time-series form. Both stores are authoritative, both are
-  cross-referenceable by `occurred_at`.
+  than once, per run and `seq`).
+- "Who logged in during the breach window?" → **audit log** (within its TTL)
+  and **analytics** `auth_events`. Today only the Go coordinator writes
+  `auth_events` rows, so on the shipped images use the audit log. It records
+  failed auth, authz denials, token issue/revoke and WebAuthn logins, but not
+  each successful token login.
 
 ### Compromise semantics
 
 - **A compromised analytics database does NOT compromise the audit
-  trail.** The audit log in Badger is untouched. Logs are at risk
-  (PG is the long-term home), but the audit log proves what ran.
-- **A compromised audit store is a full cluster compromise.** If
-  BadgerDB is writable by an attacker, both audit history and job
-  state are in play — treat as a security incident.
+  trail.** The audit log in `redb` is untouched. Logs are at risk
+  (PG is the long-term home), but the audit log still records who did what
+  through the API.
+- **A compromised audit store is a full cluster compromise.** Write access to
+  the files under `HELION_DB_PATH` puts audit history, job state and keys in
+  play — treat it as a security incident. With a KEK, daily roots are signed by
+  a key sealed in the `auth` file, so an attacker who can write the files but
+  does not hold the KEK cannot re-sign a rewritten root. A verifier accepts an
+  unsigned root only before the first signed one, and only when it does not
+  require signatures; the coordinator itself runs no such check. Events expire
+  by TTL.
 - **PII handling differs.** The audit log always stores raw actor
   subjects (accountability). The analytics store can hash subjects
   via `HELION_ANALYTICS_PII_MODE=hash_actor` for privacy-minded
@@ -272,12 +271,13 @@ reconciler freed. A job that was retried or re-run depends on the coordinator.
 
 ### Configuration knobs
 
-Retention + PII + reconciler — all off by default. Operators opt
-in as their deployment grows.
+Analytics retention, PII hashing and the reconciler are off by default.
+Operators opt in as their deployment grows.
 
+- `HELION_AUDIT_TTL` — default **90 days**; `0` = never expires. Takes `<n>`
+  seconds or `<n>d`, and applies to events written from then on.
 - `HELION_ANALYTICS_RETENTION_DAYS` — default **0 (disabled)**.
-  Set positive to prune non-log analytics rows older than N days.
-  `job_log_entries` and `job_log_run_entries` are excluded regardless.
+  Set positive to prune the seven tables above of rows older than N days.
 - `HELION_ANALYTICS_PII_MODE` — `off` (default) or `hash_actor`.
   Controls whether identity values are written as raw strings or
   SHA-256 hashes (which ones: see "Compromise semantics" above).
@@ -286,9 +286,8 @@ in as their deployment grows.
   breaks per-subject grouping across the rotation boundary
   (documented, not automated).
 - `HELION_LOGSTORE_RECONCILE` — set to any non-empty value to
-  enable the Badger→PG reconciler. Default: disabled (Badger's
-  7 d TTL is the only log cleanup). The Rust coordinator's frees a chunk that
-  names its run only when PG holds a row for that run written since the chunk.
+  enable the `redb`→PG reconciler; it also needs `HELION_ANALYTICS_DSN`.
+  Default: disabled (the 7 d TTL is the only log cleanup).
 - `HELION_LOGSTORE_RECONCILE_INTERVAL_MIN` — minutes between
   reconciler sweeps. Default 10.
 - `HELION_LOGSTORE_RECONCILE_MIN_AGE_MIN` — minimum age an entry
