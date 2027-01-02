@@ -65,18 +65,23 @@ fn build_with(default: SeccompAction) -> Result<BpfProgram> {
     Ok(filter.try_into()?)
 }
 
-/// Compile the filter that makes `statfs`, `getxattr` and `lgetxattr` return
-/// EOPNOTSUPP and allows every other call.
+/// Compile the filter that makes `statfs`, `getxattr`, `lgetxattr`,
+/// `listxattr` and `llistxattr` return EOPNOTSUPP and allows every other call.
 ///
-/// Landlock governs none of the three, so they would answer for paths it
+/// Landlock governs none of the five, so they would answer for paths it
 /// refuses to open. It is a filter of its own because a seccompiler filter has
 /// one action for all its rules.
 fn build_refusals() -> Result<BpfProgram> {
-    let rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> =
-        [libc::SYS_statfs, libc::SYS_getxattr, libc::SYS_lgetxattr]
-            .into_iter()
-            .map(|nr| (nr, vec![]))
-            .collect();
+    let rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = [
+        libc::SYS_statfs,
+        libc::SYS_getxattr,
+        libc::SYS_lgetxattr,
+        libc::SYS_listxattr,
+        libc::SYS_llistxattr,
+    ]
+    .into_iter()
+    .map(|nr| (nr, vec![]))
+    .collect();
 
     let filter = SeccompFilter::new(
         rules,
@@ -223,7 +228,9 @@ fn allowed_syscalls() -> Vec<i64> {
         libc::SYS_statx,
         libc::SYS_statfs, // returns EOPNOTSUPP (second filter): Landlock does not govern it
         libc::SYS_getxattr, // the same; listed because `ls -l`, `cp`, `mkdir` must not be killed
-        libc::SYS_lgetxattr, // the same: Landlock governs none of these three
+        libc::SYS_lgetxattr, // the same: Landlock governs none of these
+        libc::SYS_listxattr, // the same: `ls -l` asks for attribute names
+        libc::SYS_llistxattr, // the same
         libc::SYS_fadvise64, // `cat`, `cp`: page-cache hint on an open fd
         libc::SYS_newfstatat,
         libc::SYS_access,
@@ -559,7 +566,13 @@ mod tests {
         // Positive control: a call that succeeds makes the child exit 1.
         let status = probe_unsupported(libc::SYS_getpid);
         assert_eq!(status.code(), Some(1), "getpid probe: {status:?}");
-        for nr in [libc::SYS_statfs, libc::SYS_getxattr, libc::SYS_lgetxattr] {
+        for nr in [
+            libc::SYS_statfs,
+            libc::SYS_getxattr,
+            libc::SYS_lgetxattr,
+            libc::SYS_listxattr,
+            libc::SYS_llistxattr,
+        ] {
             let status = probe_unsupported(nr);
             assert_eq!(status.code(), Some(0), "syscall {nr}: {status:?}");
         }

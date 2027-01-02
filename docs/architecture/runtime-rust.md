@@ -179,7 +179,8 @@ after fork, before exec, at a point where only async-signal-safe syscalls
 There are three filters:
 
 - the allowlist, which kills the process on an unlisted call;
-- one that makes `statfs`, `getxattr` and `lgetxattr` return `EOPNOTSUPP`;
+- one that makes `statfs`, `getxattr`, `lgetxattr`, `listxattr` and
+  `llistxattr` return `EOPNOTSUPP`;
 - one that makes `prlimit64` with a non-zero pid return `EPERM`.
 
 The allowlist is **static** and covers file I/O, memory, threads, signals,
@@ -192,8 +193,10 @@ ioctls or raw sockets. There is no per-job profile.
 runtime's environment drops all three filters for every job. A filter that
 fails to build refuses the job.
 
-Ordinary shell jobs also need these calls, each added from a trace taken in
-the Debian 12 dev container:
+Ordinary shell jobs also need these calls, each added from a trace.
+`listxattr` was traced from `ls -l` on Ubuntu 24.04 and in an ubuntu:26.04
+container, `llistxattr` from `ls -l` in a debian:13 container, and the others
+in the Debian 12 dev container:
 
 - `vfork`: start a command. It grants what `clone` does; the child inherits
   the filter and the Landlock domain.
@@ -206,15 +209,21 @@ the Debian 12 dev container:
   that error. `/proc` and `/sys` stay readable, device sizes included.
 - `getxattr`, `lgetxattr`: listed, and made to return `EOPNOTSUPP` by the same
   second filter, so the job reads no attribute values and is not killed.
-  `listxattr` is not allowed.
+- `listxattr`, `llistxattr`: listed, and made to return `EOPNOTSUPP` by the
+  same second filter, so the job reads no attribute names and is not killed.
+  `flistxattr` is not allowed.
 - `fadvise64`: an advisory page-cache hint on a file the job already has open
   (`cat`, `cp`). It can also evict that file's cached pages.
 
 Two tests name a missing call or show the kill:
 `ordinary_jobs_need_no_unlisted_syscall` (a tracer that prints the numbers)
 and `ordinary_jobs_run_under_default_filter` (the same jobs through the
-executor). Ubuntu 26.04 userland has not been run; its coreutils differ, so
-CI is the first reading.
+executor). Traces without the two list calls, in ubuntu:26.04 and debian:13
+containers, found `ls -l` the only ordinary job failing; neither image has
+`python3`, so the two Python jobs ran no Python there. With the two calls
+listed and refused, both tests pass on Ubuntu 24.04, in those two containers,
+and with Python 3.14 in a python:3.14-slim-trixie container. Python on Ubuntu
+26.04 and CI there have not been run yet.
 
 ### 4.3 What the runtime does **not** do
 

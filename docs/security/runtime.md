@@ -317,12 +317,13 @@ tested on Linux. Elsewhere the node works by path, and the Go node has none of
 this.
 
 **File-system space and extended attributes (#241).** Landlock has no right
-for `statfs`, `getxattr` or `lgetxattr`, so they would answer for paths it
-refuses to open. A second seccomp filter makes the three return `EOPNOTSUPP`.
-They return an error rather than kill the job because `ls -l`, `cp` and
-`mkdir` make them. The cost falls on jobs that call `statvfs` (`df`, Python's
-`shutil.disk_usage`), which get that error. The filter is off under
-`HELION_RUNTIME_SECCOMP=off`.
+for `statfs`, `getxattr`, `lgetxattr`, `listxattr` or `llistxattr`, so they
+would answer for paths it refuses to open. A second seccomp filter makes all
+five return `EOPNOTSUPP`, so `listxattr` and `llistxattr` give a job no
+attribute names. They return an error rather than kill the job because
+`ls -l`, `cp` and `mkdir` make them. The cost falls on jobs that call
+`statvfs` (`df`, Python's `shutil.disk_usage`), which get that error. The
+filter is off under `HELION_RUNTIME_SECCOMP=off`.
 
 **Resource limits of other processes (#271).** The kernel lets a process set
 the limits of any process with its uid and gid. A third seccomp filter makes
